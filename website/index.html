@@ -622,7 +622,7 @@ footer .footer-links {
         </thead>
         <tbody>
           <tr><td>One-row durable commit</td><td>44 &micro;s</td><td>42 &micro;s</td></tr>
-          <tr><td>Inserts, 1,000 per transaction</td><td>332K nodes/s</td><td>1.84M rows/s</td></tr>
+          <tr><td>Inserts, 1,000 per transaction</td><td>408K nodes/s</td><td>1.85M rows/s</td></tr>
           <tr><td>Lookup by an indexed property, 100K rows</td><td>2.3 &micro;s</td><td>3.0 &micro;s</td></tr>
           <tr><td>2-hop count, 100K nodes</td><td>8.8 &micro;s</td><td>8.9 &micro;s</td></tr>
           <tr><td>3-hop count, 100K nodes</td><td>21 &micro;s</td><td>29 &micro;s</td></tr>
@@ -632,7 +632,8 @@ footer .footer-links {
     </div>
 
     <p class="compare-note">
-      Medians, each database through its own C API: LatticeDB 0.17.0 with its defaults,
+      Medians, each database through its own C API: LatticeDB 0.17.0 with its defaults
+      (the insert row is 0.19.0, with SQLite measured again beside it),
       SQLite 3.51.0 with WAL and <code>synchronous=FULL</code>, joins on indexed columns
       and a recursive CTE for the last row. SQLite is level on short traversals and
       several times faster at bulk inserts; LatticeDB is about twice as fast on long
@@ -723,40 +724,40 @@ footer .footer-links {
 <!-- Release Notes -->
 <section class="release-notes">
   <div class="container">
-    <h2>What's new in 0.18.1</h2>
-    <p class="caption">A null removes a property on every write path, and vector calls say when there is no index.</p>
+    <h2>What's new in 0.19.0</h2>
+    <p class="caption">Ids are stored in order, so loading is faster and files are smaller. New databases are format 5.</p>
     <div class="release-grid">
       <div class="release-card">
-        <h3>Null Properties</h3>
+        <h3>Faster Loading</h3>
         <ul>
-          <li><code>SET n += {x: null}</code> removes <code>x</code>, as Cypher specifies</li>
-          <li><code>CREATE</code> and <code>SET n = {...}</code> leave a null out</li>
-          <li>Setting a property to null through the API removes it</li>
-          <li>JSON and CSV import leave null properties out</li>
+          <li>1M nodes and 2M relationships load in 11 s at 100,000 rows per transaction; 0.18.1 took 34 s</li>
+          <li>A large commit files its relationships in key order</li>
+          <li>Nodes in transactions of 1,000: 408K a second, up from 319K</li>
+          <li>The checkpoint interval follows the page cache</li>
         </ul>
       </div>
       <div class="release-card">
-        <h3>Vector Errors</h3>
+        <h3>File Format 5</h3>
         <ul>
-          <li>Without a vector index, vector calls fail as unsupported, not as an I/O error</li>
-          <li>The message says the database has no vector index</li>
-          <li>A refused batch insert leaves no node behind</li>
-          <li>A Cypher <code>&lt;=&gt;</code> search there says the same</li>
+          <li>Node, relationship and document ids are stored in id order</li>
+          <li>Id trees end 99% full where they were 70%</li>
+          <li>A new database takes about a tenth less disk for the same data</li>
+          <li>0.18 and earlier cannot open a database 0.19.0 creates</li>
         </ul>
       </div>
       <div class="release-card">
-        <h3>Compatibility</h3>
+        <h3>Upgrade Path</h3>
         <ul>
-          <li>No change to the file or the log format</li>
-          <li>Nulls an earlier version stored read back until removed</li>
-          <li>A relationship <code>MERGE</code> on a null property now fails</li>
-          <li>The C API keeps every signature</li>
+          <li>Existing databases open and work as they are</li>
+          <li><code>lattice compact --upgrade-id-keys --apply</code> converts one, if you want it</li>
+          <li>It writes a copy, checks it against the original, then swaps</li>
+          <li>One-way, and replication restarts in a new directory</li>
         </ul>
       </div>
     </div>
     <p class="release-meta">
-      0.18.1 is a patch on 0.18.0, which added reading, removing and Cypher-setting a node's vector.
-      <a href="https://github.com/jeffhajewski/latticedb/blob/main/docs/release_notes_0.18.1.md">Read the 0.18.1 release notes</a>
+      0.19.0 follows 0.18.1. Upgrading an existing database is optional.
+      <a href="https://github.com/jeffhajewski/latticedb/blob/main/docs/release_notes_0.19.0.md">Read the 0.19.0 release notes</a>
     </p>
   </div>
 </section>

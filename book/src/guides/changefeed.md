@@ -592,7 +592,7 @@ lowered, also not when a retention policy later drops every event, since a copy
 of an event may survive in a log or a backup.
 
 All of this is about files created before format 5. A file created in format 5
-(the default from the release after 0.18.1) already needs a format-5 reader, so
+(the default from 0.19.0) already needs a format-5 reader, so
 neither 0.16.0 nor 0.17 and 0.18 open it, events or not.
 
 An older file this release only reads, and one created with retention `off`, keep

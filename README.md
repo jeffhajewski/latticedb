@@ -290,8 +290,8 @@ and the spreads are in [Benchmarks](book/src/performance/benchmarks.md), and
 
 With `sync_mode = normal` a single commit takes 6.4 μs.
 
-Batched writes and bulk loads were measured again on the build after 0.18.1,
-which creates format-5 files (2026-11-20 and 2026-11-22). Nodes in transactions
+Batched writes and bulk loads were measured again on 0.19.0, which creates
+format-5 files (2026-11-20 and 2026-11-22). Nodes in transactions
 of 1,000 go in at 408,000 a second. 1M nodes and 2M edges load in 23 s with the
 defaults in transactions of 10,000, in 11 s in transactions of 100,000, and in
 6.4 s with the
@@ -414,6 +414,7 @@ The links below are the in-repo copies and design notes.
 - [Examples Overview](examples/README.md)
 - [CLI Quickstart](examples/cli/README.md)
 - [Architecture Overview](docs/00_introduction.md)
+- [0.19.0 Release Notes](docs/release_notes_0.19.0.md)
 - [0.18.1 Release Notes](docs/release_notes_0.18.1.md)
 - [0.18.0 Release Notes](docs/release_notes_0.18.0.md)
 - [0.17.0 Release Notes](docs/release_notes_0.17.0.md)

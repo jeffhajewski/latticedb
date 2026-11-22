@@ -8,7 +8,7 @@ produce these tables are under [Reproducing](#reproducing).
 
 | | |
 |---|---|
-| Version | 0.17.0 (`release/0.17.0` at 75de895), ReleaseFast. The two tables marked **format 5** are the build after 0.18.1 (`main` at 9f087a04) |
+| Version | 0.17.0 (`release/0.17.0` at 75de895), ReleaseFast. The tables marked **format 5** are 0.19.0 (measured before the version bump, at 9f087a04) |
 | Machine | Apple M5, 10 cores, 24 GB, internal SSD, macOS 26.5 |
 | Date | 2026-11-13; the format-5 tables 2026-11-20 and 2026-11-22 |
 | Defaults | write-ahead log on; sync mode `full` (the log is fsynced on every commit; plain `fsync`, not `F_FULLFSYNC`); 100 MB page cache; changefeed keeps every event; automatic checkpoint every 1,000 log frames (since format 5, every 3,200 with this cache) |
@@ -19,7 +19,7 @@ process on a fresh database. A figure is the **median of the runs**; the range i
 brackets is the lowest and highest run. Within a run, p50 and p99 are taken over
 every timed operation. Times are wall-clock.
 
-**What was measured again, and what was not.** The release after 0.18.1 changes
+**What was measured again, and what was not.** 0.19.0 changes
 how ids are stored (file format 5) and how a commit files new relationships, and
 both show in batched writes and bulk loads. Those were measured again on that
 build and have their own tables below. Everything else on this page is still
@@ -71,7 +71,7 @@ time to close the database is not included).
 | 1,000 | 332,000 [320,000–337,000] | 2.4 ms | 247,000 [245,000–248,000] |
 | 10,000 | 351,000 [345,000–353,000] | 27 ms | 252,000 [244,000–254,000] |
 
-**Format 5.** The same two workloads on the build after 0.18.1, with 0.18.1 run
+**Format 5.** The same two workloads on 0.19.0, with 0.18.1 run
 beside it on the same day (2026-11-22, the machine in use):
 
 | Transaction size | Nodes/s | Time per transaction | 0.18.1 | Edges/s (100K nodes) | 0.18.1 |
@@ -110,7 +110,7 @@ measured 423,000/s [406,000–444,000] on 2026-11-22, beside 408,000/s with `ful
 1,000,000 nodes, then 2,000,000 edges between random pairs of them, then close
 (three runs).
 
-**Format 5**, the build after 0.18.1, measured 2026-11-20 on a quiet machine:
+**Format 5**, 0.19.0, measured 2026-11-20 on a quiet machine:
 
 | Settings | Rows per transaction | Total | Nodes | Edges | File | Peak memory |
 |----------|---------------------:|------:|------:|------:|-----:|------------:|

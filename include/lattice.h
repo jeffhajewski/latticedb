@@ -19,10 +19,10 @@ extern "C" {
 #endif
 
 /* Version information */
-#define LATTICE_VERSION "0.18.1"
+#define LATTICE_VERSION "0.19.0"
 #define LATTICE_VERSION_MAJOR 0
-#define LATTICE_VERSION_MINOR 18
-#define LATTICE_VERSION_PATCH 1
+#define LATTICE_VERSION_MINOR 19
+#define LATTICE_VERSION_PATCH 0
 
 /* Opaque handle types */
 typedef struct lattice_database lattice_database;

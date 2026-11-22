@@ -1,10 +1,10 @@
 # Upgrading to Format 5
 
-This release introduces file format 5. This page is what that means for the
+0.19.0 introduces file format 5. This page is what that means for the
 databases you already have, and what to do if you want them in the new format.
 
 The short version: **you do not have to do anything.** A database created by
-0.18 or earlier opens in this release as it is, and is read and written in the
+0.18 or earlier opens in 0.19.0 as it is, and is read and written in the
 layout it already has. Upgrading it is optional, and one command.
 
 ## What changed
@@ -21,25 +21,25 @@ got about a quarter faster from this change alone, and its two largest trees
 between a quarter and a third smaller.
 [Id Key Order](../architecture/graph-storage.md#id-key-order) has the details.
 
-The order is fixed per file. A file created by this release is format 5. A file
+The order is fixed per file. A file created by 0.19.0 or later is format 5. A file
 created earlier keeps its little-endian keys until you upgrade it.
 
 ## Which release opens which file
 
-| File | 0.17 and 0.18 | This release |
+| File | 0.17 and 0.18 | 0.19.0 |
 |------|---------------|--------------|
-| Created by 0.18 or earlier, never written by this release | read and write | read and write |
-| Created by 0.18 or earlier, since written by this release | read only | read and write |
+| Created by 0.18 or earlier, never written by 0.19.0 | read and write | read and write |
+| Created by 0.18 or earlier, since written by 0.19.0 | read only | read and write |
 | Created by 0.18 or earlier, then upgraded | refused | read and write |
-| Created by this release | refused | read and write |
+| Created by 0.19.0 | refused | read and write |
 
 "Refused" is a clean error, `LATTICE_ERROR_VERSION_MISMATCH` through the C API
 and the bindings, and the file is left untouched.
 
-The second row is the one to know about. Once this release has written to an
+The second row is the one to know about. Once 0.19.0 has written to an
 old file, 0.17 and 0.18 can still read it but no longer write it
 (`LATTICE_ERROR_NEEDS_NEWER_WRITER`). That includes recovery: if the database
-was not closed cleanly, open it with this release once before an older one
+was not closed cleanly, open it with 0.19.0 once before an older one
 reads it.
 
 0.16.0 is as before: it opens an old file until the file holds something it
@@ -48,7 +48,7 @@ would misread, such as changefeed events
 format-5 file.
 
 If an older release has to keep **writing** a database, do not open that
-database for writing with this release. If it only has to read it, carry on.
+database for writing with 0.19.0. If it only has to read it, carry on.
 
 ## Check what you have
 
@@ -67,7 +67,7 @@ Min reader:   v4, so 0.16.0 cannot open it (changefeed events)
 an older file, `big-endian` for a format-5 one. `Min reader` is what keeps older
 releases out, and stays where it was until you upgrade. `Format` is only the
 newest release that has written to the file. It becomes `v5` the first time
-this release writes to an old file, and that changes nothing about who can read
+0.19.0 writes to an old file, and that changes nothing about who can read
 it.
 
 After the upgrade the same lines read:
@@ -80,8 +80,8 @@ Min reader:   v5, so 0.18 and earlier cannot open it (changefeed events, ordered
 
 ## Should you upgrade?
 
-Upgrade if the database is still growing and only this release, or later ones,
-will open it. You get full id trees, inserts that stay at the right edge, and
+Upgrade if the database is still growing and only 0.19.0 or later will
+open it. You get full id trees, inserts that stay at the right edge, and
 scans in ascending id order.
 
 Leave it if:
@@ -90,8 +90,8 @@ Leave it if:
 - the database is small or rarely written, where the difference does not show;
 - you cannot stop the programs that use it for the length of the upgrade.
 
-There is no deadline. An old file is not deprecated, and this release will keep
-reading and writing it.
+There is no deadline. An old file is not deprecated, and 0.19.0 and later
+keep reading and writing it.
 
 ## Upgrading
 

@@ -93,7 +93,7 @@ data and settings. None was measured here. LatticeDB's own figures are on
 | Milvus + SQ8 | 2.2 ms p99 | Server | [VectorDBBench](https://zilliz.com/vdbbench-leaderboard) |
 | pgvector HNSW | ~5 ms at 99% recall | Extension | [Jonathan Katz](https://jkatz05.com/post/postgres/pgvector-performance-150x-speedup/) |
 | LanceDB | 3–5 ms | Embedded | [LanceDB blog](https://medium.com/etoai/benchmarking-lancedb-92b01032874a) |
-| Chroma | 4–5 ms mean | Embedded | [Chroma docs](https://docs.trychroma.com/production/administration/performance) |
+| Chroma | 4–5 ms mean | Embedded | [Chroma docs](https://docs.trychroma.com/guides/deploy/performance) |
 | Pinecone P2 | ~15 ms including network | Cloud | [Pinecone blog](https://www.pinecone.io/blog/dedicated-read-nodes/) |
 | sqlite-vec (brute force) | 17 ms | Extension | [Alex Garcia](https://alexgarcia.xyz/blog/2024/sqlite-vec-stable-release/index.html) |
 

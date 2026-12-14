@@ -34,6 +34,9 @@ pub const PayloadType = enum(u8) {
     stream_trim = 0x22,
     /// A run of changefeed events (`stream/changefeed.zig`).
     changefeed_events = 0x23,
+    /// A complete-transaction anchor for the changefeed
+    /// (`stream/changefeed.zig`).
+    changefeed_anchor = 0x24,
 };
 
 /// Errors that can occur during payload serialization/deserialization

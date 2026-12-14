@@ -486,6 +486,7 @@ pub const RecoveryManager = struct {
                 .edge_insert => try self.redoEdgeInsert(ctx, payload),
                 .stream_append => try self.redoStreamAppend(ctx, payload),
                 .changefeed_events => try self.redoChangefeed(ctx, payload),
+                .changefeed_anchor => try self.redoChangefeedAnchor(ctx, payload),
                 else => return RecoveryError.InvalidRecord,
             },
             .update => switch (payload_type) {
@@ -719,7 +720,11 @@ pub const RecoveryManager = struct {
 
     fn mapChangefeedError(err: changefeed.Error) RecoveryError {
         return switch (err) {
-            changefeed.Error.InvalidRecord => RecoveryError.InvalidRecord,
+            changefeed.Error.InvalidRecord,
+            changefeed.Error.TrackingUnavailable,
+            changefeed.Error.HistoryGap,
+            changefeed.Error.AnchorMismatch,
+            => RecoveryError.InvalidRecord,
             changefeed.Error.OutOfMemory => RecoveryError.OutOfMemory,
             else => RecoveryError.IoError,
         };
@@ -745,6 +750,11 @@ pub const RecoveryManager = struct {
         if (ctx.page_manager) |pm| pm.raiseMinReaderVersion(page.FileHeader.ReaderReason.changefeed_events);
         const trees = try streamTrees(ctx);
         changefeed.redoLogRecord(trees, self.allocator, payload, ctx.symbol_table, internForChangefeed) catch |err| return mapChangefeedError(err);
+    }
+
+    fn redoChangefeedAnchor(self: *Self, ctx: LogicalRecoveryContext, payload: []const u8) RecoveryError!void {
+        const trees = try streamTrees(ctx);
+        changefeed.redoAnchorLogRecord(trees, self.allocator, payload) catch |err| return mapChangefeedError(err);
     }
 
     fn redoStreamAppend(self: *Self, ctx: LogicalRecoveryContext, payload: []const u8) RecoveryError!void {

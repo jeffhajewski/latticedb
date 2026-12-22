@@ -325,8 +325,8 @@ class Transaction:
         """
         Get a node by ID.
 
-        Note: The returned node's ``properties`` will be empty. Use
-        :meth:`get_property` to fetch individual properties by key.
+        The node comes back with its labels and all of its properties. To read
+        one property of a node, :meth:`get_property` is cheaper.
 
         Args:
             node_id: The node ID.
@@ -371,7 +371,7 @@ class Transaction:
         return Node(
             id=node_id,
             labels=labels,
-            properties={},  # Properties can be fetched with get_property()
+            properties=self._get_properties("node", node_id, lib),
         )
 
     def set_property(
@@ -1259,6 +1259,22 @@ class Transaction:
 
         return self._collect_edge_results(result_ptr, lib)
 
+    def _get_properties(self, kind: str, entity_id: int, lib: Any) -> Dict[str, PropertyValue]:
+        """Every property of a node or an edge (``kind``), keyed by name."""
+        if not getattr(lib, "_has_get_properties", False):
+            raise LatticeUnsupportedError(
+                f"lattice_{kind}_get_properties is required to read all properties "
+                f"of a {kind}",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+        c_value = LatticeValue()
+        get = getattr(lib._lib, f"lattice_{kind}_get_properties")
+        check_error(get(self._handle, entity_id, byref(c_value)))
+        try:
+            return cast(Dict[str, PropertyValue], value_to_python(c_value))
+        finally:
+            lib._lib.lattice_value_free(byref(c_value))
+
     def _collect_edge_results(self, result_ptr: c_void_p, lib: Any) -> List[Edge]:
         """
         Helper to collect edges from a result handle.
@@ -1308,7 +1324,7 @@ class Transaction:
                     source_id=source.value,
                     target_id=target.value,
                     edge_type=edge_type,
-                    properties={},
+                    properties=self._get_properties("edge", edge_id.value, lib),
                 ))
         finally:
             lib._lib.lattice_edge_result_free(result_ptr)

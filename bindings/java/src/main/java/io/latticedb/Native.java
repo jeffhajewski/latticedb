@@ -57,6 +57,8 @@ final class Native {
 
     static native Object nodeGetProperty(long txn, long nodeId, String key);
 
+    static native Object nodeGetProperties(long txn, long nodeId);
+
     static native boolean nodeExists(long txn, long nodeId);
 
     static native String[] nodeGetLabels(long txn, long nodeId);
@@ -90,6 +92,8 @@ final class Native {
     static native void edgeSetProperty(long txn, long edgeId, String key, Object value);
 
     static native Object edgeGetProperty(long txn, long edgeId, String key);
+
+    static native Object edgeGetProperties(long txn, long edgeId);
 
     static native void edgeRemoveProperty(long txn, long edgeId, String key);
 

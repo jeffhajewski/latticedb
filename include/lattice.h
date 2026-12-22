@@ -571,6 +571,18 @@ lattice_error lattice_node_get_property(
     lattice_value* value_out
 );
 
+/* Get every property of a node as one LATTICE_VALUE_MAP, keyed by
+ * property name. A node without properties yields an empty map. The order of
+ * the entries is unspecified. Returns LATTICE_ERROR_NOT_FOUND if the node
+ * does not exist as the transaction sees it.
+ * Ownership of the full returned value tree transfers to the caller.
+ * Release it with lattice_value_free() after consuming it. */
+lattice_error lattice_node_get_properties(
+    lattice_txn* txn,
+    lattice_node_id node_id,
+    lattice_value* value_out
+);
+
 /* Check if a node exists */
 lattice_error lattice_node_exists(
     lattice_txn* txn,
@@ -782,8 +794,9 @@ void lattice_free_bytes(uint8_t* bytes, size_t len);
  * LIST/MAP values are released recursively.
  * Safe to call on null/bool/int/float values.
  *
- * Ownership currently transfers from lattice_node_get_property() and
- * lattice_edge_get_property().
+ * Ownership currently transfers from lattice_node_get_property(),
+ * lattice_node_get_properties(), lattice_edge_get_property() and
+ * lattice_edge_get_properties().
  * Values returned by lattice_result_get() are borrowed from the result handle
  * and must not be passed to lattice_value_free().
  */
@@ -1245,6 +1258,18 @@ lattice_error lattice_edge_get_property(
     lattice_txn* txn,
     lattice_edge_id edge_id,
     const char* key,
+    lattice_value* value_out
+);
+
+/* Get every property of an edge by stable edge ID as one LATTICE_VALUE_MAP, keyed by
+ * property name. An edge without properties yields an empty map. The order of
+ * the entries is unspecified. Returns LATTICE_ERROR_NOT_FOUND if the edge
+ * does not exist as the transaction sees it.
+ * Ownership of the full returned value tree transfers to the caller.
+ * Release it with lattice_value_free() after consuming it. */
+lattice_error lattice_edge_get_properties(
+    lattice_txn* txn,
+    lattice_edge_id edge_id,
     lattice_value* value_out
 );
 

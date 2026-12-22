@@ -15,6 +15,25 @@ class GraphOperationsTest {
     Path dir;
 
     @Test
+    void nodesAndEdgesCarryTheirProperties() {
+        try (Database db = Database.open(dir.resolve("props.db").toString(),
+                OpenOptions.defaults().create(true));
+             Transaction tx = db.beginWrite()) {
+            long a = tx.createNode(List.of("Doc"), Map.of("name", "a", "n", 1L)).id();
+            long b = tx.createNode(List.of("Doc")).id();
+            tx.createEdge(a, b, "LINKS", Map.of("url", "https://x"));
+
+            assertEquals(Map.of("name", "a", "n", 1L), tx.getNode(a).orElseThrow().properties());
+            assertEquals(Map.of(), tx.getNode(b).orElseThrow().properties());
+            for (List<Edge> edges : List.of(tx.getOutgoingEdges(a), tx.getIncomingEdges(b),
+                    tx.scanEdges("LINKS", 0))) {
+                assertEquals(1, edges.size());
+                assertEquals(Map.of("url", "https://x"), edges.get(0).properties());
+            }
+        }
+    }
+
+    @Test
     void nodeCrudLabelsAndProperties() {
         try (Database db = Database.open(dir.resolve("g.db").toString(),
                 OpenOptions.defaults().create(true))) {

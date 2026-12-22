@@ -17,7 +17,7 @@ import {
   LatticeChangefeedRetention,
   LatticeCheckpointMode,
 } from './types';
-import type { CheckpointStats, PropertyValue, StreamRecord } from '../types';
+import type { CheckpointStats, Edge, PropertyValue, StreamRecord } from '../types';
 
 export {
   isLibraryAvailable,
@@ -1101,6 +1101,31 @@ export class LatticeFFI {
     }
   }
 
+  /**
+   * Get every property of a node, keyed by name.
+   */
+  getNodeProperties(txn: TransactionHandle, nodeId: bigint): Record<string, PropertyValue> {
+    if (!this.bindings.lattice_node_get_properties) {
+      throw new LatticeError(
+        'lattice_node_get_properties is required to read the properties of a node',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    const valueOut = this.makeValueOut();
+    let ownsNativeValue = false;
+    try {
+      const err = this.bindings.lattice_node_get_properties(txn, nodeId, valueOut);
+      this.checkError(err);
+      ownsNativeValue = true;
+      return this.nativeValueToJs(valueOut) as Record<string, PropertyValue>;
+    } finally {
+      if (ownsNativeValue) {
+        this.bindings.lattice_value_free(valueOut);
+      }
+      koffi.free(valueOut);
+    }
+  }
+
   publishStream(
     txn: TransactionHandle,
     stream: string,
@@ -2075,52 +2100,61 @@ export class LatticeFFI {
   }
 
   /**
-   * Get an edge result ID by index.
+   * Every edge of a result, with its properties.
+   *
+   * One set of out buffers serves the whole list: allocating them per edge
+   * took about as long as reading the edges.
    */
-  edgeResultGetId(
-    result: EdgeResultHandle,
-    index: number
-  ): bigint {
-    const edgeIdOut = Buffer.alloc(8);
-    const err = this.bindings.lattice_edge_result_get_id(result, index, edgeIdOut);
-    this.checkError(err);
-    return edgeIdOut.readBigUInt64LE();
-  }
+  readEdges(txn: TransactionHandle, result: EdgeResultHandle): Edge[] {
+    const count = this.edgeResultCount(result);
+    const edges: Edge[] = [];
+    if (count === 0) return edges;
+    const getProperties = this.bindings.lattice_edge_get_properties;
+    if (!getProperties) {
+      throw new LatticeError(
+        'lattice_edge_get_properties is required to read the properties of an edge',
+        LatticeErrorCode.Unsupported
+      );
+    }
 
-  /**
-   * Get an edge result by index.
-   */
-  edgeResultGet(
-    result: EdgeResultHandle,
-    index: number
-  ): { source: bigint; target: bigint; edgeType: string } {
+    const idOut = Buffer.alloc(8);
     const sourceOut = Buffer.alloc(8);
     const targetOut = Buffer.alloc(8);
-    const edgeTypeOut: unknown[] = [null];
-    const edgeTypeLenOut = Buffer.alloc(4);
+    const typeOut: unknown[] = [null];
+    const typeLenOut = Buffer.alloc(4);
+    const valueOut = this.makeValueOut();
+    try {
+      for (let i = 0; i < count; i++) {
+        this.checkError(this.bindings.lattice_edge_result_get_id(result, i, idOut));
+        this.checkError(
+          this.bindings.lattice_edge_result_get(result, i, sourceOut, targetOut, typeOut, typeLenOut)
+        );
+        const id = idOut.readBigUInt64LE();
+        // Read by its length: libraries before 0.17.0 did not NUL-terminate it.
+        const typeLen = typeLenOut.readUInt32LE();
+        const type = typeOut[0] && typeLen > 0
+          ? koffi.decode(typeOut[0] as never, 'char', typeLen) as string
+          : '';
 
-    const err = this.bindings.lattice_edge_result_get(
-      result,
-      index,
-      sourceOut,
-      targetOut,
-      edgeTypeOut,
-      edgeTypeLenOut
-    );
-    this.checkError(err);
-
-    // The type is a (pointer, length) pair. Libraries before 0.17.0 did not
-    // NUL-terminate it, so it is read by its length rather than as a C string.
-    const edgeTypeLen = edgeTypeLenOut.readUInt32LE();
-    const edgeType = edgeTypeOut[0] && edgeTypeLen > 0
-      ? Buffer.from(koffi.decode(edgeTypeOut[0], 'uint8_t', edgeTypeLen) as number[]).toString('utf8')
-      : '';
-
-    return {
-      source: sourceOut.readBigUInt64LE(),
-      target: targetOut.readBigUInt64LE(),
-      edgeType,
-    };
+        this.checkError(getProperties(txn, id, valueOut));
+        let properties: Record<string, PropertyValue>;
+        try {
+          properties = this.nativeValueToJs(valueOut) as Record<string, PropertyValue>;
+        } finally {
+          this.bindings.lattice_value_free(valueOut);
+        }
+        edges.push({
+          id,
+          sourceId: sourceOut.readBigUInt64LE(),
+          targetId: targetOut.readBigUInt64LE(),
+          type,
+          properties,
+        });
+      }
+    } finally {
+      koffi.free(valueOut);
+    }
+    return edges;
   }
 
   /**

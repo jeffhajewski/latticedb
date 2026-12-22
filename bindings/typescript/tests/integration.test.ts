@@ -1129,6 +1129,50 @@ describeIfNative('Database Integration', () => {
     });
   });
 
+  describe('Reading whole nodes and edges', () => {
+    test('getNode and the edge listings carry every property', async () => {
+      db = new Database(dbPath, { create: true });
+      await db.open();
+      let a: bigint;
+      let b: bigint;
+      const check = async (txn: Transaction) => {
+        expect((await txn.getNode(a))!.properties).toEqual({
+          name: 'a',
+          n: 1n,
+          tags: ['x', { deep: true }],
+        });
+        expect((await txn.getNode(b))!.properties).toEqual({});
+        const listings = [
+          await txn.getOutgoingEdges(a),
+          await txn.getIncomingEdges(b),
+          await txn.getOutgoingEdgesByType(a, 'LINKS'),
+          await txn.getIncomingEdgesByType(b, 'LINKS'),
+        ];
+        for (const edges of listings) {
+          expect(edges.map((e) => e.properties)).toEqual([{ url: 'https://x' }]);
+        }
+      };
+
+      await db.write(async (txn) => {
+        a = (
+          await txn.createNode({
+            labels: ['Doc'],
+            properties: { name: 'a', n: 1, tags: ['x', { deep: true }] },
+          })
+        ).id;
+        b = (await txn.createNode({ labels: ['Doc'] })).id;
+        await txn.createEdge(a, b, 'LINKS', { properties: { url: 'https://x' } });
+        await check(txn);
+      });
+      await db.read(check);
+
+      await db.close();
+      db = new Database(dbPath, { readOnly: true });
+      await db.open();
+      await db.read(check);
+    });
+  });
+
   describe('Null property values', () => {
     test('null removes a property and creates none, as in Cypher', async () => {
       db = new Database(dbPath, { create: true });

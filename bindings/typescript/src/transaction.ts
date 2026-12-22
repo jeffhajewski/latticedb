@@ -203,8 +203,8 @@ export class Transaction {
   /**
    * Get a node by ID.
    *
-   * Note: The returned node's `properties` will be empty. Use
-   * `getProperty()` to fetch individual properties by key.
+   * The node comes back with its labels and all of its properties. To read one
+   * property of a node, `getProperty()` is cheaper.
    *
    * @param nodeId - The node ID
    * @returns The node, or null if not found
@@ -221,7 +221,7 @@ export class Transaction {
     return {
       id: nodeId,
       labels,
-      properties: {},
+      properties: this.ffi.getNodeProperties(this.txnHandle!, nodeId),
     };
   }
 
@@ -444,20 +444,7 @@ export class Transaction {
     this.ensureActive();
     const resultHandle = this.ffi.getOutgoingEdges(this.txnHandle!, nodeId);
     try {
-      const count = this.ffi.edgeResultCount(resultHandle);
-      const edges: Edge[] = [];
-      for (let i = 0; i < count; i++) {
-        const edgeId = this.ffi.edgeResultGetId(resultHandle, i);
-        const e = this.ffi.edgeResultGet(resultHandle, i);
-        edges.push({
-          id: edgeId,
-          sourceId: e.source,
-          targetId: e.target,
-          type: e.edgeType,
-          properties: {},
-        });
-      }
-      return edges;
+      return this.ffi.readEdges(this.txnHandle!, resultHandle);
     } finally {
       this.ffi.edgeResultFree(resultHandle);
     }
@@ -473,20 +460,7 @@ export class Transaction {
     this.ensureActive();
     const resultHandle = this.ffi.getIncomingEdges(this.txnHandle!, nodeId);
     try {
-      const count = this.ffi.edgeResultCount(resultHandle);
-      const edges: Edge[] = [];
-      for (let i = 0; i < count; i++) {
-        const edgeId = this.ffi.edgeResultGetId(resultHandle, i);
-        const e = this.ffi.edgeResultGet(resultHandle, i);
-        edges.push({
-          id: edgeId,
-          sourceId: e.source,
-          targetId: e.target,
-          type: e.edgeType,
-          properties: {},
-        });
-      }
-      return edges;
+      return this.ffi.readEdges(this.txnHandle!, resultHandle);
     } finally {
       this.ffi.edgeResultFree(resultHandle);
     }
@@ -513,20 +487,7 @@ export class Transaction {
       limit
     );
     try {
-      const count = this.ffi.edgeResultCount(resultHandle);
-      const edges: Edge[] = [];
-      for (let i = 0; i < count; i++) {
-        const edgeId = this.ffi.edgeResultGetId(resultHandle, i);
-        const e = this.ffi.edgeResultGet(resultHandle, i);
-        edges.push({
-          id: edgeId,
-          sourceId: e.source,
-          targetId: e.target,
-          type: e.edgeType,
-          properties: {},
-        });
-      }
-      return edges;
+      return this.ffi.readEdges(this.txnHandle!, resultHandle);
     } finally {
       this.ffi.edgeResultFree(resultHandle);
     }
@@ -553,20 +514,7 @@ export class Transaction {
       limit
     );
     try {
-      const count = this.ffi.edgeResultCount(resultHandle);
-      const edges: Edge[] = [];
-      for (let i = 0; i < count; i++) {
-        const edgeId = this.ffi.edgeResultGetId(resultHandle, i);
-        const e = this.ffi.edgeResultGet(resultHandle, i);
-        edges.push({
-          id: edgeId,
-          sourceId: e.source,
-          targetId: e.target,
-          type: e.edgeType,
-          properties: {},
-        });
-      }
-      return edges;
+      return this.ffi.readEdges(this.txnHandle!, resultHandle);
     } finally {
       this.ffi.edgeResultFree(resultHandle);
     }

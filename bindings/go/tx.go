@@ -114,6 +114,8 @@ func (tx *Tx) NodeExists(nodeID NodeID) (bool, error) {
 	return exists, wrapError(err)
 }
 
+// GetNode returns a node with its labels and all of its properties, or nil if it
+// does not exist. To read one property of a node, GetProperty is cheaper.
 func (tx *Tx) GetNode(nodeID NodeID) (*Node, error) {
 	if err := tx.ensureActive(); err != nil {
 		return nil, err
@@ -132,10 +134,15 @@ func (tx *Tx) GetNode(nodeID NodeID) (*Node, error) {
 		return nil, wrapError(err)
 	}
 
+	properties, err := tx.raw.GetNodeProperties(uint64(nodeID))
+	if err != nil {
+		return nil, wrapError(err)
+	}
+
 	return &Node{
 		ID:         nodeID,
 		Labels:     labels,
-		Properties: map[string]Value{},
+		Properties: properties,
 	}, nil
 }
 
@@ -314,7 +321,7 @@ func (tx *Tx) GetOutgoingEdges(nodeID NodeID) ([]Edge, error) {
 	if err != nil {
 		return nil, wrapError(err)
 	}
-	return edgeRecordsToEdges(records), nil
+	return tx.edgesWithProperties(records)
 }
 
 func (tx *Tx) GetIncomingEdges(nodeID NodeID) ([]Edge, error) {
@@ -325,7 +332,7 @@ func (tx *Tx) GetIncomingEdges(nodeID NodeID) ([]Edge, error) {
 	if err != nil {
 		return nil, wrapError(err)
 	}
-	return edgeRecordsToEdges(records), nil
+	return tx.edgesWithProperties(records)
 }
 
 func (tx *Tx) GetOutgoingEdgesByType(nodeID NodeID, edgeType string, limit uint) ([]Edge, error) {
@@ -336,7 +343,7 @@ func (tx *Tx) GetOutgoingEdgesByType(nodeID NodeID, edgeType string, limit uint)
 	if err != nil {
 		return nil, wrapError(err)
 	}
-	return edgeRecordsToEdges(records), nil
+	return tx.edgesWithProperties(records)
 }
 
 func (tx *Tx) GetIncomingEdgesByType(nodeID NodeID, edgeType string, limit uint) ([]Edge, error) {
@@ -347,7 +354,7 @@ func (tx *Tx) GetIncomingEdgesByType(nodeID NodeID, edgeType string, limit uint)
 	if err != nil {
 		return nil, wrapError(err)
 	}
-	return edgeRecordsToEdges(records), nil
+	return tx.edgesWithProperties(records)
 }
 
 // BatchInsertVectors inserts multiple vector-bearing nodes in a single call.
@@ -433,18 +440,24 @@ func (tx *Tx) ensureWritable() error {
 	return nil
 }
 
-func edgeRecordsToEdges(records []cgobridge.EdgeRecord) []Edge {
+// edgesWithProperties turns edge records into edges, reading each one's
+// properties.
+func (tx *Tx) edgesWithProperties(records []cgobridge.EdgeRecord) ([]Edge, error) {
 	edges := make([]Edge, 0, len(records))
 	for _, record := range records {
+		properties, err := tx.raw.GetEdgeProperties(record.ID)
+		if err != nil {
+			return nil, wrapError(err)
+		}
 		edges = append(edges, Edge{
 			ID:         EdgeID(record.ID),
 			SourceID:   NodeID(record.SourceID),
 			TargetID:   NodeID(record.TargetID),
 			Type:       record.Type,
-			Properties: map[string]Value{},
+			Properties: properties,
 		})
 	}
-	return edges
+	return edges, nil
 }
 
 // storedValues copies the properties a create call stores: a nil value

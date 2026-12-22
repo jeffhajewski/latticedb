@@ -197,11 +197,11 @@ setting any of them raises `LatticeUnsupportedError`.
 
 #### Read Operations
 
-- `get_node(node_id)` - Get a node by ID, returns `Node` or `None`
+- `get_node(node_id)` - Get a node by ID with its labels and properties, returns `Node` or `None`
 - `node_exists(node_id)` - Check if a node exists
 - `get_property(node_id, key)` - Get a property value
 - `get_vector(node_id, key="embedding")` - The node's vector as a float32 array, or `None` if it has none. Raises `LatticeNotFoundError` if the node does not exist. Under the cosine metric, the default, a committed vector reads back normalised to unit length (`[3, 4]` reads back as `[0.6, 0.8]`); an uncommitted one reads back as written.
-- `get_outgoing_edges(node_id)` - Get outgoing edges from a node
+- `get_outgoing_edges(node_id)` - Get outgoing edges from a node, with their properties
 - `get_incoming_edges(node_id)` - Get incoming edges to a node
 - `get_outgoing_edges_by_type(node_id, edge_type, *, limit=0)` / `get_incoming_edges_by_type(...)` - Edges of one type (0 means no limit)
 - `get_nodes_by_label(label)` - IDs of every node with a label, as this transaction sees them

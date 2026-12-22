@@ -240,11 +240,11 @@ Node IDs, edge IDs and stream sequence numbers are `bigint`.
 
 #### Read Operations
 
-- `await txn.getNode(nodeId)` - Get a node by ID, returns `Node` or `null`
+- `await txn.getNode(nodeId)` - Get a node by ID with its labels and properties, returns `Node` or `null`
 - `await txn.nodeExists(nodeId)` - Check if a node exists
 - `await txn.getProperty(nodeId, key)` - Get a property value, or `null` when the node does not have it
 - `await txn.getVector(nodeId, key = "embedding")` - The node's vector as a `Float32Array`, or `null` if it has none. Rejects with code -4 (`NotFound`) if the node does not exist. Under the cosine metric, the default, a committed vector reads back normalised to unit length (`[3, 4]` reads back as `[0.6, 0.8]`); an uncommitted one reads back as written.
-- `await txn.getOutgoingEdges(nodeId)` - Get outgoing edges from a node
+- `await txn.getOutgoingEdges(nodeId)` - Get outgoing edges from a node, with their properties
 - `await txn.getIncomingEdges(nodeId)` - Get incoming edges to a node
 - `await txn.getOutgoingEdgesByType(nodeId, edgeType, ...)` / `getIncomingEdgesByType(...)` - Edges of one type
 - `await txn.getNodesByLabel(label)` - IDs of every node with a label, as this transaction sees them

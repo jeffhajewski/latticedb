@@ -596,6 +596,7 @@ class LatticeLib:
         self._has_lattice_open_v4 = hasattr(self._lib, "lattice_open_v4")
         self._has_lattice_open_v5 = hasattr(self._lib, "lattice_open_v5")
         self._has_node_detach_delete = hasattr(self._lib, "lattice_node_detach_delete")
+        self._has_get_properties = hasattr(self._lib, "lattice_node_get_properties")
         self._has_serialize = hasattr(self._lib, "lattice_serialize")
         self._has_changefeed_status = hasattr(self._lib, "lattice_changefeed_status")
         self._has_deserialize_borrowed = hasattr(self._lib, "lattice_deserialize_borrowed")
@@ -788,6 +789,15 @@ class LatticeLib:
             POINTER(LatticeValue),
         ]
         self._lib.lattice_node_get_property.restype = c_int
+
+        # lattice_node_get_properties
+        if self._has_get_properties:
+            self._lib.lattice_node_get_properties.argtypes = [
+                LatticeTxn,
+                LatticeNodeId,
+                POINTER(LatticeValue),
+            ]
+            self._lib.lattice_node_get_properties.restype = c_int
 
         # lattice_node_exists
         self._lib.lattice_node_exists.argtypes = [
@@ -1213,6 +1223,15 @@ class LatticeLib:
             POINTER(LatticeValue),
         ]
         self._lib.lattice_edge_get_property.restype = c_int
+
+        # lattice_edge_get_properties
+        if self._has_get_properties:
+            self._lib.lattice_edge_get_properties.argtypes = [
+                LatticeTxn,
+                LatticeEdgeId,
+                POINTER(LatticeValue),
+            ]
+            self._lib.lattice_edge_get_properties.restype = c_int
 
         # lattice_edge_remove_property
         self._lib.lattice_edge_remove_property.argtypes = [

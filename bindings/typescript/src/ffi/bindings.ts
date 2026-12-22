@@ -378,6 +378,7 @@ export interface LatticeBindings {
     key: string,
     value_out: unknown
   ) => number;
+  lattice_node_get_properties?: (txn: unknown, node_id: bigint, value_out: unknown) => number;
   lattice_stream_publish: (
     txn: unknown,
     stream: Buffer,
@@ -606,6 +607,7 @@ export interface LatticeBindings {
     key: string,
     value_out: unknown
   ) => number;
+  lattice_edge_get_properties?: (txn: unknown, edge_id: bigint, value_out: unknown) => number;
   lattice_edge_remove_property: (
     txn: unknown,
     edge_id: bigint,
@@ -989,6 +991,11 @@ function createBindings(): LatticeBindings {
       'str', // key
       ValuePtr, // value_out
     ]),
+    lattice_node_get_properties: tryOptionalFunc(lib, 'lattice_node_get_properties', 'int', [
+      TxnPtr,
+      'uint64', // node_id
+      ValuePtr, // value_out
+    ]),
     lattice_stream_publish: lib.func('lattice_stream_publish', 'int', [
       TxnPtr,
       koffi.pointer('uint8_t'),
@@ -1223,6 +1230,11 @@ function createBindings(): LatticeBindings {
       TxnPtr,
       'uint64', // edge_id
       'str', // key
+      ValuePtr, // value_out
+    ]),
+    lattice_edge_get_properties: tryOptionalFunc(lib, 'lattice_edge_get_properties', 'int', [
+      TxnPtr,
+      'uint64', // edge_id
       ValuePtr, // value_out
     ]),
     lattice_edge_remove_property: lib.func('lattice_edge_remove_property', 'int', [

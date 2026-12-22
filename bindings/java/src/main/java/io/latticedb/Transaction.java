@@ -163,8 +163,9 @@ public final class Transaction implements AutoCloseable {
     }
 
     /**
-     * Loads a node's labels by id; empty when the node does not exist.
-     * Properties are not populated (the C API exposes per-property reads).
+     * Loads a node by id with its labels and all of its properties; empty when
+     * the node does not exist. To read one property, {@link #getProperty} is
+     * cheaper.
      */
     public Optional<Node> getNode(long nodeId) {
         ensureActive();
@@ -172,7 +173,8 @@ public final class Transaction implements AutoCloseable {
             return Optional.empty();
         }
         return Optional.of(new Node(nodeId,
-                List.of(Native.nodeGetLabels(handle, nodeId)), Map.of()));
+                List.of(Native.nodeGetLabels(handle, nodeId)),
+                properties(Native.nodeGetProperties(handle, nodeId))));
     }
 
     public void addLabel(long nodeId, String label) {
@@ -355,13 +357,20 @@ public final class Transaction implements AutoCloseable {
         return toEdges(Native.edgesScan(handle, edgeType, limit));
     }
 
-    static List<Edge> toEdges(Object[] packed) {
+    /** A property map as the native side returns it: names to values. */
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> properties(Object map) {
+        return (Map<String, Object>) map;
+    }
+
+    private List<Edge> toEdges(Object[] packed) {
         long[] triples = (long[]) packed[0];
         String[] types = (String[]) packed[1];
         List<Edge> edges = new ArrayList<>(types.length);
         for (int i = 0; i < types.length; i++) {
             edges.add(new Edge(triples[3 * i], triples[3 * i + 1],
-                    triples[3 * i + 2], types[i], Map.of()));
+                    triples[3 * i + 2], types[i],
+                    properties(Native.edgeGetProperties(handle, triples[3 * i]))));
         }
         return edges;
     }

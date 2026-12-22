@@ -1180,6 +1180,75 @@ test "c_api: setting a property to null removes it, as Cypher's SET n.x = null d
     }
 }
 
+/// The int stored under `key` in a map value, or null.
+fn mapInt(value: *const lattice_value, key: []const u8) ?i64 {
+    const map = value.data.map_val orelse return null;
+    if (map.len == 0) return null;
+    for (map.entries[0..map.len]) |entry| {
+        if (std.mem.eql(u8, entry.key[0..entry.key_len], key)) return entry.value.data.int_val;
+    }
+    return null;
+}
+
+test "c_api: every property of a node and an edge reads back as a map" {
+    const path = "/tmp/lattice_capi_all_properties_test.db";
+    const db = try openScratchDb(path);
+    defer removeScratchDb(path);
+    defer _ = c_api.lattice_close(db);
+
+    var txn: ?*lattice_txn = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_begin(db, .read_write, &txn));
+    var a: lattice_node_id = 0;
+    var b: lattice_node_id = 0;
+    var edge: lattice_edge_id = 0;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_create(txn, "N", &a));
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_create(txn, "N", &b));
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_edge_create(txn, a, b, "R", &edge));
+    for ([_][*:0]const u8{ "x", "y" }, 1..) |key, i| {
+        var value = lattice_value{ .value_type = .int, .data = .{ .int_val = @intCast(i) } };
+        try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_set_property(txn, a, key, &value));
+        value.data.int_val += 10;
+        try std.testing.expectEqual(lattice_error.ok, c_api.lattice_edge_set_property(txn, edge, key, &value));
+    }
+
+    // Once in the transaction that wrote them, once after its commit.
+    for (0..2) |round| {
+        var out: lattice_value = undefined;
+        try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_get_properties(txn, a, &out));
+        try std.testing.expectEqual(lattice_value_type.map, out.value_type);
+        try std.testing.expectEqual(@as(usize, 2), out.data.map_val.?.len);
+        try std.testing.expectEqual(@as(?i64, 1), mapInt(&out, "x"));
+        try std.testing.expectEqual(@as(?i64, 2), mapInt(&out, "y"));
+        c_api.lattice_value_free(&out);
+
+        try std.testing.expectEqual(lattice_error.ok, c_api.lattice_edge_get_properties(txn, edge, &out));
+        try std.testing.expectEqual(@as(usize, 2), out.data.map_val.?.len);
+        try std.testing.expectEqual(@as(?i64, 11), mapInt(&out, "x"));
+        try std.testing.expectEqual(@as(?i64, 12), mapInt(&out, "y"));
+        c_api.lattice_value_free(&out);
+
+        // A node without properties has an empty map; a missing one has none.
+        try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_get_properties(txn, b, &out));
+        try std.testing.expectEqual(lattice_value_type.map, out.value_type);
+        try std.testing.expectEqual(@as(usize, 0), out.data.map_val.?.len);
+        c_api.lattice_value_free(&out);
+        try std.testing.expectEqual(lattice_error.err_not_found, c_api.lattice_node_get_properties(txn, 999_999, &out));
+        try std.testing.expectEqual(lattice_error.err_not_found, c_api.lattice_edge_get_properties(txn, 999_999, &out));
+
+        if (round == 0) {
+            try std.testing.expectEqual(lattice_error.ok, c_api.lattice_commit(txn));
+            try std.testing.expectEqual(lattice_error.ok, c_api.lattice_begin(db, .read_write, &txn));
+        }
+    }
+
+    // Deleted in this transaction: gone for it at once.
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_detach_delete(txn, a));
+    var out: lattice_value = undefined;
+    try std.testing.expectEqual(lattice_error.err_not_found, c_api.lattice_node_get_properties(txn, a, &out));
+    try std.testing.expectEqual(lattice_error.err_not_found, c_api.lattice_edge_get_properties(txn, edge, &out));
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_rollback(txn));
+}
+
 test "c_api: delete node" {
     const path = "/tmp/lattice_capi_node_delete_test.db";
     @import("compat").fs.cwd().deleteFile(path) catch {};

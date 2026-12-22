@@ -607,6 +607,11 @@ if (lattice_edge_get_property(txn, edge_id, "since", &out) == LATTICE_OK) {
 lattice_edge_remove_property(txn, edge_id, "since");
 ```
 
+`lattice_edge_get_properties(txn, edge_id, &out)` returns every property at once
+as a `LATTICE_VALUE_MAP`, and `lattice_node_get_properties` does the same for a
+node. Without properties the map is empty; a node or edge that does not exist
+gives `LATTICE_ERROR_NOT_FOUND`. Release the map with `lattice_value_free`.
+
 ### Traverse Edges
 
 ```c

@@ -132,6 +132,7 @@ comptime {
     _ = &c_api.lattice_node_delete;
     _ = &c_api.lattice_node_set_property;
     _ = &c_api.lattice_node_get_property;
+    _ = &c_api.lattice_node_get_properties;
     _ = &c_api.lattice_node_exists;
     _ = &c_api.lattice_node_get_labels;
     _ = &c_api.lattice_free_string;
@@ -143,6 +144,7 @@ comptime {
     _ = &c_api.lattice_edge_delete;
     _ = &c_api.lattice_edge_set_property;
     _ = &c_api.lattice_edge_get_property;
+    _ = &c_api.lattice_edge_get_properties;
     _ = &c_api.lattice_edge_remove_property;
     _ = &c_api.lattice_edge_get_outgoing;
     _ = &c_api.lattice_edge_get_incoming;

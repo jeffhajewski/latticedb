@@ -940,6 +940,40 @@ func (tx *Tx) GetEdgeProperty(edgeID uint64, key string) (any, bool, error) {
 	return value, true, nil
 }
 
+// GetNodeProperties returns every property of a node, keyed by name.
+func (tx *Tx) GetNodeProperties(nodeID uint64) (map[string]any, error) {
+	var out C.lattice_value
+	code := ErrorCode(C.lattice_node_get_properties(tx.ptr, C.lattice_node_id(nodeID), &out))
+	if err := errorFromCode(code); err != nil {
+		return nil, err
+	}
+	defer C.lattice_value_free(&out)
+	return decodeProperties(&out)
+}
+
+// GetEdgeProperties returns every property of an edge, keyed by name.
+func (tx *Tx) GetEdgeProperties(edgeID uint64) (map[string]any, error) {
+	var out C.lattice_value
+	code := ErrorCode(C.lattice_edge_get_properties(tx.ptr, C.lattice_edge_id(edgeID), &out))
+	if err := errorFromCode(code); err != nil {
+		return nil, err
+	}
+	defer C.lattice_value_free(&out)
+	return decodeProperties(&out)
+}
+
+func decodeProperties(value *C.lattice_value) (map[string]any, error) {
+	decoded, err := decodeValue(value)
+	if err != nil {
+		return nil, err
+	}
+	properties, ok := decoded.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("lattice: properties decoded as %T, not a map", decoded)
+	}
+	return properties, nil
+}
+
 func (tx *Tx) RemoveEdgeProperty(edgeID uint64, key string) error {
 	cKey := C.CString(key)
 	defer C.free(unsafe.Pointer(cKey))

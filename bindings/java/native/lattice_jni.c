@@ -909,6 +909,19 @@ Java_io_latticedb_Native_nodeGetProperty(JNIEnv *env, jclass cls, jlong txn_hand
     return take_owned_value(env, &v);
 }
 
+JNIEXPORT jobject JNICALL
+Java_io_latticedb_Native_nodeGetProperties(JNIEnv *env, jclass cls, jlong txn_handle,
+                                           jlong node_id) {
+    init_cache(env);
+    (void)cls;
+    lattice_value v;
+    memset(&v, 0, sizeof(v));
+    lattice_error rc = lattice_node_get_properties((lattice_txn *)(uintptr_t)txn_handle,
+        (lattice_node_id)node_id, &v);
+    if (!check(env, rc)) return NULL;
+    return take_owned_value(env, &v);
+}
+
 JNIEXPORT jboolean JNICALL
 Java_io_latticedb_Native_nodeExists(JNIEnv *env, jclass cls, jlong txn_handle,
                                     jlong node_id) {
@@ -1259,6 +1272,19 @@ Java_io_latticedb_Native_edgeGetProperty(JNIEnv *env, jclass cls, jlong txn_hand
         (lattice_edge_id)edge_id, key_buf, &v);
     free(key_buf);
     if (rc == LATTICE_ERROR_NOT_FOUND) return NULL; /* missing key -> null */
+    if (!check(env, rc)) return NULL;
+    return take_owned_value(env, &v);
+}
+
+JNIEXPORT jobject JNICALL
+Java_io_latticedb_Native_edgeGetProperties(JNIEnv *env, jclass cls, jlong txn_handle,
+                                           jlong edge_id) {
+    init_cache(env);
+    (void)cls;
+    lattice_value v;
+    memset(&v, 0, sizeof(v));
+    lattice_error rc = lattice_edge_get_properties((lattice_txn *)(uintptr_t)txn_handle,
+        (lattice_edge_id)edge_id, &v);
     if (!check(env, rc)) return NULL;
     return take_owned_value(env, &v);
 }

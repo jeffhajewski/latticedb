@@ -466,6 +466,34 @@ class TestEdgeOperations:
                 assert len(edges) == len(types) * 4
                 assert sorted({edge.edge_type for edge in edges}) == sorted(types)
 
+    def test_nodes_and_edges_carry_their_properties(self, tmp_path):
+        """get_node and the edge listings return every property."""
+        db_path = tmp_path / "test.db"
+        node_props = {"name": "a", "n": 1, "tags": ["x", {"deep": True}]}
+
+        def check(txn, a, b):
+            assert txn.get_node(a).properties == node_props
+            assert txn.get_node(b).properties == {}
+            for edges in (
+                txn.get_outgoing_edges(a),
+                txn.get_incoming_edges(b),
+                txn.get_outgoing_edges_by_type(a, "LINKS"),
+                txn.get_incoming_edges_by_type(b, "LINKS"),
+            ):
+                assert [edge.properties for edge in edges] == [{"url": "https://x"}]
+
+        with Database(db_path, create=True) as db:
+            with db.write() as txn:
+                a = txn.create_node(labels=["Doc"], properties=node_props).id
+                b = txn.create_node(labels=["Doc"]).id
+                txn.create_edge(a, b, "LINKS", properties={"url": "https://x"})
+                check(txn, a, b)
+                txn.commit()
+            with db.read() as txn:
+                check(txn, a, b)
+        with Database(db_path, read_only=True) as db, db.read() as txn:
+            check(txn, a, b)
+
     def test_edge_properties(self, tmp_path):
         """Test edge property CRUD by stable edge ID."""
         db_path = tmp_path / "test.db"

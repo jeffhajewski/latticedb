@@ -41,9 +41,8 @@ class Node:
         """Get a property held on this object.
 
         This reads the local ``properties`` dictionary; it does not go to
-        storage. Nodes returned by :meth:`Transaction.get_node` come back with
-        ``properties`` empty, so this returns ``default`` for them even when the
-        node does have that property stored. Use
+        storage. A node returned by :meth:`Transaction.get_node` holds the
+        properties it had when it was read. Use
         :meth:`Transaction.get_property` to read a stored property by key.
         """
         return self.properties.get(key, default)

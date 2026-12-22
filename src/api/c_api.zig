@@ -2151,6 +2151,40 @@ pub export fn lattice_node_get_property(
     }
 }
 
+/// Copy a node's or edge's properties into a map value the caller owns.
+fn propertyEntriesToOwnedCMap(props: []const Database.PropertyEntry, value_out: *lattice_value) lattice_error {
+    const entries = global_allocator.alloc(PropertyValue.MapEntry, props.len) catch return .err_out_of_memory;
+    defer global_allocator.free(entries);
+    for (props, entries) |prop, *entry| entry.* = .{ .key = prop.key, .value = prop.value };
+    zigValueToOwnedCValue(.{ .map_val = entries }, value_out) catch |err| return mapValueConversionError(err);
+    return .ok;
+}
+
+/// Every property of a node, as one map the caller frees with `lattice_value_free`.
+pub export fn lattice_node_get_properties(
+    txn: ?*lattice_txn,
+    node_id: lattice_node_id,
+    value_out: *lattice_value,
+) lattice_error {
+    const txn_handle = acquireTxn(txn) orelse return .err_invalid_arg;
+    defer releaseTxn(txn_handle);
+
+    const active_txn_result = lockActiveTxnDb(txn_handle);
+    if (active_txn_result != .ok) return active_txn_result;
+    defer unlockTxnDb(txn_handle);
+
+    const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
+    const db = txn_handle.db_handle.db;
+
+    // The engine lists no properties for a missing node, so ask first.
+    const exists = db.nodeExistsInTxn(txn_ptr, node_id) catch |err| return mapDatabaseError(err);
+    if (!exists) return .err_not_found;
+
+    const props = db.getNodePropertiesInTxn(txn_ptr, node_id) catch |err| return mapDatabaseError(err);
+    defer db.freePropertyEntries(props);
+    return propertyEntriesToOwnedCMap(props, value_out);
+}
+
 /// Check if a node exists
 pub export fn lattice_node_exists(
     txn: ?*lattice_txn,
@@ -3754,6 +3788,31 @@ pub export fn lattice_edge_get_property(
     }
 
     return .err_not_found;
+}
+
+/// Every property of an edge, as one map the caller frees with `lattice_value_free`.
+pub export fn lattice_edge_get_properties(
+    txn: ?*lattice_txn,
+    edge_id: lattice_edge_id,
+    value_out: *lattice_value,
+) lattice_error {
+    const txn_handle = acquireTxn(txn) orelse return .err_invalid_arg;
+    defer releaseTxn(txn_handle);
+
+    const active_txn_result = lockActiveTxnDb(txn_handle);
+    if (active_txn_result != .ok) return active_txn_result;
+    defer unlockTxnDb(txn_handle);
+
+    const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
+    const db = txn_handle.db_handle.db;
+
+    // The engine lists no properties for a missing edge, so ask first.
+    const edge = db.getEdgeRefInTxn(txn_ptr, edge_id) catch |err| return mapDatabaseError(err);
+    if (edge == null) return .err_not_found;
+
+    const props = db.getEdgePropertiesInTxn(txn_ptr, edge_id) catch |err| return mapDatabaseError(err);
+    defer db.freePropertyEntries(props);
+    return propertyEntriesToOwnedCMap(props, value_out);
 }
 
 /// Remove a property from an edge by stable edge ID

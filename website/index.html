@@ -724,40 +724,40 @@ footer .footer-links {
 <!-- Release Notes -->
 <section class="release-notes">
   <div class="container">
-    <h2>What's new in 0.19.0</h2>
-    <p class="caption">Ids are stored in order, so loading is faster and files are smaller. New databases are format 5.</p>
+    <h2>What's new in 0.19.1</h2>
+    <p class="caption">Nodes and edges read through a language binding come back with their properties.</p>
     <div class="release-grid">
       <div class="release-card">
-        <h3>Faster Loading</h3>
+        <h3>Properties Included</h3>
         <ul>
-          <li>1M nodes and 2M relationships load in 11 s at 100,000 rows per transaction; 0.18.1 took 34 s</li>
-          <li>A large commit files its relationships in key order</li>
-          <li>Nodes in transactions of 1,000: 408K a second, up from 319K</li>
-          <li>The checkpoint interval follows the page cache</li>
+          <li><code>getNode</code> returns the node's stored properties</li>
+          <li>So do the edge listings, for every edge</li>
+          <li>Fixed in TypeScript, Python, Go and Java</li>
+          <li>Up to 0.19.0 the property map was always empty</li>
         </ul>
       </div>
       <div class="release-card">
-        <h3>File Format 5</h3>
+        <h3>C API</h3>
         <ul>
-          <li>Node, relationship and document ids are stored in id order</li>
-          <li>Id trees end 99% full where they were 70%</li>
-          <li>A new database takes about a tenth less disk for the same data</li>
-          <li>0.18 and earlier cannot open a database 0.19.0 creates</li>
+          <li><code>lattice_node_get_properties</code> reads a whole node</li>
+          <li><code>lattice_edge_get_properties</code> reads a whole edge</li>
+          <li>Each returns one map, freed with one call</li>
+          <li>No existing function changed</li>
         </ul>
       </div>
       <div class="release-card">
-        <h3>Upgrade Path</h3>
+        <h3>From 0.19.0</h3>
         <ul>
+          <li>1M nodes and 2M relationships load in 11 s; 0.18.1 took 34 s</li>
+          <li>New databases are format 5, about a tenth smaller</li>
+          <li>0.18 and earlier cannot open a database 0.19 creates</li>
           <li>Existing databases open and work as they are</li>
-          <li><code>lattice compact --upgrade-id-keys --apply</code> converts one, if you want it</li>
-          <li>It writes a copy, checks it against the original, then swaps</li>
-          <li>One-way, and replication restarts in a new directory</li>
         </ul>
       </div>
     </div>
     <p class="release-meta">
-      0.19.0 follows 0.18.1. Upgrading an existing database is optional.
-      <a href="https://github.com/jeffhajewski/latticedb/blob/main/docs/release_notes_0.19.0.md">Read the 0.19.0 release notes</a>
+      0.19.1 follows 0.19.0. No file format change and no migration.
+      <a href="https://github.com/jeffhajewski/latticedb/blob/main/docs/release_notes_0.19.1.md">Read the 0.19.1 release notes</a>
     </p>
   </div>
 </section>

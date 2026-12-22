@@ -414,6 +414,7 @@ The links below are the in-repo copies and design notes.
 - [Examples Overview](examples/README.md)
 - [CLI Quickstart](examples/cli/README.md)
 - [Architecture Overview](docs/00_introduction.md)
+- [0.19.1 Release Notes](docs/release_notes_0.19.1.md)
 - [0.19.0 Release Notes](docs/release_notes_0.19.0.md)
 - [0.18.1 Release Notes](docs/release_notes_0.18.1.md)
 - [0.18.0 Release Notes](docs/release_notes_0.18.0.md)

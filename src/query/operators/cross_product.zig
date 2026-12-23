@@ -64,6 +64,11 @@ pub const CrossProduct = struct {
         self.outer_row = null;
         self.inner_idx = 0;
 
+        // Open outer side first so any upstream Materialize barrier (such as a
+        // write clause before WITH -> MATCH) executes before inner scans storage.
+        try self.outer.open(ctx);
+        errdefer self.outer.close(ctx);
+
         // Open and materialize inner side. If that fails, close it here: the
         // caller never closes an operator whose open failed.
         try self.inner.open(ctx);
@@ -75,9 +80,6 @@ pub const CrossProduct = struct {
             }
         }
         self.inner.close(ctx);
-
-        // Open outer side
-        try self.outer.open(ctx);
         self.opened = true;
     }
 

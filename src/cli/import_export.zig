@@ -347,7 +347,7 @@ pub fn importJsonContent(
             for (nodes_val.array.items, 0..) |node_val, index| {
                 const txn = try batcher.transaction();
                 var problem = Problem{};
-                if (importNode(allocator, db, txn, node_val, &id_map, version, &problem)) |_| {
+                if (importNode(allocator, db, txn, node_val, &id_map, null, version, &problem)) |_| {
                     try batcher.recordSuccess(&stats, .node);
                 } else |err| {
                     try batcher.recordFailure(&stats, .node);
@@ -410,9 +410,12 @@ pub fn importJsonlContent(
     var batcher = ImportBatcher.init(db, options.batch_size, options.on_error_skip);
     errdefer if (batcher.hasPendingTransaction()) batcher.abort() catch {};
 
-    // Parsed records stay alive for the whole import: the id map points into them.
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
+    // Reset the parse arena after each line so multi-GB JSONL imports stay O(1)
+    // in record memory; only node ID strings are retained in id_arena.
+    var line_arena = std.heap.ArenaAllocator.init(allocator);
+    defer line_arena.deinit();
+    var id_arena = std.heap.ArenaAllocator.init(allocator);
+    defer id_arena.deinit();
     var id_map = std.StringHashMap(NodeId).init(allocator);
     defer id_map.deinit();
 
@@ -422,11 +425,12 @@ pub fn importJsonlContent(
         line_number += 1;
         const line = std.mem.trim(u8, raw_line, jsonl_trim_chars);
         if (line.len == 0) continue;
+        defer _ = line_arena.reset(.retain_capacity);
 
         const txn = try batcher.transaction();
         var problem = Problem{};
         var kind: ImportItemKind = .node;
-        if (importJsonlRecord(allocator, arena.allocator(), db, txn, line, &id_map, &kind, &problem)) |_| {
+        if (importJsonlRecord(allocator, line_arena.allocator(), id_arena.allocator(), db, txn, line, &id_map, &kind, &problem)) |_| {
             try batcher.recordSuccess(&stats, kind);
         } else |err| {
             try batcher.recordFailure(&stats, kind);
@@ -444,6 +448,7 @@ pub fn importJsonlContent(
 fn importJsonlRecord(
     allocator: std.mem.Allocator,
     arena: std.mem.Allocator,
+    id_allocator: std.mem.Allocator,
     db: *Database,
     txn: ?*Transaction,
     line: []const u8,
@@ -456,7 +461,7 @@ fn importJsonlRecord(
     const kind_name = try jsonStringField(parsed.value.object, json_field_kind, problem);
     if (std.mem.eql(u8, kind_name, json_record_kind_node)) {
         kind.* = .node;
-        return importNode(allocator, db, txn, parsed.value, id_map, .v2, problem);
+        return importNode(allocator, db, txn, parsed.value, id_map, id_allocator, .v2, problem);
     }
     if (std.mem.eql(u8, kind_name, json_record_kind_edge)) {
         kind.* = .edge;
@@ -499,6 +504,7 @@ fn importNode(
     txn: ?*Transaction,
     node_val: std.json.Value,
     id_map: *std.StringHashMap(NodeId),
+    id_allocator: ?std.mem.Allocator,
     version: FormatVersion,
     problem: *Problem,
 ) !void {
@@ -540,7 +546,8 @@ fn importNode(
     }
 
     // Edges can name the node once all of it is in.
-    try id_map.put(id_str, node_id);
+    const stored_id = if (id_allocator) |id_alloc| try id_alloc.dupe(u8, id_str) else id_str;
+    try id_map.put(stored_id, node_id);
 }
 
 const PropertyOwner = union(enum) {
@@ -2189,7 +2196,10 @@ fn csvCellValue(
     if (std.fmt.parseInt(i64, cell, decimal_base)) |int_val| {
         return .{ .int_val = int_val };
     } else |_| if (std.fmt.parseFloat(f64, cell)) |float_val| {
-        return .{ .float_val = float_val };
+        if (std.math.isFinite(float_val)) {
+            return .{ .float_val = float_val };
+        }
+        return .{ .string_val = cell };
     } else |_| {
         return .{ .string_val = cell };
     }
@@ -2819,4 +2829,20 @@ test "lfmt the vector fields of a JSON export are read without the rest" {
     }) |bad| {
         try std.testing.expectError(ImportExportError.InvalidFormat, declaredVectorConfig(allocator, bad));
     }
+}
+
+test "untyped CSV cells preserve Nan and Inf strings instead of producing non-finite floats" {
+    var problem = Problem{};
+    const col: @FieldType(CsvColumn, "property") = .{ .key = "name", .typed = false };
+    const nan_val = try csvCellValue(std.testing.allocator, "Nan", col, &problem);
+    try std.testing.expect(nan_val == .string_val);
+    try std.testing.expectEqualStrings("Nan", nan_val.string_val);
+
+    const inf_val = try csvCellValue(std.testing.allocator, "Infinity", col, &problem);
+    try std.testing.expect(inf_val == .string_val);
+    try std.testing.expectEqualStrings("Infinity", inf_val.string_val);
+
+    const finite_val = try csvCellValue(std.testing.allocator, "3.25", col, &problem);
+    try std.testing.expect(finite_val == .float_val);
+    try std.testing.expectApproxEqAbs(@as(f64, 3.25), finite_val.float_val, 1e-9);
 }

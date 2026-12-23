@@ -351,6 +351,7 @@ pub const QueryPlanner = struct {
     /// Plan clauses over `input`, the rows they start from.
     fn planClausesOver(self: *Self, clauses: []const ast.Clause, input: ?Operator) PlannerError!?Operator {
         var current_op: ?Operator = input;
+        var pending_mutation_horizon = false;
 
         // Process each clause. RETURN + trailing ORDER BY/SKIP/LIMIT is
         // planned as sort/window first, then projection, so ORDER BY can
@@ -358,6 +359,20 @@ pub const QueryPlanner = struct {
         var clause_idx: usize = 0;
         while (clause_idx < clauses.len) : (clause_idx += 1) {
             const clause = clauses[clause_idx];
+            // Ensure Cypher clause-horizon visibility: if an upstream mutating
+            // clause has not yet been drained, materialize all its rows before
+            // planning a subsequent non-materializing clause (e.g. WITH -> MATCH).
+            // Consecutive CREATE/DELETE/SET/REMOVE/MERGE clauses already
+            // materialize their inputs directly, avoiding double-buffering.
+            switch (clause) {
+                .create, .delete, .set, .remove, .merge => {},
+                else => if (pending_mutation_horizon) {
+                    if (current_op) |op| {
+                        current_op = try self.materializeInput(op);
+                    }
+                    pending_mutation_horizon = false;
+                },
+            }
             if (self.has_subqueries) try self.planClauseSubqueries(clause);
             switch (clause) {
                 .match => |m| if (m.optional) {
@@ -463,15 +478,36 @@ pub const QueryPlanner = struct {
                 .order_by => |o| current_op = try self.planOrderBy(o, current_op, null, clauses[clause_idx + 1 ..]),
                 .limit => |l| current_op = try self.planLimit(l, current_op),
                 .skip => |s| current_op = try self.planSkip(s, current_op),
-                .create => |c| current_op = try self.planCreate(c, current_op),
-                .delete => |d| current_op = try self.planDelete(d, current_op),
-                .set => |s| current_op = try self.planSet(s, current_op),
-                .remove => |r| current_op = try self.planRemove(r, current_op),
+                .create => |c| {
+                    current_op = try self.planCreate(c, current_op);
+                    pending_mutation_horizon = true;
+                },
+                .delete => |d| {
+                    current_op = try self.planDelete(d, current_op);
+                    pending_mutation_horizon = true;
+                },
+                .set => |s| {
+                    current_op = try self.planSet(s, current_op);
+                    pending_mutation_horizon = true;
+                },
+                .remove => |r| {
+                    current_op = try self.planRemove(r, current_op);
+                    pending_mutation_horizon = true;
+                },
                 .with => |w| current_op = try self.planWith(w, current_op orelse try self.singleRow()),
-                .merge => |m| current_op = try self.planMerge(m, current_op),
+                .merge => |m| {
+                    current_op = try self.planMerge(m, current_op);
+                    pending_mutation_horizon = true;
+                },
                 .unwind => |u| current_op = try self.planUnwind(u, current_op),
-                .foreach => |f| current_op = try self.planForeach(f, current_op orelse try self.singleRow()),
-                .call_subquery => |sq| current_op = try self.planCallSubquery(sq, current_op orelse try self.singleRow()),
+                .foreach => |f| {
+                    current_op = try self.planForeach(f, current_op orelse try self.singleRow());
+                    pending_mutation_horizon = true;
+                },
+                .call_subquery => |sq| {
+                    current_op = try self.planCallSubquery(sq, current_op orelse try self.singleRow());
+                    pending_mutation_horizon = true;
+                },
                 .call => |c| {
                     // A CALL that is the whole query (with at most a WHERE on
                     // what it yields) returns its columns itself.
@@ -1266,6 +1302,7 @@ pub const QueryPlanner = struct {
                             const label_filter = filter_ops.LabelFilter.init(self.allocator, op.?, slot, label_id) catch {
                                 return PlannerError.OutOfMemory;
                             };
+                            label_filter.label_name = node_pattern.labels[0];
                             op = label_filter.operator();
 
                             // Chain filters for additional labels (AND semantics)
@@ -1277,6 +1314,7 @@ pub const QueryPlanner = struct {
                                 const extra_filter = filter_ops.LabelFilter.init(self.allocator, op.?, slot, extra_id) catch {
                                     return PlannerError.OutOfMemory;
                                 };
+                                extra_filter.label_name = label_name;
                                 op = extra_filter.operator();
                             }
                         }
@@ -1446,6 +1484,7 @@ pub const QueryPlanner = struct {
                             const label_scan = scan_ops.LabelScan.init(self.allocator, slot, label_id, database) catch {
                                 return PlannerError.OutOfMemory;
                             };
+                            label_scan.label_name = scan_label_name;
                             self.last_scan_kind = .label_scan;
                             break :blk label_scan.operator();
                         };
@@ -1458,9 +1497,12 @@ pub const QueryPlanner = struct {
                                 symbols.SymbolError.NotFound => symbols.NULL_SYMBOL,
                                 else => return PlannerError.InternalError,
                             };
-                            const extra_filter = filter_ops.LabelFilter.init(self.allocator, new_op, slot, extra_id) catch {
+                            const extra_filter = filter_ops.LabelFilter.init(self.allocator, op: {
+                                break :op new_op;
+                            }, slot, extra_id) catch {
                                 return PlannerError.OutOfMemory;
                             };
+                            extra_filter.label_name = label_name;
                             new_op = extra_filter.operator();
                         }
 
@@ -1693,6 +1735,7 @@ pub const QueryPlanner = struct {
                             expand_dir == .incoming,
                             database,
                         ) catch return PlannerError.OutOfMemory;
+                        scan.type_names = edge_pattern.types;
                         op = scan.operator();
                         self.last_scan_kind = .edge_type_scan;
                         if (pattern.path_variable != null) {
@@ -1706,7 +1749,7 @@ pub const QueryPlanner = struct {
                             op.?,
                             source_slot,
                             target_slot,
-                            .{ .types = edge_types, .distinct_from = distinct_from, .target_bound = bound_target != null },
+                            .{ .types = edge_types, .type_names = edge_pattern.types, .distinct_from = distinct_from, .target_bound = bound_target != null },
                             expand_dir,
                             database,
                             quant.min_hops,
@@ -1731,7 +1774,7 @@ pub const QueryPlanner = struct {
                             source_slot,
                             target_slot,
                             edge_slot,
-                            .{ .types = edge_types, .distinct_from = distinct_from, .target_bound = bound_target != null },
+                            .{ .types = edge_types, .type_names = edge_pattern.types, .distinct_from = distinct_from, .target_bound = bound_target != null },
                             expand_dir,
                             database,
                         ) catch {
@@ -1828,7 +1871,7 @@ pub const QueryPlanner = struct {
             op.?,
             ends[0],
             ends[1],
-            .{ .types = types },
+            .{ .types = types, .type_names = edge.types },
             switch (edge.direction) {
                 .outgoing => .outgoing,
                 .incoming => .incoming,

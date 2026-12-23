@@ -111,6 +111,10 @@ pub const SemanticAnalyzer = struct {
     /// rows to aggregate over (WHERE, SET, UNWIND, ...); null in RETURN,
     /// WITH and ORDER BY, where the planner places them.
     aggregates_refused_in: ?[]const u8 = null,
+    /// Current expression AST recursion depth.
+    expr_depth: u16 = 0,
+
+    pub const MAX_AST_DEPTH: u16 = 1024;
 
     const Enclosing = struct {
         variables: *const std.StringHashMap(VariableInfo),
@@ -1041,6 +1045,13 @@ pub const SemanticAnalyzer = struct {
     // ========================================================================
 
     fn analyzeExpression(self: *Self, expr: *const ast.Expression) void {
+        if (self.expr_depth >= MAX_AST_DEPTH) {
+            self.addError(.unsupported_pattern, expr.getLocation(), "Expression is nested too deeply");
+            return;
+        }
+        self.expr_depth += 1;
+        defer self.expr_depth -= 1;
+
         switch (expr.*) {
             .literal => {},
             .parameter => {},
@@ -1836,4 +1847,21 @@ test "MERGE multi-hop chain pattern is rejected semantically" {
     } else {
         try std.testing.expect(false);
     }
+}
+
+test "deeply chained expression AST fails semantic analysis cleanly without stack overflow" {
+    const allocator = std.testing.allocator;
+    // Left-associative binary chain parses iteratively in Pratt loop but creates a deep AST.
+    const source = "RETURN 1" ++ " + 1" ** (SemanticAnalyzer.MAX_AST_DEPTH + 16);
+    var parser = Parser.init(allocator, source);
+    defer parser.deinit();
+    const parse_result = parser.parse();
+    try std.testing.expect(parse_result.query != null);
+
+    var analyzer = SemanticAnalyzer.init(allocator);
+    defer analyzer.deinit();
+    const result = analyzer.analyze(parse_result.query.?);
+    try std.testing.expect(!result.success);
+    try std.testing.expect(result.errors.len > 0);
+    try std.testing.expectEqual(ErrorCode.unsupported_pattern, result.errors[0].code);
 }

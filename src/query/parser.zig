@@ -277,6 +277,10 @@ pub const Parser = struct {
     /// Set while a pattern is read inside an expression, where a '-' after
     /// it can be a minus.
     pattern_in_expression: bool = false,
+    /// Current expression recursion depth to prevent stack overflow on pathological inputs.
+    expr_depth: u16 = 0,
+
+    pub const MAX_EXPR_DEPTH: u16 = 256;
 
     const Self = @This();
 
@@ -1884,18 +1888,18 @@ pub const Parser = struct {
 
     const Precedence = enum(u8) {
         none,
-        or_,        // OR
-        xor,        // XOR
-        and_,       // AND
-        not,        // NOT (prefix)
-        equality,   // = <> IN CONTAINS STARTS WITH ENDS WITH
+        or_, // OR
+        xor, // XOR
+        and_, // AND
+        not, // NOT (prefix)
+        equality, // = <> IN CONTAINS STARTS WITH ENDS WITH
         comparison, // < <= > >= <=> @@
-        term,       // + -
-        factor,     // * / %
-        power,      // ^
-        unary,      // - + (prefix)
-        call,       // ()
-        primary,    // . (property access)
+        term, // + -
+        factor, // * / %
+        power, // ^
+        unary, // - + (prefix)
+        call, // ()
+        primary, // . (property access)
     };
 
     fn parseExpression(self: *Self) ?*ast.Expression {
@@ -1903,6 +1907,13 @@ pub const Parser = struct {
     }
 
     fn parsePrecedence(self: *Self, min_prec: Precedence) ?*ast.Expression {
+        if (self.expr_depth >= MAX_EXPR_DEPTH) {
+            self.errorAtCurrent("Expression is nested too deeply");
+            return null;
+        }
+        self.expr_depth += 1;
+        defer self.expr_depth -= 1;
+
         // Parse prefix expression
         var left = self.parsePrefixExpr() orelse return null;
 
@@ -3282,4 +3293,14 @@ test "parse REMOVE multiple items" {
     try std.testing.expect(remove.items[0] == .property);
     try std.testing.expect(remove.items[1] == .property);
     try std.testing.expect(remove.items[2] == .labels);
+}
+
+test "deeply nested expressions fail cleanly without stack overflow" {
+    const deep = "RETURN " ++ "(" ** (Parser.MAX_EXPR_DEPTH + 32) ++ "1" ++ ")" ** (Parser.MAX_EXPR_DEPTH + 32);
+    var parser = Parser.init(std.testing.allocator, deep);
+    defer parser.deinit();
+
+    const result = parser.parse();
+    try std.testing.expect(result.query == null);
+    try std.testing.expect(result.errors.len > 0);
 }

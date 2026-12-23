@@ -183,6 +183,8 @@ pub const ShortestPath = struct {
         self.output_row = ctx.allocRow() catch return OperatorError.OutOfMemory;
         self.resetSearch();
         try self.input.open(ctx);
+        errdefer self.input.close(ctx);
+        try self.constraints.resolvePending(self.database, ctx);
         self.opened = true;
     }
 

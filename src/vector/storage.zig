@@ -12,6 +12,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const lattice = @import("lattice");
+const compat = @import("compat");
 
 const Allocator = std.mem.Allocator;
 
@@ -161,6 +162,7 @@ pub const VectorStorage = struct {
     /// Buffers that borrowed overflow vectors are copied into, reused from
     /// one borrow to the next. Allocated on the first overflow borrow.
     scratch: ?*ScratchPool = null,
+    scratch_mutex: compat.Mutex = .{},
 
     const Self = @This();
 
@@ -170,10 +172,13 @@ pub const VectorStorage = struct {
     const SCRATCH_SLOTS = 160;
 
     pub const ScratchPool = struct {
+        mutex: compat.Mutex = .{},
         buffers: [SCRATCH_SLOTS]?[]f32 = @splat(null),
         in_use: std.StaticBitSet(SCRATCH_SLOTS) = .initEmpty(),
 
         fn acquire(pool: *ScratchPool, allocator: Allocator, dimensions: usize) ?u8 {
+            pool.mutex.lock();
+            defer pool.mutex.unlock();
             var unused = pool.in_use.complement().iterator(.{});
             const slot = unused.next() orelse return null;
             if (pool.buffers[slot] == null) {
@@ -184,6 +189,8 @@ pub const VectorStorage = struct {
         }
 
         fn release(pool: *ScratchPool, slot: u8) void {
+            pool.mutex.lock();
+            defer pool.mutex.unlock();
             pool.in_use.unset(slot);
         }
 
@@ -906,6 +913,8 @@ pub const VectorStorage = struct {
     }
 
     fn scratchPool(self: *Self) ?*ScratchPool {
+        self.scratch_mutex.lock();
+        defer self.scratch_mutex.unlock();
         if (self.scratch == null) {
             const pool = self.allocator.create(ScratchPool) catch return null;
             pool.* = .{};
@@ -1568,4 +1577,42 @@ test "borrowing overflow vectors reuses scratch buffers instead of allocating" {
         defer storage.free(copy);
         try std.testing.expectEqualSlices(f32, copy, h.data);
     }
+}
+
+test "overflow scratch pool is thread-safe across concurrent borrows" {
+    const allocator = std.testing.allocator;
+    var mem_vfs = lattice.storage.memory_vfs.MemoryVfs.init(allocator);
+    defer mem_vfs.deinit();
+    var pm = try lattice.storage.page_manager.PageManager.init(allocator, mem_vfs.vfs(), "vec_threads.db", .{ .create = true });
+    defer pm.deinit();
+    var bp = try buffer_pool.BufferPool.init(allocator, &pm, 128 * 4096);
+    defer bp.deinit();
+    var storage = try VectorStorage.init(allocator, &bp, 1536);
+    defer storage.deinit();
+
+    var locs: [4]VectorLocation = undefined;
+    var vec: [1536]f32 = undefined;
+    for (&locs, 0..) |*loc, i| {
+        fillLargeVector(&vec, @floatFromInt(i + 10));
+        loc.* = try storage.store(i + 1, &vec);
+    }
+
+    const Worker = struct {
+        fn run(vs: *VectorStorage, ls: *const [4]VectorLocation) void {
+            var expected: [1536]f32 = undefined;
+            for (0..64) |iter| {
+                const idx = iter % 4;
+                const b = vs.borrowByLocation(ls[idx]) catch unreachable;
+                defer b.release();
+                fillLargeVector(&expected, @floatFromInt(idx + 10));
+                std.debug.assert(std.mem.eql(f32, &expected, b.data));
+            }
+        }
+    };
+
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*t| {
+        t.* = try std.Thread.spawn(.{}, Worker.run, .{ &storage, &locs });
+    }
+    for (threads) |t| t.join();
 }

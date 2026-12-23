@@ -136,6 +136,9 @@ pub const LabelScan = struct {
     output_slot: u8,
     /// The label ID to scan for
     label_id: SymbolId,
+    /// Optional label name so a label first interned by an earlier write clause
+    /// in the same query resolves when this scan opens.
+    label_name: ?[]const u8 = null,
     /// Database reference for txn-aware scans
     database: *Database,
     /// Materialized node ids visible in the current txn (writing queries)
@@ -215,6 +218,15 @@ pub const LabelScan = struct {
         // Allocate row for reuse
         self.current_row = ctx.allocRow() catch return OperatorError.OutOfMemory;
         self.current_index = 0;
+
+        if (self.label_id == symbols.NULL_SYMBOL) {
+            if (self.label_name) |name| {
+                self.label_id = self.database.symbol_table.lookup(name) catch |err| switch (err) {
+                    symbols.SymbolError.NotFound => symbols.NULL_SYMBOL,
+                    else => return ctx.storageFailure(err, "resolving label '{s}'", .{name}),
+                };
+            }
+        }
 
         if (!ctx.stable_reads) {
             self.node_ids = self.database.getNodesByLabelIdInTxn(ctx.txn, self.label_id) catch |err|

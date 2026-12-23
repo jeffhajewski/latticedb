@@ -749,6 +749,7 @@ pub const PostingIterator = struct {
     last_doc_id: DocId, // Never read: entries store whole doc ids, not deltas
     has_positions: bool,
     done: bool,
+    page_budget: u32,
     /// Entries decoded ahead by `next`, so a page is pinned once per batch
     /// rather than once per entry. `entries_read` counts what was decoded,
     /// so it is ahead of what was returned while the batch is not drained.
@@ -768,6 +769,7 @@ pub const PostingIterator = struct {
         defer store.bp.unpinPage(frame, false);
 
         const header = store.readPageMeta(frame.data, false);
+        if (header.data_start > PAGE_SIZE) return PostingError.InvalidData;
 
         return Self{
             .store = store,
@@ -782,6 +784,7 @@ pub const PostingIterator = struct {
             // later pages still hold entries. Reading follows the chain past
             // empty pages and decides when the list is finished.
             .done = false,
+            .page_budget = store.bp.pm.pageCount(),
         };
     }
 
@@ -818,11 +821,14 @@ pub const PostingIterator = struct {
                     self.done = true;
                     return;
                 }
+                if (self.page_budget == 0) return PostingError.InvalidData;
+                self.page_budget -= 1;
                 const next_frame = self.store.bp.fetchPage(next_page, .shared) catch {
                     return PostingError.BufferPoolError;
                 };
                 const next_header = self.store.readPageMeta(next_frame.data, false);
                 self.store.bp.unpinPage(next_frame, false);
+                if (next_header.data_start > PAGE_SIZE) return PostingError.InvalidData;
                 self.current_page = next_page;
                 self.entries_read = 0;
                 self.current_offset = next_header.data_start;
@@ -835,14 +841,30 @@ pub const PostingIterator = struct {
             const page_has_positions = header.hasPositions();
             var offset = self.current_offset;
             while (self.entries_read < header.num_entries and self.batch_len < BATCH_SIZE) {
+                if (offset >= PAGE_SIZE) {
+                    self.store.bp.unpinPage(frame, false);
+                    return PostingError.InvalidData;
+                }
                 const doc_result = decodeVarint(data[offset..]);
                 offset += doc_result.bytes;
+                if (offset >= PAGE_SIZE) {
+                    self.store.bp.unpinPage(frame, false);
+                    return PostingError.InvalidData;
+                }
                 const freq_result = decodeVarint(data[offset..]);
                 offset += freq_result.bytes;
                 if (page_has_positions) {
+                    if (offset >= PAGE_SIZE) {
+                        self.store.bp.unpinPage(frame, false);
+                        return PostingError.InvalidData;
+                    }
                     const pos_count_result = decodeVarint(data[offset..]);
                     offset += pos_count_result.bytes;
                     for (0..@intCast(pos_count_result.value)) |_| {
+                        if (offset >= PAGE_SIZE) {
+                            self.store.bp.unpinPage(frame, false);
+                            return PostingError.InvalidData;
+                        }
                         offset += decodeVarint(data[offset..]).bytes;
                     }
                 }
@@ -880,6 +902,8 @@ pub const PostingIterator = struct {
         if (self.entries_read >= header.num_entries) {
             // Check for next page
             if (header.next_page != 0) {
+                if (self.page_budget == 0) return PostingError.InvalidData;
+                self.page_budget -= 1;
                 self.current_page = header.next_page;
                 self.entries_read = 0;
 
@@ -889,6 +913,7 @@ pub const PostingIterator = struct {
                 };
                 defer self.store.bp.unpinPage(next_frame, false);
                 const next_header = self.store.readPageMeta(next_frame.data, false);
+                if (next_header.data_start > PAGE_SIZE) return PostingError.InvalidData;
                 self.current_offset = next_header.data_start;
                 self.total_entries = next_header.num_entries;
                 self.data_start = next_header.data_start;
@@ -902,15 +927,19 @@ pub const PostingIterator = struct {
         }
 
         // Decode entry
+        if (self.current_offset >= PAGE_SIZE) return PostingError.InvalidData;
         const doc_result = decodeVarint(data[self.current_offset..]);
         self.current_offset += doc_result.bytes;
 
+        if (self.current_offset >= PAGE_SIZE) return PostingError.InvalidData;
         const freq_result = decodeVarint(data[self.current_offset..]);
         self.current_offset += freq_result.bytes;
 
         // Decode positions if present
         var positions: ?[]u32 = null;
+        errdefer if (positions) |p| allocator.?.free(p);
         if (page_has_positions) {
+            if (self.current_offset >= PAGE_SIZE) return PostingError.InvalidData;
             const pos_count_result = decodeVarint(data[self.current_offset..]);
             self.current_offset += pos_count_result.bytes;
             const pos_count: usize = @intCast(pos_count_result.value);
@@ -921,6 +950,7 @@ pub const PostingIterator = struct {
                     return PostingError.OutOfMemory;
                 };
                 for (0..pos_count) |i| {
+                    if (self.current_offset >= PAGE_SIZE) return PostingError.InvalidData;
                     const pos_result = decodeVarint(data[self.current_offset..]);
                     self.current_offset += pos_result.bytes;
                     positions.?[i] = @intCast(pos_result.value);
@@ -928,6 +958,7 @@ pub const PostingIterator = struct {
             } else {
                 // Skip positions
                 for (0..pos_count) |_| {
+                    if (self.current_offset >= PAGE_SIZE) return PostingError.InvalidData;
                     const pos_result = decodeVarint(data[self.current_offset..]);
                     self.current_offset += pos_result.bytes;
                 }
@@ -1018,18 +1049,22 @@ pub fn encodeVarint(value: u64, buf: []u8) usize {
 /// Returns the value and number of bytes read
 pub fn decodeVarint(buf: []const u8) struct { value: u64, bytes: usize } {
     var value: u64 = 0;
-    var shift: u6 = 0;
     var i: usize = 0;
 
     while (i < buf.len and i < 10) {
         const byte = buf[i];
+        if (i == 9) {
+            value |= @as(u64, byte & 0x01) << 63;
+            i += 1;
+            break;
+        }
+        const shift: u6 = @intCast(i * 7);
         value |= @as(u64, byte & 0x7F) << shift;
         i += 1;
 
         if (byte & 0x80 == 0) {
             break;
         }
-        shift += 7;
     }
 
     return .{ .value = value, .bytes = i };
@@ -1691,4 +1726,18 @@ test "posting removals free emptied pages and merge pages that fit together" {
     try std.testing.expect(pm.isDeferredFree(head));
     // A list already freed is not freed twice.
     try store.freeList(head);
+}
+
+test "decodeVarint handles maxInt(u64) and malformed 10-byte continuation without overflow" {
+    var buf: [10]u8 = undefined;
+    const written = encodeVarint(std.math.maxInt(u64), &buf);
+    try std.testing.expectEqual(@as(usize, 10), written);
+    const decoded = decodeVarint(&buf);
+    try std.testing.expectEqual(std.math.maxInt(u64), decoded.value);
+    try std.testing.expectEqual(@as(usize, 10), decoded.bytes);
+
+    const malformed = [_]u8{0xFF} ** 12;
+    const mal_decoded = decodeVarint(&malformed);
+    try std.testing.expectEqual(std.math.maxInt(u64), mal_decoded.value);
+    try std.testing.expectEqual(@as(usize, 10), mal_decoded.bytes);
 }

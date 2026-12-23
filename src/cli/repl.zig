@@ -359,6 +359,7 @@ pub const Repl = struct {
                 },
                 .up => { // previous history entry
                     if (!browsing_history) {
+                        if (history_scratch) |old| self.allocator.free(old);
                         history_scratch = try self.allocator.dupe(u8, line_buf.items);
                         browsing_history = true;
                     }
@@ -374,6 +375,8 @@ pub const Repl = struct {
                             try setLineBuffer(line_buf, entry);
                         } else if (history_scratch) |scratch| {
                             try setLineBuffer(line_buf, scratch);
+                            self.allocator.free(scratch);
+                            history_scratch = null;
                             browsing_history = false;
                         } else {
                             line_buf.items.len = 0;
@@ -411,11 +414,11 @@ pub const Repl = struct {
         const trimmed = std.mem.trim(u8, query, " \t\r\n");
         if (trimmed.len == 0) return true;
 
-        // Check for balanced brackets
+        // Check for balanced brackets and closed string literals
         var paren_count: i32 = 0;
         var bracket_count: i32 = 0;
         var brace_count: i32 = 0;
-        var in_string = false;
+        var string_delim: ?u8 = null;
         var escape_next = false;
 
         for (trimmed) |c| {
@@ -424,17 +427,19 @@ pub const Repl = struct {
                 continue;
             }
 
-            if (c == '\\') {
-                escape_next = true;
+            if (string_delim) |delim| {
+                if (c == '\\') {
+                    escape_next = true;
+                } else if (c == delim) {
+                    string_delim = null;
+                }
                 continue;
             }
 
             if (c == '"' or c == '\'') {
-                in_string = !in_string;
+                string_delim = c;
                 continue;
             }
-
-            if (in_string) continue;
 
             switch (c) {
                 '(' => paren_count += 1,
@@ -447,8 +452,8 @@ pub const Repl = struct {
             }
         }
 
-        // Unbalanced brackets means incomplete
-        if (paren_count != 0 or bracket_count != 0 or brace_count != 0) {
+        // Unclosed string or unbalanced brackets means incomplete
+        if (string_delim != null or paren_count != 0 or bracket_count != 0 or brace_count != 0) {
             return false;
         }
 
@@ -457,12 +462,8 @@ pub const Repl = struct {
             return true;
         }
 
-        // Queries without semicolon are also accepted (single line)
-        // But keywords that typically continue might indicate incomplete
-        const upper = std.ascii.allocUpperString(std.heap.page_allocator, trimmed) catch return true;
-        defer std.heap.page_allocator.free(upper);
-
-        // If ends with certain keywords, probably incomplete
+        // Queries without semicolon are also accepted (single line), unless
+        // they end on a standalone keyword that expects a continuation.
         const incomplete_endings = [_][]const u8{
             "WHERE",
             "AND",
@@ -479,8 +480,15 @@ pub const Repl = struct {
         };
 
         for (incomplete_endings) |ending| {
-            if (std.mem.endsWith(u8, upper, ending)) {
-                return false;
+            if (trimmed.len >= ending.len and
+                std.ascii.eqlIgnoreCase(trimmed[trimmed.len - ending.len ..], ending))
+            {
+                const prefix_len = trimmed.len - ending.len;
+                if (prefix_len == 0) return false;
+                const prev = trimmed[prefix_len - 1];
+                if (!std.ascii.isAlphanumeric(prev) and prev != '_' and prev != '.') {
+                    return false;
+                }
             }
         }
 
@@ -1302,4 +1310,21 @@ test "NaN and the infinities are written so that JSON output stays JSON" {
     out.clearRetainingCapacity();
     try writeResultCsv(a, &out.writer, &result);
     try std.testing.expectEqualStrings("nan,up,down,plain,l,m\nNaN,Infinity,-Infinity,1.5,\"[\"\"NaN\"\",2.5]\",\"{\"\"k\"\":\"\"-Infinity\"\"}\"\n", out.written());
+}
+
+test "isQueryComplete handles nested quotes and identifiers ending in keyword suffixes" {
+    // Identifiers whose names end in OR, AND, SET, etc. are complete queries, not incomplete keywords.
+    try std.testing.expect(Repl.isQueryComplete("MATCH (n) RETURN n.author"));
+    try std.testing.expect(Repl.isQueryComplete("MATCH (n) RETURN n.command"));
+    try std.testing.expect(Repl.isQueryComplete("MATCH (n) RETURN n.offset"));
+    try std.testing.expect(Repl.isQueryComplete("MATCH (n) RETURN n.set"));
+
+    // Actual trailing keywords remain incomplete until continued or terminated with ';'.
+    try std.testing.expect(!Repl.isQueryComplete("MATCH (n) WHERE"));
+    try std.testing.expect(!Repl.isQueryComplete("MATCH (n) WHERE n.a = 1 AND"));
+    try std.testing.expect(!Repl.isQueryComplete("MATCH (n) RETURN"));
+
+    // Apostrophe inside double quotes (or vice versa) keeps bracket tracking accurate.
+    try std.testing.expect(Repl.isQueryComplete("CREATE (n:Doc {title: \" Alice's (draft) \"}) RETURN n"));
+    try std.testing.expect(!Repl.isQueryComplete("CREATE (n:Doc {title: \"unclosed}) RETURN n"));
 }

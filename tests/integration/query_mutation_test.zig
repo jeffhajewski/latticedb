@@ -2422,3 +2422,27 @@ test "query: < and <= on a vector distance differ at the boundary" {
     defer inclusive.deinit();
     try std.testing.expectEqual(@as(usize, 1), inclusive.rowCount());
 }
+
+test "query: Cypher clause horizon materializes CREATE and SET before WITH -> MATCH" {
+    const path = "/tmp/lattice_qm_clause_horizon.ltdb";
+    var db = try openTestDb(path, .{});
+    defer cleanupTestDb(db, path);
+
+    // Both rows created by CREATE must be visible to every row entering MATCH after WITH (2 * 2 = 4).
+    var created = try db.query("UNWIND [1, 2] AS i CREATE (n:Item {id: i}) WITH n MATCH (m:Item) RETURN count(*)");
+    defer created.deinit();
+    try std.testing.expectEqual(@as(usize, 1), created.rowCount());
+    try std.testing.expectEqual(@as(i64, 4), created.rows[0].values[0].int_val);
+
+    // Likewise, SET across all matched rows must complete before WITH -> MATCH reads the updated property.
+    var updated = try db.query("MATCH (n:Item) SET n.ready = true WITH n MATCH (m:Item) WHERE m.ready = true RETURN count(*)");
+    defer updated.deinit();
+    try std.testing.expectEqual(@as(usize, 1), updated.rowCount());
+    try std.testing.expectEqual(@as(i64, 4), updated.rows[0].values[0].int_val);
+
+    // Brand-new relationship types created before WITH are also visible to subsequent MATCH expands.
+    var linked = try db.query("CREATE (h:Hub) WITH h MATCH (n:Item) CREATE (h)-[:FRESH_REL]->(n) WITH DISTINCT h MATCH (h)-[:FRESH_REL]->(m:Item) RETURN count(m)");
+    defer linked.deinit();
+    try std.testing.expectEqual(@as(usize, 1), linked.rowCount());
+    try std.testing.expectEqual(@as(i64, 2), linked.rows[0].values[0].int_val);
+}

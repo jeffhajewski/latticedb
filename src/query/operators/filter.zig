@@ -153,6 +153,8 @@ pub const LabelFilter = struct {
     node_slot: u8,
     /// Required label ID (from symbol table)
     label_id: SymbolId,
+    /// Optional label name so a label first interned earlier in the same query resolves at runtime.
+    label_name: ?[]const u8 = null,
     /// Whether the input has been opened
     opened: bool,
     /// Allocator for temporary operations
@@ -200,6 +202,14 @@ pub const LabelFilter = struct {
         if (!self.opened) return OperatorError.NotInitialized;
 
         const database = ctx.database orelse return OperatorError.StorageError;
+        if (self.label_id == symbols.NULL_SYMBOL) {
+            if (self.label_name) |name| {
+                self.label_id = database.symbol_table.lookup(name) catch |err| switch (err) {
+                    symbols.SymbolError.NotFound => symbols.NULL_SYMBOL,
+                    else => return ctx.storageFailure(err, "resolving label '{s}'", .{name}),
+                };
+            }
+        }
 
         // Pull rows from input until we find one where the node has the required label
         while (true) {

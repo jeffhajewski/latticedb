@@ -642,6 +642,9 @@ pub const ExpressionEvaluator = struct {
     /// no slots; a name here hides the query's variable of that name.
     locals: [MAX_LOCALS]Local = undefined,
     locals_len: u8 = 0,
+    eval_depth: u16 = 0,
+
+    pub const MAX_AST_DEPTH: u16 = 1024;
 
     const MAX_LOCALS = 16;
     const Local = struct { name: []const u8, value: EvalResult };
@@ -665,6 +668,12 @@ pub const ExpressionEvaluator = struct {
         row: *const Row,
         ctx: *const ExecutionContext,
     ) EvalError!EvalResult {
+        if (self.eval_depth >= MAX_AST_DEPTH) {
+            return ctx.fail(EvalError.InvalidOperation, expr.getLocation(), "Expression is nested too deeply", .{});
+        }
+        self.eval_depth += 1;
+        defer self.eval_depth -= 1;
+
         return switch (expr.*) {
             .literal => |lit| self.evaluateLiteral(lit),
             .variable => |v| self.evaluateVariable(v, row, ctx),
@@ -3030,4 +3039,27 @@ test "list_val and map_val truthiness" {
     const map_entries = [_]EvalResult.MapEntry{.{ .key = "a", .value = .{ .int_val = 1 } }};
     const nonempty_map = EvalResult{ .map_val = &map_entries };
     try std.testing.expect(nonempty_map.isTruthy());
+}
+
+test "evaluator rejects ASTs deeper than MAX_AST_DEPTH without stack overflow" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const loc = ast.SourceLocation{ .line = 1, .column = 1 };
+    var current = try alloc.create(ast.Expression);
+    current.* = .{ .literal = .{ .value = .{ .integer = 1 }, .location = loc } };
+    for (0..ExpressionEvaluator.MAX_AST_DEPTH + 8) |_| {
+        const unary = try alloc.create(ast.UnaryExpr);
+        unary.* = .{ .operator = .neg, .operand = current, .location = loc };
+        const next_expr = try alloc.create(ast.Expression);
+        next_expr.* = .{ .unary = unary };
+        current = next_expr;
+    }
+
+    var evaluator = ExpressionEvaluator.init(alloc);
+    var ctx = ExecutionContext.init(alloc);
+    defer ctx.deinit();
+    var row = Row.init();
+    try std.testing.expectError(EvalError.InvalidOperation, evaluator.evaluate(current, &row, &ctx));
 }

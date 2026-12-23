@@ -49,6 +49,9 @@ pub const EdgeConstraints = struct {
     /// accepts every type. A type the database has never seen is passed as
     /// `NULL_SYMBOL`, which no edge carries.
     types: []const SymbolId = &.{},
+    /// Relationship type names corresponding to `types`, used to resolve any
+    /// `NULL_SYMBOL` entries created by an earlier write clause in the same query.
+    type_names: []const []const u8 = &.{},
     /// Slots holding edges matched earlier in the same MATCH. Cypher never
     /// binds one relationship twice in a pattern, so an edge already in any of
     /// these slots is skipped. A slot holds one edge, or, for a
@@ -100,6 +103,19 @@ pub const EdgeConstraints = struct {
         if (!self.target_bound) return null;
         const value = row.getSlot(target_slot) orelse return OperatorError.UnboundVariable;
         return value.asNodeId() orelse return OperatorError.TypeError;
+    }
+
+    pub fn resolvePending(self: *EdgeConstraints, database: *Database, ctx: *ExecutionContext) OperatorError!void {
+        if (self.types.len == 0 or self.types.len != self.type_names.len) return;
+        const mutable_types = @constCast(self.types);
+        for (mutable_types, self.type_names) |*id, name| {
+            if (id.* == symbols.NULL_SYMBOL) {
+                id.* = database.symbol_table.lookup(name) catch |err| switch (err) {
+                    symbols.SymbolError.NotFound => symbols.NULL_SYMBOL,
+                    else => return ctx.storageFailure(err, "resolving relationship type '{s}'", .{name}),
+                };
+            }
+        }
     }
 };
 
@@ -227,6 +243,8 @@ pub const Expand = struct {
 
         // Open input operator
         try self.input.open(ctx);
+        errdefer self.input.close(ctx);
+        try self.constraints.resolvePending(self.database, ctx);
         self.opened = true;
     }
 

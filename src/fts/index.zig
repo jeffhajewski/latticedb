@@ -1500,11 +1500,31 @@ pub const FtsIndex = struct {
             return &[_]ScoredDoc{};
         }
 
-        // Per document: the first term's positions that can still start the
-        // phrase (the first `live` of `starts`), and the score so far.
+        // Look up every phrase term upfront so a missing term returns immediately
+        // without scanning postings, and pick the rarest term to seed candidates.
+        const dict_entries = self.allocator.alloc(DictionaryEntry, terms.len) catch {
+            return FtsError.OutOfMemory;
+        };
+        defer self.allocator.free(dict_entries);
+
+        var anchor_idx: usize = 0;
+        for (terms, 0..) |term, idx| {
+            const entry = (self.dictionary.get(term) catch {
+                return FtsError.DictionaryError;
+            }) orelse return &[_]ScoredDoc{};
+            if (entry.posting_page == 0) return &[_]ScoredDoc{};
+            dict_entries[idx] = entry;
+            if (entry.doc_freq < dict_entries[anchor_idx].doc_freq) {
+                anchor_idx = idx;
+            }
+        }
+
+        // Per document: the phrase's possible start positions (the first `live`
+        // of `starts`), its cached doc_length, and the BM25 score accumulated so far.
         const Candidate = struct {
             starts: []u32,
             live: usize,
+            doc_length: u32,
             score: f32,
         };
         var candidates = std.AutoHashMap(DocId, Candidate).init(self.allocator);
@@ -1514,19 +1534,28 @@ pub const FtsIndex = struct {
             candidates.deinit();
         }
 
-        const first_entry = (self.dictionary.get(terms[0]) catch {
-            return FtsError.DictionaryError;
-        }) orelse return &[_]ScoredDoc{};
-        if (first_entry.posting_page == 0) return &[_]ScoredDoc{};
+        const anchor_entry = dict_entries[anchor_idx];
+        const anchor_offset: u32 = @intCast(anchor_idx);
 
         {
-            var iter = self.posting_store.iterate(first_entry.posting_page) catch {
+            var iter = self.posting_store.iterate(anchor_entry.posting_page) catch {
                 return FtsError.PostingError;
             };
             defer iter.deinit();
 
             while (iter.nextWithPositions(self.allocator) catch return FtsError.PostingError) |entry| {
                 const positions = @constCast(entry.positions orelse continue);
+                var live: usize = 0;
+                for (positions) |pos| {
+                    if (pos >= anchor_offset) {
+                        positions[live] = pos - anchor_offset;
+                        live += 1;
+                    }
+                }
+                if (live == 0) {
+                    self.allocator.free(positions);
+                    continue;
+                }
                 const doc_length = self.doc_lengths.getLength(entry.doc_id) catch {
                     self.allocator.free(positions);
                     continue;
@@ -1541,27 +1570,24 @@ pub const FtsIndex = struct {
                 }
                 slot.value_ptr.* = .{
                     .starts = positions,
-                    .live = positions.len,
+                    .live = live,
+                    .doc_length = doc_length,
                     .score = self.scorer.scoreTerm(
                         self.doc_lengths.stats,
                         entry.term_freq,
-                        first_entry.doc_freq,
+                        anchor_entry.doc_freq,
                         doc_length,
                     ),
                 };
             }
         }
 
-        // Narrow the starts by each later term, which must sit `offset` places
+        // Narrow the starts by every other term, which must sit `term_idx` places
         // after a start. A candidate this term's list does not name, or whose
         // starts all fail, is out.
-        for (terms[1..], 1..) |term, offset| {
+        for (dict_entries, 0..) |dict_entry, term_idx| {
+            if (term_idx == anchor_idx) continue;
             if (candidates.count() == 0) break;
-
-            const dict_entry = (self.dictionary.get(term) catch {
-                return FtsError.DictionaryError;
-            }) orelse return &[_]ScoredDoc{};
-            if (dict_entry.posting_page == 0) return &[_]ScoredDoc{};
 
             var seen = std.AutoHashMap(DocId, void).init(self.allocator);
             defer seen.deinit();
@@ -1571,6 +1597,7 @@ pub const FtsIndex = struct {
             };
             defer term_iter.deinit();
 
+            const offset_u32: u32 = @intCast(term_idx);
             while (term_iter.nextWithPositions(self.allocator) catch return FtsError.PostingError) |entry| {
                 defer if (entry.positions) |p| self.allocator.free(p);
                 const candidate = candidates.getPtr(entry.doc_id) orelse continue;
@@ -1579,8 +1606,8 @@ pub const FtsIndex = struct {
 
                 var kept: usize = 0;
                 for (candidate.starts[0..candidate.live]) |start| {
-                    const wanted = start + @as(u32, @intCast(offset));
-                    if (std.sort.binarySearch(u32, positions, wanted, orderU32) != null) {
+                    const wanted, const ov = @addWithOverflow(start, offset_u32);
+                    if (ov == 0 and std.sort.binarySearch(u32, positions, wanted, orderU32) != null) {
                         candidate.starts[kept] = start;
                         kept += 1;
                     }
@@ -1589,12 +1616,11 @@ pub const FtsIndex = struct {
                 if (kept == 0) continue;
 
                 seen.put(entry.doc_id, {}) catch return FtsError.OutOfMemory;
-                const doc_length = self.doc_lengths.getLength(entry.doc_id) catch 1;
                 candidate.score += self.scorer.scoreTerm(
                     self.doc_lengths.stats,
                     entry.term_freq,
                     dict_entry.doc_freq,
-                    doc_length,
+                    candidate.doc_length,
                 );
             }
 
@@ -3174,4 +3200,33 @@ test "fts the index and the pending-text matcher agree on every query form, and 
     // Only exclusions is refused by both.
     try std.testing.expectError(FtsError.InvalidQuery, fx.index.search("-fox", 10));
     try std.testing.expectError(FtsError.InvalidQuery, fx.index.matchScore("-fox", "fox"));
+}
+
+test "phrase search anchored on rarest term matches and scores identically" {
+    const allocator = std.testing.allocator;
+    const fx = try AndSearchFixture.create(allocator, "/tmp/lattice_fts_phrase_anchor_test.db");
+    defer fx.destroy(allocator);
+
+    // "common" appears in 40 docs; "needle" appears at the end of only 2 docs
+    // (and also at position 0 of a non-matching doc to test pos < anchor_offset).
+    for (1..39) |i| {
+        _ = try fx.index.indexDocument(@intCast(i), "common filler alpha beta");
+    }
+    _ = try fx.index.indexDocument(39, "needle without prefix");
+    _ = try fx.index.indexDocument(40, "intro common rare needle outro");
+    _ = try fx.index.indexDocument(41, "common rare needle");
+
+    const hits = try fx.index.search("\"common rare needle\"", 10);
+    defer fx.index.freeResults(hits);
+    try std.testing.expectEqual(@as(usize, 2), hits.len);
+    // Shorter doc 41 scores higher than doc 40, and both match pending scorer.
+    try std.testing.expectEqual(@as(DocId, 41), hits[0].doc_id);
+    try std.testing.expectEqual(@as(DocId, 40), hits[1].doc_id);
+    const s41 = (try fx.index.matchScore("\"common rare needle\"", "common rare needle")).?;
+    try std.testing.expectApproxEqRel(s41, hits[0].score, 1e-4);
+
+    // Phrase with nonexistent trailing term returns empty immediately.
+    const miss = try fx.index.search("\"common nonexistent\"", 10);
+    defer fx.index.freeResults(miss);
+    try std.testing.expectEqual(@as(usize, 0), miss.len);
 }

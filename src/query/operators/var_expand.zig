@@ -182,6 +182,8 @@ pub const VariableLengthExpand = struct {
 
         // Open input operator
         try self.input.open(ctx);
+        errdefer self.input.close(ctx);
+        try self.constraints.resolvePending(self.database, ctx);
         self.opened = true;
     }
 

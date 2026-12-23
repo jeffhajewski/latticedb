@@ -34,6 +34,8 @@ pub const Error = error{ OutOfMemory, InvalidPattern, PatternTooComplex };
 pub const MAX_PROGRAM: usize = 20_000;
 /// The largest count `{n,m}` accepts.
 pub const MAX_REPEAT: u32 = 1000;
+/// Maximum group/AST nesting depth before rejecting as too complex.
+pub const MAX_NESTING: u16 = 128;
 
 const Range = struct { lo: u21, hi: u21 };
 
@@ -327,6 +329,7 @@ const Parser = struct {
     classes: std.ArrayListUnmanaged(Class) = .empty,
     case_insensitive: bool = false,
     dot_all: bool = false,
+    depth: u16 = 0,
 
     fn peek(self: *const Parser) ?u21 {
         return if (self.pos < self.pattern.len) self.pattern[self.pos] else null;
@@ -462,6 +465,9 @@ const Parser = struct {
         self.pos += 1;
         switch (c) {
             '(' => {
+                if (self.depth >= MAX_NESTING) return error.PatternTooComplex;
+                self.depth += 1;
+                defer self.depth -= 1;
                 if (self.peek() == '?') {
                     if (!self.startsWith("?:")) return error.InvalidPattern;
                     self.pos += 2;
@@ -640,6 +646,7 @@ const Emitter = struct {
     classes: *std.ArrayListUnmanaged(Class),
     program: std.ArrayListUnmanaged(Inst) = .empty,
     dot_all: bool = false,
+    depth: u16 = 0,
 
     fn add(self: *Emitter, inst: Inst) Error!void {
         if (self.program.items.len >= MAX_PROGRAM) return error.PatternTooComplex;
@@ -651,6 +658,9 @@ const Emitter = struct {
     }
 
     fn emit(self: *Emitter, n: *const Node) Error!void {
+        if (self.depth >= MAX_NESTING * 4) return error.PatternTooComplex;
+        self.depth += 1;
+        defer self.depth -= 1;
         switch (n.*) {
             .empty => {},
             .char => |c| try self.add(.{ .char = c }),
@@ -804,4 +814,9 @@ test "regex: the cache compiles each pattern once and stays bounded" {
     }
     try std.testing.expectEqual(@as(u32, Cache.MAX_PATTERNS), cache.patterns.count());
     try std.testing.expectError(error.InvalidPattern, cache.fullMatch("(", "a"));
+}
+
+test "regex: deeply nested groups return PatternTooComplex without stack overflow" {
+    const deep = "(" ** (MAX_NESTING + 16) ++ "a" ++ ")" ** (MAX_NESTING + 16);
+    try std.testing.expectError(error.PatternTooComplex, fullMatch(std.testing.allocator, deep, "a"));
 }

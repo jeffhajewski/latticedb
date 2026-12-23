@@ -35,92 +35,119 @@ pub const FuzzyConfig = struct {
 // Levenshtein Distance
 // ============================================================================
 
-/// Compute Levenshtein edit distance between two strings.
-/// Uses Wagner-Fischer algorithm with rolling array for O(min(m,n)) space.
-///
-/// Operations counted:
-/// - Insertion: adding a character
-/// - Deletion: removing a character
-/// - Substitution: replacing a character
-///
-/// Returns the minimum number of single-character edits needed to transform a into b.
-pub fn levenshteinDistance(a: []const u8, b: []const u8) u32 {
-    // Optimization: ensure a is the shorter string for better cache locality
-    if (a.len > b.len) {
-        return levenshteinDistance(b, a);
+const STACK_CODEPOINTS: usize = 256;
+
+const DecodedCodepoints = struct {
+    items: []const u21,
+    owned: ?[]u21 = null,
+
+    fn deinit(self: DecodedCodepoints) void {
+        if (self.owned) |buf| std.heap.page_allocator.free(buf);
     }
+};
 
-    const m = a.len;
-    const n = b.len;
-
-    // Edge cases
-    if (m == 0) return @intCast(n);
-    if (n == 0) return @intCast(m);
-
-    // Use stack buffer for small strings, heap for larger
-    var stack_buf: [MAX_TERM_LENGTH + 1]u32 = undefined;
-    const prev_row = stack_buf[0 .. m + 1];
-
-    // Initialize first row: distance from empty string to a[0..i]
-    for (prev_row, 0..) |*cell, i| {
-        cell.* = @intCast(i);
+fn isAsciiSlice(s: []const u8) bool {
+    for (s) |b| {
+        if (b >= 0x80) return false;
     }
-
-    // Fill in the matrix row by row
-    for (b, 0..) |b_char, j| {
-        var prev_diag = prev_row[0];
-        prev_row[0] = @intCast(j + 1);
-
-        for (a, 0..) |a_char, i| {
-            const cost: u32 = if (a_char == b_char) 0 else 1;
-
-            const delete = prev_row[i + 1] + 1;
-            const insert = prev_row[i] + 1;
-            const substitute = prev_diag + cost;
-
-            const old_val = prev_row[i + 1];
-            prev_row[i + 1] = @min(@min(delete, insert), substitute);
-            prev_diag = old_val;
-        }
-    }
-
-    return prev_row[m];
+    return true;
 }
 
-/// Compute Levenshtein distance with early termination.
-/// Returns null if the distance exceeds max_distance.
-/// This is more efficient when you only care about matches within a threshold.
-pub fn levenshteinDistanceBounded(a: []const u8, b: []const u8, max_distance: u32) ?u32 {
-    // Quick length-based rejection
-    const len_diff = if (a.len > b.len) a.len - b.len else b.len - a.len;
-    if (len_diff > max_distance) return null;
-
-    // Optimization: ensure a is the shorter string
-    if (a.len > b.len) {
-        return levenshteinDistanceBounded(b, a, max_distance);
+fn decodeCodepoints(bytes: []const u8, stack: *[STACK_CODEPOINTS]u21) DecodedCodepoints {
+    if (bytes.len <= STACK_CODEPOINTS) {
+        var count: usize = 0;
+        var i: usize = 0;
+        while (i < bytes.len) {
+            const b = bytes[i];
+            if (b < 0x80) {
+                stack[count] = b;
+                count += 1;
+                i += 1;
+                continue;
+            }
+            const seq_len = std.unicode.utf8ByteSequenceLength(b) catch 1;
+            if (seq_len > 1 and i + seq_len <= bytes.len) {
+                if (std.unicode.utf8Decode(bytes[i .. i + seq_len])) |cp| {
+                    stack[count] = cp;
+                    count += 1;
+                    i += seq_len;
+                    continue;
+                } else |_| {}
+            }
+            stack[count] = b;
+            count += 1;
+            i += 1;
+        }
+        return .{ .items = stack[0..count] };
     }
 
+    const owned = std.heap.page_allocator.alloc(u21, bytes.len) catch {
+        // Fallback to stack prefix only under catastrophic OS OOM.
+        return decodeCodepoints(bytes[0..STACK_CODEPOINTS], stack);
+    };
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const b = bytes[i];
+        if (b < 0x80) {
+            owned[count] = b;
+            count += 1;
+            i += 1;
+            continue;
+        }
+        const seq_len = std.unicode.utf8ByteSequenceLength(b) catch 1;
+        if (seq_len > 1 and i + seq_len <= bytes.len) {
+            if (std.unicode.utf8Decode(bytes[i .. i + seq_len])) |cp| {
+                owned[count] = cp;
+                count += 1;
+                i += seq_len;
+                continue;
+            } else |_| {}
+        }
+        owned[count] = b;
+        count += 1;
+        i += 1;
+    }
+    return .{ .items = owned[0..count], .owned = owned };
+}
+
+fn levenshteinCore(comptime T: type, a_in: []const T, b_in: []const T, max_distance: ?u32) ?u32 {
+    const a = if (a_in.len <= b_in.len) a_in else b_in;
+    const b = if (a_in.len <= b_in.len) b_in else a_in;
     const m = a.len;
     const n = b.len;
 
-    // Edge cases
-    if (m == 0) {
-        return if (n <= max_distance) @intCast(n) else null;
+    if (max_distance) |max_d| {
+        if (n - m > max_d) return null;
     }
 
-    var stack_buf: [MAX_TERM_LENGTH + 1]u32 = undefined;
-    const prev_row = stack_buf[0 .. m + 1];
+    if (m == 0) {
+        const dist: u32 = @intCast(n);
+        if (max_distance) |max_d| {
+            return if (dist <= max_d) dist else null;
+        }
+        return dist;
+    }
 
-    // Initialize first row
+    var stack_buf: [STACK_CODEPOINTS + 1]u32 = undefined;
+    var heap_buf: ?[]u32 = null;
+    defer if (heap_buf) |buf| std.heap.page_allocator.free(buf);
+
+    const prev_row: []u32 = if (m <= STACK_CODEPOINTS)
+        stack_buf[0 .. m + 1]
+    else blk: {
+        const allocated = std.heap.page_allocator.alloc(u32, m + 1) catch return null;
+        heap_buf = allocated;
+        break :blk allocated;
+    };
+
     for (prev_row, 0..) |*cell, i| {
         cell.* = @intCast(i);
     }
 
-    // Fill matrix with early termination check
     for (b, 0..) |b_char, j| {
         var prev_diag = prev_row[0];
         prev_row[0] = @intCast(j + 1);
-
         var row_min: u32 = prev_row[0];
 
         for (a, 0..) |a_char, i| {
@@ -138,13 +165,54 @@ pub fn levenshteinDistanceBounded(a: []const u8, b: []const u8, max_distance: u3
             row_min = @min(row_min, new_val);
         }
 
-        // Early termination: if minimum in this row exceeds threshold,
-        // no way to get a valid match
-        if (row_min > max_distance) return null;
+        if (max_distance) |max_d| {
+            if (row_min > max_d) return null;
+        }
     }
 
     const result = prev_row[m];
-    return if (result <= max_distance) result else null;
+    if (max_distance) |max_d| {
+        return if (result <= max_d) result else null;
+    }
+    return result;
+}
+
+/// Compute Levenshtein edit distance between two strings (counting Unicode codepoints).
+/// Uses Wagner-Fischer algorithm with rolling array for O(min(m,n)) space.
+///
+/// Operations counted:
+/// - Insertion: adding a character
+/// - Deletion: removing a character
+/// - Substitution: replacing a character
+///
+/// Returns the minimum number of single-character edits needed to transform a into b.
+pub fn levenshteinDistance(a: []const u8, b: []const u8) u32 {
+    if (isAsciiSlice(a) and isAsciiSlice(b)) {
+        return levenshteinCore(u8, a, b, null) orelse @intCast(@max(a.len, b.len));
+    }
+    var stack_a: [STACK_CODEPOINTS]u21 = undefined;
+    var stack_b: [STACK_CODEPOINTS]u21 = undefined;
+    const da = decodeCodepoints(a, &stack_a);
+    defer da.deinit();
+    const db = decodeCodepoints(b, &stack_b);
+    defer db.deinit();
+    return levenshteinCore(u21, da.items, db.items, null) orelse @intCast(@max(da.items.len, db.items.len));
+}
+
+/// Compute Levenshtein distance with early termination.
+/// Returns null if the distance exceeds max_distance.
+/// This is more efficient when you only care about matches within a threshold.
+pub fn levenshteinDistanceBounded(a: []const u8, b: []const u8, max_distance: u32) ?u32 {
+    if (isAsciiSlice(a) and isAsciiSlice(b)) {
+        return levenshteinCore(u8, a, b, max_distance);
+    }
+    var stack_a: [STACK_CODEPOINTS]u21 = undefined;
+    var stack_b: [STACK_CODEPOINTS]u21 = undefined;
+    const da = decodeCodepoints(a, &stack_a);
+    defer da.deinit();
+    const db = decodeCodepoints(b, &stack_b);
+    defer db.deinit();
+    return levenshteinCore(u21, da.items, db.items, max_distance);
 }
 
 // ============================================================================
@@ -314,4 +382,18 @@ test "distance penalty" {
     // Edge cases
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), distancePenalty(0, 0), 0.001);
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), distancePenalty(1, 0), 0.001);
+}
+
+test "levenshtein distance handles >64 byte terms and Unicode codepoints" {
+    const long_a = "a" ** 300;
+    const long_b = "a" ** 299 ++ "b";
+    try std.testing.expectEqual(@as(u32, 1), levenshteinDistance(long_a, long_b));
+    try std.testing.expectEqual(@as(?u32, 1), levenshteinDistanceBounded(long_a, long_b, 2));
+    try std.testing.expectEqual(@as(?u32, null), levenshteinDistanceBounded(long_a, "b" ** 300, 2));
+
+    // Multi-byte UTF-8 single-character substitutions count as 1 codepoint edit, not 2-3 byte edits.
+    try std.testing.expectEqual(@as(u32, 1), levenshteinDistance("café", "cafe"));
+    try std.testing.expectEqual(@as(?u32, 1), levenshteinDistanceBounded("café", "cafe", 1));
+    try std.testing.expectEqual(@as(u32, 1), levenshteinDistance("日本語", "日本a"));
+    try std.testing.expectEqual(@as(?u32, 1), levenshteinDistanceBounded("日本語", "日本a", 1));
 }

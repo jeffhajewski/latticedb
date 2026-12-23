@@ -47,6 +47,7 @@ pub const EdgeTypeScan = struct {
     end_slot: u8,
     edge_slot: ?u8,
     edge_types: []const SymbolId,
+    type_names: []const []const u8 = &.{},
     incoming: bool,
     database: *Database,
 
@@ -113,6 +114,18 @@ pub const EdgeTypeScan = struct {
         self.chunk_len = 0;
         self.chunk_pos = 0;
         self.overlay_pos = 0;
+
+        if (self.edge_types.len > 0 and self.edge_types.len == self.type_names.len) {
+            const mutable_types = @constCast(self.edge_types);
+            for (mutable_types, self.type_names) |*id, name| {
+                if (id.* == symbols.NULL_SYMBOL) {
+                    id.* = self.database.symbol_table.lookup(name) catch |err| switch (err) {
+                        symbols.SymbolError.NotFound => symbols.NULL_SYMBOL,
+                        else => return ctx.storageFailure(err, "resolving relationship type '{s}'", .{name}),
+                    };
+                }
+            }
+        }
 
         const nodes = self.database.getAllNodeIdsInTxn(ctx.txn) catch |err|
             return ctx.storageFailure(err, "reading the node ids", .{});

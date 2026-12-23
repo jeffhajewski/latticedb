@@ -5,12 +5,15 @@ Provides hash-based embeddings (built-in, no external service) and
 an HTTP embedding client for services like Ollama and OpenAI.
 """
 
+from __future__ import annotations
+
 import ctypes
 from ctypes import POINTER, byref, c_size_t, c_uint16, c_uint32, c_void_p
 from enum import IntEnum
-from typing import Any, Optional, cast
+from typing import TYPE_CHECKING, Any, Optional, cast
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 from latticedb._bindings import (
     EmbeddingConfig,
@@ -37,6 +40,8 @@ def hash_embed(text: str, dimensions: int = 128) -> np.ndarray:
         A float32 numpy array of the specified dimensions.
     """
     lib = get_lib()
+    import numpy as np
+
     encoded = text.encode("utf-8")
 
     vector_out = POINTER(ctypes.c_float)()
@@ -80,8 +85,9 @@ class EmbeddingClient:
         api_key: Optional[str] = None,
         timeout_ms: int = 0,
     ):
-        self._lib = get_lib()
         self._handle = c_void_p()
+        self._lib: Any = None
+        self._lib = get_lib()
 
         config = EmbeddingConfig()
         # Keep references alive for the duration of the C call
@@ -110,6 +116,8 @@ class EmbeddingClient:
         Returns:
             A float32 numpy array.
         """
+        import numpy as np
+
         encoded = text.encode("utf-8")
 
         vector_out = POINTER(ctypes.c_float)()
@@ -133,7 +141,7 @@ class EmbeddingClient:
 
     def close(self) -> None:
         """Free the underlying C client."""
-        if self._handle:
+        if self._handle and self._lib is not None:
             self._lib._lib.lattice_embedding_client_free(self._handle)
             self._handle = c_void_p()
 

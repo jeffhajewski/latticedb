@@ -8,9 +8,10 @@ Combines property graph storage, HNSW vector search, and BM25 full-text search.
 from __future__ import annotations
 
 import warnings
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 from latticedb.database import Database, deserialize
 from latticedb.transaction import Transaction

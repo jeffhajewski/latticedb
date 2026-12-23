@@ -2,12 +2,15 @@
 Type definitions for Lattice Python bindings.
 """
 
+from __future__ import annotations
+
 import warnings
 from dataclasses import dataclass, field
-from typing import Dict, Iterator, List, Optional, Union
+from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Union
 
-import numpy as np
-from numpy.typing import NDArray
+if TYPE_CHECKING:
+    import numpy as np
+    from numpy.typing import NDArray
 
 
 # Type alias for property values
@@ -18,7 +21,7 @@ PropertyValue = Union[
     float,
     str,
     bytes,
-    NDArray[np.float32],
+    "NDArray[np.float32]",
     List["PropertyValue"],
     Dict[str, "PropertyValue"],
 ]
@@ -59,6 +62,8 @@ class Node:
             DeprecationWarning,
             stacklevel=2,
         )
+        import numpy as np
+
         self._vectors[key] = vector.astype(np.float32)
 
     def get_vector(self, key: str) -> Optional[NDArray[np.float32]]:

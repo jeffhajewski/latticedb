@@ -198,8 +198,15 @@ func (db *DB) View(fn func(*Tx) error) error {
 	if err != nil {
 		return err
 	}
+	rolledBack := false
+	defer func() {
+		if !rolledBack && tx.IsActive() {
+			_ = tx.Rollback()
+		}
+	}()
 
 	runErr := fn(tx)
+	rolledBack = true
 	rollbackErr := tx.Rollback()
 	if runErr != nil {
 		if rollbackErr != nil {
@@ -219,9 +226,16 @@ func (db *DB) Update(fn func(*Tx) error) error {
 	if err != nil {
 		return err
 	}
+	finished := false
+	defer func() {
+		if !finished && tx.IsActive() {
+			_ = tx.Rollback()
+		}
+	}()
 
 	runErr := fn(tx)
 	if runErr != nil {
+		finished = true
 		rollbackErr := tx.Rollback()
 		if rollbackErr != nil {
 			return errors.Join(runErr, rollbackErr)
@@ -230,6 +244,7 @@ func (db *DB) Update(fn func(*Tx) error) error {
 	}
 
 	commitErr := commitTx(tx)
+	finished = true
 	if commitErr != nil && tx.IsActive() {
 		// A failed commit leaves the transaction open, and an open writer
 		// blocks every later write. Nobody else holds tx, so end it here.

@@ -43,3 +43,63 @@ func TestCommitThatReportsTxnAbortedEndsTheTransaction(t *testing.T) {
 		t.Fatalf("second commit = %v, want ErrInactiveTx", err)
 	}
 }
+
+func TestUpdateAndViewRollbackOnPanic(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "panic-rollback.db"), OpenOptions{Create: true})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+
+	var panickedWriteTx *Tx
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected Update panic to propagate")
+			}
+		}()
+		_ = db.Update(func(tx *Tx) error {
+			panickedWriteTx = tx
+			if _, err := tx.CreateNode(CreateNodeOptions{Labels: []string{"Panicked"}}); err != nil {
+				t.Fatalf("create node before panic: %v", err)
+			}
+			panic("boom in Update")
+		})
+	}()
+	if panickedWriteTx == nil || panickedWriteTx.IsActive() {
+		t.Fatal("expected panicked Update transaction to be rolled back and inactive")
+	}
+
+	// Write lock must be released and uncommitted node must be rolled back.
+	if err := db.Update(func(tx *Tx) error {
+		_, err := tx.CreateNode(CreateNodeOptions{Labels: []string{"Healthy"}})
+		return err
+	}); err != nil {
+		t.Fatalf("Update after panicked Update failed: %v", err)
+	}
+
+	var panickedReadTx *Tx
+	var panickedCount int
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected View panic to propagate")
+			}
+		}()
+		_ = db.View(func(tx *Tx) error {
+			panickedReadTx = tx
+			res, err := tx.Query("MATCH (n:Panicked) RETURN n", nil)
+			if err != nil {
+				t.Fatalf("query panicked nodes: %v", err)
+			}
+			panickedCount = len(res.Rows)
+			panic("boom in View")
+		})
+	}()
+	if panickedReadTx == nil || panickedReadTx.IsActive() {
+		t.Fatal("expected panicked View transaction to be rolled back and inactive")
+	}
+	if panickedCount != 0 {
+		t.Fatalf("panicked Update committed %d nodes, want 0", panickedCount)
+	}
+}

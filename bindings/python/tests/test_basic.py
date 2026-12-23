@@ -645,9 +645,52 @@ class TestEmbeddingClientUnit:
         assert fake_native.embed_texts == ["deprecated alias"]
         assert vector.shape == (4,)
 
+    def test_embedding_client_failed_init_destructor_is_safe(self, monkeypatch):
+        """Failed `get_lib()` during init should not raise in `__del__`."""
+        import gc
+        import warnings
+
+        def fail_get_lib():
+            raise RuntimeError("library unavailable")
+
+        monkeypatch.setattr(embedding_mod, "get_lib", fail_get_lib)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(RuntimeError, match="library unavailable"):
+                embedding_mod.EmbeddingClient(endpoint="http://localhost:11434/api/embeddings")
+            gc.collect()
+
+        unraisable = [
+            w for w in caught if issubclass(w.category, pytest.PytestUnraisableExceptionWarning)
+        ]
+        assert unraisable == []
+
 
 class TestPublicApiExports:
     """Tests for top-level public API exports."""
+
+    def test_import_without_numpy_installed(self):
+        """`import latticedb` should succeed when optional `numpy` is absent."""
+        import subprocess
+        import sys
+
+        src_dir = str(Path(__file__).resolve().parents[1] / "src")
+        script = (
+            "import sys; "
+            "sys.modules['numpy'] = None; "
+            f"sys.path.insert(0, {src_dir!r}); "
+            "import latticedb; "
+            "node = latticedb.Node(id=1, labels=['Person'], properties={'name': 'Ada'}); "
+            "assert latticedb.__version__ and node.get_property('name') == 'Ada'"
+        )
+        completed = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert completed.returncode == 0, completed.stderr
 
     def test_top_level_exports_include_error_and_embedding_symbols(self):
         """`latticedb` should export all documented exception and embedding APIs."""

@@ -563,8 +563,15 @@ fn skipBytes(stream: anytype, n: usize) error{EndOfStream}!void {
     stream.pos += n;
 }
 
+const MAX_VALUE_NESTING: usize = 64;
+
 /// Move past one serialized value (see `serializeValue` for the format).
 fn skipValue(stream: anytype) error{ EndOfStream, InvalidData }!void {
+    return skipValueDepth(stream, 0);
+}
+
+fn skipValueDepth(stream: anytype, depth: usize) error{ EndOfStream, InvalidData }!void {
+    if (depth > MAX_VALUE_NESTING) return error.InvalidData;
     const reader = stream.reader();
     switch (try reader.readByte()) {
         0 => {},
@@ -573,14 +580,14 @@ fn skipValue(stream: anytype) error{ EndOfStream, InvalidData }!void {
         4, 5 => try skipBytes(stream, try reader.readInt(u32, .little)),
         6 => try skipBytes(stream, @as(usize, try reader.readInt(u32, .little)) * 4),
         7 => {
-            const count = try reader.readInt(u32, .little);
-            for (0..count) |_| try skipValue(stream);
+            const count = try readLength(reader, 1);
+            for (0..count) |_| try skipValueDepth(stream, depth + 1);
         },
         8 => {
-            const count = try reader.readInt(u32, .little);
+            const count = try readLength(reader, 5);
             for (0..count) |_| {
                 try skipBytes(stream, try reader.readInt(u32, .little));
-                try skipValue(stream);
+                try skipValueDepth(stream, depth + 1);
             }
         },
         else => return error.InvalidData,
@@ -600,6 +607,11 @@ fn readLength(reader: anytype, min_item_size: usize) error{EndOfStream}!u32 {
 
 /// Deserialize a property value
 fn deserializeValue(allocator: Allocator, reader: anytype) !PropertyValue {
+    return deserializeValueDepth(allocator, reader, 0);
+}
+
+fn deserializeValueDepth(allocator: Allocator, reader: anytype, depth: usize) !PropertyValue {
+    if (depth > MAX_VALUE_NESTING) return error.InvalidData;
     const type_tag = try reader.readByte();
 
     return switch (type_tag) {
@@ -654,7 +666,7 @@ fn deserializeValue(allocator: Allocator, reader: anytype) !PropertyValue {
                 allocator.free(list);
             }
             for (0..count) |i| {
-                list[i] = try deserializeValue(allocator, reader);
+                list[i] = try deserializeValueDepth(allocator, reader, depth + 1);
                 filled += 1;
             }
             break :blk PropertyValue{ .list_val = list };
@@ -686,7 +698,7 @@ fn deserializeValue(allocator: Allocator, reader: anytype) !PropertyValue {
                     return error.EndOfStream;
                 }
                 // Read value
-                const value = try deserializeValue(allocator, reader);
+                const value = try deserializeValueDepth(allocator, reader, depth + 1);
                 map[i] = .{ .key = key, .value = value };
                 filled += 1;
             }

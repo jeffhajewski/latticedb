@@ -982,15 +982,20 @@ pub const WalIterator = struct {
                 self.frame_data[record_start..][0..@sizeOf(WalRecordHeader)],
             ).*;
 
+            const payload_len: usize = header.payload_size;
+            const record_size = @sizeOf(WalRecordHeader) + payload_len;
+            if (self.current_offset + record_size > self.frame_header.data_size) {
+                return WalError.CorruptedFrame;
+            }
+
             // Check if this record meets the start_lsn criteria
             if (header.lsn < self.start_lsn) {
-                self.current_offset += @sizeOf(WalRecordHeader) + header.payload_size;
+                self.current_offset += record_size;
                 continue;
             }
 
             // Read payload
             const payload_start = record_start + @sizeOf(WalRecordHeader);
-            const payload_len = header.payload_size;
 
             if (payload_len > payload_buf.len) {
                 return WalError.RecordTooLarge;
@@ -1000,7 +1005,7 @@ pub const WalIterator = struct {
                 @memcpy(payload_buf[0..payload_len], self.frame_data[payload_start..][0..payload_len]);
             }
 
-            self.current_offset += @sizeOf(WalRecordHeader) + payload_len;
+            self.current_offset += record_size;
 
             return WalRecord{
                 .header = header,
@@ -1319,4 +1324,36 @@ test "wal multiple frames" {
     }
 
     try std.testing.expectEqual(@as(u64, 300), count);
+}
+
+test "wal iterator rejects record payload_size exceeding frame data_size" {
+    const allocator = std.testing.allocator;
+
+    var mem_vfs = lattice.storage.memory_vfs.MemoryVfs.init(allocator);
+    defer mem_vfs.deinit();
+    const vfs_impl = mem_vfs.vfs();
+
+    const uuid: [16]u8 = [_]u8{0xAB} ** 16;
+    var wal = try WalManager.init(allocator, vfs_impl, "corrupt_rec.wal", uuid);
+    defer wal.deinit();
+
+    _ = try wal.appendRecord(.insert, 1, 0, "hello");
+    try wal.sync();
+
+    // Corrupt record header payload_size to exceed frame data_size while keeping frame CRC valid
+    var frame: [FRAME_SIZE]u8 = undefined;
+    _ = try wal.file.read(WAL_HEADER_SIZE, &frame);
+    var rec_hdr = std.mem.bytesAsValue(WalRecordHeader, frame[@sizeOf(WalFrameHeader)..][0..@sizeOf(WalRecordHeader)]);
+    rec_hdr.payload_size = 50000;
+    var frame_hdr = std.mem.bytesAsValue(WalFrameHeader, frame[0..@sizeOf(WalFrameHeader)]);
+    frame_hdr.checksum = 0;
+    frame_hdr.checksum = frameChecksum(
+        frame[0..@sizeOf(WalFrameHeader)],
+        frame[@sizeOf(WalFrameHeader)..][0..frame_hdr.data_size],
+    );
+    try wal.file.write(WAL_HEADER_SIZE, &frame);
+
+    var iter = wal.iterate(1);
+    var buf: [MAX_RECORD_PAYLOAD_SIZE]u8 = undefined;
+    try std.testing.expectError(WalError.CorruptedFrame, iter.next(&buf));
 }

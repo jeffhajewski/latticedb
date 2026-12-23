@@ -236,7 +236,9 @@ fn readHeaderInto(file: vfs_mod.File, header: *WalHeader) WalReaderError!void {
     if (header.magic != wal_mod.WAL_MAGIC) return WalReaderError.InvalidMagic;
     if (header.version > wal_mod.WAL_FORMAT_VERSION) return WalReaderError.UnsupportedVersion;
     if (header.version < wal_mod.MIN_READABLE_WAL_VERSION) return WalReaderError.UnsupportedVersion;
-    if (header.frame_size < wal_mod.FRAME_SIZE) return WalReaderError.InvalidFrameSize;
+    if (header.frame_size < wal_mod.FRAME_SIZE or header.frame_size > wal_mod.MAX_FRAME_SIZE) {
+        return WalReaderError.InvalidFrameSize;
+    }
     if (header.calculateHeaderChecksum() != header.checksum) {
         return WalReaderError.HeaderChecksumMismatch;
     }

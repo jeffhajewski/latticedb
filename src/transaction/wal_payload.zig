@@ -190,13 +190,13 @@ pub fn deserializeNodeDelete(payload: []const u8) PayloadError!NodeDeletePayload
     const label_count = std.mem.readInt(u16, payload[9..11], .little);
 
     var offset: usize = 11;
-    const labels_size = label_count * 2;
+    const labels_size = @as(usize, label_count) * 2;
     if (payload.len < offset + labels_size + 4) return PayloadError.InvalidPayload;
 
     const label_bytes = payload[offset..][0..labels_size];
     offset += labels_size;
 
-    const props_len = std.mem.readInt(u32, payload[offset..][0..4], .little);
+    const props_len: usize = std.mem.readInt(u32, payload[offset..][0..4], .little);
     offset += 4;
 
     if (payload.len < offset + props_len) return PayloadError.InvalidPayload;
@@ -650,6 +650,7 @@ pub fn deserializeProperties(allocator: Allocator, data: []const u8) ![]Property
 
     const num_props = try reader.readInt(u16, .little);
     if (num_props == 0) return &[_]Property{};
+    if (@as(usize, num_props) * 3 > data.len - stream.pos) return error.EndOfStream;
 
     const properties = try allocator.alloc(Property, num_props);
     var initialized_count: usize = 0;
@@ -763,8 +764,22 @@ fn serializePropertyValue(writer: anytype, value: PropertyValue) !void {
     }
 }
 
+const MAX_VALUE_NESTING: usize = 64;
+
+fn readPayloadLength(reader: anytype, min_item_size: usize) error{EndOfStream}!u32 {
+    const len = try reader.readInt(u32, .little);
+    const remaining = reader.stream.buffer.len - reader.stream.pos;
+    if (@as(usize, len) * min_item_size > remaining) return error.EndOfStream;
+    return len;
+}
+
 /// Deserialize a property value from a reader.
 fn deserializePropertyValue(allocator: Allocator, reader: anytype) !PropertyValue {
+    return deserializePropertyValueDepth(allocator, reader, 0);
+}
+
+fn deserializePropertyValueDepth(allocator: Allocator, reader: anytype, depth: usize) !PropertyValue {
+    if (depth > MAX_VALUE_NESTING) return error.InvalidPayload;
     const type_tag = try reader.readByte();
 
     return switch (type_tag) {
@@ -773,29 +788,23 @@ fn deserializePropertyValue(allocator: Allocator, reader: anytype) !PropertyValu
         2 => PropertyValue{ .int_val = try reader.readInt(i64, .little) },
         3 => PropertyValue{ .float_val = @bitCast(try reader.readInt(u64, .little)) },
         4 => blk: {
-            const len = try reader.readInt(u32, .little);
+            const len = try readPayloadLength(reader, 1);
             const str = try allocator.alloc(u8, len);
             errdefer allocator.free(str);
             const bytes_read = try reader.readAll(str);
-            if (bytes_read != len) {
-                allocator.free(str);
-                return error.EndOfStream;
-            }
+            if (bytes_read != len) return error.EndOfStream;
             break :blk PropertyValue{ .string_val = str };
         },
         5 => blk: {
-            const len = try reader.readInt(u32, .little);
+            const len = try readPayloadLength(reader, 1);
             const bytes = try allocator.alloc(u8, len);
             errdefer allocator.free(bytes);
             const bytes_read = try reader.readAll(bytes);
-            if (bytes_read != len) {
-                allocator.free(bytes);
-                return error.EndOfStream;
-            }
+            if (bytes_read != len) return error.EndOfStream;
             break :blk PropertyValue{ .bytes_val = bytes };
         },
         6 => blk: {
-            const count = try reader.readInt(u32, .little);
+            const count = try readPayloadLength(reader, 4);
             const vec = try allocator.alloc(f32, count);
             errdefer allocator.free(vec);
             for (vec) |*f| {
@@ -804,48 +813,49 @@ fn deserializePropertyValue(allocator: Allocator, reader: anytype) !PropertyValu
             break :blk PropertyValue{ .vector_val = vec };
         },
         7 => blk: {
-            const count = try reader.readInt(u32, .little);
+            const count = try readPayloadLength(reader, 1);
             if (count == 0) {
                 break :blk PropertyValue{ .list_val = &[_]PropertyValue{} };
             }
             const list = try allocator.alloc(PropertyValue, count);
+            var filled: usize = 0;
             errdefer {
-                for (list) |*item| {
+                for (list[0..filled]) |*item| {
                     var v = item.*;
                     v.deinit(allocator);
                 }
                 allocator.free(list);
             }
-            for (list) |*item| {
-                item.* = try deserializePropertyValue(allocator, reader);
+            for (0..count) |i| {
+                list[i] = try deserializePropertyValueDepth(allocator, reader, depth + 1);
+                filled += 1;
             }
             break :blk PropertyValue{ .list_val = list };
         },
         8 => blk: {
-            const count = try reader.readInt(u32, .little);
+            const count = try readPayloadLength(reader, 5);
             if (count == 0) {
                 break :blk PropertyValue{ .map_val = &[_]PropertyValue.MapEntry{} };
             }
             const map = try allocator.alloc(PropertyValue.MapEntry, count);
+            var filled: usize = 0;
             errdefer {
-                for (map) |*entry| {
+                for (map[0..filled]) |*entry| {
                     allocator.free(entry.key);
                     var v = entry.value;
                     v.deinit(allocator);
                 }
                 allocator.free(map);
             }
-            for (map) |*entry| {
-                const key_len = try reader.readInt(u32, .little);
+            for (0..count) |i| {
+                const key_len = try readPayloadLength(reader, 1);
                 const key = try allocator.alloc(u8, key_len);
                 errdefer allocator.free(key);
                 const key_read = try reader.readAll(key);
-                if (key_read != key_len) {
-                    allocator.free(key);
-                    return error.EndOfStream;
-                }
-                entry.key = key;
-                entry.value = try deserializePropertyValue(allocator, reader);
+                if (key_read != key_len) return error.EndOfStream;
+                const value = try deserializePropertyValueDepth(allocator, reader, depth + 1);
+                map[i] = .{ .key = key, .value = value };
+                filled += 1;
             }
             break :blk PropertyValue{ .map_val = map };
         },
@@ -1165,4 +1175,64 @@ test "vector removal payload cannot contain vector data" {
     try std.testing.expect(decoded.vector == null);
     std.mem.writeInt(u16, bytes[9..11], 1, .little);
     try std.testing.expectError(PayloadError.InvalidPayload, deserializeVectorMutation(allocator, bytes));
+}
+
+test "deserializePropertyValueFromBytes safely rejects truncated and deeply nested payloads" {
+    const allocator = std.testing.allocator;
+
+    // Truncated string and bytes (used to double-free)
+    try std.testing.expectError(
+        error.EndOfStream,
+        deserializePropertyValueFromBytes(allocator, &[_]u8{ 4, 10, 0, 0, 0, 'a', 'b' }),
+    );
+    try std.testing.expectError(
+        error.EndOfStream,
+        deserializePropertyValueFromBytes(allocator, &[_]u8{ 5, 10, 0, 0, 0, 1, 2 }),
+    );
+
+    // Oversized length headers (used to attempt multi-GiB allocation)
+    try std.testing.expectError(
+        error.EndOfStream,
+        deserializePropertyValueFromBytes(allocator, &[_]u8{ 6, 0xFF, 0xFF, 0xFF, 0x7F }),
+    );
+
+    // Truncated list after 1 valid allocated string element (used to free uninitialized slot 1)
+    try std.testing.expectError(
+        error.EndOfStream,
+        deserializePropertyValueFromBytes(allocator, &[_]u8{
+            7, 2, 0, 0, 0, // list of 2
+            4, 2, 0, 0, 0, 'o', 'k', // item 0: "ok"
+            4, 5, 0, 0, 0, 'x', // item 1: truncated string
+        }),
+    );
+
+    // Truncated map on second entry value (used to double-free key + free uninitialized entries)
+    try std.testing.expectError(
+        error.EndOfStream,
+        deserializePropertyValueFromBytes(allocator, &[_]u8{
+            8, 2, 0, 0, 0, // map of 2
+            1, 0, 0, 0, 'a', 4, 1, 0, 0, 0, 'v', // entry 0: "a" -> "v"
+            1, 0, 0, 0, 'b', 4, 9, 0, 0, 0, 'z', // entry 1: "b" -> truncated string
+        }),
+    );
+
+    // Deeply nested list beyond MAX_VALUE_NESTING
+    var deep: [MAX_VALUE_NESTING + 3][5]u8 = undefined;
+    var flat = try allocator.alloc(u8, (MAX_VALUE_NESTING + 2) * 5 + 1);
+    defer allocator.free(flat);
+    _ = &deep;
+    for (0..MAX_VALUE_NESTING + 2) |i| {
+        flat[i * 5] = 7;
+        std.mem.writeInt(u32, flat[i * 5 + 1 ..][0..4], 1, .little);
+    }
+    flat[flat.len - 1] = 0;
+    try std.testing.expectError(error.InvalidPayload, deserializePropertyValueFromBytes(allocator, flat));
+}
+
+test "deserializeNodeDelete rejects overflowing u16 label_count" {
+    var payload = [_]u8{0} ** 20;
+    payload[0] = @intFromEnum(PayloadType.node_delete);
+    std.mem.writeInt(u64, payload[1..9], 1, .little);
+    std.mem.writeInt(u16, payload[9..11], 0x8000, .little); // 32768 * 2 wraps u16 to 0 if unchecked
+    try std.testing.expectError(PayloadError.InvalidPayload, deserializeNodeDelete(&payload));
 }

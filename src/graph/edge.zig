@@ -1657,6 +1657,7 @@ fn deserializeEdge(
 
     // Read properties
     const num_props = try reader.readInt(u16, .little);
+    if (@as(usize, num_props) * 3 > data.len - stream.pos) return error.EndOfStream;
     const properties = try allocator.alloc(Property, num_props);
     // Only the properties decoded so far hold anything to free.
     var decoded: usize = 0;
@@ -1704,8 +1705,22 @@ fn deserializeEdgeRef(edge_id: EdgeId, data: []const u8) !EdgeRef {
     };
 }
 
+const MAX_VALUE_NESTING: usize = 64;
+
+fn readLength(reader: anytype, min_item_size: usize) error{EndOfStream}!u32 {
+    const len = try reader.readInt(u32, .little);
+    const remaining = reader.stream.buffer.len - reader.stream.pos;
+    if (@as(usize, len) * min_item_size > remaining) return error.EndOfStream;
+    return len;
+}
+
 /// Deserialize a property value
 fn deserializeValue(allocator: Allocator, reader: anytype) !PropertyValue {
+    return deserializeValueDepth(allocator, reader, 0);
+}
+
+fn deserializeValueDepth(allocator: Allocator, reader: anytype, depth: usize) !PropertyValue {
+    if (depth > MAX_VALUE_NESTING) return error.InvalidData;
     const type_tag = try reader.readByte();
 
     return switch (type_tag) {
@@ -1714,7 +1729,7 @@ fn deserializeValue(allocator: Allocator, reader: anytype) !PropertyValue {
         2 => PropertyValue{ .int_val = try reader.readInt(i64, .little) },
         3 => PropertyValue{ .float_val = @bitCast(try reader.readInt(u64, .little)) },
         4 => blk: {
-            const len = try reader.readInt(u32, .little);
+            const len = try readLength(reader, 1);
             const str = try allocator.alloc(u8, len);
             errdefer allocator.free(str);
             const bytes_read = try reader.readAll(str);
@@ -1722,7 +1737,7 @@ fn deserializeValue(allocator: Allocator, reader: anytype) !PropertyValue {
             break :blk PropertyValue{ .string_val = str };
         },
         5 => blk: {
-            const len = try reader.readInt(u32, .little);
+            const len = try readLength(reader, 1);
             const bytes = try allocator.alloc(u8, len);
             errdefer allocator.free(bytes);
             const bytes_read = try reader.readAll(bytes);
@@ -1731,7 +1746,7 @@ fn deserializeValue(allocator: Allocator, reader: anytype) !PropertyValue {
         },
         6 => blk: {
             // Vector
-            const len = try reader.readInt(u32, .little);
+            const len = try readLength(reader, 4);
             const vec = try allocator.alloc(f32, len);
             errdefer allocator.free(vec);
             for (0..len) |i| {
@@ -1741,7 +1756,7 @@ fn deserializeValue(allocator: Allocator, reader: anytype) !PropertyValue {
         },
         7 => blk: {
             // List
-            const count = try reader.readInt(u32, .little);
+            const count = try readLength(reader, 1);
             if (count == 0) {
                 break :blk PropertyValue{ .list_val = &[_]PropertyValue{} };
             }
@@ -1755,14 +1770,14 @@ fn deserializeValue(allocator: Allocator, reader: anytype) !PropertyValue {
                 allocator.free(list);
             }
             for (list) |*item| {
-                item.* = try deserializeValue(allocator, reader);
+                item.* = try deserializeValueDepth(allocator, reader, depth + 1);
                 decoded += 1;
             }
             break :blk PropertyValue{ .list_val = list };
         },
         8 => blk: {
             // Map
-            const count = try reader.readInt(u32, .little);
+            const count = try readLength(reader, 5);
             if (count == 0) {
                 break :blk PropertyValue{ .map_val = &[_]PropertyValue.MapEntry{} };
             }
@@ -1777,12 +1792,12 @@ fn deserializeValue(allocator: Allocator, reader: anytype) !PropertyValue {
                 allocator.free(map);
             }
             for (0..count) |i| {
-                const key_len = try reader.readInt(u32, .little);
+                const key_len = try readLength(reader, 1);
                 const key = try allocator.alloc(u8, key_len);
                 errdefer allocator.free(key);
                 const key_bytes_read = try reader.readAll(key);
                 if (key_bytes_read != key_len) return error.EndOfStream;
-                const value = try deserializeValue(allocator, reader);
+                const value = try deserializeValueDepth(allocator, reader, depth + 1);
                 map[i] = .{ .key = key, .value = value };
                 decoded += 1;
             }

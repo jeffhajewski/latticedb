@@ -868,8 +868,8 @@ pub const EdgeStore = struct {
         allocator: Allocator,
         store: *Self,
         done: bool,
-        // Owned copy of end_key for manual checking (BTree Iterator's end_key slice would dangle)
-        end_key_storage: [27]u8,
+        // Owned copy of end_key for manual checking (null when range extends to end of tree)
+        end_key_storage: ?[27]u8,
 
         /// Get the next edge in the range
         /// Caller owns the returned Edge and must call deinit() on it
@@ -884,9 +884,11 @@ pub const EdgeStore = struct {
             if (entry) |e| {
                 // Manual end_key check since we can't use the BTree iterator's end_key
                 // (it would be a dangling pointer after the struct is returned)
-                if (std.mem.order(u8, e.key, &self.end_key_storage) != .lt) {
-                    self.done = true;
-                    return null;
+                if (self.end_key_storage) |*end_key| {
+                    if (std.mem.order(u8, e.key, end_key) != .lt) {
+                        self.done = true;
+                        return null;
+                    }
                 }
 
                 const key = EdgeKey.fromBytes(e.key);
@@ -909,8 +911,8 @@ pub const EdgeStore = struct {
     pub const EdgeRefIterator = struct {
         tree_iter: btree.BTree.Iterator,
         done: bool,
-        /// Owned copy of end_key for manual checking (BTree Iterator's end_key slice would dangle)
-        end_key_storage: [27]u8,
+        /// Owned copy of end_key for manual checking (null when range extends to end of tree)
+        end_key_storage: ?[27]u8,
 
         /// Get the next edge reference in the range.
         /// Returns EdgeRef with source, target, and edge_type_id.
@@ -925,9 +927,11 @@ pub const EdgeStore = struct {
 
             if (entry) |e| {
                 // Manual end_key check since we can't use the BTree iterator's end_key
-                if (std.mem.order(u8, e.key, &self.end_key_storage) != .lt) {
-                    self.done = true;
-                    return null;
+                if (self.end_key_storage) |*end_key| {
+                    if (std.mem.order(u8, e.key, end_key) != .lt) {
+                        self.done = true;
+                        return null;
+                    }
                 }
 
                 const key = EdgeKey.fromBytes(e.key);
@@ -988,9 +992,42 @@ pub const EdgeStore = struct {
         };
     }
 
+    fn afterNodeEndBytes(node_id: NodeId) ?[27]u8 {
+        const next_node = std.math.add(NodeId, node_id, 1) catch return null;
+        return (EdgeKey{
+            .source = next_node,
+            .direction = .outgoing,
+            .edge_type = 0,
+            .target = 0,
+            .edge_id = 0,
+        }).toBytes();
+    }
+
+    fn afterNodeDirTypeEndBytes(node_id: NodeId, direction: Direction, edge_type: SymbolId) ?[27]u8 {
+        if (std.math.add(SymbolId, edge_type, 1)) |next_type| {
+            return (EdgeKey{
+                .source = node_id,
+                .direction = direction,
+                .edge_type = next_type,
+                .target = 0,
+                .edge_id = 0,
+            }).toBytes();
+        } else |_| {
+            return switch (direction) {
+                .outgoing => (EdgeKey{
+                    .source = node_id,
+                    .direction = .incoming,
+                    .edge_type = 0,
+                    .target = 0,
+                    .edge_id = 0,
+                }).toBytes(),
+                .incoming => afterNodeEndBytes(node_id),
+            };
+        }
+    }
+
     /// Get all incoming edges to a node
     pub fn getIncoming(self: *Self, node_id: NodeId) EdgeError!EdgeIterator {
-        // Range: (node_id, INCOMING, 0, 0) to (node_id + 1, OUTGOING, 0, 0)
         const start_key = EdgeKey{
             .source = node_id,
             .direction = .incoming,
@@ -998,16 +1035,9 @@ pub const EdgeStore = struct {
             .target = 0,
             .edge_id = 0,
         };
-        const end_key = EdgeKey{
-            .source = node_id +| 1,
-            .direction = .outgoing,
-            .edge_type = 0,
-            .target = 0,
-            .edge_id = 0,
-        };
 
         const start_bytes = start_key.toBytes();
-        const end_bytes = end_key.toBytes();
+        const end_bytes = afterNodeEndBytes(node_id);
 
         // Pass null as end_key to BTree - we do the check ourselves in EdgeIterator.next()
         const tree_iter = self.tree.range(&start_bytes, null) catch |err| {
@@ -1025,7 +1055,6 @@ pub const EdgeStore = struct {
 
     /// Get outgoing edges of a specific type
     pub fn getOutgoingByType(self: *Self, node_id: NodeId, edge_type: SymbolId) EdgeError!EdgeIterator {
-        // Range: (node_id, OUTGOING, type, 0) to (node_id, OUTGOING, type + 1, 0)
         const start_key = EdgeKey{
             .source = node_id,
             .direction = .outgoing,
@@ -1033,16 +1062,9 @@ pub const EdgeStore = struct {
             .target = 0,
             .edge_id = 0,
         };
-        const end_key = EdgeKey{
-            .source = node_id,
-            .direction = .outgoing,
-            .edge_type = edge_type +| 1,
-            .target = 0,
-            .edge_id = 0,
-        };
 
         const start_bytes = start_key.toBytes();
-        const end_bytes = end_key.toBytes();
+        const end_bytes = afterNodeDirTypeEndBytes(node_id, .outgoing, edge_type);
 
         const tree_iter = self.tree.range(&start_bytes, null) catch |err| {
             return mapBTreeError(err);
@@ -1059,7 +1081,6 @@ pub const EdgeStore = struct {
 
     /// Get incoming edges of a specific type
     pub fn getIncomingByType(self: *Self, node_id: NodeId, edge_type: SymbolId) EdgeError!EdgeIterator {
-        // Range: (node_id, INCOMING, type, 0) to (node_id, INCOMING, type + 1, 0)
         const start_key = EdgeKey{
             .source = node_id,
             .direction = .incoming,
@@ -1067,16 +1088,9 @@ pub const EdgeStore = struct {
             .target = 0,
             .edge_id = 0,
         };
-        const end_key = EdgeKey{
-            .source = node_id,
-            .direction = .incoming,
-            .edge_type = edge_type +| 1,
-            .target = 0,
-            .edge_id = 0,
-        };
 
         const start_bytes = start_key.toBytes();
-        const end_bytes = end_key.toBytes();
+        const end_bytes = afterNodeDirTypeEndBytes(node_id, .incoming, edge_type);
 
         const tree_iter = self.tree.range(&start_bytes, null) catch |err| {
             return mapBTreeError(err);
@@ -1140,16 +1154,9 @@ pub const EdgeStore = struct {
             .target = 0,
             .edge_id = 0,
         };
-        const end_key = EdgeKey{
-            .source = node_id +| 1,
-            .direction = .outgoing,
-            .edge_type = 0,
-            .target = 0,
-            .edge_id = 0,
-        };
 
         const start_bytes = start_key.toBytes();
-        const end_bytes = end_key.toBytes();
+        const end_bytes = afterNodeEndBytes(node_id);
 
         const tree_iter = self.tree.range(&start_bytes, null) catch |err| {
             return mapBTreeError(err);
@@ -1165,7 +1172,6 @@ pub const EdgeStore = struct {
     /// Get lightweight iterator for incoming edges (no property deserialization).
     /// Returns EdgeRef containing only (source, target, edge_type_id).
     pub fn getIncomingRefs(self: *Self, node_id: NodeId) EdgeError!EdgeRefIterator {
-        // Range: (node_id, INCOMING, 0, 0) to (node_id + 1, OUTGOING, 0, 0)
         const start_key = EdgeKey{
             .source = node_id,
             .direction = .incoming,
@@ -1173,16 +1179,9 @@ pub const EdgeStore = struct {
             .target = 0,
             .edge_id = 0,
         };
-        const end_key = EdgeKey{
-            .source = node_id +| 1,
-            .direction = .outgoing,
-            .edge_type = 0,
-            .target = 0,
-            .edge_id = 0,
-        };
 
         const start_bytes = start_key.toBytes();
-        const end_bytes = end_key.toBytes();
+        const end_bytes = afterNodeEndBytes(node_id);
 
         const tree_iter = self.tree.range(&start_bytes, null) catch |err| {
             return mapBTreeError(err);
@@ -1197,7 +1196,6 @@ pub const EdgeStore = struct {
 
     /// Get lightweight iterator for outgoing edges of a specific type.
     pub fn getOutgoingRefsByType(self: *Self, node_id: NodeId, edge_type: SymbolId) EdgeError!EdgeRefIterator {
-        // Range: (node_id, OUTGOING, type, 0) to (node_id, OUTGOING, type + 1, 0)
         const start_key = EdgeKey{
             .source = node_id,
             .direction = .outgoing,
@@ -1205,16 +1203,9 @@ pub const EdgeStore = struct {
             .target = 0,
             .edge_id = 0,
         };
-        const end_key = EdgeKey{
-            .source = node_id,
-            .direction = .outgoing,
-            .edge_type = edge_type +| 1,
-            .target = 0,
-            .edge_id = 0,
-        };
 
         const start_bytes = start_key.toBytes();
-        const end_bytes = end_key.toBytes();
+        const end_bytes = afterNodeDirTypeEndBytes(node_id, .outgoing, edge_type);
 
         const tree_iter = self.tree.range(&start_bytes, null) catch |err| {
             return mapBTreeError(err);
@@ -1229,7 +1220,6 @@ pub const EdgeStore = struct {
 
     /// Get lightweight iterator for incoming edges of a specific type.
     pub fn getIncomingRefsByType(self: *Self, node_id: NodeId, edge_type: SymbolId) EdgeError!EdgeRefIterator {
-        // Range: (node_id, INCOMING, type, 0) to (node_id, INCOMING, type + 1, 0)
         const start_key = EdgeKey{
             .source = node_id,
             .direction = .incoming,
@@ -1237,16 +1227,9 @@ pub const EdgeStore = struct {
             .target = 0,
             .edge_id = 0,
         };
-        const end_key = EdgeKey{
-            .source = node_id,
-            .direction = .incoming,
-            .edge_type = edge_type +| 1,
-            .target = 0,
-            .edge_id = 0,
-        };
 
         const start_bytes = start_key.toBytes();
-        const end_bytes = end_key.toBytes();
+        const end_bytes = afterNodeDirTypeEndBytes(node_id, .incoming, edge_type);
 
         const tree_iter = self.tree.range(&start_bytes, null) catch |err| {
             return mapBTreeError(err);
@@ -1421,7 +1404,6 @@ pub const EdgeStore = struct {
 
     /// Get all edges (both directions) for a node
     pub fn getAllEdges(self: *Self, node_id: NodeId) EdgeError!EdgeIterator {
-        // Range: (node_id, 0, 0, 0) to (node_id + 1, 0, 0, 0)
         const start_key = EdgeKey{
             .source = node_id,
             .direction = .outgoing,
@@ -1429,16 +1411,9 @@ pub const EdgeStore = struct {
             .target = 0,
             .edge_id = 0,
         };
-        const end_key = EdgeKey{
-            .source = node_id +| 1,
-            .direction = .outgoing,
-            .edge_type = 0,
-            .target = 0,
-            .edge_id = 0,
-        };
 
         const start_bytes = start_key.toBytes();
-        const end_bytes = end_key.toBytes();
+        const end_bytes = afterNodeEndBytes(node_id);
 
         const tree_iter = self.tree.range(&start_bytes, null) catch |err| {
             return mapBTreeError(err);
@@ -2605,4 +2580,39 @@ test "ensureWithId completes an edge from whichever of its entries are there" {
         try std.testing.expectError(EdgeError.AlreadyExists, store.insertTraversalKey(&ahead[0]));
         try std.testing.expectError(EdgeError.AlreadyExists, store.createRecordWithId(base + 2, 3, 4, edge_type, &.{}));
     }
+}
+
+test "edge store range iterators work at maxInt(SymbolId) and maxInt(NodeId)" {
+    const allocator = std.testing.allocator;
+    var mem_vfs = lattice.storage.memory_vfs.MemoryVfs.init(allocator);
+    defer mem_vfs.deinit();
+    var pm = try lattice.storage.page_manager.PageManager.init(allocator, mem_vfs.vfs(), "max_edge.db", .{ .create = true });
+    defer pm.deinit();
+    var bp = try lattice.storage.buffer_pool.BufferPool.init(allocator, &pm, 32 * 4096);
+    defer bp.deinit();
+    var edges_tree = try BTree.init(allocator, &bp);
+    var edge_id_tree = try BTree.init(allocator, &bp);
+    var store = EdgeStore.init(allocator, &edges_tree, &edge_id_tree, .big);
+
+    const max_node: NodeId = std.math.maxInt(NodeId);
+    const max_type: SymbolId = std.math.maxInt(SymbolId);
+    _ = try store.createAndGetId(1, max_node, max_type, &.{});
+    _ = try store.createAndGetId(max_node, 1, max_type, &.{});
+
+    {
+        var out = try store.getOutgoingRefsByType(1, max_type);
+        defer out.deinit();
+        const ref = (try out.next()).?;
+        try std.testing.expectEqual(max_node, ref.target);
+        try std.testing.expect((try out.next()) == null);
+    }
+    {
+        var inc = try store.getIncomingRefsByType(max_node, max_type);
+        defer inc.deinit();
+        const ref = (try inc.next()).?;
+        try std.testing.expectEqual(@as(NodeId, 1), ref.source);
+        try std.testing.expect((try inc.next()) == null);
+    }
+    try std.testing.expectEqual(@as(u64, 1), try store.countIncoming(max_node));
+    try std.testing.expectEqual(@as(u64, 1), try store.countOutgoing(max_node));
 }

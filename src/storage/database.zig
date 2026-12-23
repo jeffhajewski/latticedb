@@ -1782,6 +1782,8 @@ pub const Database = struct {
             self.vfs.vfs().syncParentDir(path);
         }
 
+        const added_vector_index = vector_config_recorded and !is_new and !options.read_only;
+
         // Recover only after the vector index is available for logical redo.
         var recovered_max_txn_id: u64 = 0;
         if (self.wal) |*wal| {
@@ -1811,20 +1813,24 @@ pub const Database = struct {
             if (stats.redo_operations > 0) {
                 try self.rebuildPropertyIndexes();
                 try self.rebuildFtsIndexes();
-                try self.sync();
-                self.page_manager.sync() catch return DatabaseError.IoError;
-                vector_config_recorded = false;
+                if (!added_vector_index) {
+                    try self.sync();
+                    self.page_manager.sync() catch return DatabaseError.IoError;
+                }
             }
         }
 
         // An index this open added to an existing file goes into the file
-        // now, before anything is logged against it. Left for the first
-        // checkpoint, a kill before then would leave a log of vector records
-        // and a header that does not say there is an index to replay them
-        // into, and an open without vector options would have to refuse.
-        if (vector_config_recorded and !is_new) {
+        // now, before anything is logged against it. Advancing checkpoint_seq
+        // and resetting the WAL starts a fresh replication generation so any
+        // follower captures a snapshot header with vectors enabled.
+        if (added_vector_index) {
+            self.page_manager.advanceCheckpointSeq() catch return DatabaseError.IoError;
             try self.sync();
             self.page_manager.sync() catch return DatabaseError.IoError;
+            if (self.wal) |*wal| {
+                wal.truncateToEmpty() catch return DatabaseError.IoError;
+            }
         }
 
         try self.openChangefeedRetention(options, is_new);
@@ -5689,6 +5695,8 @@ pub const Database = struct {
             stream_store_mod.validateStreamNameForRead(stream) catch |err| return self.mapStreamError(err);
         }
         stream_store_mod.validateKind(kind) catch |err| return self.mapStreamError(err);
+        const trees = try self.streamTreesForWrite();
+        stream_store_mod.validateAppendFits(trees, stream, kind, payload) catch |err| return self.mapStreamError(err);
 
         const sequence = try self.nextStreamSequence(overlay, stream);
         const stream_copy = self.allocator.dupe(u8, stream) catch return DatabaseError.OutOfMemory;

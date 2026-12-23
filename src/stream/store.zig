@@ -245,6 +245,29 @@ pub fn deserializeRecordValue(
     };
 }
 
+pub fn validateAppendFits(
+    trees: TreeSet,
+    stream: []const u8,
+    kind: []const u8,
+    payload_value: PropertyValue,
+) StreamError!void {
+    try validateStreamNameForRead(stream);
+    try validateKind(kind);
+
+    const payload_len = stream_payload.encodedSize(payload_value);
+    if (payload_len > std.math.maxInt(u32)) return StreamError.ValueTooLarge;
+
+    const value_len = std.math.add(usize, 1 + kind.len + 4, payload_len) catch return StreamError.ValueTooLarge;
+    const wal_len = std.math.add(usize, 1 + 1 + stream.len + 8, value_len) catch return StreamError.ValueTooLarge;
+    if (wal_len > lattice.storage.wal.MAX_LOGICAL_RECORD_PAYLOAD_SIZE) return StreamError.ValueTooLarge;
+
+    var key_buf: [1 + max_name_len + 8]u8 = [_]u8{0} ** (1 + max_name_len + 8);
+    const key_len = 1 + stream.len + 8;
+    if (!trees.events.canFitLeafEntry(key_buf[0..key_len], value_len)) {
+        return StreamError.ValueTooLarge;
+    }
+}
+
 pub fn appendWithSequence(
     trees: TreeSet,
     allocator: Allocator,

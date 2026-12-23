@@ -199,6 +199,7 @@ pub const EmbeddingClient = struct {
         defer parsed.deinit();
 
         const root = parsed.value;
+        if (root != .object) return EmbeddingError.ParseError;
 
         // Extract embedding array based on API format
         const embedding_array = switch (self.config.api_format) {
@@ -212,7 +213,7 @@ pub const EmbeddingClient = struct {
             .openai => blk: {
                 // OpenAI: {"data": [{"embedding": [0.1, 0.2, ...]}]}
                 if (root.object.get("data")) |data| {
-                    if (data == .array and data.array.items.len > 0) {
+                    if (data == .array and data.array.items.len > 0 and data.array.items[0] == .object) {
                         if (data.array.items[0].object.get("embedding")) |emb| {
                             if (emb == .array) break :blk emb.array;
                         }
@@ -362,4 +363,17 @@ test "parse embedding openai format" {
     try std.testing.expectApproxEqAbs(@as(f32, 0.1), embedding[0], 0.0001);
     try std.testing.expectApproxEqAbs(@as(f32, 0.2), embedding[1], 0.0001);
     try std.testing.expectApproxEqAbs(@as(f32, 0.3), embedding[2], 0.0001);
+}
+
+test "parse embedding rejects non-object JSON without panicking" {
+    const allocator = std.testing.allocator;
+    var client = EmbeddingClient.init(allocator, .{
+        .endpoint = "https://api.openai.com/v1/embeddings",
+        .api_format = .openai,
+    });
+    defer client.deinit();
+
+    try std.testing.expectError(EmbeddingError.ParseError, client.parseEmbedding("[]"));
+    try std.testing.expectError(EmbeddingError.ParseError, client.parseEmbedding("\"rate limited\""));
+    try std.testing.expectError(EmbeddingError.ParseError, client.parseEmbedding("{\"data\": [123]}"));
 }

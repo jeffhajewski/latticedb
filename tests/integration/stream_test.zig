@@ -492,3 +492,91 @@ test "streams: sequences stay contiguous across many appends in one transaction"
         try std.testing.expectEqual(@as(usize, nodes_per_txn + 3), try expectContiguousSequences(db, "alpha"));
     }
 }
+
+test "streams: oversized publish fails upfront without wedging no-WAL or WAL database" {
+    const allocator = std.testing.allocator;
+    const path = "/tmp/lattice_stream_oversized.ltdb";
+    cleanup(path);
+    defer cleanup(path);
+
+    var db = try Database.open(allocator, path, .{
+        .create = true,
+        .config = .{
+            .enable_wal = false,
+            .enable_fts = false,
+            .enable_vector = false,
+        },
+    });
+    defer db.close();
+
+    const too_big = try allocator.alloc(u8, lattice.storage.wal.MAX_LOGICAL_RECORD_PAYLOAD_SIZE);
+    defer allocator.free(too_big);
+    @memset(too_big, 'x');
+
+    var txn = try db.beginTransaction(.read_write);
+    const node_id = try db.createNode(&txn, &[_][]const u8{"Healthy"});
+    try std.testing.expectError(
+        lattice.storage.database.DatabaseError.ValueTooLarge,
+        db.publishStream(&txn, "events", "huge", .{ .bytes_val = too_big }),
+    );
+    try db.publishStream(&txn, "events", "ok", .{ .int_val = @intCast(node_id) });
+    try db.commitTransaction(&txn);
+
+    var batch = try db.readStream("events", 0, 10, 0);
+    defer batch.deinit();
+    try std.testing.expectEqual(@as(usize, 1), batch.records.len);
+    try std.testing.expectEqualStrings("ok", batch.records[0].kind);
+}
+
+test "replicate and restore succeed after enabling vectors on an existing database" {
+    const allocator = std.testing.allocator;
+    const path = "/tmp/lattice_vec_upgrade_rep.ltdb";
+    const rep_dir = "/tmp/lattice_vec_upgrade_rep_dir";
+    const restored_path = "/tmp/lattice_vec_upgrade_restored.ltdb";
+    cleanup(path);
+    cleanup(restored_path);
+    @import("compat").fs.cwd().deleteTree(rep_dir) catch {};
+    defer {
+        cleanup(path);
+        cleanup(restored_path);
+        @import("compat").fs.cwd().deleteTree(rep_dir) catch {};
+    }
+
+    // 1. Create non-vector DB and run first replication pass
+    {
+        var db = try openDb(allocator, path);
+        defer db.close();
+        var txn = try db.beginTransaction(.read_write);
+        _ = try db.createNode(&txn, &[_][]const u8{"Doc"});
+        try db.commitTransaction(&txn);
+        _ = try lattice.storage.replicate.replicate(db, rep_dir);
+    }
+
+    // 2. Reopen enabling vectors, store a vector, and run second replication pass
+    {
+        var db = try Database.open(allocator, path, .{
+            .create = false,
+            .config = .{
+                .enable_wal = true,
+                .enable_fts = false,
+                .enable_vector = true,
+                .vector_dimensions = 4,
+            },
+        });
+        defer db.close();
+        var txn = try db.beginTransaction(.read_write);
+        const vec = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
+        try db.setNodeVectorInTxn(&txn, 1, &vec);
+        try db.commitTransaction(&txn);
+        _ = try lattice.storage.replicate.replicate(db, rep_dir);
+    }
+
+    // 3. Restore must succeed and preserve the vector
+    _ = try lattice.storage.restore.restore(allocator, rep_dir, restored_path, .{});
+    var restored = try Database.open(allocator, restored_path, .{ .create = false });
+    defer restored.close();
+    const got = (try restored.getNodeVectorInTxn(null, 1)).?;
+    defer allocator.free(got);
+    try std.testing.expectEqual(@as(usize, 4), got.len);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), got[0], 0.001);
+}

@@ -109,6 +109,18 @@ pub const Checkpointer = struct {
 
         const start_time = @import("compat").nanoTimestamp();
 
+        // Check passive pin contention before writing CHECKPOINT_BEGIN and syncing the WAL.
+        if (mode == .passive and self.hasPinnedDirtyPage()) {
+            const skipped = CheckpointStats{
+                .pages_flushed = 0,
+                .duration_ns = @intCast(@import("compat").nanoTimestamp() - start_time),
+                .checkpoint_lsn = self.wal.getCheckpointLsn(),
+                .wal_truncated = false,
+            };
+            self.last_stats = skipped;
+            return skipped;
+        }
+
         // 1. Write CHECKPOINT_BEGIN to WAL
         const begin_lsn = self.wal.appendRecord(.checkpoint_begin, 0, 0, &[_]u8{}) catch {
             return CheckpointError.WalError;
@@ -191,15 +203,23 @@ pub const Checkpointer = struct {
         return stats;
     }
 
-    /// Flush without waiting: null if any dirty page is in use.
-    fn flushPassive(self: *Self) CheckpointError!?u32 {
+    fn hasPinnedDirtyPage(self: *Self) bool {
+        self.bp.mutex.lock();
+        defer self.bp.mutex.unlock();
+
         for (self.bp.frames) |*frame| {
-            if (frame.page_id != 0 and frame.dirty and frame.isPinned()) return null;
+            if (frame.page_id != 0 and frame.dirty and frame.isPinned()) return true;
         }
         for (self.bp.overflow.items) |slot| {
             const frame = slot orelse continue;
-            if (frame.page_id != 0 and frame.dirty and frame.isPinned()) return null;
+            if (frame.page_id != 0 and frame.dirty and frame.isPinned()) return true;
         }
+        return false;
+    }
+
+    /// Flush without waiting: null if any dirty page is in use.
+    fn flushPassive(self: *Self) CheckpointError!?u32 {
+        if (self.hasPinnedDirtyPage()) return null;
         return try self.flushFull();
     }
 

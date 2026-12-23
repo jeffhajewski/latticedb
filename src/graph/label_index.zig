@@ -137,12 +137,13 @@ pub const LabelIndex = struct {
         // Start: (label_id, 0)
         // End: (label_id + 1, 0) - exclusive
         const start_key = LabelKey{ .label_id = label_id, .node_id = 0 };
-        const end_key = LabelKey{ .label_id = label_id +| 1, .node_id = 0 };
-
         const start_bytes = start_key.toBytes();
-        const end_bytes = end_key.toBytes();
+        const end_bytes: ?[10]u8 = if (std.math.add(SymbolId, label_id, 1)) |next_id|
+            (LabelKey{ .label_id = next_id, .node_id = 0 }).toBytes()
+        else |_|
+            null;
 
-        var iter = self.tree.range(&start_bytes, &end_bytes) catch |err| {
+        var iter = self.tree.range(&start_bytes, if (end_bytes) |*eb| eb else null) catch |err| {
             return mapBTreeError(err);
         };
         defer iter.deinit();
@@ -402,4 +403,26 @@ test "label key serialization" {
 
     try std.testing.expectEqual(key.label_id, parsed.label_id);
     try std.testing.expectEqual(key.node_id, parsed.node_id);
+}
+
+test "label index getNodesByLabel works at maxInt(SymbolId)" {
+    const allocator = std.testing.allocator;
+    var mem_vfs = lattice.storage.memory_vfs.MemoryVfs.init(allocator);
+    defer mem_vfs.deinit();
+    var pm = try lattice.storage.page_manager.PageManager.init(allocator, mem_vfs.vfs(), "max_label.db", .{ .create = true });
+    defer pm.deinit();
+    var bp = try lattice.storage.buffer_pool.BufferPool.init(allocator, &pm, 32 * 4096);
+    defer bp.deinit();
+    var tree = try BTree.init(allocator, &bp);
+    var index = LabelIndex.init(allocator, &tree);
+
+    const max_label: SymbolId = std.math.maxInt(SymbolId);
+    try index.add(max_label - 1, 10);
+    try index.add(max_label, 42);
+    try index.add(max_label, 99);
+
+    const nodes = try index.getNodesByLabel(max_label);
+    defer allocator.free(nodes);
+    try std.testing.expectEqualSlices(NodeId, &[_]NodeId{ 42, 99 }, nodes);
+    try std.testing.expectEqual(@as(u64, 2), try index.countNodesByLabel(max_label));
 }

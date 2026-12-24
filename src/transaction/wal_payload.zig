@@ -1101,13 +1101,19 @@ test "label_add: buffer too small" {
 
 /// Encode a vector replacement or removal for transaction recovery.
 /// Format: type(u8) + node_id(u64) + dimensions(u16) + float32 little-endian values.
-pub fn serializeVectorMutationAlloc(
-    allocator: Allocator,
+pub fn vectorMutationSize(vector: ?[]const f32) usize {
+    const dimensions = if (vector) |values| values.len else 0;
+    return 11 + dimensions * 4;
+}
+
+pub fn serializeVectorMutation(
+    buf: []u8,
     node_id: u64,
     vector: ?[]const f32,
-) Allocator.Error![]u8 {
+) PayloadError![]const u8 {
+    const needed = vectorMutationSize(vector);
+    if (buf.len < needed) return PayloadError.BufferTooSmall;
     const dimensions = if (vector) |values| values.len else 0;
-    const buf = try allocator.alloc(u8, 11 + dimensions * 4);
     buf[0] = @intFromEnum(if (vector != null) PayloadType.vector_set else PayloadType.vector_remove);
     std.mem.writeInt(u64, buf[1..9], node_id, .little);
     std.mem.writeInt(u16, buf[9..11], @intCast(dimensions), .little);
@@ -1116,6 +1122,16 @@ pub fn serializeVectorMutationAlloc(
             std.mem.writeInt(u32, buf[11 + i * 4 ..][0..4], @bitCast(value), .little);
         }
     }
+    return buf[0..needed];
+}
+
+pub fn serializeVectorMutationAlloc(
+    allocator: Allocator,
+    node_id: u64,
+    vector: ?[]const f32,
+) Allocator.Error![]u8 {
+    const buf = try allocator.alloc(u8, vectorMutationSize(vector));
+    _ = serializeVectorMutation(buf, node_id, vector) catch unreachable;
     return buf;
 }
 

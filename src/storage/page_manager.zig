@@ -319,11 +319,16 @@ pub const PageManager = struct {
 
         self.header.modified_timestamp = @intCast(@import("compat").timestamp());
 
+        var stack_buf: [4096]u8 align(4096) = undefined;
         const page_alignment = comptime std.mem.Alignment.fromByteUnits(4096);
-        const buf = self.allocator.alignedAlloc(u8, page_alignment, self.page_size) catch {
-            return PageManagerError.OutOfMemory;
-        };
-        defer self.allocator.free(buf);
+        const heap_buf: ?[]align(4096) u8 = if (self.page_size == stack_buf.len)
+            null
+        else
+            (self.allocator.alignedAlloc(u8, page_alignment, self.page_size) catch {
+                return PageManagerError.OutOfMemory;
+            });
+        defer if (heap_buf) |hb| self.allocator.free(hb);
+        const buf: []align(4096) u8 = if (heap_buf) |hb| hb else &stack_buf;
         @memset(buf, 0);
 
         const header_bytes = std.mem.asBytes(&self.header);
@@ -353,13 +358,18 @@ pub const PageManager = struct {
         // file longer; nothing in the file refers to the page until a flush.
         const page_id: PageId = self.pageCount();
 
-        // Extend file with zeroed page
+        // Extend file with zeroed page (stack fast-path for standard 4KB pages)
         const offset = self.pageOffset(page_id);
+        var stack_zeros: [4096]u8 align(4096) = undefined;
         const page_alignment = comptime std.mem.Alignment.fromByteUnits(4096);
-        const zeros = self.allocator.alignedAlloc(u8, page_alignment, self.page_size) catch {
-            return PageManagerError.OutOfMemory;
-        };
-        defer self.allocator.free(zeros);
+        const heap_zeros: ?[]align(4096) u8 = if (self.page_size == stack_zeros.len)
+            null
+        else
+            (self.allocator.alignedAlloc(u8, page_alignment, self.page_size) catch {
+                return PageManagerError.OutOfMemory;
+            });
+        defer if (heap_zeros) |hz| self.allocator.free(hz);
+        const zeros: []align(4096) u8 = if (heap_zeros) |hz| hz else &stack_zeros;
         @memset(zeros, 0);
 
         // Set up as free page initially, sealed where the file promises
@@ -388,11 +398,16 @@ pub const PageManager = struct {
         const count = self.pageCount();
         if (page_id >= count) return self.dropFreelistAndExtend();
 
+        var stack_buf: [4096]u8 align(4096) = undefined;
         const page_alignment = comptime std.mem.Alignment.fromByteUnits(4096);
-        const buf = self.allocator.alignedAlloc(u8, page_alignment, self.page_size) catch {
-            return PageManagerError.OutOfMemory;
-        };
-        defer self.allocator.free(buf);
+        const heap_buf: ?[]align(4096) u8 = if (self.page_size == stack_buf.len)
+            null
+        else
+            (self.allocator.alignedAlloc(u8, page_alignment, self.page_size) catch {
+                return PageManagerError.OutOfMemory;
+            });
+        defer if (heap_buf) |hb| self.allocator.free(hb);
+        const buf: []align(4096) u8 = if (heap_buf) |hb| hb else &stack_buf;
         self.readPage(page_id, buf) catch |err| switch (err) {
             PageManagerError.ChecksumMismatch => return self.dropFreelistAndExtend(),
             else => return err,

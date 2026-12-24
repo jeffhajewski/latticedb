@@ -6090,3 +6090,75 @@ test "database: choosing between full-text indexes does not drop a label filter"
     try std.testing.expectEqual(@as(usize, 1), r.rowCount());
     try std.testing.expectEqualStrings("both", rowString(&r, 0, 0));
 }
+
+test "database: bulk in-txn creation, mutation, deletion, reader snapshot, and reopen preserve symbol cache and WAL state" {
+    const allocator = std.testing.allocator;
+    const path = "/tmp/lattice_step6_commit_watermark_test.ltdb";
+    const cwd = @import("compat").fs.cwd();
+    cwd.deleteFile(path) catch {};
+    cwd.deleteFile(path ++ "-wal") catch {};
+    defer cwd.deleteFile(path) catch {};
+    defer cwd.deleteFile(path ++ "-wal") catch {};
+
+    {
+        const db = try Database.open(allocator, path, .{
+            .create = true,
+            .config = .{ .enable_wal = true, .enable_fts = false, .enable_vector = false },
+        });
+        defer db.close();
+
+        const seed = try db.createNode(null, &[_][]const u8{"Account"});
+        try db.setNodeProperty(null, seed, "balance", .{ .int_val = 10 });
+
+        var reader = try db.beginTransaction(.read_only);
+        defer db.abortTransaction(&reader) catch {};
+
+        var writer = try db.beginTransaction(.read_write);
+        errdefer db.abortTransaction(&writer) catch {};
+
+        // Update existing base node alongside newly created in-txn nodes and edges.
+        try db.setNodeProperty(&writer, seed, "balance", .{ .int_val = 25 });
+        try db.addNodeLabel(&writer, seed, "Verified");
+
+        const created_a = try db.createNode(&writer, &[_][]const u8{"Account"});
+        try db.setNodeProperty(&writer, created_a, "balance", .{ .int_val = 100 });
+        try db.addNodeLabel(&writer, created_a, "Verified");
+
+        const ephemeral = try db.createNode(&writer, &[_][]const u8{"Account"});
+        try db.setNodeProperty(&writer, ephemeral, "balance", .{ .int_val = 999 });
+        const ephemeral_edge = try db.createEdgeAndGetId(&writer, created_a, ephemeral, "TEMP");
+        try db.setEdgePropertyById(&writer, ephemeral_edge, "note", .{ .string_val = "drop" });
+        try db.deleteEdgeById(&writer, ephemeral_edge);
+        try db.deleteNode(&writer, ephemeral);
+
+        const live_edge = try db.createEdgeAndGetId(&writer, seed, created_a, "TRANSFERRED");
+        try db.setEdgePropertyById(&writer, live_edge, "amount", .{ .int_val = 75 });
+
+        try db.commitTransaction(&writer);
+
+        // Concurrent reader opened before commit must still see the pre-commit snapshot.
+        var reader_balance = (try db.getNodePropertyInTxn(&reader, seed, "balance")).?;
+        defer reader_balance.deinit(allocator);
+        try std.testing.expectEqual(@as(i64, 10), reader_balance.int_val);
+        try std.testing.expect(!(try db.nodeExistsInTxn(&reader, created_a)));
+        try std.testing.expect(!(try db.nodeExistsInTxn(&reader, ephemeral)));
+    }
+
+    // Reopen to verify WAL durability and SymbolTable cache warmup on open.
+    {
+        const reopened = try Database.open(allocator, path, .{
+            .create = false,
+            .config = .{ .enable_wal = true, .enable_fts = false, .enable_vector = false },
+        });
+        defer reopened.close();
+
+        var res = try reopened.query(
+            "MATCH (a:Account:Verified)-[e:TRANSFERRED]->(b:Account:Verified) RETURN a.balance, b.balance, e.amount",
+        );
+        defer res.deinit();
+        try std.testing.expectEqual(@as(usize, 1), res.rowCount());
+        try std.testing.expectEqual(@as(i64, 25), res.rows[0].values[0].int_val);
+        try std.testing.expectEqual(@as(i64, 100), res.rows[0].values[1].int_val);
+        try std.testing.expectEqual(@as(i64, 75), res.rows[0].values[2].int_val);
+    }
+}

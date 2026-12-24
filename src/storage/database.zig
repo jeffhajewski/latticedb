@@ -759,6 +759,7 @@ fn shouldResetWalForNewDatabase(err: WalError) bool {
 
 const TxnNodeState = struct {
     exists: bool,
+    created_in_txn: bool = false,
     labels: []symbols_mod.SymbolId,
     properties: []node_mod.Property,
 
@@ -767,6 +768,7 @@ const TxnNodeState = struct {
         errdefer allocator.free(labels);
         return .{
             .exists = self.exists,
+            .created_in_txn = self.created_in_txn,
             .labels = labels,
             .properties = try cloneProperties(allocator, self.properties),
         };
@@ -791,6 +793,7 @@ const TxnNodeState = struct {
 
 const TxnEdgeState = struct {
     exists: bool,
+    created_in_txn: bool = false,
     source: NodeId,
     target: NodeId,
     edge_type: symbols_mod.SymbolId,
@@ -799,6 +802,7 @@ const TxnEdgeState = struct {
     fn clone(self: TxnEdgeState, allocator: Allocator) Allocator.Error!TxnEdgeState {
         return .{
             .exists = self.exists,
+            .created_in_txn = self.created_in_txn,
             .source = self.source,
             .target = self.target,
             .edge_type = self.edge_type,
@@ -1675,6 +1679,7 @@ pub const Database = struct {
             SymbolTable.init(allocator, &self.symbol_forward_tree, &self.symbol_reverse_tree)
         else
             SymbolTable.initChecked(allocator, &self.symbol_forward_tree, &self.symbol_reverse_tree) catch return DatabaseError.IoError;
+        errdefer self.symbol_table.deinit();
 
         // 7. Initialize Graph Stores
         // The node id counter comes from the header, so opening does not
@@ -2579,7 +2584,8 @@ pub const Database = struct {
         // 8. FTS index (no explicit deinit needed - components don't own resources)
 
         // 7. Graph stores (no explicit deinit needed - they don't own resources)
-        // 6. Symbol table (no explicit deinit needed)
+        // 6. Symbol table
+        self.symbol_table.deinit();
 
         // 5. B+Trees - save root pages before closing (best effort)
         if (!self.read_only and !self.failed) {
@@ -2828,8 +2834,18 @@ pub const Database = struct {
             return DatabaseError.OutOfMemory;
         overlay.sorted_edge_ids = edge_ids;
 
-        for (node_ids) |node_id| try self.keepStoredNodeState(overlay, node_id);
-        for (edge_ids) |edge_id| try self.keepStoredEdgeState(overlay, edge_id);
+        for (node_ids) |node_id| {
+            if (overlay.node_states.get(node_id)) |state| {
+                if (state.created_in_txn) continue;
+            }
+            try self.keepStoredNodeState(overlay, node_id);
+        }
+        for (edge_ids) |edge_id| {
+            if (overlay.edge_states.get(edge_id)) |state| {
+                if (state.created_in_txn) continue;
+            }
+            try self.keepStoredEdgeState(overlay, edge_id);
+        }
     }
 
     fn keepStoredNodeState(self: *Self, overlay: *TxnOverlay, node_id: NodeId) DatabaseError!void {
@@ -2904,21 +2920,102 @@ pub const Database = struct {
         }
     }
 
+    const WalCommitScratch = struct {
+        payload: std.ArrayListUnmanaged(u8) = .empty,
+        old_val: std.ArrayListUnmanaged(u8) = .empty,
+        new_val: std.ArrayListUnmanaged(u8) = .empty,
+        label_names: std.ArrayListUnmanaged([]const u8) = .empty,
+        owned_names: std.ArrayListUnmanaged([]const u8) = .empty,
+
+        fn clearOwnedNames(self: *WalCommitScratch, allocator: Allocator) void {
+            for (self.owned_names.items) |name| allocator.free(name);
+            self.owned_names.clearRetainingCapacity();
+        }
+
+        fn deinit(self: *WalCommitScratch, allocator: Allocator) void {
+            self.clearOwnedNames(allocator);
+            self.owned_names.deinit(allocator);
+            self.label_names.deinit(allocator);
+            self.new_val.deinit(allocator);
+            self.old_val.deinit(allocator);
+            self.payload.deinit(allocator);
+        }
+
+        fn resolveSymbol(
+            self: *WalCommitScratch,
+            db: *Self,
+            id: symbols_mod.SymbolId,
+        ) DatabaseError![]const u8 {
+            if (db.symbol_table.resolveBorrowed(id) catch return DatabaseError.IoError) |borrowed| {
+                return borrowed;
+            }
+            const owned = db.symbol_table.resolve(id) catch return DatabaseError.IoError;
+            self.owned_names.append(db.allocator, owned) catch {
+                db.allocator.free(owned);
+                return DatabaseError.OutOfMemory;
+            };
+            return owned;
+        }
+
+        fn payloadBuf(
+            self: *WalCommitScratch,
+            allocator: Allocator,
+            size: usize,
+        ) DatabaseError![]u8 {
+            self.payload.clearRetainingCapacity();
+            self.payload.resize(allocator, size) catch return DatabaseError.OutOfMemory;
+            return self.payload.items;
+        }
+
+        fn serializePropertyValue(
+            allocator: Allocator,
+            buf: *std.ArrayListUnmanaged(u8),
+            value: ?PropertyValue,
+        ) DatabaseError!?[]const u8 {
+            const v = value orelse return null;
+            const size = wal_payload.propertyValueSize(v);
+            buf.clearRetainingCapacity();
+            buf.resize(allocator, size) catch return DatabaseError.OutOfMemory;
+            const written = wal_payload.serializePropertyValueToBuf(buf.items, v) catch return DatabaseError.IoError;
+            if (written != size) return DatabaseError.IoError;
+            return buf.items;
+        }
+    };
+
     fn logTxnOverlayForCommit(
         self: *Self,
         txn: *Transaction,
         overlay: *const TxnOverlay,
     ) DatabaseError!void {
-        var node_iter = overlay.node_states.iterator();
-        while (node_iter.next()) |entry| {
-            const node_id = entry.key_ptr.*;
-            try self.logCommittedNodeState(txn, node_id, entry.value_ptr.*, overlay.stored_nodes.get(node_id));
+        var scratch: WalCommitScratch = .{};
+        defer scratch.deinit(self.allocator);
+
+        if (overlay.sortedNodeIds()) |node_ids| {
+            for (node_ids) |node_id| {
+                try self.logCommittedNodeState(txn, node_id, overlay.node_states.get(node_id).?, overlay.stored_nodes.get(node_id), &scratch);
+                scratch.clearOwnedNames(self.allocator);
+            }
+        } else {
+            var node_iter = overlay.node_states.iterator();
+            while (node_iter.next()) |entry| {
+                const node_id = entry.key_ptr.*;
+                try self.logCommittedNodeState(txn, node_id, entry.value_ptr.*, overlay.stored_nodes.get(node_id), &scratch);
+                scratch.clearOwnedNames(self.allocator);
+            }
         }
 
-        var edge_iter = overlay.edge_states.iterator();
-        while (edge_iter.next()) |entry| {
-            const edge_id = entry.key_ptr.*;
-            try self.logCommittedEdgeState(txn, edge_id, entry.value_ptr.*, overlay.stored_edges.get(edge_id));
+        if (overlay.sortedEdgeIds()) |edge_ids| {
+            for (edge_ids) |edge_id| {
+                try self.logCommittedEdgeState(txn, edge_id, overlay.edge_states.get(edge_id).?, overlay.stored_edges.get(edge_id), &scratch);
+                scratch.clearOwnedNames(self.allocator);
+            }
+        } else {
+            var edge_iter = overlay.edge_states.iterator();
+            while (edge_iter.next()) |entry| {
+                const edge_id = entry.key_ptr.*;
+                try self.logCommittedEdgeState(txn, edge_id, entry.value_ptr.*, overlay.stored_edges.get(edge_id), &scratch);
+                scratch.clearOwnedNames(self.allocator);
+            }
         }
 
         var vector_iter = overlay.vector_states.iterator();
@@ -2931,12 +3028,15 @@ pub const Database = struct {
                 .absent => if (self.baseHasVector(entry.key_ptr.*)) null else continue,
                 .value => |value| value,
             };
-            const payload = wal_payload.serializeVectorMutationAlloc(
+            const payload_buf = try scratch.payloadBuf(
                 self.allocator,
+                wal_payload.vectorMutationSize(vector),
+            );
+            const payload = wal_payload.serializeVectorMutation(
+                payload_buf,
                 entry.key_ptr.*,
                 vector,
-            ) catch return DatabaseError.OutOfMemory;
-            defer self.allocator.free(payload);
+            ) catch return DatabaseError.IoError;
             const tm = &(self.txn_manager orelse return DatabaseError.TransactionsNotEnabled);
             _ = tm.logOperation(txn, .update, payload) catch |err| return mapTxnError(err);
         }
@@ -2974,10 +3074,11 @@ pub const Database = struct {
         node_id: NodeId,
         state: TxnNodeState,
         current: ?TxnNodeState,
+        scratch: *WalCommitScratch,
     ) DatabaseError!void {
         if (!state.exists) {
             if (current) |existing| {
-                try self.logWalNodeDelete(txn, node_id, existing);
+                try self.logWalNodeDelete(txn, node_id, existing, scratch);
             }
             return;
         }
@@ -2985,18 +3086,18 @@ pub const Database = struct {
         if (current) |existing| {
             for (existing.labels) |label_id| {
                 if (!containsSymbolId(state.labels, label_id)) {
-                    try self.logWalLabelMutation(txn, .label_remove, node_id, label_id);
+                    try self.logWalLabelMutation(txn, .label_remove, node_id, label_id, scratch);
                 }
             }
             for (state.labels) |label_id| {
                 if (!containsSymbolId(existing.labels, label_id)) {
-                    try self.logWalLabelMutation(txn, .label_add, node_id, label_id);
+                    try self.logWalLabelMutation(txn, .label_add, node_id, label_id, scratch);
                 }
             }
 
             for (existing.properties) |prop| {
                 if (findPropertyById(state.properties, prop.key_id) == null) {
-                    try self.logWalNodePropertyMutation(txn, node_id, prop.key_id, null, null);
+                    try self.logWalNodePropertyMutation(txn, node_id, prop.key_id, null, null, scratch);
                 }
             }
             for (state.properties) |prop| {
@@ -3010,14 +3111,15 @@ pub const Database = struct {
                     prop.key_id,
                     null,
                     prop.value,
+                    scratch,
                 );
             }
             return;
         }
 
-        try self.logWalNodeInsert(txn, node_id, state.labels);
+        try self.logWalNodeInsert(txn, node_id, state.labels, scratch);
         for (state.properties) |prop| {
-            try self.logWalNodePropertyMutation(txn, node_id, prop.key_id, null, prop.value);
+            try self.logWalNodePropertyMutation(txn, node_id, prop.key_id, null, prop.value, scratch);
         }
     }
 
@@ -3027,21 +3129,22 @@ pub const Database = struct {
         edge_id: EdgeId,
         state: TxnEdgeState,
         current: ?TxnEdgeState,
+        scratch: *WalCommitScratch,
     ) DatabaseError!void {
         if (!state.exists) {
             if (current) |existing| {
-                try self.logWalEdgeSnapshot(txn, edge_id, existing, .delete);
+                try self.logWalEdgeSnapshot(txn, edge_id, existing, .delete, scratch);
             } else if (state.source != 0 or state.target != 0 or state.edge_type != 0) {
-                try self.logWalEdgeInsert(txn, edge_id, state.source, state.target, state.edge_type);
-                try self.logWalEdgeSnapshot(txn, edge_id, state, .delete);
+                try self.logWalEdgeInsert(txn, edge_id, state.source, state.target, state.edge_type, scratch);
+                try self.logWalEdgeSnapshot(txn, edge_id, state, .delete, scratch);
             }
             return;
         }
 
         if (current == null) {
-            try self.logWalEdgeInsert(txn, edge_id, state.source, state.target, state.edge_type);
+            try self.logWalEdgeInsert(txn, edge_id, state.source, state.target, state.edge_type, scratch);
             for (state.properties) |prop| {
-                try self.logWalEdgePropertyMutation(txn, edge_id, prop.key_id, null, prop.value);
+                try self.logWalEdgePropertyMutation(txn, edge_id, prop.key_id, null, prop.value, scratch);
             }
             return;
         }
@@ -3049,7 +3152,7 @@ pub const Database = struct {
         const existing = current.?;
         for (existing.properties) |prop| {
             if (findPropertyById(state.properties, prop.key_id) == null) {
-                try self.logWalEdgePropertyMutation(txn, edge_id, prop.key_id, null, null);
+                try self.logWalEdgePropertyMutation(txn, edge_id, prop.key_id, null, null, scratch);
             }
         }
         for (state.properties) |prop| {
@@ -3063,6 +3166,7 @@ pub const Database = struct {
                 prop.key_id,
                 null,
                 prop.value,
+                scratch,
             );
         }
     }
@@ -3072,35 +3176,27 @@ pub const Database = struct {
         txn: *Transaction,
         node_id: NodeId,
         label_ids: []const symbols_mod.SymbolId,
+        scratch: *WalCommitScratch,
     ) DatabaseError!void {
         const tm = &(self.txn_manager orelse return DatabaseError.TransactionsNotEnabled);
 
-        var label_names: std.ArrayListUnmanaged([]const u8) = .empty;
-        defer {
-            for (label_names.items) |label_name| {
-                self.allocator.free(label_name);
-            }
-            label_names.deinit(self.allocator);
-        }
-
+        scratch.label_names.clearRetainingCapacity();
         for (label_ids) |label_id| {
-            const label_name = self.symbol_table.resolve(label_id) catch return DatabaseError.IoError;
-            label_names.append(self.allocator, label_name) catch {
-                self.allocator.free(label_name);
+            const label_name = try scratch.resolveSymbol(self, label_id);
+            scratch.label_names.append(self.allocator, label_name) catch {
                 return DatabaseError.OutOfMemory;
             };
         }
 
-        const payload_buf = self.allocator.alloc(
-            u8,
-            wal_payload.nodeInsertSize(label_names.items),
-        ) catch return DatabaseError.OutOfMemory;
-        defer self.allocator.free(payload_buf);
+        const payload_buf = try scratch.payloadBuf(
+            self.allocator,
+            wal_payload.nodeInsertSize(scratch.label_names.items),
+        );
 
         const payload = wal_payload.serializeNodeInsert(
             payload_buf,
             node_id,
-            label_names.items,
+            scratch.label_names.items,
         ) catch return DatabaseError.IoError;
 
         _ = tm.logOperation(txn, .insert, payload) catch |err| return mapTxnError(err);
@@ -3111,14 +3207,14 @@ pub const Database = struct {
         txn: *Transaction,
         node_id: NodeId,
         state: TxnNodeState,
+        scratch: *WalCommitScratch,
     ) DatabaseError!void {
         const tm = &(self.txn_manager orelse return DatabaseError.TransactionsNotEnabled);
 
-        const payload_buf = self.allocator.alloc(
-            u8,
+        const payload_buf = try scratch.payloadBuf(
+            self.allocator,
             wal_payload.nodeDeleteSize(state.labels.len, 0),
-        ) catch return DatabaseError.OutOfMemory;
-        defer self.allocator.free(payload_buf);
+        );
 
         const payload = wal_payload.serializeNodeDelete(
             payload_buf,
@@ -3137,25 +3233,20 @@ pub const Database = struct {
         key_id: symbols_mod.SymbolId,
         old_value: ?PropertyValue,
         new_value: ?PropertyValue,
+        scratch: *WalCommitScratch,
     ) DatabaseError!void {
         const tm = &(self.txn_manager orelse return DatabaseError.TransactionsNotEnabled);
 
-        const key = self.symbol_table.resolve(key_id) catch return DatabaseError.IoError;
-        defer self.allocator.free(key);
-
-        const old_value_bytes = try self.serializePropertyValueAlloc(old_value);
-        defer if (old_value_bytes) |bytes| self.allocator.free(bytes);
-
-        const new_value_bytes = try self.serializePropertyValueAlloc(new_value);
-        defer if (new_value_bytes) |bytes| self.allocator.free(bytes);
+        const key = try scratch.resolveSymbol(self, key_id);
+        const old_value_bytes = try WalCommitScratch.serializePropertyValue(self.allocator, &scratch.old_val, old_value);
+        const new_value_bytes = try WalCommitScratch.serializePropertyValue(self.allocator, &scratch.new_val, new_value);
 
         const old_len = if (old_value_bytes) |bytes| bytes.len else 0;
         const new_slice = new_value_bytes orelse &[_]u8{};
-        const payload_buf = self.allocator.alloc(
-            u8,
+        const payload_buf = try scratch.payloadBuf(
+            self.allocator,
             wal_payload.propertyUpdateSize(key.len, old_len, new_slice.len),
-        ) catch return DatabaseError.OutOfMemory;
-        defer self.allocator.free(payload_buf);
+        );
 
         const payload = wal_payload.serializePropertyUpdate(
             payload_buf,
@@ -3174,16 +3265,12 @@ pub const Database = struct {
         payload_type: wal_payload.PayloadType,
         node_id: NodeId,
         label_id: symbols_mod.SymbolId,
+        scratch: *WalCommitScratch,
     ) DatabaseError!void {
         const tm = &(self.txn_manager orelse return DatabaseError.TransactionsNotEnabled);
 
-        const label = self.symbol_table.resolve(label_id) catch return DatabaseError.IoError;
-        defer self.allocator.free(label);
-
-        const payload_buf = self.allocator.alloc(u8, 1 + 8 + 2 + label.len) catch {
-            return DatabaseError.OutOfMemory;
-        };
-        defer self.allocator.free(payload_buf);
+        const label = try scratch.resolveSymbol(self, label_id);
+        const payload_buf = try scratch.payloadBuf(self.allocator, 1 + 8 + 2 + label.len);
 
         const payload = switch (payload_type) {
             .label_add => wal_payload.serializeLabelAdd(payload_buf, node_id, label),
@@ -3201,17 +3288,15 @@ pub const Database = struct {
         source: NodeId,
         target: NodeId,
         edge_type_id: symbols_mod.SymbolId,
+        scratch: *WalCommitScratch,
     ) DatabaseError!void {
         const tm = &(self.txn_manager orelse return DatabaseError.TransactionsNotEnabled);
 
-        const edge_type = self.symbol_table.resolve(edge_type_id) catch return DatabaseError.IoError;
-        defer self.allocator.free(edge_type);
-
-        const payload_buf = self.allocator.alloc(
-            u8,
+        const edge_type = try scratch.resolveSymbol(self, edge_type_id);
+        const payload_buf = try scratch.payloadBuf(
+            self.allocator,
             wal_payload.edgeInsertSize(edge_type),
-        ) catch return DatabaseError.OutOfMemory;
-        defer self.allocator.free(payload_buf);
+        );
 
         const payload = wal_payload.serializeEdgeInsert(
             payload_buf,
@@ -3230,6 +3315,7 @@ pub const Database = struct {
         edge_id: EdgeId,
         state: TxnEdgeState,
         record_type: WalRecordType,
+        scratch: *WalCommitScratch,
     ) DatabaseError!void {
         const tm = &(self.txn_manager orelse return DatabaseError.TransactionsNotEnabled);
 
@@ -3241,11 +3327,10 @@ pub const Database = struct {
         }
         defer if (owns_prop_bytes) self.allocator.free(prop_bytes);
 
-        const payload_buf = self.allocator.alloc(
-            u8,
+        const payload_buf = try scratch.payloadBuf(
+            self.allocator,
             wal_payload.edgeDeleteSize(prop_bytes.len),
-        ) catch return DatabaseError.OutOfMemory;
-        defer self.allocator.free(payload_buf);
+        );
 
         const payload = wal_payload.serializeEdgeDelete(
             payload_buf,
@@ -3266,25 +3351,20 @@ pub const Database = struct {
         key_id: symbols_mod.SymbolId,
         old_value: ?PropertyValue,
         new_value: ?PropertyValue,
+        scratch: *WalCommitScratch,
     ) DatabaseError!void {
         const tm = &(self.txn_manager orelse return DatabaseError.TransactionsNotEnabled);
 
-        const key = self.symbol_table.resolve(key_id) catch return DatabaseError.IoError;
-        defer self.allocator.free(key);
-
-        const old_value_bytes = try self.serializePropertyValueAlloc(old_value);
-        defer if (old_value_bytes) |bytes| self.allocator.free(bytes);
-
-        const new_value_bytes = try self.serializePropertyValueAlloc(new_value);
-        defer if (new_value_bytes) |bytes| self.allocator.free(bytes);
+        const key = try scratch.resolveSymbol(self, key_id);
+        const old_value_bytes = try WalCommitScratch.serializePropertyValue(self.allocator, &scratch.old_val, old_value);
+        const new_value_bytes = try WalCommitScratch.serializePropertyValue(self.allocator, &scratch.new_val, new_value);
 
         const old_len = if (old_value_bytes) |bytes| bytes.len else 0;
         const new_slice = new_value_bytes orelse &[_]u8{};
-        const payload_buf = self.allocator.alloc(
-            u8,
+        const payload_buf = try scratch.payloadBuf(
+            self.allocator,
             wal_payload.edgePropertyUpdateSize(key.len, old_len, new_slice.len),
-        ) catch return DatabaseError.OutOfMemory;
-        defer self.allocator.free(payload_buf);
+        );
 
         const payload = wal_payload.serializeEdgePropertyUpdate(
             payload_buf,
@@ -6502,17 +6582,19 @@ pub const Database = struct {
             return DatabaseError.ValueTooLarge;
         }
 
+        var next_state = state;
         if (overlay.node_states.getPtr(node_id)) |existing| {
+            next_state.created_in_txn = next_state.created_in_txn or existing.created_in_txn;
             existing.deinit(self.allocator);
-            existing.* = state;
+            existing.* = next_state;
         } else {
-            overlay.node_states.put(self.allocator, node_id, state) catch {
-                var owned_state = state;
+            overlay.node_states.put(self.allocator, node_id, next_state) catch {
+                var owned_state = next_state;
                 owned_state.deinit(self.allocator);
                 return DatabaseError.OutOfMemory;
             };
         }
-        try noteOverlayNode(overlay, self.allocator, node_id, state);
+        try noteOverlayNode(overlay, self.allocator, node_id, next_state);
     }
 
     /// Note a staged node under its values for the declarations that index
@@ -6607,31 +6689,33 @@ pub const Database = struct {
             return DatabaseError.ValueTooLarge;
         }
 
+        var next_state = state;
         if (overlay.edge_states.getPtr(edge_id)) |existing| {
-            if (state.exists and !existing.exists) {
-                indexOverlayEdge(self.allocator, overlay, edge_id, state) catch {
-                    var owned_state = state;
+            next_state.created_in_txn = next_state.created_in_txn or existing.created_in_txn;
+            if (next_state.exists and !existing.exists) {
+                indexOverlayEdge(self.allocator, overlay, edge_id, next_state) catch {
+                    var owned_state = next_state;
                     owned_state.deinit(self.allocator);
                     return DatabaseError.OutOfMemory;
                 };
             }
             existing.deinit(self.allocator);
-            existing.* = state;
+            existing.* = next_state;
         } else {
-            if (state.exists) {
-                indexOverlayEdge(self.allocator, overlay, edge_id, state) catch {
-                    var owned_state = state;
+            if (next_state.exists) {
+                indexOverlayEdge(self.allocator, overlay, edge_id, next_state) catch {
+                    var owned_state = next_state;
                     owned_state.deinit(self.allocator);
                     return DatabaseError.OutOfMemory;
                 };
             }
-            overlay.edge_states.put(self.allocator, edge_id, state) catch {
-                var owned_state = state;
+            overlay.edge_states.put(self.allocator, edge_id, next_state) catch {
+                var owned_state = next_state;
                 owned_state.deinit(self.allocator);
                 return DatabaseError.OutOfMemory;
             };
         }
-        try noteOverlayEdge(overlay, self.allocator, edge_id, state);
+        try noteOverlayEdge(overlay, self.allocator, edge_id, next_state);
     }
 
     /// File a pending edge under its endpoints in `edges_by_node`. A
@@ -7136,6 +7220,7 @@ pub const Database = struct {
 
                 try self.storeNodeOverlayState(overlay, node_id, .{
                     .exists = true,
+                    .created_in_txn = true,
                     .labels = label_ids,
                     .properties = self.allocator.alloc(node_mod.Property, 0) catch return DatabaseError.OutOfMemory,
                 });
@@ -8602,6 +8687,7 @@ pub const Database = struct {
                 const edge_id = self.edge_store.reserveNextEdgeId();
                 try self.storeEdgeOverlayState(overlay, edge_id, .{
                     .exists = true,
+                    .created_in_txn = true,
                     .source = source,
                     .target = target,
                     .edge_type = type_id,

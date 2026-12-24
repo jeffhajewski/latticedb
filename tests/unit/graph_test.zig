@@ -46,6 +46,7 @@ test "symbols: same string always returns same id" {
     var forward_tree = try BTree.init(allocator, db.bp);
     var reverse_tree = try BTree.init(allocator, db.bp);
     var table = SymbolTable.init(allocator, &forward_tree, &reverse_tree);
+    defer table.deinit();
 
     // Intern a string
     const id1 = try table.intern("Person");
@@ -65,6 +66,7 @@ test "symbols: different strings get different ids" {
     var forward_tree = try BTree.init(allocator, db.bp);
     var reverse_tree = try BTree.init(allocator, db.bp);
     var table = SymbolTable.init(allocator, &forward_tree, &reverse_tree);
+    defer table.deinit();
 
     const id1 = try table.intern("Person");
     const id2 = try table.intern("Company");
@@ -83,6 +85,7 @@ test "symbols: id resolves back to original string" {
     var forward_tree = try BTree.init(allocator, db.bp);
     var reverse_tree = try BTree.init(allocator, db.bp);
     var table = SymbolTable.init(allocator, &forward_tree, &reverse_tree);
+    defer table.deinit();
 
     const test_strings = [_][]const u8{ "Person", "name", "KNOWS", "email" };
     var ids: [4]SymbolId = undefined;
@@ -108,6 +111,7 @@ test "symbols: empty string handled" {
     var forward_tree = try BTree.init(allocator, db.bp);
     var reverse_tree = try BTree.init(allocator, db.bp);
     var table = SymbolTable.init(allocator, &forward_tree, &reverse_tree);
+    defer table.deinit();
 
     // Empty string should be valid
     const id = try table.intern("");
@@ -129,6 +133,7 @@ test "symbols: unicode strings interned correctly" {
     var forward_tree = try BTree.init(allocator, db.bp);
     var reverse_tree = try BTree.init(allocator, db.bp);
     var table = SymbolTable.init(allocator, &forward_tree, &reverse_tree);
+    defer table.deinit();
 
     const unicode_strings = [_][]const u8{
         "日本語", // Japanese
@@ -153,6 +158,7 @@ test "symbols: contains returns correct status" {
     var forward_tree = try BTree.init(allocator, db.bp);
     var reverse_tree = try BTree.init(allocator, db.bp);
     var table = SymbolTable.init(allocator, &forward_tree, &reverse_tree);
+    defer table.deinit();
 
     try std.testing.expect(!table.contains("test"));
 
@@ -170,6 +176,7 @@ test "symbols: count reflects actual interned symbols" {
     var forward_tree = try BTree.init(allocator, db.bp);
     var reverse_tree = try BTree.init(allocator, db.bp);
     var table = SymbolTable.init(allocator, &forward_tree, &reverse_tree);
+    defer table.deinit();
 
     try std.testing.expectEqual(@as(u32, 0), table.count());
 

@@ -56,6 +56,14 @@ pub const SymbolTable = struct {
     reverse: *BTree,
     /// Next available symbol ID
     next_id: SymbolId,
+    /// Thread-safe in-memory bidirectional cache
+    cache_mutex: @import("compat").Mutex = .{},
+    /// Cached string -> symbol_id (keys alias `by_id` values)
+    by_name: std.StringHashMapUnmanaged(SymbolId) = .empty,
+    /// Cached symbol_id -> owned heap string (stable until `deinit`)
+    by_id: std.AutoHashMapUnmanaged(SymbolId, []u8) = .empty,
+    /// True when `by_name` and `by_id` hold every symbol in the B+Trees
+    cache_complete: bool = false,
 
     const Self = @This();
 
@@ -67,7 +75,10 @@ pub const SymbolTable = struct {
             .reverse = reverse,
             .next_id = USER_SYMBOL_START,
         };
-        self.next_id = self.loadNextId() catch USER_SYMBOL_START;
+        self.next_id = self.loadNextId() catch blk: {
+            self.cache_complete = false;
+            break :blk USER_SYMBOL_START;
+        };
         return self;
     }
 
@@ -85,18 +96,49 @@ pub const SymbolTable = struct {
             .reverse = reverse,
             .next_id = USER_SYMBOL_START,
         };
+        errdefer self.deinit();
         self.next_id = try self.loadNextId();
         return self;
     }
 
-    /// The next free id, found by walking the id -> name tree. Unlike the
-    /// node id counter this is not kept in the file header, because the walk
-    /// is cheap at any size the table can reach (ReleaseFast, Apple M-series,
-    /// warm cache: about 1 us for 200 symbols, 5 us for 2,000, 170 us at
-    /// 64,000, against an open of 120-830 us), and a symbol id is never freed,
-    /// so the highest one in the tree is always the last handed out.
+    pub fn deinit(self: *Self) void {
+        var it = self.by_id.valueIterator();
+        while (it.next()) |owned| {
+            self.allocator.free(owned.*);
+        }
+        self.by_name.deinit(self.allocator);
+        self.by_id.deinit(self.allocator);
+        self.cache_complete = false;
+    }
+
+    fn cacheEntryLocked(self: *Self, id: SymbolId, name: []const u8) bool {
+        if (self.by_id.contains(id)) return true;
+        const owned = self.allocator.dupe(u8, name) catch return false;
+        self.by_id.put(self.allocator, id, owned) catch {
+            self.allocator.free(owned);
+            return false;
+        };
+        self.by_name.put(self.allocator, owned, id) catch {
+            _ = self.by_id.remove(id);
+            self.allocator.free(owned);
+            return false;
+        };
+        return true;
+    }
+
+    fn cacheEntry(self: *Self, id: SymbolId, name: []const u8) void {
+        self.cache_mutex.lock();
+        defer self.cache_mutex.unlock();
+        if (!self.cacheEntryLocked(id, name)) {
+            self.cache_complete = false;
+        }
+    }
+
+    /// The next free id, found by walking the id -> name tree, which also
+    /// warms the in-memory symbol cache in one sequential pass.
     fn loadNextId(self: *Self) SymbolError!SymbolId {
         var max_id: SymbolId = USER_SYMBOL_START - 1;
+        var all_cached = true;
         var iter = self.reverse.range(null, null) catch |err| {
             return mapBTreeError(err);
         };
@@ -110,8 +152,14 @@ pub const SymbolTable = struct {
             if (symbol_id >= USER_SYMBOL_START and symbol_id > max_id) {
                 max_id = symbol_id;
             }
+            if (symbol_id != NULL_SYMBOL) {
+                if (!self.cacheEntryLocked(symbol_id, entry.value)) {
+                    all_cached = false;
+                }
+            }
         }
 
+        self.cache_complete = all_cached;
         if (max_id < USER_SYMBOL_START) return USER_SYMBOL_START;
         return max_id + 1;
     }
@@ -127,13 +175,12 @@ pub const SymbolTable = struct {
             if (err != SymbolError.NotFound) return err;
         }
 
-        // Allocate new symbol ID
+        // Allocate new symbol ID (committed only after both B+Trees succeed)
         if (self.next_id == MAX_SYMBOL_ID) {
             return SymbolError.TableFull;
         }
 
         const new_id = self.next_id;
-        self.next_id += 1;
 
         // Insert into forward table (string -> id)
         var id_bytes: [2]u8 = undefined;
@@ -143,16 +190,31 @@ pub const SymbolTable = struct {
             return mapBTreeError(err);
         };
 
-        // Insert into reverse table (id -> string)
+        // Insert into reverse table (id -> string); roll back forward on error
         self.reverse.insert(&id_bytes, string) catch |err| {
+            self.forward.delete(string) catch {};
             return mapBTreeError(err);
         };
+
+        self.next_id = new_id + 1;
+        self.cacheEntry(new_id, string);
 
         return new_id;
     }
 
     /// Look up a symbol ID by string
     pub fn lookup(self: *Self, string: []const u8) SymbolError!SymbolId {
+        {
+            self.cache_mutex.lock();
+            defer self.cache_mutex.unlock();
+            if (self.by_name.get(string)) |cached_id| {
+                return cached_id;
+            }
+            if (self.cache_complete) {
+                return SymbolError.NotFound;
+            }
+        }
+
         const result = self.forward.getBorrowed(string) catch |err| {
             return mapBTreeError(err);
         };
@@ -161,17 +223,37 @@ pub const SymbolTable = struct {
             var value = borrowed;
             defer value.release();
             if (value.bytes.len == 2) {
-                return std.mem.readInt(u16, value.bytes[0..2], .little);
+                const id = std.mem.readInt(u16, value.bytes[0..2], .little);
+                self.cacheEntry(id, string);
+                return id;
             }
         }
 
         return SymbolError.NotFound;
     }
 
-    /// Resolve a symbol ID to its string
-    pub fn resolve(self: *Self, id: SymbolId) SymbolError![]const u8 {
+    /// Return a borrowed slice for `id` when present in the in-memory cache
+    /// (valid for the lifetime of `SymbolTable`), or `null` if uncached and
+    /// `cache_complete` is false so the caller must fall back to `resolve`.
+    pub fn resolveBorrowed(self: *Self, id: SymbolId) SymbolError!?[]const u8 {
         if (id == NULL_SYMBOL) {
             return SymbolError.InvalidSymbol;
+        }
+        self.cache_mutex.lock();
+        defer self.cache_mutex.unlock();
+        if (self.by_id.get(id)) |cached| {
+            return cached;
+        }
+        if (self.cache_complete) {
+            return SymbolError.NotFound;
+        }
+        return null;
+    }
+
+    /// Resolve a symbol ID to its string (caller owns returned slice)
+    pub fn resolve(self: *Self, id: SymbolId) SymbolError![]const u8 {
+        if (try self.resolveBorrowed(id)) |cached| {
+            return self.allocator.dupe(u8, cached) catch return SymbolError.OutOfMemory;
         }
 
         var id_bytes: [2]u8 = undefined;
@@ -183,7 +265,7 @@ pub const SymbolTable = struct {
 
         if (result) |value| {
             defer self.reverse.freeValue(value);
-            // Copy to allocated memory since btree buffer is temporary
+            self.cacheEntry(id, value);
             const copy = self.allocator.alloc(u8, value.len) catch {
                 return SymbolError.OutOfMemory;
             };
@@ -196,7 +278,11 @@ pub const SymbolTable = struct {
 
     /// Check if a string is already interned
     pub fn contains(self: *Self, string: []const u8) bool {
-        return self.forward.contains(string) catch false;
+        if (self.lookup(string)) |_| {
+            return true;
+        } else |_| {
+            return false;
+        }
     }
 
     /// Get the number of interned symbols
@@ -252,6 +338,7 @@ test "symbol table intern and lookup" {
     var reverse_tree = try BTree.init(allocator, &bp);
 
     var symbols = SymbolTable.init(allocator, &forward_tree, &reverse_tree);
+    defer symbols.deinit();
 
     // Intern some strings
     const id1 = try symbols.intern("Person");
@@ -307,6 +394,7 @@ test "symbol table not found" {
     var reverse_tree = try BTree.init(allocator, &bp);
 
     var symbols = SymbolTable.init(allocator, &forward_tree, &reverse_tree);
+    defer symbols.deinit();
 
     // Lookup non-existent symbol
     try std.testing.expectError(SymbolError.NotFound, symbols.lookup("nonexistent"));
@@ -342,8 +430,50 @@ test "symbol table reload continues symbol ids" {
     var reverse_tree = try BTree.init(allocator, &bp);
 
     var symbols = SymbolTable.init(allocator, &forward_tree, &reverse_tree);
+    defer symbols.deinit();
     try std.testing.expectEqual(USER_SYMBOL_START, try symbols.intern("Person"));
 
-    var reopened = SymbolTable.init(allocator, &forward_tree, &reverse_tree);
+    var reopened = try SymbolTable.initChecked(allocator, &forward_tree, &reverse_tree);
+    defer reopened.deinit();
+    try std.testing.expectEqualStrings("Person", (try reopened.resolveBorrowed(USER_SYMBOL_START)).?);
+    try std.testing.expectError(SymbolError.NotFound, reopened.lookup("Missing"));
     try std.testing.expectEqual(USER_SYMBOL_START + 1, try reopened.intern("Company"));
+}
+
+test "symbol table intern rolls back forward tree and preserves next_id on reverse insert error" {
+    const allocator = std.testing.allocator;
+
+    const vfs = lattice.storage.vfs;
+    const buffer_pool = lattice.storage.buffer_pool;
+    const page_manager = lattice.storage.page_manager;
+
+    var posix_vfs = vfs.PosixVfs.init(allocator);
+    const vfs_impl = posix_vfs.vfs();
+
+    const db_path = "/tmp/lattice_symbol_rollback_test.db";
+    vfs_impl.delete(db_path) catch {};
+
+    var pm = try page_manager.PageManager.init(allocator, vfs_impl, db_path, .{ .create = true });
+    defer {
+        pm.deinit();
+        vfs_impl.delete(db_path) catch {};
+    }
+
+    var bp = try buffer_pool.BufferPool.init(allocator, &pm, 64 * 4096);
+    defer bp.deinit();
+
+    var forward_tree = try BTree.init(allocator, &bp);
+    var reverse_tree = try BTree.init(allocator, &bp);
+
+    var symbols = SymbolTable.init(allocator, &forward_tree, &reverse_tree);
+    defer symbols.deinit();
+
+    // Force reverse.insert for USER_SYMBOL_START to fail with DuplicateKey.
+    var occupied_id: [2]u8 = undefined;
+    std.mem.writeInt(u16, &occupied_id, USER_SYMBOL_START, .little);
+    try reverse_tree.insert(&occupied_id, "conflict");
+
+    try std.testing.expectError(SymbolError.BTreeError, symbols.intern("Person"));
+    try std.testing.expectEqual(USER_SYMBOL_START, symbols.next_id);
+    try std.testing.expect(!try forward_tree.contains("Person"));
 }

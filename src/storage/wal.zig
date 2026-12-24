@@ -776,8 +776,8 @@ pub const WalManager = struct {
             self.current_frame_data[0..self.current_frame_header.data_size],
         );
 
-        // Build complete frame
-        var frame_buf: [MAX_FRAME_SIZE]u8 = [_]u8{0} ** MAX_FRAME_SIZE;
+        // Build complete frame without zeroing unused MAX_FRAME_SIZE tail bytes
+        var frame_buf: [MAX_FRAME_SIZE]u8 = undefined;
         const frame = frame_buf[0..self.frame_size];
         const header_bytes = std.mem.asBytes(&self.current_frame_header);
         @memcpy(frame[0..@sizeOf(WalFrameHeader)], header_bytes);

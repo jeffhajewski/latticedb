@@ -1282,7 +1282,7 @@ pub const HnswIndex = struct {
             var is_diverse = true;
             for (selected_vecs_buf[0..selected_vecs_len]) |sel_vec| {
                 const dist_to_selected = self.distance_fn(cand_vec.data, sel_vec.data);
-                if (dist_to_selected <= candidate.distance) {
+                if (dist_to_selected < candidate.distance) {
                     is_diverse = false;
                     break;
                 }
@@ -2087,7 +2087,7 @@ pub const HnswIndex = struct {
                 var diverse = true;
                 for (kept_buf[0..kept]) |kept_id| {
                     const kept_entry = self.nodes.get(kept_id).?;
-                    if (try self.distanceTo(candidate_vec.data, kept_entry.vector_loc) <= candidate.distance) {
+                    if (try self.distanceTo(candidate_vec.data, kept_entry.vector_loc) < candidate.distance) {
                         diverse = false;
                         break;
                     }
@@ -3177,5 +3177,45 @@ test "hnsw loadFromTree restores pool page count and reuses freed slots across r
             try loaded.insert(id, &v);
         }
         try std.testing.expectEqual(saved_pool_pages, loaded.connection_pool.total_pages);
+    }
+}
+
+test "hnsw heuristic preserves cross-subspace bridges across orthogonal cosine clusters" {
+    const allocator = std.testing.allocator;
+    const vfs = lattice.storage.vfs;
+    const page_manager = lattice.storage.page_manager;
+
+    const dims = 8;
+    const count = 400;
+    const probe = [_]f32{1.0} ** dims;
+
+    for ([_]u64{ 8, 17, 25, 39 }) |seed| {
+        var posix_vfs = vfs.PosixVfs.init(allocator);
+        const vfs_impl = posix_vfs.vfs();
+        const db_path = "/tmp/lattice_hnsw_orthogonal_bridges_test.db";
+        vfs_impl.delete(db_path) catch {};
+        var pm = try page_manager.PageManager.init(allocator, vfs_impl, db_path, .{ .create = true });
+        defer {
+            pm.deinit();
+            vfs_impl.delete(db_path) catch {};
+        }
+        var bp = try buffer_pool.BufferPool.init(allocator, &pm, 128 * 4096);
+        defer bp.deinit();
+        var vs = try VectorStorage.init(allocator, &bp, dims);
+        defer vs.deinit();
+        var index = HnswIndex.init(allocator, &bp, &vs, .{ .dimensions = dims });
+        defer index.deinit();
+        index.rng = std.Random.DefaultPrng.init(seed);
+
+        for (0..count) |i| {
+            var v = [_]f32{0.0} ** dims;
+            v[i % dims] = 1.0;
+            v[(i + 3) % dims] = @floatFromInt(i + 1);
+            try index.insert(i + 1, &v);
+        }
+
+        const results = try index.search(&probe, count, count);
+        defer index.freeResults(results);
+        try std.testing.expectEqual(@as(usize, count), results.len);
     }
 }

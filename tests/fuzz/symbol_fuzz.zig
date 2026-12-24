@@ -86,6 +86,7 @@ const FuzzSymbolTable = struct {
     }
 
     fn deinit(self: *FuzzSymbolTable) void {
+        self.table.deinit();
         // BTree doesn't have deinit - cleaned up with buffer pool
         self.bp.deinit();
         self.pm.deinit();

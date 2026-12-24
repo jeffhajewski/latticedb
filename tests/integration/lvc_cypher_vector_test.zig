@@ -404,3 +404,89 @@ test "lvc: without a vector index a <=> WHERE search says so, and <=> elsewhere 
         try std.testing.expectEqualStrings(want, row.values[0].string_val);
     }
 }
+
+test "lvc: conjunctive hybrid WHERE runs HNSW and FTS together and preserves distance and score()" {
+    const path = "/tmp/lvc_cypher_hybrid_conjunctive.ltdb";
+    cleanup(path);
+    defer cleanup(path);
+
+    var db = try Database.open(std.testing.allocator, path, .{ .create = true, .config = .{
+        .enable_fts = true,
+        .enable_vector = true,
+        .vector_dimensions = dims,
+        .vector_metric = .cosine,
+    } });
+    defer db.close();
+
+    try db.createNodeFtsIndex("Doc", "title");
+    try db.createNodeFtsIndex("Doc", "content");
+    try db.createNodePropertyIndex("Doc", "year");
+
+    var author_keep: NodeId = undefined;
+    {
+        var result = try db.query(
+            "CREATE (a1:Author {name: 'Ada'})-[:WROTE]->(d1:Doc {title: 'Graph RAG', content: 'neural networks and retrieval', year: 2025, embedding: [1.0, 0.0]}), " ++
+                "(c1:Chunk {cid: 1, embedding: [0.98, 0.2]})-[:PART_OF]->(d1), " ++
+                "(c2:Chunk {cid: 2, embedding: [0.0, 1.0]})-[:PART_OF]->(d1), " ++
+                "(a2:Author {name: 'Bob'})-[:WROTE]->(d2:Doc {title: 'Baking Bread', content: 'sourdough starter recipe', year: 2025, embedding: [1.0, 0.0]}), " ++
+                "(c3:Chunk {cid: 3, embedding: [1.0, 0.0]})-[:PART_OF]->(d2), " ++
+                "(d3:Doc {title: 'Neural History', content: 'early perceptrons', year: 2019, embedding: [0.95, 0.31225]}) " ++
+                "RETURN id(a1)",
+        );
+        defer result.deinit();
+        author_keep = @intCast(result.rows[0].values[0].int_val);
+    }
+
+    var params = std.StringHashMap(lattice.core.types.PropertyValue).init(std.testing.allocator);
+    defer params.deinit();
+    const qvec = [_]f32{ 1.0, 0.0 };
+    try params.put("q", .{ .vector_val = &qvec });
+    try params.put("aid", .{ .int_val = @intCast(author_keep) });
+
+    // Multi-hop hybrid RAG: vector threshold on Chunk AND FTS match on Doc
+    // preserves both cached vector distance and BM25 score(doc).
+    {
+        var res = try db.queryWithParams(
+            "MATCH (c:Chunk)-[:PART_OF]->(d:Doc) " ++
+                "WHERE c.embedding <=> $q < 0.2 AND d.content @@ 'neural' " ++
+                "RETURN c.cid, d.title, c.embedding <=> $q AS dist, score(d) AS bm25",
+            &params,
+        );
+        defer res.deinit();
+        try std.testing.expectEqual(@as(usize, 1), res.rowCount());
+        try std.testing.expectEqual(@as(i64, 1), res.rows[0].values[0].int_val);
+        try std.testing.expectEqualStrings("Graph RAG", res.rows[0].values[1].string_val);
+        try std.testing.expect(res.rows[0].values[2].float_val < 0.2);
+        try std.testing.expect(res.rows[0].values[3].float_val > 0.0);
+    }
+
+    // Single-node hybrid query with flipped threshold `0.2 > (d.embedding <=> $q)`,
+    // FTS OR-disjunction, and indexed property range `d.year >= 2024`.
+    {
+        var res = try db.queryWithParams(
+            "MATCH (d:Doc) " ++
+                "WHERE 0.2 > (d.embedding <=> $q) AND (d.title @@ 'neural' OR d.content @@ 'neural') AND d.year >= 2024 " ++
+                "RETURN d.title, d.embedding <=> $q AS dist, score(d) AS bm25",
+            &params,
+        );
+        defer res.deinit();
+        try std.testing.expectEqual(@as(usize, 1), res.rowCount());
+        try std.testing.expectEqualStrings("Graph RAG", res.rows[0].values[0].string_val);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.0), res.rows[0].values[1].float_val, 1e-5);
+        try std.testing.expect(res.rows[0].values[2].float_val > 0.0);
+    }
+
+    // NodeIdSeek on non-search variable `a` is preserved alongside FTS search on `d`.
+    {
+        var res = try db.queryWithParams(
+            "MATCH (a:Author)-[:WROTE]->(d:Doc) " ++
+                "WHERE id(a) = $aid AND d.content @@ 'neural' " ++
+                "RETURN d.title, score(d) AS bm25",
+            &params,
+        );
+        defer res.deinit();
+        try std.testing.expectEqual(@as(usize, 1), res.rowCount());
+        try std.testing.expectEqualStrings("Graph RAG", res.rows[0].values[0].string_val);
+        try std.testing.expect(res.rows[0].values[1].float_val > 0.0);
+    }
+}

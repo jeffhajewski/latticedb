@@ -1283,7 +1283,7 @@ pub const QueryPlanner = struct {
                     const id_seek: ?IdSeek = blk: {
                         const variable_name = node_var_name orelse break :blk null;
                         const condition = where_hint orelse break :blk null;
-                        if (hasSearchConjunct(condition)) break :blk null;
+                        if (hasSearchConjunctOn(variable_name, condition)) break :blk null;
                         break :blk findWhereIdSeek(variable_name, condition);
                     };
 
@@ -2193,10 +2193,9 @@ pub const QueryPlanner = struct {
         where_hint: ?*const ast.Expression,
         first_scan: bool,
     ) PlannerError!?RangeChoice {
-        // Vector and full-text predicates plan their own access paths from
-        // the WHERE as written, and emit their rows nearest or best first,
-        // not in the index's order.
-        const searches = if (where_hint) |condition| hasSearchConjunct(condition) else false;
+        // Vector and full-text predicates emit their rows nearest or best
+        // first, not in the property index's order, so an ordered scan cannot
+        // elide a sort above them; range narrowing in id order still applies.
         const search_branch = if (where_hint) |condition| hasSearchBranch(condition) else false;
         var hint: ?OrderHint = null;
         if (first_scan and !search_branch) {
@@ -2208,7 +2207,7 @@ pub const QueryPlanner = struct {
         var conjuncts: [MAX_RANGE_CONJUNCTS]RangeConjunct = undefined;
         var count: usize = 0;
         if (where_hint) |condition| {
-            if (!searches) collectRangeConjuncts(variable_name, condition, false, &conjuncts, &count);
+            collectRangeConjuncts(variable_name, condition, false, &conjuncts, &count);
         }
 
         var chosen_property: ?[]const u8 = null;
@@ -2259,7 +2258,7 @@ pub const QueryPlanner = struct {
             .property = property,
             .conditions = conditions.toOwnedSlice(self.allocator) catch return PlannerError.OutOfMemory,
             .descending = ordered and hint.?.descending,
-            .id_order = !ordered and self.query_sorts,
+            .id_order = !ordered and (self.query_sorts or search_branch),
         };
     }
 
@@ -2293,7 +2292,7 @@ pub const QueryPlanner = struct {
         }
         if (variable_name) |name| {
             if (where_hint) |condition| {
-                if (!hasSearchConjunct(condition)) collectRangeConjuncts(name, condition, true, &conjuncts, &count);
+                if (!hasSearchConjunctOn(name, condition)) collectRangeConjuncts(name, condition, true, &conjuncts, &count);
             }
         }
         const property = for (conjuncts[0..count]) |conjunct| {
@@ -2330,6 +2329,29 @@ pub const QueryPlanner = struct {
         return false;
     }
 
+    fn searchConjunctVariable(expr: *const ast.Expression) ?[]const u8 {
+        const binary = switch (expr.*) {
+            .binary => |binary| binary,
+            else => return null,
+        };
+        const search_bin: *const ast.BinaryExpr = switch (binary.operator) {
+            .vector_distance, .fts_match => binary,
+            .lt, .lte => if (binary.left.* == .binary and binary.left.binary.operator == .vector_distance)
+                binary.left.binary
+            else
+                return null,
+            .gt, .gte => if (binary.right.* == .binary and binary.right.binary.operator == .vector_distance)
+                binary.right.binary
+            else
+                return null,
+            else => return null,
+        };
+        if (search_bin.left.* == .property_access and search_bin.left.property_access.object.* == .variable) {
+            return search_bin.left.property_access.object.variable.name;
+        }
+        return null;
+    }
+
     /// Whether a conjunct of `expr` is a vector or full-text predicate.
     fn hasSearchConjunct(expr: *const ast.Expression) bool {
         const binary = switch (expr.*) {
@@ -2340,8 +2362,22 @@ pub const QueryPlanner = struct {
             .and_ => return hasSearchConjunct(binary.left) or hasSearchConjunct(binary.right),
             .vector_distance, .fts_match => return true,
             .lt, .lte => return binary.left.* == .binary and binary.left.binary.operator == .vector_distance,
+            .gt, .gte => return binary.right.* == .binary and binary.right.binary.operator == .vector_distance,
             else => return false,
         }
+    }
+
+    /// Whether a conjunct of `expr` is a vector or full-text predicate on `variable_name`.
+    fn hasSearchConjunctOn(variable_name: []const u8, expr: *const ast.Expression) bool {
+        const binary = switch (expr.*) {
+            .binary => |binary| binary,
+            else => return false,
+        };
+        if (binary.operator == .and_) {
+            return hasSearchConjunctOn(variable_name, binary.left) or hasSearchConjunctOn(variable_name, binary.right);
+        }
+        const named = searchConjunctVariable(expr) orelse return false;
+        return std.mem.eql(u8, named, variable_name);
     }
 
     /// Whether `expr` holds a vector or full-text predicate as a conjunct or
@@ -2508,6 +2544,8 @@ pub const QueryPlanner = struct {
         // A seek answers only the WHERE of its own MATCH, planned next.
         defer self.fts_seek_mask = 0;
 
+        const standalone_where = !(where.condition.* == .binary and where.condition.binary.operator == .and_);
+
         // What an index range scan below already answers is left out.
         var condition: *const ast.Expression = where.condition;
         if (self.consumed_conjuncts.items.len > 0) {
@@ -2518,14 +2556,16 @@ pub const QueryPlanner = struct {
 
         // Check for vector search pattern: x.embedding <=> $query [< threshold]
         if (self.detectVectorSearch(condition)) |vector_info| {
-            // An ORDER BY keeps the LIMIT bounding the search only when it
-            // sorts nearest first by this search's own distance, the order
-            // the search already returns its results in.
-            var hint = limit_hint;
-            if (hint.order) |order| {
-                if (!self.orderFollowsSearch(order, hint.ret, vector_info)) hint = .{};
+            if (standalone_where or self.isIndexedVectorConjunct(vector_info)) {
+                // An ORDER BY keeps the LIMIT bounding the search only when it
+                // sorts nearest first by this search's own distance, the order
+                // the search already returns its results in.
+                var hint = limit_hint;
+                if (hint.order) |order| {
+                    if (!self.orderFollowsSearch(order, hint.ret, vector_info)) hint = .{};
+                }
+                return self.planVectorSearch(input_op, vector_info, hint);
             }
-            return self.planVectorSearch(input_op, vector_info, hint);
         }
 
         // Check for FTS pattern: x.text @@ $query, or a disjunction of them
@@ -2537,32 +2577,80 @@ pub const QueryPlanner = struct {
                 self.boundSeek(input_op, fts_info, limit_hint);
                 return input_op;
             }
-            return self.planFtsSearch(input_op, &[_]FtsSearchInfo{fts_info});
+            if (standalone_where or self.canPlanFtsDisjuncts(&[_]FtsSearchInfo{fts_info})) {
+                return self.planFtsSearch(input_op, &[_]FtsSearchInfo{fts_info});
+            }
         }
         {
             var disjuncts: [MAX_FTS_DISJUNCTS]FtsSearchInfo = undefined;
             var count: usize = 0;
             if (self.collectFtsDisjuncts(condition, &disjuncts, &count) and count > 1) {
-                return self.planFtsSearch(input_op, disjuncts[0..count]);
+                if (standalone_where or self.canPlanFtsDisjuncts(disjuncts[0..count])) {
+                    return self.planFtsSearch(input_op, disjuncts[0..count]);
+                }
             }
         }
 
-        // An OR of searches beside other conditions runs as that search, so
-        // it scores what it matches, and the rest filters its rows. As a
-        // filter alone it matched the same rows but left score() null,
-        // unless an index range scan had taken the other conditions.
+        // Decompose conjunctive WHERE trees (`AND`) into specialized FTS and
+        // HNSW vector search operators plus any residual row filter, preserving
+        // both search scores (`score(doc)`) and cached vector distances across
+        // hybrid single-node and multi-hop queries.
         if (condition.* == .binary and condition.binary.operator == .and_) {
-            var disjuncts: [MAX_FTS_DISJUNCTS]FtsSearchInfo = undefined;
-            if (self.ftsDisjunctionConjunct(condition, &disjuncts)) |found| {
-                const search = try self.planFtsSearch(input_op, disjuncts[0..found.count]);
+            var fts_slot_counts: [MAX_SLOTS]u8 = @splat(0);
+            self.countFtsConjunctsBySlot(condition, &fts_slot_counts);
+
+            var fts_conjuncts: [MAX_SLOTS]ConjunctiveFts = undefined;
+            var fts_conjunct_count: usize = 0;
+            var vector_conjuncts: [MAX_SLOTS]ConjunctiveVector = undefined;
+            var vector_conjunct_count: usize = 0;
+            var vector_slot_mask: u16 = 0;
+
+            self.collectConjunctiveSearches(
+                condition,
+                &fts_slot_counts,
+                &fts_conjuncts,
+                &fts_conjunct_count,
+                &vector_conjuncts,
+                &vector_conjunct_count,
+                &vector_slot_mask,
+            );
+
+            if (fts_conjunct_count > 0 or vector_conjunct_count > 0) {
                 std.debug.assert(self.consumed_conjuncts.items.len == 0);
-                self.consumed_conjuncts.append(self.allocator, found.conjunct) catch return PlannerError.OutOfMemory;
+                for (fts_conjuncts[0..fts_conjunct_count]) |fc| {
+                    self.consumed_conjuncts.append(self.allocator, fc.expr) catch return PlannerError.OutOfMemory;
+                }
+                for (vector_conjuncts[0..vector_conjunct_count]) |vc| {
+                    self.consumed_conjuncts.append(self.allocator, vc.expr) catch return PlannerError.OutOfMemory;
+                }
                 const rest = try self.residualCondition(condition);
                 self.consumed_conjuncts.clearRetainingCapacity();
-                const filter = filter_ops.Filter.init(self.allocator, search, rest.?) catch {
-                    return PlannerError.OutOfMemory;
-                };
-                return filter.operator();
+
+                var current_op = input_op;
+                for (fts_conjuncts[0..fts_conjunct_count]) |*fc| {
+                    if (!fc.already_sought) {
+                        current_op = try self.planFtsSearch(current_op, fc.infos[0..fc.count]);
+                    }
+                }
+                for (vector_conjuncts[0..vector_conjunct_count], 0..) |vc, idx| {
+                    var hint: VectorLimitHint = .{};
+                    if (rest == null and idx + 1 == vector_conjunct_count) {
+                        hint = limit_hint;
+                        if (hint.order) |order| {
+                            if (!self.orderFollowsSearch(order, hint.ret, vc.info)) hint = .{};
+                        }
+                    }
+                    current_op = try self.planVectorSearch(current_op, vc.info, hint);
+                }
+
+                if (rest) |residual| {
+                    try self.refuseBareDistance(residual, "this MATCH");
+                    const filter = filter_ops.Filter.init(self.allocator, current_op, residual) catch {
+                        return PlannerError.OutOfMemory;
+                    };
+                    current_op = filter.operator();
+                }
+                return current_op;
             }
         }
 
@@ -2721,6 +2809,8 @@ pub const QueryPlanner = struct {
     const VectorSearchInfo = struct {
         /// The variable slot being searched (e.g., slot for 'n' in n.embedding)
         variable_slot: ?u8,
+        /// The variable name being searched
+        variable_name: ?[]const u8 = null,
         /// Parameter name for query vector (e.g., "query" from $query)
         param_name: ?[]const u8,
         /// Literal query vector (if provided directly)
@@ -2731,35 +2821,196 @@ pub const QueryPlanner = struct {
         property_name: ?[]const u8,
     };
 
+    const ConjunctiveFts = struct {
+        expr: *const ast.Expression,
+        infos: [MAX_FTS_DISJUNCTS]FtsSearchInfo = undefined,
+        count: usize = 0,
+        already_sought: bool = false,
+    };
+
+    const ConjunctiveVector = struct {
+        expr: *const ast.Expression,
+        info: VectorSearchInfo,
+    };
+
+    fn isIndexedVectorConjunct(self: *const Self, info: VectorSearchInfo) bool {
+        if (self.storage.hnsw_index == null) return false;
+        if (info.threshold == null) return false;
+        const prop = info.property_name orelse return false;
+        if (!std.mem.eql(u8, prop, "embedding")) return false;
+        const var_name = info.variable_name orelse return false;
+        const binding = self.bindings.get(var_name) orelse return false;
+        return binding.kind == .node;
+    }
+
+    fn canPlanFtsDisjuncts(self: *Self, infos: []const FtsSearchInfo) bool {
+        if (self.storage.fts_index == null or infos.len == 0) return false;
+        var expected_kind: ?@FieldType(fts_ops.Search, "kind") = null;
+        for (infos) |info| {
+            if (info.query_text == null and info.param_name == null) return false;
+            const resolved = self.resolveFtsIndex(info) catch return false;
+            if (expected_kind) |kind| {
+                if (resolved.kind != kind) return false;
+            } else {
+                expected_kind = resolved.kind;
+            }
+        }
+        return true;
+    }
+
+    fn countFtsConjunctsBySlot(
+        self: *Self,
+        expr: *const ast.Expression,
+        counts: *[MAX_SLOTS]u8,
+    ) void {
+        if (expr.* != .binary) return;
+        const binary = expr.binary;
+        if (binary.operator == .and_) {
+            self.countFtsConjunctsBySlot(binary.left, counts);
+            self.countFtsConjunctsBySlot(binary.right, counts);
+            return;
+        }
+        if (self.detectFtsSearch(expr)) |info| {
+            if (info.variable_slot) |slot| counts[slot] +|= 1;
+            return;
+        }
+        if (binary.operator == .or_) {
+            var disjuncts: [MAX_FTS_DISJUNCTS]FtsSearchInfo = undefined;
+            var count: usize = 0;
+            if (self.collectFtsDisjuncts(expr, &disjuncts, &count) and count >= 2) {
+                if (disjuncts[0].variable_slot) |slot| counts[slot] +|= 1;
+            }
+        }
+    }
+
+    fn collectConjunctiveSearches(
+        self: *Self,
+        expr: *const ast.Expression,
+        fts_slot_counts: *const [MAX_SLOTS]u8,
+        fts_out: *[MAX_SLOTS]ConjunctiveFts,
+        fts_count: *usize,
+        vec_out: *[MAX_SLOTS]ConjunctiveVector,
+        vec_count: *usize,
+        vec_slot_mask: *u16,
+    ) void {
+        if (expr.* == .binary and expr.binary.operator == .and_) {
+            self.collectConjunctiveSearches(
+                expr.binary.left,
+                fts_slot_counts,
+                fts_out,
+                fts_count,
+                vec_out,
+                vec_count,
+                vec_slot_mask,
+            );
+            self.collectConjunctiveSearches(
+                expr.binary.right,
+                fts_slot_counts,
+                fts_out,
+                fts_count,
+                vec_out,
+                vec_count,
+                vec_slot_mask,
+            );
+            return;
+        }
+
+        if (self.detectFtsSearch(expr)) |info| {
+            const slot = info.variable_slot orelse return;
+            if (fts_slot_counts[slot] == 1 and fts_count.* < fts_out.len) {
+                if (self.seekAnswers(info)) {
+                    fts_out[fts_count.*] = .{
+                        .expr = expr,
+                        .count = 1,
+                        .already_sought = true,
+                    };
+                    fts_out[fts_count.*].infos[0] = info;
+                    fts_count.* += 1;
+                } else if (self.canPlanFtsDisjuncts(&[_]FtsSearchInfo{info})) {
+                    fts_out[fts_count.*] = .{
+                        .expr = expr,
+                        .count = 1,
+                        .already_sought = false,
+                    };
+                    fts_out[fts_count.*].infos[0] = info;
+                    fts_count.* += 1;
+                }
+            }
+            return;
+        }
+
+        if (expr.* == .binary and expr.binary.operator == .or_) {
+            var disjuncts: [MAX_FTS_DISJUNCTS]FtsSearchInfo = undefined;
+            var count: usize = 0;
+            if (self.collectFtsDisjuncts(expr, &disjuncts, &count) and count >= 2) {
+                const slot = disjuncts[0].variable_slot orelse return;
+                if (fts_slot_counts[slot] == 1 and fts_count.* < fts_out.len and self.canPlanFtsDisjuncts(disjuncts[0..count])) {
+                    fts_out[fts_count.*] = .{
+                        .expr = expr,
+                        .infos = disjuncts,
+                        .count = count,
+                        .already_sought = false,
+                    };
+                    fts_count.* += 1;
+                }
+            }
+            return;
+        }
+
+        if (self.detectVectorSearch(expr)) |vinfo| {
+            if (self.isIndexedVectorConjunct(vinfo) and vec_count.* < vec_out.len) {
+                const slot = vinfo.variable_slot.?;
+                const bit = @as(u16, 1) << @intCast(slot);
+                if (vec_slot_mask.* & bit == 0) {
+                    vec_slot_mask.* |= bit;
+                    vec_out[vec_count.*] = .{ .expr = expr, .info = vinfo };
+                    vec_count.* += 1;
+                }
+            }
+        }
+    }
+
     /// Detect vector search pattern in expression
-    /// Patterns: `x.prop <=> $param < threshold` or `x.prop <=> $param`
+    /// Patterns: `(x.prop <=> $param) < threshold`, `threshold > (x.prop <=> $param)`, or `x.prop <=> $param`
     fn detectVectorSearch(self: *Self, expr: *const ast.Expression) ?VectorSearchInfo {
-        // Pattern 1: (x.prop <=> $param) < threshold
         if (expr.* == .binary) {
             const binary = expr.binary;
 
-            // Check for comparison with threshold: (vector_distance_expr) < threshold
-            if (binary.operator == .lt or binary.operator == .lte) {
-                if (binary.left.* == .binary) {
-                    const inner = binary.left.binary;
-                    if (inner.operator == .vector_distance) {
-                        var info = self.extractVectorInfo(inner.*) orelse return null;
-                        const inclusive = binary.operator == .lte;
-                        // The threshold has to be a number or a parameter.
-                        // Anything else is left to the filter, which evaluates
-                        // the comparison exactly; ignoring it here returned
-                        // rows regardless of the bound.
-                        switch (binary.right.*) {
-                            .literal => |lit| switch (lit.value) {
-                                .float => |f| info.threshold = .{ .value = .{ .literal = @floatCast(f) }, .inclusive = inclusive },
-                                .integer => |i| info.threshold = .{ .value = .{ .literal = @floatFromInt(i) }, .inclusive = inclusive },
-                                else => return null,
-                            },
-                            .parameter => |p| info.threshold = .{ .value = .{ .parameter = p.name }, .inclusive = inclusive },
+            const maybe_cmp: ?struct {
+                dist_expr: *const ast.Expression,
+                bound_expr: *const ast.Expression,
+                inclusive: bool,
+            } = switch (binary.operator) {
+                .lt, .lte => .{
+                    .dist_expr = binary.left,
+                    .bound_expr = binary.right,
+                    .inclusive = binary.operator == .lte,
+                },
+                .gt, .gte => .{
+                    .dist_expr = binary.right,
+                    .bound_expr = binary.left,
+                    .inclusive = binary.operator == .gte,
+                },
+                else => null,
+            };
+
+            if (maybe_cmp) |cmp| {
+                if (cmp.dist_expr.* == .binary and cmp.dist_expr.binary.operator == .vector_distance) {
+                    var info = self.extractVectorInfo(cmp.dist_expr.binary.*) orelse return null;
+                    // The threshold has to be a number or a parameter.
+                    // Anything else is left to the filter, which evaluates
+                    // the comparison exactly; ignoring it here returned
+                    // rows regardless of the bound.
+                    switch (cmp.bound_expr.*) {
+                        .literal => |lit| switch (lit.value) {
+                            .float => |f| info.threshold = .{ .value = .{ .literal = @floatCast(f) }, .inclusive = cmp.inclusive },
+                            .integer => |i| info.threshold = .{ .value = .{ .literal = @floatFromInt(i) }, .inclusive = cmp.inclusive },
                             else => return null,
-                        }
-                        return info;
+                        },
+                        .parameter => |p| info.threshold = .{ .value = .{ .parameter = p.name }, .inclusive = cmp.inclusive },
+                        else => return null,
                     }
+                    return info;
                 }
             }
 
@@ -2776,6 +3027,7 @@ pub const QueryPlanner = struct {
     fn extractVectorInfo(self: *Self, binary: ast.BinaryExpr) ?VectorSearchInfo {
         var info = VectorSearchInfo{
             .variable_slot = null,
+            .variable_name = null,
             .param_name = null,
             .query_vector = null,
             .threshold = null,
@@ -2791,6 +3043,7 @@ pub const QueryPlanner = struct {
             if (prop_access.object.* == .variable) {
                 const var_name = prop_access.object.variable.name;
                 info.variable_slot = self.getSlot(var_name);
+                info.variable_name = var_name;
             }
         }
 
@@ -2947,25 +3200,6 @@ pub const QueryPlanner = struct {
         out[count.*] = info;
         count.* += 1;
         return true;
-    }
-
-    /// The first conjunct of `expr`, an AND, that is an OR of `@@`
-    /// predicates `collectFtsDisjuncts` can plan as one search, with the
-    /// searches in `out`.
-    fn ftsDisjunctionConjunct(
-        self: *Self,
-        expr: *const ast.Expression,
-        out: *[MAX_FTS_DISJUNCTS]FtsSearchInfo,
-    ) ?struct { conjunct: *const ast.Expression, count: usize } {
-        if (expr.* != .binary) return null;
-        const binary = expr.binary;
-        if (binary.operator == .and_) {
-            return self.ftsDisjunctionConjunct(binary.left, out) orelse self.ftsDisjunctionConjunct(binary.right, out);
-        }
-        if (binary.operator != .or_) return null;
-        var count: usize = 0;
-        if (!self.collectFtsDisjuncts(expr, out, &count) or count < 2) return null;
-        return .{ .conjunct = expr, .count = count };
     }
 
     /// Extract FTS search info from a binary expression with fts_match operator

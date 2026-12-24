@@ -132,7 +132,12 @@ pub const FileHeader = extern struct {
     /// `ReaderReason` bits of what the file holds that an older reader would
     /// misread. Informational; the version alone decides.
     min_reader_reasons: u16,
-    reserved3: [6]u8,
+    /// Non-zero header fingerprint written whenever a SQ8-aware release flushes
+    /// `vector_sq8_segment_page`, detecting intermediate writes by older
+    /// format-5 releases that only updated `vector_segment_page`.
+    vector_sq8_sync_tag: u16,
+    /// First page of the hot SQ8 vector tier, or `NULL_PAGE` when absent.
+    vector_sq8_segment_page: PageId,
 
     /// What can raise `min_reader_version`, as bits of `min_reader_reasons`.
     /// Each is something an older release would read wrongly rather than
@@ -261,7 +266,33 @@ pub const FileHeader = extern struct {
         self.vector_ef_construction = 0;
         self.min_writer_version = 0;
         self.min_reader_reasons = 0;
-        self.reserved3 = [_]u8{0} ** 6;
+        self.vector_sq8_sync_tag = 0;
+        self.vector_sq8_segment_page = types.NULL_PAGE;
+    }
+
+    /// Non-zero sync tag tying `vector_sq8_segment_page` to the header fields
+    /// an older release modifies whenever it flushes changes.
+    pub fn computeSq8SyncTag(self: *const FileHeader) u16 {
+        var h: u32 = self.checkpoint_seq ^ self.vector_segment_page ^ self.vector_sq8_segment_page ^ self.freelist_page;
+        h ^= @truncate(self.modified_timestamp);
+        h ^= @truncate(self.modified_timestamp >> 32);
+        h ^= @truncate(self.wal_frame_count);
+        h ^= @truncate(self.node_count);
+        const tag: u16 = @truncate(h ^ (h >> 16));
+        return if (tag == 0) 1 else tag;
+    }
+
+    /// First page of the persisted hot SQ8 vector tier, or `NULL_PAGE` when absent.
+    pub fn storedVectorSq8Page(self: *const FileHeader) PageId {
+        if (!self.hasExtension()) return types.NULL_PAGE;
+        return self.vector_sq8_segment_page;
+    }
+
+    /// True when `vector_sq8_segment_page` was written by the most recent flush
+    /// of this database file.
+    pub fn isSq8SyncTagValid(self: *const FileHeader) bool {
+        if (!self.hasExtension() or self.vector_sq8_segment_page == types.NULL_PAGE) return false;
+        return self.vector_sq8_sync_tag == self.computeSq8SyncTag();
     }
 
     /// The stored node id counter, or null when the file does not have one.
@@ -378,7 +409,8 @@ pub const FileHeader = extern struct {
             .vector_ef_construction = 0,
             .min_writer_version = types.FORMAT_VERSION,
             .min_reader_reasons = 0,
-            .reserved3 = [_]u8{0} ** 6,
+            .vector_sq8_sync_tag = 0,
+            .vector_sq8_segment_page = types.NULL_PAGE,
         };
     }
 

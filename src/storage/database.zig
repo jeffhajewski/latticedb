@@ -1727,20 +1727,31 @@ pub const Database = struct {
         var vector_config_recorded = false;
         if (vector_config) |vc| {
             // Check if vector storage already exists (from a previous session)
+            const sq8_metric: lattice.vector.distance.Sq8Metric = switch (vc.metric) {
+                .cosine => .cosine,
+                .euclidean => .euclidean,
+                .dot_product => .inner_product,
+                _ => .cosine,
+            };
             if (header.vector_segment_page != NULL_PAGE) {
-                // Open existing vector storage
-                self.vector_storage = VectorStorage.open(
+                // Open existing vector storage (and its persisted hot SQ8 tier if present)
+                self.vector_storage = VectorStorage.openTwoTier(
                     allocator,
                     &self.buffer_pool,
                     header.vector_segment_page,
+                    header.storedVectorSq8Page(),
+                    header.isSq8SyncTagValid(),
                     vc.dimensions,
+                    sq8_metric,
+                    !options.read_only,
                 ) catch |err| return mapVectorStorageError(err);
             } else {
-                // Create new vector storage
-                self.vector_storage = VectorStorage.init(
+                // Create new two-tier (hot SQ8 + exact f32) vector storage
+                self.vector_storage = VectorStorage.initTwoTier(
                     allocator,
                     &self.buffer_pool,
                     vc.dimensions,
+                    sq8_metric,
                 ) catch |err| return mapVectorStorageError(err);
             }
 
@@ -4393,6 +4404,9 @@ pub const Database = struct {
         // Save vector storage first page for persistence
         if (self.vector_storage) |vs| {
             header.vector_segment_page = vs.first_page;
+            if (header.hasExtension()) {
+                header.vector_sq8_segment_page = vs.sq8FirstPage();
+            }
         }
 
         // The node id counter travels with the pages it describes: every
@@ -5611,6 +5625,9 @@ pub const Database = struct {
 
             const vector = vs.getByLocation(location) catch |err| return mapVectorStorageError(err);
             defer vs.free(vector);
+            if (!self.read_only) {
+                vs.ensureSq8Stored(vector_id, vector) catch |err| return mapVectorStorageError(err);
+            }
             hnsw.insertStored(vector_id, location, vector) catch |err| return mapHnswError(err);
         }
     }

@@ -318,6 +318,9 @@ pub const PageManager = struct {
         if (self.read_only) return PageManagerError.PermissionDenied;
 
         self.header.modified_timestamp = @intCast(@import("compat").timestamp());
+        if (self.header.hasExtension() and self.header.vector_sq8_segment_page != NULL_PAGE) {
+            self.header.vector_sq8_sync_tag = self.header.computeSq8SyncTag();
+        }
 
         var stack_buf: [4096]u8 align(4096) = undefined;
         const page_alignment = comptime std.mem.Alignment.fromByteUnits(4096);
@@ -479,6 +482,11 @@ pub const PageManager = struct {
         var header = self.header;
         header.modified_timestamp = @intCast(@import("compat").timestamp());
         header.freelist_page = self.freelistHeadAfterFlush();
+        if (header.hasExtension() and header.vector_sq8_segment_page != NULL_PAGE) {
+            header.vector_sq8_sync_tag = header.computeSq8SyncTag();
+        }
+        self.header.modified_timestamp = header.modified_timestamp;
+        self.header.vector_sq8_sync_tag = header.vector_sq8_sync_tag;
         @memset(buf, 0);
         const header_bytes = std.mem.asBytes(&header);
         @memcpy(buf[0..header_bytes.len], header_bytes);

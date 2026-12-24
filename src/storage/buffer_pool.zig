@@ -126,6 +126,10 @@ pub const BufferPool = struct {
     /// raised by `unpinPage` in between, so it can run low if a caller sets
     /// `dirty` by hand; it only decides when to flush early.
     dirty_count: usize = 0,
+    /// Most recent pool frame loaded via `fetchPageCold`, recycled first by
+    /// subsequent cold reads so one-off rescoring reads do not sweep the Clock
+    /// hand across hot working-set frames.
+    last_cold_frame: FrameId = INVALID_FRAME,
 
     const Self = @This();
 
@@ -216,6 +220,17 @@ pub const BufferPool = struct {
     /// The page is latched according to the specified mode.
     /// Caller must call unpinPage when done with the page.
     pub fn fetchPage(self: *Self, page_id: PageId, mode: LatchMode) BufferPoolError!*BufferFrame {
+        return self.fetchPageWithHint(page_id, mode, false);
+    }
+
+    /// Fetch a cold page (such as an exact `f32` vector page used only for
+    /// finalist rescoring) without promoting its Clock usage bit or sweeping
+    /// hot frames out of the buffer pool.
+    pub fn fetchPageCold(self: *Self, page_id: PageId, mode: LatchMode) BufferPoolError!*BufferFrame {
+        return self.fetchPageWithHint(page_id, mode, true);
+    }
+
+    fn fetchPageWithHint(self: *Self, page_id: PageId, mode: LatchMode, cold: bool) BufferPoolError!*BufferFrame {
         if (page_id == NULL_PAGE) {
             return BufferPoolError.InvalidPageId;
         }
@@ -229,8 +244,8 @@ pub const BufferPool = struct {
             // Increment pin count
             _ = frame.pin_count.fetchAdd(1, .monotonic);
 
-            // Set usage count for Clock algorithm
-            frame.usage_count = 1;
+            // Set usage count for Clock algorithm on hot accesses only
+            if (!cold) frame.usage_count = 1;
 
             self.mutex.unlock();
 
@@ -240,23 +255,26 @@ pub const BufferPool = struct {
             self.acquireLatch(frame, mode);
             if (frame.page_id != page_id or mode == .none) {
                 @branchHint(.unlikely);
-                return self.settleHit(frame, page_id, mode);
+                return self.settleHit(frame, page_id, mode, cold);
             }
 
             return frame;
         }
 
         // 2. Get a free frame (from free list or evict)
-        const frame_id = self.getFreeFrame() catch |err| {
+        const frame_id = self.getFreeFrame(cold) catch |err| {
             self.mutex.unlock();
             return err;
         };
+        if (cold and frame_id < self.frame_count) {
+            self.last_cold_frame = frame_id;
+        }
         const frame = self.frameAt(frame_id);
 
         // 3. Update metadata before unlocking
         frame.page_id = page_id;
         frame.dirty = false;
-        frame.usage_count = 1;
+        frame.usage_count = if (cold) 0 else 1;
         _ = frame.pin_count.fetchAdd(1, .monotonic);
         self.page_table.put(page_id, frame_id) catch {
             self.mutex.unlock();
@@ -310,7 +328,7 @@ pub const BufferPool = struct {
     /// that was bringing the page in failed, so the frame no longer holds it;
     /// or the caller takes no latch, and so has not yet waited for a read
     /// still in progress.
-    fn settleHit(self: *Self, frame: *BufferFrame, page_id: PageId, mode: LatchMode) BufferPoolError!*BufferFrame {
+    fn settleHit(self: *Self, frame: *BufferFrame, page_id: PageId, mode: LatchMode, cold: bool) BufferPoolError!*BufferFrame {
         if (mode == .none) {
             self.acquireLatch(frame, .shared);
             frame.latch.releaseShared();
@@ -318,7 +336,7 @@ pub const BufferPool = struct {
         if (frame.page_id != page_id) {
             self.releaseLatch(frame);
             _ = frame.pin_count.fetchSub(1, .monotonic);
-            return self.fetchPage(page_id, mode);
+            return self.fetchPageWithHint(page_id, mode, cold);
         }
         return frame;
     }
@@ -653,7 +671,7 @@ pub const BufferPool = struct {
 
         if (self.page_table.get(page_id)) |frame_id| return self.frameAt(frame_id);
 
-        const frame_id = try self.getFreeFrame();
+        const frame_id = try self.getFreeFrame(false);
         const frame = self.frameAt(frame_id);
         frame.page_id = page_id;
         frame.dirty = false;
@@ -791,13 +809,63 @@ pub const BufferPool = struct {
     /// first, and a page written on its own tears the image in the file.
     /// When the frames that could go are all dirty, the pool grows instead,
     /// until the next flush cleans them.
-    fn getFreeFrame(self: *Self) BufferPoolError!FrameId {
+    fn getFreeFrame(self: *Self, cold: bool) BufferPoolError!FrameId {
         // Try free list first
         if (self.free_list.pop()) |frame_id| {
             return frame_id;
         }
 
         if (self.all_frames_dirty) return self.addOverflowFrame();
+
+        // For cold reads, immediately recycle the previous cold frame (or any
+        // clean unpinned usage_count == 0 frame) without advancing the Clock
+        // hand across hot frames and clearing their second-chance bits.
+        if (cold) {
+            if (self.last_cold_frame < self.frame_count) {
+                const candidate = &self.frames[self.last_cold_frame];
+                if (candidate.page_id != NULL_PAGE and
+                    candidate.pin_count.load(.monotonic) == 0 and
+                    !candidate.dirty and
+                    candidate.usage_count == 0)
+                {
+                    const victim_id = self.last_cold_frame;
+                    self.forgetPage(candidate.page_id);
+                    candidate.page_id = NULL_PAGE;
+                    return victim_id;
+                }
+            }
+            var probe: usize = 0;
+            while (probe < self.frame_count) : (probe += 1) {
+                const idx = (self.clock_hand + probe) % self.frame_count;
+                const candidate = &self.frames[idx];
+                if (candidate.page_id != NULL_PAGE and
+                    candidate.pin_count.load(.monotonic) == 0 and
+                    !candidate.dirty and
+                    candidate.usage_count == 0)
+                {
+                    self.forgetPage(candidate.page_id);
+                    candidate.page_id = NULL_PAGE;
+                    return @intCast(idx);
+                }
+            }
+            // Every clean unpinned frame currently has usage_count > 0: claim a
+            // single sacrifice frame at `clock_hand` without sweeping the entire
+            // pool and zeroing `usage_count` on all remaining hot frames.
+            probe = 0;
+            while (probe < self.frame_count) : (probe += 1) {
+                const idx = self.clock_hand;
+                self.advanceClock();
+                const candidate = &self.frames[idx];
+                if (candidate.page_id != NULL_PAGE and
+                    candidate.pin_count.load(.monotonic) == 0 and
+                    !candidate.dirty)
+                {
+                    self.forgetPage(candidate.page_id);
+                    candidate.page_id = NULL_PAGE;
+                    return @intCast(idx);
+                }
+            }
+        }
 
         // Clock eviction algorithm
         var iterations: usize = 0;
@@ -1234,4 +1302,72 @@ test "buffer pool: a freed page reaches the file's freelist only with a flush" {
 
     // And from there it is allocated like any other free page.
     try std.testing.expectEqual(first, try pm.allocatePage());
+}
+
+test "fetchPageCold recycles cold frames without evicting hot working set" {
+    const allocator = std.testing.allocator;
+    var mem_vfs = lattice.storage.memory_vfs.MemoryVfs.init(allocator);
+    defer mem_vfs.deinit();
+
+    var pm = try PageManager.init(allocator, mem_vfs.vfs(), "cold_fetch.db", .{ .create = true });
+    defer pm.deinit();
+
+    var all_pages: [24]PageId = undefined;
+    var init_buf: [4096]u8 align(4096) = [_]u8{0} ** 4096;
+    const init_hdr: *PageHeader = @ptrCast(@alignCast(&init_buf));
+    init_hdr.* = PageHeader.init(.vector_data);
+    for (&all_pages) |*pid| {
+        pid.* = try pm.allocatePage();
+        try pm.writePage(pid.*, &init_buf);
+    }
+
+    // 4-frame buffer pool: 3 hot working-set pages + 1 cold scratch slot.
+    var bp = try BufferPool.init(allocator, &pm, 4 * 4096);
+    defer bp.deinit();
+
+    // Pin and unpin 3 hot pages so they are resident with usage_count = 1.
+    const hot = [3]PageId{ all_pages[0], all_pages[1], all_pages[2] };
+    for (hot) |pid| {
+        const f = try bp.fetchPage(pid, .shared);
+        bp.unpinPage(f, false);
+    }
+
+    // Stream 20 distinct cold pages through fetchPageCold.
+    for (all_pages[4..]) |cold_pid| {
+        const f = try bp.fetchPageCold(cold_pid, .shared);
+        bp.unpinPage(f, false);
+    }
+
+    // Every hot page must still be resident in page_table with usage_count == 1.
+    {
+        bp.mutex.lock();
+        defer bp.mutex.unlock();
+        for (hot) |pid| {
+            const fid = bp.page_table.get(pid);
+            try std.testing.expect(fid != null);
+            try std.testing.expectEqual(@as(u8, 1), bp.frameAt(fid.?).usage_count);
+        }
+    }
+
+    // Now fill all 4 frames as hot (usage_count == 1) and stream 20 cold pages:
+    // only 1 sacrifice frame is claimed while the other 3 hot frames retain usage_count == 1.
+    {
+        const f4 = try bp.fetchPage(all_pages[3], .shared);
+        bp.unpinPage(f4, false);
+    }
+    for (all_pages[4..]) |cold_pid| {
+        const f = try bp.fetchPageCold(cold_pid, .shared);
+        bp.unpinPage(f, false);
+    }
+    {
+        bp.mutex.lock();
+        defer bp.mutex.unlock();
+        var retained_hot: usize = 0;
+        for (all_pages[0..4]) |pid| {
+            if (bp.page_table.get(pid)) |fid| {
+                if (bp.frameAt(fid).usage_count == 1) retained_hot += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 3), retained_hot);
+    }
 }

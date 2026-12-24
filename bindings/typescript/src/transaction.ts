@@ -544,6 +544,10 @@ export class Transaction {
         }
       }
 
+      if (this.ffi.hasPackedQuery()) {
+        return await this.ffi.queryExecutePackedAsync(query, this.txnHandle!);
+      }
+
       const result = this.ffi.queryExecute(query, this.txnHandle!);
       try {
         const columnCount = this.ffi.resultColumnCount(result);

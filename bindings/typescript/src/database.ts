@@ -269,6 +269,10 @@ export class Database {
     this.ensureOpen();
     const ffi = this.ffi!;
 
+    if (ffi.hasPackedQuery()) {
+      return ffi.databaseQueryPackedAsync(this.dbHandle!, cypher, parameters);
+    }
+
     // Prepare query
     const query = ffi.queryPrepare(this.dbHandle!, cypher);
     try {

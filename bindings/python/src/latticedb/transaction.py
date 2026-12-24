@@ -21,6 +21,7 @@ from latticedb._bindings import (
     check_error,
     check_query_error,
     check_vector_error,
+    decode_packed_result,
     get_lib,
     python_to_value,
     value_to_python,
@@ -468,6 +469,7 @@ class Transaction:
         lib = get_lib()
         query_ptr = c_void_p()
         result_ptr = c_void_p()
+        packed_ptr = c_void_p()
 
         try:
             code = lib._lib.lattice_query_prepare(
@@ -502,6 +504,16 @@ class Transaction:
                         del _ref
                         check_error(code)
 
+            if getattr(lib, "_has_packed_query", False):
+                code = lib._lib.lattice_query_execute_packed(
+                    query_ptr,
+                    self._handle,
+                    byref(packed_ptr),
+                )
+                check_query_error(code, query_ptr)
+                columns, rows = decode_packed_result(packed_ptr, lib)
+                return QueryResult(columns=columns, _rows=rows)
+
             code = lib._lib.lattice_query_execute(
                 query_ptr,
                 self._handle,
@@ -518,7 +530,7 @@ class Transaction:
                 else:
                     columns.append(f"column_{i}")
 
-            rows: List[Dict[str, Any]] = []
+            rows = []
             while lib._lib.lattice_result_next(result_ptr):
                 row: Dict[str, Any] = {}
                 for i, col_name in enumerate(columns):
@@ -531,6 +543,8 @@ class Transaction:
 
             return QueryResult(columns=columns, _rows=rows)
         finally:
+            if packed_ptr.value:
+                lib._lib.lattice_packed_result_free(packed_ptr)
             if result_ptr.value:
                 lib._lib.lattice_result_free(result_ptr)
             if query_ptr.value:

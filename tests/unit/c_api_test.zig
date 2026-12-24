@@ -4499,3 +4499,97 @@ test "c_api: parallel multi-core readers execute concurrently alongside interlea
     try std.testing.expect(!shared.failed.load(.acquire));
     try std.testing.expect(shared.total_reads.load(.acquire) >= reader_count * 40);
 }
+
+test "c_api: packed batch query FFI encodes LPR1 wire format, diagnostics, and mutations" {
+    const path = "/tmp/lattice_capi_packed_query.ltdb";
+    removeScratchDb(path);
+    defer removeScratchDb(path);
+
+    const options = lattice_open_options_v2{
+        .struct_size = @sizeOf(lattice_open_options_v2),
+        .create = true,
+        .read_only = false,
+        .page_size = 4096,
+        .cache_size_mb = 4,
+        .enable_wal = true,
+        .enable_vector = true,
+        .vector_dimensions = 3,
+    };
+
+    var db: ?*lattice_database = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_open_v2(path, &options, &db));
+    defer _ = c_api.lattice_close(db);
+
+    // 1. Mutating query via lattice_database_query_packed with parameters
+    const vec_vals = [_]f32{ 1.0, 0.0, 0.0 };
+    const create_cypher = "CREATE (n:Item {name: $name, score: $score, flag: $flag, embedding: $vec}) RETURN n, n.name, n.score, n.flag, n.embedding, [1, 'x'], {k: 42}, null";
+    const params = [_]c_api.lattice_query_param{
+        .{ .name = "name", .value = stringVal("alpha") },
+        .{ .name = "score", .value = .{ .value_type = .float, .data = .{ .float_val = 3.5 } } },
+        .{ .name = "flag", .value = .{ .value_type = .bool, .data = .{ .bool_val = true } } },
+        .{
+            .name = "vec",
+            .value = .{
+                .value_type = .vector,
+                .data = .{ .vector_val = .{ .ptr = &vec_vals, .dimensions = 3 } },
+            },
+        },
+    };
+
+    var packed_res: ?*c_api.lattice_packed_result = null;
+    try std.testing.expectEqual(
+        lattice_error.ok,
+        c_api.lattice_database_query_packed(db, create_cypher.ptr, create_cypher.len, &params, params.len, &packed_res),
+    );
+    defer c_api.lattice_packed_result_free(packed_res);
+
+    var raw_ptr: [*c]const u8 = null;
+    var raw_len: usize = 0;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_packed_result_data(packed_res, &raw_ptr, &raw_len));
+    try std.testing.expect(raw_ptr != null and raw_len > 16);
+
+    const buf = raw_ptr[0..raw_len];
+    try std.testing.expectEqual(c_api.LATTICE_PACKED_RESULT_MAGIC, std.mem.readInt(u32, buf[0..4], .little));
+    try std.testing.expectEqual(c_api.LATTICE_PACKED_RESULT_VERSION, std.mem.readInt(u32, buf[4..8], .little));
+    try std.testing.expectEqual(@as(u32, 8), std.mem.readInt(u32, buf[8..12], .little));
+    try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, buf[12..16], .little));
+
+    // 2. Read-only query via lattice_query_execute_packed verifies persisted write
+    var ro_txn: ?*lattice_txn = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_begin(db, .read_only, &ro_txn));
+    defer _ = c_api.lattice_rollback(ro_txn);
+
+    var q: ?*lattice_query = null;
+    try std.testing.expectEqual(
+        lattice_error.ok,
+        c_api.lattice_query_prepare(db, "MATCH (n:Item) RETURN n.name, n.score", &q),
+    );
+    defer c_api.lattice_query_free(q);
+
+    var ro_packed: ?*c_api.lattice_packed_result = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_query_execute_packed(q, ro_txn, &ro_packed));
+    defer c_api.lattice_packed_result_free(ro_packed);
+
+    var ro_ptr: [*c]const u8 = null;
+    var ro_len: usize = 0;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_packed_result_data(ro_packed, &ro_ptr, &ro_len));
+    const ro_buf = ro_ptr[0..ro_len];
+    try std.testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, ro_buf[8..12], .little));
+    try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, ro_buf[12..16], .little));
+
+    // 3. Parse failure returns structured diagnostics on lattice_packed_result
+    const bad_cypher = "MATCH (n RETURN n";
+    var err_packed: ?*c_api.lattice_packed_result = null;
+    try std.testing.expect(
+        c_api.lattice_database_query_packed(db, bad_cypher.ptr, bad_cypher.len, null, 0, &err_packed) != .ok,
+    );
+    defer c_api.lattice_packed_result_free(err_packed);
+    try std.testing.expect(err_packed != null);
+    try std.testing.expectEqual(lattice_query_error_stage.parse, c_api.lattice_packed_result_error_stage(err_packed));
+    try std.testing.expect(c_api.lattice_packed_result_error_message(err_packed) != null);
+    var line: u32 = 0;
+    var col: u32 = 0;
+    var span: u32 = 0;
+    try std.testing.expect(c_api.lattice_packed_result_error_has_location(err_packed, &line, &col, &span));
+    try std.testing.expect(line >= 1 and col >= 1);
+}

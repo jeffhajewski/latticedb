@@ -29,6 +29,7 @@ typedef struct lattice_database lattice_database;
 typedef struct lattice_txn lattice_txn;
 typedef struct lattice_query lattice_query;
 typedef struct lattice_result lattice_result;
+typedef struct lattice_packed_result lattice_packed_result;
 typedef struct lattice_vector_result lattice_vector_result;
 typedef struct lattice_fts_result lattice_fts_result;
 typedef struct lattice_edge_result lattice_edge_result;
@@ -1503,6 +1504,82 @@ lattice_error lattice_result_get(
 
 /* Free a result set */
 void lattice_result_free(lattice_result* result);
+
+/*
+ * Packed batch result operations (LPR1 binary wire format)
+ *
+ * Eliminates O(rows * cols) FFI round-trips by serializing an entire query
+ * result set into a single little-endian byte buffer:
+ *
+ *   Header (16 bytes):
+ *     [magic: u32 = 0x4C505231][version: u32 = 1][col_count: u32][row_count: u32]
+ *   Columns (col_count entries):
+ *     [name_len: u32][utf8_bytes: name_len]
+ *   Cells (row_count * col_count values, row-major):
+ *     [tag: u8] followed by payload matching lattice_value_type:
+ *       0 (NULL):   empty
+ *       1 (BOOL):   u8 (0 or 1)
+ *       2 (INT):    i64 LE (also used for returned node/edge IDs)
+ *       3 (FLOAT):  f64 LE
+ *       4 (STRING): [len: u32][utf8: len]
+ *       5 (BYTES):  [len: u32][bytes: len]
+ *       6 (VECTOR): [dims: u32][f32 LE * dims]
+ *       7 (LIST):   [count: u32][encoded_value * count]
+ *       8 (MAP):    [count: u32]([key_len: u32][key_utf8: key_len][encoded_value]) * count
+ */
+#define LATTICE_PACKED_RESULT_MAGIC 0x4C505231u
+#define LATTICE_PACKED_RESULT_VERSION 1u
+
+typedef struct {
+    const char* name;       /* Parameter name without $ prefix */
+    lattice_value value;    /* Borrowed for the duration of the call */
+} lattice_query_param;
+
+/* Execute a prepared query into a single packed LPR1 buffer.
+ * On failure, diagnostics are recorded on `query` (same as lattice_query_execute)
+ * and *result_out is NULL. */
+lattice_error lattice_query_execute_packed(
+    lattice_query* query,
+    lattice_txn* txn,
+    lattice_packed_result** result_out
+);
+
+/* Prepare (via query cache), bind parameters, manage transaction lifecycle
+ * (parallel shared RwLock for read-only queries, atomic read-write transaction
+ * for mutating queries), and pack results in a single FFI call.
+ *
+ * When a query fails with structured parse/semantic/plan/execution diagnostics,
+ * *result_out receives a lattice_packed_result carrying those diagnostics; the
+ * caller must still free *result_out with lattice_packed_result_free(). */
+lattice_error lattice_database_query_packed(
+    lattice_database* db,
+    const char* cypher,
+    size_t cypher_len,
+    const lattice_query_param* params,
+    size_t param_count,
+    lattice_packed_result** result_out
+);
+
+/* Borrow the packed LPR1 byte buffer owned by `result` (valid until free). */
+lattice_error lattice_packed_result_data(
+    lattice_packed_result* result,
+    const uint8_t** data_out,
+    size_t* len_out
+);
+
+/* Structured error diagnostics carried by a failed lattice_database_query_packed result. */
+lattice_query_error_stage lattice_packed_result_error_stage(lattice_packed_result* result);
+const char* lattice_packed_result_error_message(lattice_packed_result* result);
+const char* lattice_packed_result_error_code(lattice_packed_result* result);
+bool lattice_packed_result_error_has_location(
+    lattice_packed_result* result,
+    uint32_t* line_out,
+    uint32_t* column_out,
+    uint32_t* length_out
+);
+
+/* Free a packed query result handle. */
+void lattice_packed_result_free(lattice_packed_result* result);
 
 /*
  * Query cache operations

@@ -1725,3 +1725,115 @@ class TestEdgeFtsOperations:
             )
             titles = [row["t"] for row in result]
             assert titles == ["Attention"]
+
+
+class TestPackedQueryAndParallelReaders:
+    """Packed LPR1 batch query FFI and concurrent multi-thread reader execution."""
+
+    def test_packed_query_decodes_all_types_and_diagnostics(self, tmp_path):
+        import ctypes
+        import numpy as np
+        from latticedb._bindings import (
+            LatticeQueryParam,
+            check_packed_result_error,
+            decode_packed_result,
+            get_lib,
+            python_to_value,
+        )
+
+        db_path = tmp_path / "packed_query.db"
+        lib = get_lib()
+        assert lib._has_packed_query
+
+        with Database(db_path, create=True, enable_vectors=True, vector_dimensions=3) as db:
+            vec = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+            res = db.query(
+                "CREATE (n:Item {name: $name, raw: $raw, score: $score, ok: $ok, embedding: $vec}) "
+                "RETURN n, n.name AS name, n.raw AS raw, n.score AS score, n.ok AS ok, "
+                "n.embedding AS emb, [1, 'two', null] AS lst, {a: 7, b: true} AS mp, null AS nil",
+                parameters={
+                    "name": "alpha",
+                    "raw": b"\x00\x01\xfe",
+                    "score": 2.5,
+                    "ok": True,
+                    "vec": vec,
+                },
+            )
+            assert len(res) == 1
+            row = res._rows[0]
+            assert isinstance(row["n"], int)
+            assert row["name"] == "alpha"
+            assert row["raw"] == b"\x00\x01\xfe"
+            assert row["score"] == 2.5
+            assert row["ok"] is True
+            assert np.allclose(row["emb"], vec, atol=1e-6)
+            assert row["lst"] == [1, "two", None]
+            assert row["mp"] == {"a": 7, "b": True}
+            assert row["nil"] is None
+
+            # Direct one-shot lattice_database_query_packed call + parse diagnostic check
+            cypher = b"MATCH (n:Item {name: $target}) RETURN n.score AS s"
+            params = (LatticeQueryParam * 1)()
+            params[0].name = b"target"
+            refs = python_to_value("alpha", params[0].value)
+            packed = ctypes.c_void_p()
+            try:
+                code = lib._lib.lattice_database_query_packed(
+                    db._handle, cypher, len(cypher), params, 1, ctypes.byref(packed)
+                )
+                check_packed_result_error(code, packed)
+                cols, rows = decode_packed_result(packed, lib)
+                assert cols == ["s"]
+                assert rows == [{"s": 2.5}]
+            finally:
+                del refs
+                if packed.value:
+                    lib._lib.lattice_packed_result_free(packed)
+
+            bad = b"MATCH (n RETURN n"
+            bad_packed = ctypes.c_void_p()
+            try:
+                bad_code = lib._lib.lattice_database_query_packed(
+                    db._handle, bad, len(bad), None, 0, ctypes.byref(bad_packed)
+                )
+                with pytest.raises(LatticeQueryError) as exc_info:
+                    check_packed_result_error(bad_code, bad_packed)
+                assert exc_info.value.stage == "parse"
+                assert exc_info.value.location is not None
+            finally:
+                if bad_packed.value:
+                    lib._lib.lattice_packed_result_free(bad_packed)
+
+    def test_parallel_reader_threads_execute_concurrent_queries(self, tmp_path):
+        import threading
+
+        db_path = tmp_path / "parallel_readers.db"
+        with Database(db_path, create=True) as db:
+            with db.write() as txn:
+                for i in range(50):
+                    txn.create_node(labels=["Row"], properties={"idx": i, "tag": f"t{i % 5}"})
+                txn.commit()
+
+            errors = []
+
+            def worker(tid: int) -> None:
+                try:
+                    for step in range(25):
+                        tag = f"t{(tid + step) % 5}"
+                        res = db.query(
+                            "MATCH (r:Row {tag: $tag}) RETURN count(r) AS c",
+                            parameters={"tag": tag},
+                        )
+                        if res._rows[0]["c"] != 10:
+                            errors.append(f"unexpected count {res._rows[0]['c']}")
+                            return
+                except Exception as exc:  # pragma: no cover
+                    errors.append(repr(exc))
+
+            threads = [threading.Thread(target=worker, args=(t,)) for t in range(6)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+
+            assert errors == []

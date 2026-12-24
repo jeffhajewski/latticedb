@@ -49,6 +49,10 @@ const LatticeEmbeddingClient = defineNamedType(
   'lattice_embedding_client',
   () => koffi.opaque('lattice_embedding_client')
 );
+const LatticePackedResult = defineNamedType(
+  'lattice_packed_result',
+  () => koffi.opaque('lattice_packed_result')
+);
 
 // Define struct for embedding config
 const LatticeEmbeddingConfig = defineNamedType('lattice_embedding_config', () => koffi.struct('lattice_embedding_config', {
@@ -199,6 +203,11 @@ defineStructBody('lattice_map_entry', LatticeMapEntry, () => {
     value: LatticeValue,
   });
 });
+
+defineNamedType('lattice_query_param', () => koffi.struct('lattice_query_param', {
+  name: 'const char*',
+  value: LatticeValue,
+}));
 
 export interface LatticeBindings {
   // Database operations
@@ -703,6 +712,53 @@ export interface LatticeBindings {
   ) => number;
   lattice_result_free: (result: unknown) => void;
 
+  // Packed batch query operations
+  lattice_query_execute_packed?: ((
+    query: unknown,
+    txn: unknown,
+    result_out: unknown[]
+  ) => number) & {
+    async: (
+      query: unknown,
+      txn: unknown,
+      result_out: unknown[],
+      callback: (err: unknown, result: number) => void
+    ) => void;
+  };
+  lattice_database_query_packed?: ((
+    db: unknown,
+    cypher: Buffer,
+    cypher_len: number,
+    params: unknown,
+    param_count: number,
+    result_out: unknown[]
+  ) => number) & {
+    async: (
+      db: unknown,
+      cypher: Buffer,
+      cypher_len: number,
+      params: unknown,
+      param_count: number,
+      result_out: unknown[],
+      callback: (err: unknown, result: number) => void
+    ) => void;
+  };
+  lattice_packed_result_data?: (
+    result: unknown,
+    data_out: unknown[],
+    len_out: number[]
+  ) => number;
+  lattice_packed_result_error_stage?: (result: unknown) => number;
+  lattice_packed_result_error_message?: (result: unknown) => string | null;
+  lattice_packed_result_error_code?: (result: unknown) => string | null;
+  lattice_packed_result_error_has_location?: (
+    result: unknown,
+    line_out: Buffer,
+    column_out: Buffer,
+    length_out: Buffer
+  ) => boolean;
+  lattice_packed_result_free?: (result: unknown) => void;
+
   // Embedding operations
   lattice_hash_embed: (
     text: string,
@@ -790,6 +846,8 @@ function createBindings(): LatticeBindings {
   const EmbeddingClientPtrPtr = koffi.pointer(EmbeddingClientPtr);
   const EmbeddingConfigPtr = koffi.pointer(LatticeEmbeddingConfig);
   const NodeWithVectorPtr = koffi.pointer(LatticeNodeWithVector);
+  const PackedResultPtr = koffi.pointer(LatticePackedResult);
+  const PackedResultPtrPtr = koffi.pointer(PackedResultPtr);
 
   return {
     // Database operations
@@ -1356,6 +1414,58 @@ function createBindings(): LatticeBindings {
       ValuePtr, // value_out
     ]),
     lattice_result_free: lib.func('lattice_result_free', 'void', [ResultPtr]),
+
+    // Packed batch query operations
+    lattice_query_execute_packed: tryOptionalFunc(lib, 'lattice_query_execute_packed', 'int', [
+      QueryPtr,
+      TxnPtr,
+      koffi.out(PackedResultPtrPtr),
+    ]),
+    lattice_database_query_packed: tryOptionalFunc(lib, 'lattice_database_query_packed', 'int', [
+      DatabasePtr,
+      'const uint8_t*', // cypher UTF-8 buffer
+      'size_t', // cypher_len
+      'const lattice_query_param*', // _In_ const params array
+      'size_t', // param_count
+      koffi.out(PackedResultPtrPtr),
+    ]),
+    lattice_packed_result_data: tryOptionalFunc(lib, 'lattice_packed_result_data', 'int', [
+      PackedResultPtr,
+      koffi.out(koffi.pointer('void*')),
+      koffi.out(koffi.pointer('size_t')),
+    ]),
+    lattice_packed_result_error_stage: tryOptionalFunc(
+      lib,
+      'lattice_packed_result_error_stage',
+      'int',
+      [PackedResultPtr]
+    ),
+    lattice_packed_result_error_message: tryOptionalFunc(
+      lib,
+      'lattice_packed_result_error_message',
+      'str',
+      [PackedResultPtr]
+    ),
+    lattice_packed_result_error_code: tryOptionalFunc(
+      lib,
+      'lattice_packed_result_error_code',
+      'str',
+      [PackedResultPtr]
+    ),
+    lattice_packed_result_error_has_location: tryOptionalFunc(
+      lib,
+      'lattice_packed_result_error_has_location',
+      'bool',
+      [
+        PackedResultPtr,
+        koffi.out(koffi.pointer('uint32')),
+        koffi.out(koffi.pointer('uint32')),
+        koffi.out(koffi.pointer('uint32')),
+      ]
+    ),
+    lattice_packed_result_free: tryOptionalFunc(lib, 'lattice_packed_result_free', 'void', [
+      PackedResultPtr,
+    ]),
 
     // Embedding operations (optional - may not be in all builds)
     lattice_hash_embed: tryFunc(lib, 'lattice_hash_embed', 'int', [

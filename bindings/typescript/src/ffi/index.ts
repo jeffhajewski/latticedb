@@ -437,6 +437,270 @@ export class LatticeFFI {
     this.checkError(code);
   }
 
+  hasPackedQuery(): boolean {
+    return Boolean(
+      this.bindings.lattice_database_query_packed &&
+      this.bindings.lattice_query_execute_packed &&
+      this.bindings.lattice_packed_result_data &&
+      this.bindings.lattice_packed_result_free
+    );
+  }
+
+  private checkPackedResultError(code: number, packedResult: unknown): void {
+    if (code === LatticeErrorCode.Ok) {
+      return;
+    }
+    if (
+      packedResult &&
+      this.bindings.lattice_packed_result_error_stage &&
+      this.bindings.lattice_packed_result_error_message &&
+      this.bindings.lattice_packed_result_error_code &&
+      this.bindings.lattice_packed_result_error_has_location
+    ) {
+      const stage = this.normalizeQueryStage(
+        this.bindings.lattice_packed_result_error_stage(packedResult)
+      );
+      const detailMessage =
+        this.bindings.lattice_packed_result_error_message(packedResult) ?? undefined;
+      const detailCode =
+        this.bindings.lattice_packed_result_error_code(packedResult) ?? undefined;
+
+      let location: QueryErrorLocation | undefined;
+      const lineOut = Buffer.alloc(4);
+      const colOut = Buffer.alloc(4);
+      const lenOut = Buffer.alloc(4);
+      if (
+        this.bindings.lattice_packed_result_error_has_location(
+          packedResult,
+          lineOut,
+          colOut,
+          lenOut
+        )
+      ) {
+        location = {
+          line: lineOut.readUInt32LE(),
+          column: colOut.readUInt32LE(),
+          length: lenOut.readUInt32LE(),
+        };
+      }
+
+      if (stage !== QueryErrorStage.None || detailMessage !== undefined) {
+        const fallbackMessage = this.bindings.lattice_error_message(code);
+        throw new LatticeQueryError(
+          detailMessage ?? fallbackMessage,
+          code as LatticeErrorCode,
+          stage,
+          detailCode,
+          location
+        );
+      }
+    }
+    this.checkError(code);
+  }
+
+  private decodePackedResultBytes(bytes: Uint8Array): {
+    columns: string[];
+    rows: Record<string, PropertyValue>[];
+  } {
+    if (bytes.byteLength < 16) {
+      throw new LatticeError('Truncated packed query result', LatticeErrorCode.Corruption);
+    }
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const magic = view.getUint32(0, true);
+    const version = view.getUint32(4, true);
+    if (magic !== 0x4c505231 || version !== 1) {
+      throw new LatticeError('Invalid packed query result header', LatticeErrorCode.Corruption);
+    }
+    const colCount = view.getUint32(8, true);
+    const rowCount = view.getUint32(12, true);
+    const textDecoder = new TextDecoder('utf-8');
+    let offset = 16;
+
+    const columns: string[] = new Array<string>(colCount);
+    for (let c = 0; c < colCount; c++) {
+      const len = view.getUint32(offset, true);
+      offset += 4;
+      columns[c] = len === 0 ? '' : textDecoder.decode(bytes.subarray(offset, offset + len));
+      offset += len;
+    }
+
+    const readCell = (): PropertyValue => {
+      const tag = bytes[offset++]!;
+      switch (tag) {
+        case LatticeValueType.Null:
+          return null;
+        case LatticeValueType.Bool:
+          return bytes[offset++] !== 0;
+        case LatticeValueType.Int: {
+          const v = view.getBigInt64(offset, true);
+          offset += 8;
+          return v;
+        }
+        case LatticeValueType.Float: {
+          const v = view.getFloat64(offset, true);
+          offset += 8;
+          return v;
+        }
+        case LatticeValueType.String: {
+          const len = view.getUint32(offset, true);
+          offset += 4;
+          const s = len === 0 ? '' : textDecoder.decode(bytes.subarray(offset, offset + len));
+          offset += len;
+          return s;
+        }
+        case LatticeValueType.Bytes: {
+          const len = view.getUint32(offset, true);
+          offset += 4;
+          const out = len === 0 ? new Uint8Array(0) : bytes.slice(offset, offset + len);
+          offset += len;
+          return out;
+        }
+        case LatticeValueType.Vector: {
+          const dims = view.getUint32(offset, true);
+          offset += 4;
+          const out = new Float32Array(dims);
+          for (let i = 0; i < dims; i++) {
+            out[i] = view.getFloat32(offset, true);
+            offset += 4;
+          }
+          return out;
+        }
+        case LatticeValueType.List: {
+          const count = view.getUint32(offset, true);
+          offset += 4;
+          const list: PropertyValue[] = new Array<PropertyValue>(count);
+          for (let i = 0; i < count; i++) {
+            list[i] = readCell();
+          }
+          return list;
+        }
+        case LatticeValueType.Map: {
+          const count = view.getUint32(offset, true);
+          offset += 4;
+          const map: Record<string, PropertyValue> = {};
+          for (let i = 0; i < count; i++) {
+            const klen = view.getUint32(offset, true);
+            offset += 4;
+            const key =
+              klen === 0 ? '' : textDecoder.decode(bytes.subarray(offset, offset + klen));
+            offset += klen;
+            map[key] = readCell();
+          }
+          return map;
+        }
+        default:
+          throw new LatticeError(
+            `Unsupported packed value type: ${tag}`,
+            LatticeErrorCode.Unsupported
+          );
+      }
+    };
+
+    const rows: Record<string, PropertyValue>[] = new Array<Record<string, PropertyValue>>(rowCount);
+    for (let r = 0; r < rowCount; r++) {
+      const row: Record<string, PropertyValue> = {};
+      for (let c = 0; c < colCount; c++) {
+        row[columns[c]!] = readCell();
+      }
+      rows[r] = row;
+    }
+    return { columns, rows };
+  }
+
+  private takePackedResult(packedHandle: unknown): {
+    columns: string[];
+    rows: Record<string, PropertyValue>[];
+  } {
+    const dataOut: unknown[] = [null];
+    const lenOut: number[] = [0];
+    const err = this.bindings.lattice_packed_result_data!(packedHandle, dataOut, lenOut);
+    this.checkError(err);
+    const ptr = dataOut[0];
+    const len = lenOut[0] ?? 0;
+    if (!ptr || len === 0) {
+      throw new LatticeError('Empty packed query result buffer', LatticeErrorCode.Corruption);
+    }
+    const copied = copyNativeBytes(ptr, len);
+    return this.decodePackedResultBytes(copied);
+  }
+
+  databaseQueryPackedAsync(
+    db: DatabaseHandle,
+    cypher: string,
+    parameters?: Record<string, PropertyValue>
+  ): Promise<{ columns: string[]; rows: Record<string, PropertyValue>[] }> {
+    const cypherBuf = Buffer.from(cypher, 'utf8');
+    const paramEntries = parameters ? Object.entries(parameters) : [];
+    const paramSpecs = paramEntries.map(([name, value]) => ({
+      name,
+      value: this.jsToLatticeValue(value),
+    }));
+    const resultOut: unknown[] = [null];
+    const keepAlive = [cypherBuf, paramSpecs];
+
+    return new Promise((resolve, reject) => {
+      this.bindings.lattice_database_query_packed!.async(
+        db,
+        cypherBuf,
+        cypherBuf.length,
+        paramSpecs.length > 0 ? paramSpecs : null,
+        paramSpecs.length,
+        resultOut,
+        (callErr: unknown, err: number) => {
+          void keepAlive;
+          const packedHandle = resultOut[0];
+          try {
+            if (callErr) {
+              reject(callErr);
+              return;
+            }
+            if (err !== LatticeErrorCode.Ok) {
+              this.checkPackedResultError(err, packedHandle);
+            }
+            resolve(this.takePackedResult(packedHandle));
+          } catch (decodeErr) {
+            reject(decodeErr);
+          } finally {
+            if (packedHandle) {
+              this.bindings.lattice_packed_result_free!(packedHandle);
+            }
+          }
+        }
+      );
+    });
+  }
+
+  queryExecutePackedAsync(
+    query: QueryHandle,
+    txn: TransactionHandle
+  ): Promise<{ columns: string[]; rows: Record<string, PropertyValue>[] }> {
+    const resultOut: unknown[] = [null];
+    return new Promise((resolve, reject) => {
+      this.bindings.lattice_query_execute_packed!.async(
+        query,
+        txn,
+        resultOut,
+        (callErr: unknown, err: number) => {
+          const packedHandle = resultOut[0];
+          try {
+            if (callErr) {
+              reject(callErr);
+              return;
+            }
+            this.checkQueryError(err, query);
+            resolve(this.takePackedResult(packedHandle));
+          } catch (decodeErr) {
+            reject(decodeErr);
+          } finally {
+            if (packedHandle) {
+              this.bindings.lattice_packed_result_free!(packedHandle);
+            }
+          }
+        }
+      );
+    });
+  }
+
   /**
    * Get the library version.
    */

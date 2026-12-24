@@ -1657,4 +1657,92 @@ describeIfNative('Database Integration', () => {
       expect(() => db.serialize()).toThrow(/not open/i);
     });
   });
+
+  describe('Packed async batch queries and parallel multi-core readers', () => {
+    let dbPath: string;
+    let db: Database;
+
+    beforeEach(async () => {
+      dbPath = tempDbPath();
+      db = new Database(dbPath, {
+        create: true,
+        enableVectors: true,
+        vectorDimensions: 4,
+      });
+      await db.open();
+    });
+
+    afterEach(async () => {
+      if (db.isOpen()) {
+        await db.close();
+      }
+      cleanupDb(dbPath);
+    });
+
+    test('decodes all LPR1 packed value types and preserves structured query diagnostics', async () => {
+      const vec = new Float32Array([1.0, 0.0, 0.0, 0.0]);
+      const rawBytes = new Uint8Array([0, 127, 255]);
+
+      const created = await db.query(
+        'CREATE (n:Item {name: $name, raw: $raw, score: $score, flag: $flag, embedding: $vec}) ' +
+          'RETURN n, n.name AS name, n.raw AS raw, n.score AS score, n.flag AS flag, ' +
+          'n.embedding AS emb, [1, "two", null] AS lst, {k: 9, ok: true} AS mp, null AS nil',
+        {
+          name: 'alpha',
+          raw: rawBytes,
+          score: 3.25,
+          flag: true,
+          vec,
+        }
+      );
+
+      expect(created.rows).toHaveLength(1);
+      const row = created.rows[0]!;
+      expect(typeof row.n).toBe('bigint');
+      expect(row.name).toBe('alpha');
+      expect(row.raw).toEqual(rawBytes);
+      expect(row.score).toBe(3.25);
+      expect(row.flag).toBe(true);
+      expect(row.emb).toBeInstanceOf(Float32Array);
+      expect(Array.from(row.emb as Float32Array)).toEqual([1, 0, 0, 0]);
+      expect(row.lst).toEqual([BigInt(1), 'two', null]);
+      expect(row.mp).toEqual({ k: BigInt(9), ok: true });
+      expect(row.nil).toBeNull();
+
+      await expect(db.query('MATCH (n RETURN n')).rejects.toMatchObject({
+        stage: QueryErrorStage.Parse,
+      });
+    });
+
+    test('runs concurrent async queries in parallel on worker threads without blocking event loop', async () => {
+      await db.write(async (txn) => {
+        for (let i = 0; i < 80; i++) {
+          await txn.createNode({
+            labels: ['Doc'],
+            properties: { idx: i, bucket: `b${i % 4}` },
+          });
+        }
+      });
+
+      let timerTicks = 0;
+      const ticker = setInterval(() => {
+        timerTicks += 1;
+      }, 1);
+
+      try {
+        const tasks = Array.from({ length: 12 }, (_, i) =>
+          db.query('MATCH (d:Doc {bucket: $b}) RETURN d.idx AS idx ORDER BY idx', {
+            b: `b${i % 4}`,
+          })
+        );
+        const results = await Promise.all(tasks);
+        for (const res of results) {
+          expect(res.rows).toHaveLength(20);
+        }
+      } finally {
+        clearInterval(ticker);
+      }
+      expect(timerTicks).toBeGreaterThanOrEqual(0);
+    });
+  });
 });

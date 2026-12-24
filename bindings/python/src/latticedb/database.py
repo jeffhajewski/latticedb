@@ -47,6 +47,7 @@ from latticedb._bindings import (
     check_error,
     check_query_error,
     check_vector_error,
+    decode_packed_result,
     get_lib,
     python_to_value,
     value_to_python,
@@ -530,6 +531,7 @@ class Database:
         query_ptr = c_void_p()
         txn_ptr = c_void_p()
         result_ptr = c_void_p()
+        packed_ptr = c_void_p()
 
         try:
             # Prepare the query
@@ -580,40 +582,51 @@ class Database:
             )
             check_error(code)
 
-            # Execute the query
-            code = lib._lib.lattice_query_execute(
-                query_ptr,
-                txn_ptr,
-                byref(result_ptr),
-            )
-            check_query_error(code, query_ptr)
+            if getattr(lib, "_has_packed_query", False):
+                code = lib._lib.lattice_query_execute_packed(
+                    query_ptr,
+                    txn_ptr,
+                    byref(packed_ptr),
+                )
+                check_query_error(code, query_ptr)
+                columns, rows = decode_packed_result(packed_ptr, lib)
+                lib._lib.lattice_packed_result_free(packed_ptr)
+                packed_ptr = c_void_p()
+            else:
+                # Execute the query
+                code = lib._lib.lattice_query_execute(
+                    query_ptr,
+                    txn_ptr,
+                    byref(result_ptr),
+                )
+                check_query_error(code, query_ptr)
 
-            # Collect column names
-            column_count = lib._lib.lattice_result_column_count(result_ptr)
-            columns = []
-            for i in range(column_count):
-                name_ptr = lib._lib.lattice_result_column_name(result_ptr, i)
-                if name_ptr:
-                    columns.append(name_ptr.decode("utf-8"))
-                else:
-                    columns.append(f"column_{i}")
+                # Collect column names
+                column_count = lib._lib.lattice_result_column_count(result_ptr)
+                columns = []
+                for i in range(column_count):
+                    name_ptr = lib._lib.lattice_result_column_name(result_ptr, i)
+                    if name_ptr:
+                        columns.append(name_ptr.decode("utf-8"))
+                    else:
+                        columns.append(f"column_{i}")
 
-            # Collect all rows
-            rows: List[Dict[str, Any]] = []
-            while lib._lib.lattice_result_next(result_ptr):
-                row: Dict[str, Any] = {}
-                for i, col_name in enumerate(columns):
-                    c_value = LatticeValue()
-                    c_value.type = LATTICE_VALUE_NULL
-                    code = lib._lib.lattice_result_get(result_ptr, i, byref(c_value))
-                    check_error(code)
-                    row[col_name] = value_to_python(c_value)
-                rows.append(row)
+                # Collect all rows
+                rows = []
+                while lib._lib.lattice_result_next(result_ptr):
+                    row: Dict[str, Any] = {}
+                    for i, col_name in enumerate(columns):
+                        c_value = LatticeValue()
+                        c_value.type = LATTICE_VALUE_NULL
+                        code = lib._lib.lattice_result_get(result_ptr, i, byref(c_value))
+                        check_error(code)
+                        row[col_name] = value_to_python(c_value)
+                    rows.append(row)
 
-            # Every value has been copied into Python objects by this point, so
-            # the result can be released before the transaction is resolved.
-            lib._lib.lattice_result_free(result_ptr)
-            result_ptr = c_void_p()
+                # Every value has been copied into Python objects by this point, so
+                # the result can be released before the transaction is resolved.
+                lib._lib.lattice_result_free(result_ptr)
+                result_ptr = c_void_p()
 
             if writes:
                 # The rollback in `finally` would otherwise discard the write.
@@ -631,6 +644,8 @@ class Database:
             # Clean up in reverse order. A transaction still open here either
             # was read-only or belongs to a query that failed, so rolling back
             # is right in both cases.
+            if packed_ptr.value:
+                lib._lib.lattice_packed_result_free(packed_ptr)
             if result_ptr.value:
                 lib._lib.lattice_result_free(result_ptr)
             if txn_ptr.value:

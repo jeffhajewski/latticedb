@@ -7,6 +7,7 @@ Users should use the high-level Python API instead.
 
 import ctypes
 import os
+import struct
 import subprocess
 import sys
 from ctypes import (
@@ -27,7 +28,7 @@ from ctypes import (
     c_void_p,
 )
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
 def _get_lib_name() -> str:
@@ -563,8 +564,19 @@ LatticeFtsResult = c_void_p
 LatticeEdgeResult = c_void_p
 LatticeStreamBatch = c_void_p
 LatticeEmbeddingClient = c_void_p
+LatticePackedResult = c_void_p
 LatticeNodeId = c_uint64
 LatticeEdgeId = c_uint64
+
+LATTICE_PACKED_RESULT_MAGIC = 0x4C505231
+LATTICE_PACKED_RESULT_VERSION = 1
+
+
+class LatticeQueryParam(Structure):
+    _fields_ = [
+        ("name", c_char_p),
+        ("value", LatticeValue),
+    ]
 
 
 class EmbeddingConfig(Structure):
@@ -604,6 +616,7 @@ class LatticeLib:
         self._has_deserialize_borrowed_v5 = hasattr(self._lib, "lattice_deserialize_borrowed_v5")
         self._has_checkpoint = hasattr(self._lib, "lattice_checkpoint")
         self._has_set_auto_checkpoint = hasattr(self._lib, "lattice_set_auto_checkpoint")
+        self._has_packed_query = hasattr(self._lib, "lattice_query_execute_packed")
         self._setup_functions()
 
     def _setup_functions(self) -> None:
@@ -1404,6 +1417,51 @@ class LatticeLib:
         self._lib.lattice_result_free.argtypes = [LatticeResult]
         self._lib.lattice_result_free.restype = None
 
+        if self._has_packed_query:
+            self._lib.lattice_query_execute_packed.argtypes = [
+                LatticeQuery,
+                LatticeTxn,
+                POINTER(LatticePackedResult),
+            ]
+            self._lib.lattice_query_execute_packed.restype = c_int
+
+            self._lib.lattice_database_query_packed.argtypes = [
+                LatticeDatabase,
+                c_char_p,
+                c_size_t,
+                POINTER(LatticeQueryParam),
+                c_size_t,
+                POINTER(LatticePackedResult),
+            ]
+            self._lib.lattice_database_query_packed.restype = c_int
+
+            self._lib.lattice_packed_result_data.argtypes = [
+                LatticePackedResult,
+                POINTER(c_void_p),
+                POINTER(c_size_t),
+            ]
+            self._lib.lattice_packed_result_data.restype = c_int
+
+            self._lib.lattice_packed_result_error_stage.argtypes = [LatticePackedResult]
+            self._lib.lattice_packed_result_error_stage.restype = c_int
+
+            self._lib.lattice_packed_result_error_message.argtypes = [LatticePackedResult]
+            self._lib.lattice_packed_result_error_message.restype = c_char_p
+
+            self._lib.lattice_packed_result_error_code.argtypes = [LatticePackedResult]
+            self._lib.lattice_packed_result_error_code.restype = c_char_p
+
+            self._lib.lattice_packed_result_error_has_location.argtypes = [
+                LatticePackedResult,
+                POINTER(c_uint32),
+                POINTER(c_uint32),
+                POINTER(c_uint32),
+            ]
+            self._lib.lattice_packed_result_error_has_location.restype = c_bool
+
+            self._lib.lattice_packed_result_free.argtypes = [LatticePackedResult]
+            self._lib.lattice_packed_result_free.restype = None
+
         # lattice_version
         self._lib.lattice_version.argtypes = []
         self._lib.lattice_version.restype = c_char_p
@@ -1587,6 +1645,168 @@ def check_query_error(code: int, query_ptr: Any) -> None:
         )
 
     check_error(code)
+
+
+_PACKED_HEADER = struct.Struct("<IIII").unpack_from
+_PACKED_U32 = struct.Struct("<I").unpack_from
+_PACKED_I64 = struct.Struct("<q").unpack_from
+_PACKED_F64 = struct.Struct("<d").unpack_from
+
+
+def check_packed_result_error(code: int, packed_ptr: Any) -> None:
+    """Check error code from lattice_database_query_packed and surface diagnostics."""
+    if code == LATTICE_OK:
+        return
+
+    stage = "none"
+    diagnostic_code: Optional[str] = None
+    location: Optional[Dict[str, int]] = None
+    message: Optional[str] = None
+
+    if packed_ptr and getattr(packed_ptr, "value", packed_ptr):
+        try:
+            lib = get_lib()
+            stage_value = lib._lib.lattice_packed_result_error_stage(packed_ptr)
+            stage = _QUERY_STAGE_NAMES.get(stage_value, "none")
+
+            msg_ptr = lib._lib.lattice_packed_result_error_message(packed_ptr)
+            if msg_ptr:
+                message = msg_ptr.decode("utf-8")
+
+            diag_ptr = lib._lib.lattice_packed_result_error_code(packed_ptr)
+            if diag_ptr:
+                diagnostic_code = diag_ptr.decode("utf-8")
+
+            line = c_uint32()
+            col = c_uint32()
+            span = c_uint32()
+            if bool(
+                lib._lib.lattice_packed_result_error_has_location(
+                    packed_ptr, ctypes.byref(line), ctypes.byref(col), ctypes.byref(span)
+                )
+            ):
+                location = {
+                    "line": int(line.value),
+                    "column": int(col.value),
+                    "length": int(span.value),
+                }
+        except Exception:
+            pass
+
+    if message is None:
+        try:
+            msg_ptr = get_lib()._lib.lattice_error_message(code)
+            if msg_ptr:
+                message = msg_ptr.decode("utf-8")
+        except Exception:
+            message = None
+    if message is None:
+        message = f"Error code {code}"
+
+    if stage != "none" or diagnostic_code is not None or location is not None:
+        raise LatticeQueryError(
+            message,
+            code,
+            stage=stage,
+            diagnostic_code=diagnostic_code,
+            location=location,
+        )
+    check_error(code)
+
+
+def _decode_packed_cell(raw: bytes, offset: int) -> Tuple[Any, int]:
+    tag = raw[offset]
+    offset += 1
+    if tag == LATTICE_VALUE_NULL:
+        return None, offset
+    if tag == LATTICE_VALUE_BOOL:
+        return raw[offset] != 0, offset + 1
+    if tag == LATTICE_VALUE_INT:
+        (ival,) = _PACKED_I64(raw, offset)
+        return ival, offset + 8
+    if tag == LATTICE_VALUE_FLOAT:
+        (fval,) = _PACKED_F64(raw, offset)
+        return fval, offset + 8
+    if tag == LATTICE_VALUE_STRING:
+        (slen,) = _PACKED_U32(raw, offset)
+        offset += 4
+        return raw[offset : offset + slen].decode("utf-8"), offset + slen
+    if tag == LATTICE_VALUE_BYTES:
+        (blen,) = _PACKED_U32(raw, offset)
+        offset += 4
+        return raw[offset : offset + blen], offset + blen
+    if tag == LATTICE_VALUE_VECTOR:
+        import numpy as np
+
+        (dims,) = _PACKED_U32(raw, offset)
+        offset += 4
+        byte_len = dims * 4
+        arr = np.frombuffer(raw, dtype="<f4", count=dims, offset=offset).copy()
+        return arr, offset + byte_len
+    if tag == LATTICE_VALUE_LIST:
+        (count,) = _PACKED_U32(raw, offset)
+        offset += 4
+        items: List[Any] = []
+        for _ in range(count):
+            item, offset = _decode_packed_cell(raw, offset)
+            items.append(item)
+        return items, offset
+    if tag == LATTICE_VALUE_MAP:
+        (count,) = _PACKED_U32(raw, offset)
+        offset += 4
+        mapping: Dict[str, Any] = {}
+        for _ in range(count):
+            (klen,) = _PACKED_U32(raw, offset)
+            offset += 4
+            key = raw[offset : offset + klen].decode("utf-8")
+            offset += klen
+            val, offset = _decode_packed_cell(raw, offset)
+            mapping[key] = val
+        return mapping, offset
+    raise LatticeUnsupportedError(
+        f"Unsupported packed value type: {tag}",
+        LATTICE_ERROR_UNSUPPORTED,
+    )
+
+
+def decode_packed_bytes(raw: bytes) -> Tuple[List[str], List[Dict[str, Any]]]:
+    """Decode an LPR1 binary buffer into (columns, rows)."""
+    if len(raw) < 16:
+        raise LatticeError("Truncated packed query result", LATTICE_ERROR_CORRUPTION)
+    magic, version, col_count, row_count = _PACKED_HEADER(raw, 0)
+    if magic != LATTICE_PACKED_RESULT_MAGIC or version != LATTICE_PACKED_RESULT_VERSION:
+        raise LatticeError("Invalid packed query result header", LATTICE_ERROR_CORRUPTION)
+
+    offset = 16
+    columns: List[str] = []
+    for _ in range(col_count):
+        (name_len,) = _PACKED_U32(raw, offset)
+        offset += 4
+        columns.append(raw[offset : offset + name_len].decode("utf-8"))
+        offset += name_len
+
+    rows: List[Dict[str, Any]] = []
+    for _ in range(row_count):
+        row: Dict[str, Any] = {}
+        for col_name in columns:
+            val, offset = _decode_packed_cell(raw, offset)
+            row[col_name] = val
+        rows.append(row)
+    return columns, rows
+
+
+def decode_packed_result(packed_ptr: Any, lib: LatticeLib) -> Tuple[List[str], List[Dict[str, Any]]]:
+    """Borrow and decode an LPR1 buffer from a lattice_packed_result* handle."""
+    data_ptr = c_void_p()
+    data_len = c_size_t()
+    code = lib._lib.lattice_packed_result_data(
+        packed_ptr, ctypes.byref(data_ptr), ctypes.byref(data_len)
+    )
+    check_error(code)
+    if not data_ptr.value or data_len.value == 0:
+        raise LatticeError("Empty packed query result buffer", LATTICE_ERROR_CORRUPTION)
+    raw = ctypes.string_at(data_ptr.value, data_len.value)
+    return decode_packed_bytes(raw)
 
 
 def value_to_python(c_value: LatticeValue) -> Any:

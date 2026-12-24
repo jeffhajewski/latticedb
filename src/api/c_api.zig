@@ -73,6 +73,7 @@ const HandleKind = enum {
     edge_result,
     stream_batch,
     embedding_client,
+    packed_result,
 };
 
 const HandleState = enum {
@@ -312,6 +313,25 @@ const EmbeddingClientHandle = struct {
     config_arena: std.heap.ArenaAllocator,
 };
 
+/// Internal packed query result handle (LPR1 binary buffer or query diagnostics)
+const PackedResultHandle = struct {
+    header: HandleHeader,
+    data: []u8,
+    error_stage: lattice_query_error_stage = .none,
+    error_message: ?[:0]u8 = null,
+    error_code: ?[:0]u8 = null,
+    error_has_location: bool = false,
+    error_line: u32 = 0,
+    error_column: u32 = 0,
+    error_length: u32 = 0,
+
+    fn deinit(self: *PackedResultHandle) void {
+        if (self.data.len > 0) global_allocator.free(self.data);
+        if (self.error_message) |msg| global_allocator.free(msg);
+        if (self.error_code) |code| global_allocator.free(code);
+    }
+};
+
 // ============================================================================
 // C-Exposed Opaque Types
 // ============================================================================
@@ -327,6 +347,18 @@ pub const lattice_query = opaque {};
 
 /// Opaque result set handle for C API
 pub const lattice_result = opaque {};
+
+/// Opaque packed batch result handle for C API
+pub const lattice_packed_result = opaque {};
+
+/// Named query parameter for one-shot packed query execution
+pub const lattice_query_param = extern struct {
+    name: [*c]const u8,
+    value: lattice_value,
+};
+
+pub const LATTICE_PACKED_RESULT_MAGIC: u32 = 0x4C50_5231;
+pub const LATTICE_PACKED_RESULT_VERSION: u32 = 1;
 
 /// Opaque vector search result handle for C API
 pub const lattice_vector_result = opaque {};
@@ -1136,6 +1168,7 @@ fn kindForHandle(comptime T: type) HandleKind {
     if (T == EdgeResultHandle) return .edge_result;
     if (T == StreamBatchHandle) return .stream_batch;
     if (T == EmbeddingClientHandle) return .embedding_client;
+    if (T == PackedResultHandle) return .packed_result;
     @compileError("unknown C API handle type");
 }
 
@@ -4589,6 +4622,534 @@ pub export fn lattice_result_free(result: ?*lattice_result) void {
     global_allocator.free(result_handle.column_names_z);
     result_handle.result.deinit();
     global_allocator.destroy(result_handle);
+}
+
+// ============================================================================
+// Packed Batch Query Operations (LPR1 Wire Format)
+// ============================================================================
+
+const PackedEncodeError = error{
+    OutOfMemory,
+    ValueTooLarge,
+};
+
+fn packedResultValueLen(val: ResultValue) PackedEncodeError!usize {
+    return switch (val) {
+        .null_val => 1,
+        .bool_val => 2,
+        .int_val, .node_id, .edge_id => 1 + 8,
+        .float_val => 1 + 8,
+        .string_val => |s| blk: {
+            _ = std.math.cast(u32, s.len) orelse return error.ValueTooLarge;
+            break :blk 1 + 4 + s.len;
+        },
+        .bytes_val => |b| blk: {
+            _ = std.math.cast(u32, b.len) orelse return error.ValueTooLarge;
+            break :blk 1 + 4 + b.len;
+        },
+        .vector_val => |v| blk: {
+            _ = std.math.cast(u32, v.len) orelse return error.ValueTooLarge;
+            const payload = std.math.mul(usize, v.len, @sizeOf(f32)) catch return error.ValueTooLarge;
+            break :blk 1 + 4 + payload;
+        },
+        .list_val => |list| blk: {
+            _ = std.math.cast(u32, list.len) orelse return error.ValueTooLarge;
+            var total: usize = 1 + 4;
+            for (list) |item| {
+                total = std.math.add(usize, total, try packedResultValueLen(item)) catch return error.ValueTooLarge;
+            }
+            break :blk total;
+        },
+        .map_val => |map| blk: {
+            _ = std.math.cast(u32, map.len) orelse return error.ValueTooLarge;
+            var total: usize = 1 + 4;
+            for (map) |entry| {
+                _ = std.math.cast(u32, entry.key.len) orelse return error.ValueTooLarge;
+                total = std.math.add(usize, total, 4 + entry.key.len) catch return error.ValueTooLarge;
+                total = std.math.add(usize, total, try packedResultValueLen(entry.value)) catch return error.ValueTooLarge;
+            }
+            break :blk total;
+        },
+    };
+}
+
+fn writePackedU32(buf: []u8, cursor: *usize, v: u32) void {
+    std.mem.writeInt(u32, buf[cursor.*..][0..4], v, .little);
+    cursor.* += 4;
+}
+
+fn writePackedI64(buf: []u8, cursor: *usize, v: i64) void {
+    std.mem.writeInt(i64, buf[cursor.*..][0..8], v, .little);
+    cursor.* += 8;
+}
+
+fn writePackedF64(buf: []u8, cursor: *usize, v: f64) void {
+    std.mem.writeInt(u64, buf[cursor.*..][0..8], @bitCast(v), .little);
+    cursor.* += 8;
+}
+
+fn writePackedValue(buf: []u8, cursor: *usize, val: ResultValue) void {
+    switch (val) {
+        .null_val => {
+            buf[cursor.*] = @intCast(@intFromEnum(lattice_value_type.null));
+            cursor.* += 1;
+        },
+        .bool_val => |b| {
+            buf[cursor.*] = @intCast(@intFromEnum(lattice_value_type.bool));
+            buf[cursor.* + 1] = if (b) 1 else 0;
+            cursor.* += 2;
+        },
+        .int_val => |i| {
+            buf[cursor.*] = @intCast(@intFromEnum(lattice_value_type.int));
+            cursor.* += 1;
+            writePackedI64(buf, cursor, i);
+        },
+        .node_id => |id| {
+            buf[cursor.*] = @intCast(@intFromEnum(lattice_value_type.int));
+            cursor.* += 1;
+            writePackedI64(buf, cursor, @intCast(id));
+        },
+        .edge_id => |id| {
+            buf[cursor.*] = @intCast(@intFromEnum(lattice_value_type.int));
+            cursor.* += 1;
+            writePackedI64(buf, cursor, @intCast(id));
+        },
+        .float_val => |f| {
+            buf[cursor.*] = @intCast(@intFromEnum(lattice_value_type.float));
+            cursor.* += 1;
+            writePackedF64(buf, cursor, f);
+        },
+        .string_val => |s| {
+            buf[cursor.*] = @intCast(@intFromEnum(lattice_value_type.string));
+            cursor.* += 1;
+            writePackedU32(buf, cursor, @intCast(s.len));
+            if (s.len > 0) {
+                @memcpy(buf[cursor.*..][0..s.len], s);
+                cursor.* += s.len;
+            }
+        },
+        .bytes_val => |b| {
+            buf[cursor.*] = @intCast(@intFromEnum(lattice_value_type.bytes));
+            cursor.* += 1;
+            writePackedU32(buf, cursor, @intCast(b.len));
+            if (b.len > 0) {
+                @memcpy(buf[cursor.*..][0..b.len], b);
+                cursor.* += b.len;
+            }
+        },
+        .vector_val => |v| {
+            buf[cursor.*] = @intCast(@intFromEnum(lattice_value_type.vector));
+            cursor.* += 1;
+            writePackedU32(buf, cursor, @intCast(v.len));
+            for (v) |elem| {
+                std.mem.writeInt(u32, buf[cursor.*..][0..4], @bitCast(elem), .little);
+                cursor.* += 4;
+            }
+        },
+        .list_val => |list| {
+            buf[cursor.*] = @intCast(@intFromEnum(lattice_value_type.list));
+            cursor.* += 1;
+            writePackedU32(buf, cursor, @intCast(list.len));
+            for (list) |item| {
+                writePackedValue(buf, cursor, item);
+            }
+        },
+        .map_val => |map| {
+            buf[cursor.*] = @intCast(@intFromEnum(lattice_value_type.map));
+            cursor.* += 1;
+            writePackedU32(buf, cursor, @intCast(map.len));
+            for (map) |entry| {
+                writePackedU32(buf, cursor, @intCast(entry.key.len));
+                if (entry.key.len > 0) {
+                    @memcpy(buf[cursor.*..][0..entry.key.len], entry.key);
+                    cursor.* += entry.key.len;
+                }
+                writePackedValue(buf, cursor, entry.value);
+            }
+        },
+    }
+}
+
+fn encodePackedQueryResult(result: QueryResult) PackedEncodeError![]u8 {
+    const col_count = std.math.cast(u32, result.columns.len) orelse return error.ValueTooLarge;
+    const row_count = std.math.cast(u32, result.rows.len) orelse return error.ValueTooLarge;
+
+    var total_len: usize = 16; // magic + version + col_count + row_count
+    for (result.columns) |col| {
+        _ = std.math.cast(u32, col.len) orelse return error.ValueTooLarge;
+        total_len = std.math.add(usize, total_len, 4 + col.len) catch return error.ValueTooLarge;
+    }
+    for (result.rows) |row| {
+        for (0..result.columns.len) |col_idx| {
+            const cell: ResultValue = if (col_idx < row.values.len) row.values[col_idx] else .{ .null_val = {} };
+            total_len = std.math.add(usize, total_len, try packedResultValueLen(cell)) catch return error.ValueTooLarge;
+        }
+    }
+
+    const buf = global_allocator.alloc(u8, total_len) catch return error.OutOfMemory;
+    var cursor: usize = 0;
+    writePackedU32(buf, &cursor, LATTICE_PACKED_RESULT_MAGIC);
+    writePackedU32(buf, &cursor, LATTICE_PACKED_RESULT_VERSION);
+    writePackedU32(buf, &cursor, col_count);
+    writePackedU32(buf, &cursor, row_count);
+
+    for (result.columns) |col| {
+        writePackedU32(buf, &cursor, @intCast(col.len));
+        if (col.len > 0) {
+            @memcpy(buf[cursor..][0..col.len], col);
+            cursor += col.len;
+        }
+    }
+    for (result.rows) |row| {
+        for (0..result.columns.len) |col_idx| {
+            const cell: ResultValue = if (col_idx < row.values.len) row.values[col_idx] else .{ .null_val = {} };
+            writePackedValue(buf, &cursor, cell);
+        }
+    }
+    std.debug.assert(cursor == total_len);
+    return buf;
+}
+
+fn createRegisteredPackedSuccess(packed_bytes: []u8, out: *?*lattice_packed_result) lattice_error {
+    const handle = global_allocator.create(PackedResultHandle) catch {
+        global_allocator.free(packed_bytes);
+        return .err_out_of_memory;
+    };
+    handle.* = .{
+        .header = HandleHeader.init(.packed_result),
+        .data = packed_bytes,
+    };
+    const reg = registerHandle(PackedResultHandle, handle);
+    if (reg != .ok) {
+        handle.deinit();
+        global_allocator.destroy(handle);
+        return reg;
+    }
+    out.* = toOpaque(lattice_packed_result, handle);
+    return .ok;
+}
+
+fn createRegisteredPackedFailure(failure: QueryFailure, out: *?*lattice_packed_result) lattice_error {
+    const handle = global_allocator.create(PackedResultHandle) catch return .err_out_of_memory;
+    handle.* = .{
+        .header = HandleHeader.init(.packed_result),
+        .data = &.{},
+        .error_stage = mapQueryFailureStage(failure.stage),
+    };
+    handle.error_message = global_allocator.dupeZ(u8, failure.message) catch {
+        global_allocator.destroy(handle);
+        return .err_out_of_memory;
+    };
+    if (failure.code) |code| {
+        handle.error_code = global_allocator.dupeZ(u8, code) catch {
+            handle.deinit();
+            global_allocator.destroy(handle);
+            return .err_out_of_memory;
+        };
+    }
+    if (failure.location) |loc| {
+        handle.error_has_location = true;
+        handle.error_line = loc.line;
+        handle.error_column = loc.column;
+        handle.error_length = loc.length;
+    }
+    const reg = registerHandle(PackedResultHandle, handle);
+    if (reg != .ok) {
+        handle.deinit();
+        global_allocator.destroy(handle);
+        return reg;
+    }
+    out.* = toOpaque(lattice_packed_result, handle);
+    return .ok;
+}
+
+/// Execute a prepared query into a single packed LPR1 byte buffer.
+pub export fn lattice_query_execute_packed(
+    query: ?*lattice_query,
+    txn: ?*lattice_txn,
+    result_out: ?*?*lattice_packed_result,
+) lattice_error {
+    const out = result_out orelse return .err_invalid_arg;
+    out.* = null;
+
+    const query_handle = toHandle(QueryHandle, query) orelse return .err_invalid_arg;
+    const txn_handle = acquireTxn(txn) orelse return .err_invalid_arg;
+    defer releaseTxn(txn_handle);
+    if (txn_handle != &retired_txn_handle and query_handle.db_handle != txn_handle.db_handle) {
+        return .err_invalid_arg;
+    }
+
+    query_handle.mutex.lock();
+    defer query_handle.mutex.unlock();
+
+    const db_handle = query_handle.db_handle;
+    const lock_mode: DbLockMode = if (txn_handle != &retired_txn_handle and
+        txn_handle.txn.mode == .read_only and
+        !query_handle.writes_data)
+        .shared
+    else
+        .exclusive;
+    lockDb(db_handle, lock_mode);
+    defer unlockDb(db_handle, lock_mode);
+
+    const active_db_result = ensureActiveDbLocked(db_handle);
+    if (active_db_result != .ok) return active_db_result;
+    const active_txn_result = ensureActiveTxnLocked(txn_handle);
+    if (active_txn_result != .ok) return active_txn_result;
+
+    const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
+    query_handle.clearLastError();
+
+    const params: ?*const std.StringHashMap(PropertyValue) = if (query_handle.parameters.count() > 0) &query_handle.parameters else null;
+    var detailed = if (query_handle.prepared) |prepared|
+        db_handle.db.executePreparedDetailedInTxn(txn_ptr, prepared, params) catch |err| {
+            return mapQueryError(err);
+        }
+    else if (query_handle.parameters.count() > 0)
+        db_handle.db.queryWithParamsDetailedInTxn(txn_ptr, query_handle.cypher, &query_handle.parameters) catch |err| {
+            return mapQueryError(err);
+        }
+    else
+        db_handle.db.queryDetailedInTxn(txn_ptr, query_handle.cypher) catch |err| {
+            return mapQueryError(err);
+        };
+
+    if (detailed == .failure) {
+        const mapped_err = mapQueryFailureToError(detailed.failure);
+        const set_err = query_handle.setLastError(detailed.failure);
+        detailed.failure.deinit();
+        if (set_err != .ok) return set_err;
+        return mapped_err;
+    }
+
+    var result = detailed.success;
+    const packed_bytes = encodePackedQueryResult(result) catch |err| {
+        result.deinit();
+        return switch (err) {
+            error.OutOfMemory => .err_out_of_memory,
+            error.ValueTooLarge => .err_full,
+        };
+    };
+    result.deinit();
+
+    return createRegisteredPackedSuccess(packed_bytes, out);
+}
+
+/// One-shot cached prepare + parameter bind + transaction execution + LPR1 result packing.
+pub export fn lattice_database_query_packed(
+    db: ?*lattice_database,
+    cypher: [*c]const u8,
+    cypher_len: usize,
+    params: [*c]const lattice_query_param,
+    param_count: usize,
+    result_out: ?*?*lattice_packed_result,
+) lattice_error {
+    const out = result_out orelse return .err_invalid_arg;
+    out.* = null;
+
+    const db_handle = acquireDb(db) orelse return .err_invalid_arg;
+    defer releaseDb(db_handle);
+
+    if (cypher == null and cypher_len > 0) return .err_invalid_arg;
+    if (param_count > 0 and params == null) return .err_invalid_arg;
+    const cypher_slice: []const u8 = if (cypher_len == 0) "" else cypher[0..cypher_len];
+
+    var param_map = std.StringHashMap(PropertyValue).init(global_allocator);
+    defer {
+        var it = param_map.iterator();
+        while (it.next()) |entry| {
+            global_allocator.free(entry.key_ptr.*);
+            var val = entry.value_ptr.*;
+            val.deinit(global_allocator);
+        }
+        param_map.deinit();
+    }
+
+    if (param_count > 0) {
+        for (params[0..param_count]) |*p| {
+            const name_slice = cStrToSlice(p.name) orelse return .err_invalid_arg;
+            const value_type = checkedEnum(lattice_value_type, &p.value.value_type) orelse return .err_invalid_arg;
+            if (value_type == .vector) {
+                if (p.value.data.vector_val.ptr == null or
+                    !isValidEmbeddingDimensions(p.value.data.vector_val.dimensions))
+                {
+                    return .err_invalid_arg;
+                }
+            }
+            const owned_val = cValueToOwnedZigValue(&p.value, global_allocator) catch |err| {
+                return mapValueConversionError(err);
+            };
+            const gop = param_map.getOrPut(name_slice) catch {
+                var cleanup = owned_val;
+                cleanup.deinit(global_allocator);
+                return .err_out_of_memory;
+            };
+            if (gop.found_existing) {
+                var old = gop.value_ptr.*;
+                old.deinit(global_allocator);
+                gop.value_ptr.* = owned_val;
+            } else {
+                const name_copy = global_allocator.dupe(u8, name_slice) catch {
+                    _ = param_map.remove(name_slice);
+                    var cleanup = owned_val;
+                    cleanup.deinit(global_allocator);
+                    return .err_out_of_memory;
+                };
+                gop.key_ptr.* = name_copy;
+                gop.value_ptr.* = owned_val;
+            }
+        }
+    }
+
+    const params_ptr: ?*const std.StringHashMap(PropertyValue) = if (param_map.count() > 0) &param_map else null;
+
+    db_handle.rwlock.lockShared();
+    var lock_mode: DbLockMode = .shared;
+    defer unlockDb(db_handle, lock_mode);
+
+    const active_shared = ensureActiveDbLocked(db_handle);
+    if (active_shared != .ok) return active_shared;
+
+    var prepared = db_handle.db.prepareCached(cypher_slice);
+    const writes = if (prepared) |p| p.writes() else db_handle.db.queryWrites(cypher_slice);
+
+    if (!writes) {
+        defer if (prepared) |p| db_handle.db.releasePrepared(p);
+
+        var detailed = if (prepared) |p|
+            db_handle.db.executePreparedDetailedInTxn(null, p, params_ptr) catch |err| return mapQueryError(err)
+        else if (params_ptr) |pm|
+            db_handle.db.queryWithParamsDetailedInTxn(null, cypher_slice, pm) catch |err| return mapQueryError(err)
+        else
+            db_handle.db.queryDetailedInTxn(null, cypher_slice) catch |err| return mapQueryError(err);
+
+        if (detailed == .failure) {
+            const mapped_err = mapQueryFailureToError(detailed.failure);
+            const diag_err = createRegisteredPackedFailure(detailed.failure, out);
+            detailed.failure.deinit();
+            if (diag_err != .ok) return diag_err;
+            return mapped_err;
+        }
+
+        var result = detailed.success;
+        const packed_bytes = encodePackedQueryResult(result) catch |err| {
+            result.deinit();
+            return switch (err) {
+                error.OutOfMemory => .err_out_of_memory,
+                error.ValueTooLarge => .err_full,
+            };
+        };
+        result.deinit();
+        return createRegisteredPackedSuccess(packed_bytes, out);
+    }
+
+    // Upgrade from shared lock to exclusive lock for mutating queries.
+    if (prepared) |p| {
+        db_handle.db.releasePrepared(p);
+        prepared = null;
+    }
+    db_handle.rwlock.unlockShared();
+    db_handle.rwlock.lock();
+    lock_mode = .exclusive;
+
+    const active_excl = ensureActiveDbLocked(db_handle);
+    if (active_excl != .ok) return active_excl;
+
+    prepared = db_handle.db.prepareCached(cypher_slice);
+    defer if (prepared) |p| db_handle.db.releasePrepared(p);
+
+    var write_txn = db_handle.db.beginTransaction(.read_write) catch |err| {
+        return mapDatabaseError(err);
+    };
+    var txn_settled = false;
+    defer if (!txn_settled) {
+        db_handle.db.abortTransaction(&write_txn) catch {};
+    };
+
+    var detailed = if (prepared) |p|
+        db_handle.db.executePreparedDetailedInTxn(&write_txn, p, params_ptr) catch |err| return mapQueryError(err)
+    else if (params_ptr) |pm|
+        db_handle.db.queryWithParamsDetailedInTxn(&write_txn, cypher_slice, pm) catch |err| return mapQueryError(err)
+    else
+        db_handle.db.queryDetailedInTxn(&write_txn, cypher_slice) catch |err| return mapQueryError(err);
+
+    if (detailed == .failure) {
+        const mapped_err = mapQueryFailureToError(detailed.failure);
+        const diag_err = createRegisteredPackedFailure(detailed.failure, out);
+        detailed.failure.deinit();
+        if (diag_err != .ok) return diag_err;
+        return mapped_err;
+    }
+
+    var result = detailed.success;
+    const packed_bytes = encodePackedQueryResult(result) catch |err| {
+        result.deinit();
+        return switch (err) {
+            error.OutOfMemory => .err_out_of_memory,
+            error.ValueTooLarge => .err_full,
+        };
+    };
+    result.deinit();
+
+    db_handle.db.commitTransaction(&write_txn) catch |err| {
+        global_allocator.free(packed_bytes);
+        if (err == DatabaseError.TransactionConflict) {
+            txn_settled = true;
+            return .err_txn_aborted;
+        }
+        return mapDatabaseError(err);
+    };
+    txn_settled = true;
+
+    return createRegisteredPackedSuccess(packed_bytes, out);
+}
+
+pub export fn lattice_packed_result_data(
+    result: ?*lattice_packed_result,
+    data_out: ?*[*c]const u8,
+    len_out: ?*usize,
+) lattice_error {
+    const handle = toHandle(PackedResultHandle, result) orelse return .err_invalid_arg;
+    const d_out = data_out orelse return .err_invalid_arg;
+    const l_out = len_out orelse return .err_invalid_arg;
+    d_out.* = if (handle.data.len == 0) null else handle.data.ptr;
+    l_out.* = handle.data.len;
+    return .ok;
+}
+
+pub export fn lattice_packed_result_error_stage(result: ?*lattice_packed_result) lattice_query_error_stage {
+    const handle = toHandle(PackedResultHandle, result) orelse return .none;
+    return handle.error_stage;
+}
+
+pub export fn lattice_packed_result_error_message(result: ?*lattice_packed_result) [*c]const u8 {
+    const handle = toHandle(PackedResultHandle, result) orelse return null;
+    return if (handle.error_message) |msg| msg.ptr else null;
+}
+
+pub export fn lattice_packed_result_error_code(result: ?*lattice_packed_result) [*c]const u8 {
+    const handle = toHandle(PackedResultHandle, result) orelse return null;
+    return if (handle.error_code) |code| code.ptr else null;
+}
+
+pub export fn lattice_packed_result_error_has_location(
+    result: ?*lattice_packed_result,
+    line_out: ?*u32,
+    column_out: ?*u32,
+    length_out: ?*u32,
+) bool {
+    const handle = toHandle(PackedResultHandle, result) orelse return false;
+    if (!handle.error_has_location) return false;
+    if (line_out) |p| p.* = handle.error_line;
+    if (column_out) |p| p.* = handle.error_column;
+    if (length_out) |p| p.* = handle.error_length;
+    return true;
+}
+
+pub export fn lattice_packed_result_free(result: ?*lattice_packed_result) void {
+    const handle = takeHandle(PackedResultHandle, result) orelse return;
+    handle.deinit();
+    global_allocator.destroy(handle);
 }
 
 // ============================================================================

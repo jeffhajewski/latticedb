@@ -312,6 +312,484 @@ pub fn innerProductDistanceBatch4(
 }
 
 // ============================================================================
+// SQ8 (8-bit Scalar Quantization) Kernels & Analytical Error Bounds
+// ============================================================================
+
+const SimdU8 = @Vector(SIMD_WIDTH, u8);
+
+/// Distance metric tag for SQ8 quantization and distance evaluation.
+pub const Sq8Metric = enum(u8) {
+    euclidean = 0,
+    cosine = 1,
+    inner_product = 2,
+};
+
+/// Per-vector 16-byte quantization metadata stored inline before `u8` codes.
+///
+/// Reconstruction: `u_tilde[i] = offset + scale * @as(f32, codes[i])`.
+/// For `.cosine`, `u` is L2-normalized before quantization and `(offset, scale)`
+/// are scaled so `||u_tilde||_2 == 1`, reducing Cosine distance to a single
+/// dot product against a normalized query vector.
+pub const Sq8Meta = extern struct {
+    offset: f32,
+    scale: f32,
+    /// Conservative upper bound on `||u - u_tilde||_2` (including float SIMD
+    /// summation slack), enabling exact `±ε` threshold pruning without false
+    /// positives or false negatives.
+    l2_err: f32,
+    flags: u32 = 0,
+
+    pub const SIZE: usize = 16;
+    pub const FLAG_ZERO_VECTOR: u32 = 1 << 0;
+
+    pub fn read(bytes: []const u8) Sq8Meta {
+        std.debug.assert(bytes.len >= SIZE);
+        return .{
+            .offset = @bitCast(std.mem.readInt(u32, bytes[0..4], .little)),
+            .scale = @bitCast(std.mem.readInt(u32, bytes[4..8], .little)),
+            .l2_err = @bitCast(std.mem.readInt(u32, bytes[8..12], .little)),
+            .flags = std.mem.readInt(u32, bytes[12..16], .little),
+        };
+    }
+
+    pub fn write(self: Sq8Meta, bytes: []u8) void {
+        std.debug.assert(bytes.len >= SIZE);
+        std.mem.writeInt(u32, bytes[0..4], @bitCast(self.offset), .little);
+        std.mem.writeInt(u32, bytes[4..8], @bitCast(self.scale), .little);
+        std.mem.writeInt(u32, bytes[8..12], @bitCast(self.l2_err), .little);
+        std.mem.writeInt(u32, bytes[12..16], self.flags, .little);
+    }
+};
+
+/// Precomputed query state for evaluating distances against many SQ8 vectors.
+pub const PreparedSq8Query = struct {
+    metric: Sq8Metric,
+    /// Normalized query for `.cosine`, raw query for `.euclidean` / `.inner_product`.
+    q_eff: []const f32,
+    /// Sum of all elements in `q_eff` (`offset * q_sum + scale * dot(q_eff, codes)`).
+    q_sum: f32,
+    /// L2 norm of `q_eff` (1.0 for non-zero `.cosine`).
+    q_norm: f32,
+    /// True when the input query has zero L2 norm.
+    is_zero: bool,
+
+    /// Prepare a query vector for repeated SQ8 evaluations.
+    /// When `metric == .cosine`, `scratch_norm_buf` must have length `>= query.len`
+    /// to hold the normalized query coordinates without mutating `query`.
+    pub fn init(metric: Sq8Metric, query: []const f32, scratch_norm_buf: []f32) PreparedSq8Query {
+        if (query.len == 0) {
+            return .{
+                .metric = metric,
+                .q_eff = query,
+                .q_sum = 0.0,
+                .q_norm = 0.0,
+                .is_zero = true,
+            };
+        }
+
+        const raw_norm = norm(query);
+        if (!std.math.isFinite(raw_norm) or raw_norm == 0.0) {
+            return .{
+                .metric = metric,
+                .q_eff = query,
+                .q_sum = sumElements(query),
+                .q_norm = raw_norm,
+                .is_zero = raw_norm == 0.0,
+            };
+        }
+
+        if (metric == .cosine) {
+            std.debug.assert(scratch_norm_buf.len >= query.len);
+            const buf = scratch_norm_buf[0..query.len];
+            @memcpy(buf, query);
+            normalize(buf);
+            return .{
+                .metric = .cosine,
+                .q_eff = buf,
+                .q_sum = sumElements(buf),
+                .q_norm = 1.0,
+                .is_zero = false,
+            };
+        }
+
+        return .{
+            .metric = metric,
+            .q_eff = query,
+            .q_sum = sumElements(query),
+            .q_norm = raw_norm,
+            .is_zero = false,
+        };
+    }
+};
+
+fn sumElements(x: []const f32) f32 {
+    const len = x.len;
+    var acc = [4]SimdF32{ @splat(0.0), @splat(0.0), @splat(0.0), @splat(0.0) };
+    var i: usize = 0;
+    while (i + UNROLL <= len) : (i += UNROLL) {
+        inline for (0..4) |j| {
+            acc[j] += load(x, i + j * SIMD_WIDTH);
+        }
+    }
+    while (i + SIMD_WIDTH <= len) : (i += SIMD_WIDTH) {
+        acc[0] += load(x, i);
+    }
+    var s = @reduce(.Add, (acc[0] + acc[1]) + (acc[2] + acc[3]));
+    while (i < len) : (i += 1) {
+        s += x[i];
+    }
+    return s;
+}
+
+inline fn loadU8AsF32(codes: []const u8, i: usize) SimdF32 {
+    const raw: SimdU8 = codes[i..][0..SIMD_WIDTH].*;
+    return @floatFromInt(raw);
+}
+
+/// Quantize an `f32` vector into 8-bit unsigned codes + 16-byte `Sq8Meta`
+/// without heap allocation.
+pub fn quantizeSq8(metric: Sq8Metric, vector: []const f32, out_codes: []u8) Sq8Meta {
+    std.debug.assert(vector.len == out_codes.len);
+    const len = vector.len;
+    if (len == 0) {
+        return .{ .offset = 0.0, .scale = 0.0, .l2_err = 0.0, .flags = Sq8Meta.FLAG_ZERO_VECTOR };
+    }
+
+    // Check finiteness and compute effective input scaling (unit norm for cosine).
+    var inv_norm: f32 = 1.0;
+    if (metric == .cosine) {
+        const v_norm = norm(vector);
+        if (!std.math.isFinite(v_norm)) {
+            @memset(out_codes, 0);
+            return .{ .offset = 0.0, .scale = 0.0, .l2_err = std.math.inf(f32), .flags = 0 };
+        }
+        if (v_norm == 0.0) {
+            @memset(out_codes, 0);
+            return .{ .offset = 0.0, .scale = 0.0, .l2_err = 0.0, .flags = Sq8Meta.FLAG_ZERO_VECTOR };
+        }
+        inv_norm = 1.0 / v_norm;
+    }
+
+    var min_val: f32 = std.math.inf(f32);
+    var max_val: f32 = -std.math.inf(f32);
+    var max_abs: f32 = 0.0;
+    for (vector) |raw_v| {
+        const v = raw_v * inv_norm;
+        if (!std.math.isFinite(v)) {
+            @memset(out_codes, 0);
+            return .{ .offset = 0.0, .scale = 0.0, .l2_err = std.math.inf(f32), .flags = 0 };
+        }
+        if (v < min_val) min_val = v;
+        if (v > max_val) max_val = v;
+        const av = @abs(v);
+        if (av > max_abs) max_abs = av;
+    }
+
+    const span = max_val - min_val;
+    var offset: f32 = min_val;
+    var scale: f32 = 0.0;
+
+    if (!std.math.isFinite(span)) {
+        // Extreme range (> f32 max): center at 0 and scale across [-max_abs, max_abs].
+        offset = -max_abs;
+        scale = (max_abs / 255.0) * 2.0;
+        const inv_half = if (max_abs > 0.0) 127.5 / max_abs else 0.0;
+        for (vector, 0..) |raw_v, idx| {
+            const v = raw_v * inv_norm;
+            const q = std.math.clamp(v * inv_half + 127.5, 0.0, 255.0);
+            out_codes[idx] = @intFromFloat(@round(q));
+        }
+    } else if (span == 0.0) {
+        @memset(out_codes, 0);
+    } else {
+        scale = span / 255.0;
+        const inv_scale = 255.0 / span;
+        for (vector, 0..) |raw_v, idx| {
+            const v = raw_v * inv_norm;
+            const q = std.math.clamp((v - offset) * inv_scale, 0.0, 255.0);
+            out_codes[idx] = @intFromFloat(@round(q));
+        }
+    }
+
+    // For cosine, fold 1 / ||u_tilde||_2 directly into (offset, scale) so the
+    // reconstructed vector has exact unit norm and needs no runtime norm/sqrt.
+    if (metric == .cosine) {
+        var tilde_norm_sq: f64 = 0.0;
+        for (out_codes) |code| {
+            const rec: f64 = @as(f64, offset) + @as(f64, scale) * @as(f64, @floatFromInt(code));
+            tilde_norm_sq += rec * rec;
+        }
+        if (tilde_norm_sq > 0.0) {
+            const inv_tilde_norm: f32 = @floatCast(1.0 / @sqrt(tilde_norm_sq));
+            offset *= inv_tilde_norm;
+            scale *= inv_tilde_norm;
+        }
+    }
+
+    // Measure exact L2 reconstruction error ||u - u_tilde||_2 in f64 plus a
+    // conservative f32 SIMD reassociation margin.
+    var err_sq: f64 = 0.0;
+    var norm_sq: f64 = 0.0;
+    for (vector, out_codes) |raw_v, code| {
+        const u: f64 = @as(f64, raw_v) * @as(f64, inv_norm);
+        const u_tilde: f64 = @as(f64, offset) + @as(f64, scale) * @as(f64, @floatFromInt(code));
+        const diff = u - u_tilde;
+        err_sq += diff * diff;
+        norm_sq += u * u;
+    }
+    const u_norm: f32 = @floatCast(@sqrt(norm_sq));
+    const simd_slack: f32 = @as(f32, @floatFromInt(len)) * 5.0e-7 * @max(u_norm, 1.0) + 2.0e-5;
+    const l2_err: f32 = @as(f32, @floatCast(@sqrt(err_sq))) * 1.001 + simd_slack;
+
+    return .{
+        .offset = offset,
+        .scale = scale,
+        .l2_err = l2_err,
+        .flags = if (u_norm == 0.0) Sq8Meta.FLAG_ZERO_VECTOR else 0,
+    };
+}
+
+/// SIMD dot product between an `f32` query slice and `u8` quantized codes:
+/// `sum_i query[i] * @as(f32, codes[i])`.
+pub fn dotU8F32(query: []const f32, codes: []const u8) f32 {
+    std.debug.assert(query.len == codes.len);
+    const len = query.len;
+    var acc = [4]SimdF32{ @splat(0.0), @splat(0.0), @splat(0.0), @splat(0.0) };
+
+    var i: usize = 0;
+    while (i + UNROLL <= len) : (i += UNROLL) {
+        inline for (0..4) |j| {
+            const at = i + j * SIMD_WIDTH;
+            acc[j] += load(query, at) * loadU8AsF32(codes, at);
+        }
+    }
+    while (i + SIMD_WIDTH <= len) : (i += SIMD_WIDTH) {
+        acc[0] += load(query, i) * loadU8AsF32(codes, i);
+    }
+
+    var sum = @reduce(.Add, (acc[0] + acc[1]) + (acc[2] + acc[3]));
+    while (i < len) : (i += 1) {
+        sum += query[i] * @as(f32, @floatFromInt(codes[i]));
+    }
+    return sum;
+}
+
+/// 4-way batch SIMD dot product between one `f32` query and four `u8` targets.
+pub fn dotU8F32Batch4(
+    query: []const f32,
+    c0: []const u8,
+    c1: []const u8,
+    c2: []const u8,
+    c3: []const u8,
+) [4]f32 {
+    std.debug.assert(query.len == c0.len);
+    std.debug.assert(query.len == c1.len);
+    std.debug.assert(query.len == c2.len);
+    std.debug.assert(query.len == c3.len);
+
+    const len = query.len;
+    const simd_len = len - (len % SIMD_WIDTH);
+
+    var d0: SimdF32 = @splat(0.0);
+    var d1: SimdF32 = @splat(0.0);
+    var d2: SimdF32 = @splat(0.0);
+    var d3: SimdF32 = @splat(0.0);
+
+    var i: usize = 0;
+    while (i < simd_len) : (i += SIMD_WIDTH) {
+        const vq = load(query, i);
+        d0 += vq * loadU8AsF32(c0, i);
+        d1 += vq * loadU8AsF32(c1, i);
+        d2 += vq * loadU8AsF32(c2, i);
+        d3 += vq * loadU8AsF32(c3, i);
+    }
+
+    var res = [4]f32{
+        @reduce(.Add, d0),
+        @reduce(.Add, d1),
+        @reduce(.Add, d2),
+        @reduce(.Add, d3),
+    };
+
+    while (i < len) : (i += 1) {
+        const q = query[i];
+        res[0] += q * @as(f32, @floatFromInt(c0[i]));
+        res[1] += q * @as(f32, @floatFromInt(c1[i]));
+        res[2] += q * @as(f32, @floatFromInt(c2[i]));
+        res[3] += q * @as(f32, @floatFromInt(c3[i]));
+    }
+    return res;
+}
+
+/// SIMD squared Euclidean distance between an `f32` query and an SQ8 vector.
+pub fn euclideanSqU8F32(query: []const f32, offset: f32, scale: f32, codes: []const u8) f32 {
+    std.debug.assert(query.len == codes.len);
+    const len = query.len;
+    const v_off: SimdF32 = @splat(offset);
+    const v_scale: SimdF32 = @splat(scale);
+    var acc = [4]SimdF32{ @splat(0.0), @splat(0.0), @splat(0.0), @splat(0.0) };
+
+    var i: usize = 0;
+    while (i + UNROLL <= len) : (i += UNROLL) {
+        inline for (0..4) |j| {
+            const at = i + j * SIMD_WIDTH;
+            const rec = v_off + v_scale * loadU8AsF32(codes, at);
+            const diff = load(query, at) - rec;
+            acc[j] += diff * diff;
+        }
+    }
+    while (i + SIMD_WIDTH <= len) : (i += SIMD_WIDTH) {
+        const rec = v_off + v_scale * loadU8AsF32(codes, i);
+        const diff = load(query, i) - rec;
+        acc[0] += diff * diff;
+    }
+
+    var sum = @reduce(.Add, (acc[0] + acc[1]) + (acc[2] + acc[3]));
+    while (i < len) : (i += 1) {
+        const rec = offset + scale * @as(f32, @floatFromInt(codes[i]));
+        const diff = query[i] - rec;
+        sum += diff * diff;
+    }
+    return sum;
+}
+
+/// 4-way batch SIMD squared Euclidean distance between one `f32` query and four SQ8 vectors.
+pub fn euclideanSqU8F32Batch4(
+    query: []const f32,
+    metas: [4]Sq8Meta,
+    c0: []const u8,
+    c1: []const u8,
+    c2: []const u8,
+    c3: []const u8,
+) [4]f32 {
+    std.debug.assert(query.len == c0.len);
+    std.debug.assert(query.len == c1.len);
+    std.debug.assert(query.len == c2.len);
+    std.debug.assert(query.len == c3.len);
+
+    const len = query.len;
+    const simd_len = len - (len % SIMD_WIDTH);
+
+    const off0: SimdF32 = @splat(metas[0].offset);
+    const off1: SimdF32 = @splat(metas[1].offset);
+    const off2: SimdF32 = @splat(metas[2].offset);
+    const off3: SimdF32 = @splat(metas[3].offset);
+
+    const sc0: SimdF32 = @splat(metas[0].scale);
+    const sc1: SimdF32 = @splat(metas[1].scale);
+    const sc2: SimdF32 = @splat(metas[2].scale);
+    const sc3: SimdF32 = @splat(metas[3].scale);
+
+    var s0: SimdF32 = @splat(0.0);
+    var s1: SimdF32 = @splat(0.0);
+    var s2: SimdF32 = @splat(0.0);
+    var s3: SimdF32 = @splat(0.0);
+
+    var i: usize = 0;
+    while (i < simd_len) : (i += SIMD_WIDTH) {
+        const vq = load(query, i);
+        const d0 = vq - (off0 + sc0 * loadU8AsF32(c0, i));
+        const d1 = vq - (off1 + sc1 * loadU8AsF32(c1, i));
+        const d2 = vq - (off2 + sc2 * loadU8AsF32(c2, i));
+        const d3 = vq - (off3 + sc3 * loadU8AsF32(c3, i));
+        s0 += d0 * d0;
+        s1 += d1 * d1;
+        s2 += d2 * d2;
+        s3 += d3 * d3;
+    }
+
+    var res = [4]f32{
+        @reduce(.Add, s0),
+        @reduce(.Add, s1),
+        @reduce(.Add, s2),
+        @reduce(.Add, s3),
+    };
+
+    while (i < len) : (i += 1) {
+        const q = query[i];
+        const d0 = q - (metas[0].offset + metas[0].scale * @as(f32, @floatFromInt(c0[i])));
+        const d1 = q - (metas[1].offset + metas[1].scale * @as(f32, @floatFromInt(c1[i])));
+        const d2 = q - (metas[2].offset + metas[2].scale * @as(f32, @floatFromInt(c2[i])));
+        const d3 = q - (metas[3].offset + metas[3].scale * @as(f32, @floatFromInt(c3[i])));
+        res[0] += d0 * d0;
+        res[1] += d1 * d1;
+        res[2] += d2 * d2;
+        res[3] += d3 * d3;
+    }
+    return res;
+}
+
+/// Evaluate distance between a prepared `f32` query and an SQ8 vector directly
+/// without decompressing into an `f32` buffer.
+pub fn sq8Distance(pq: PreparedSq8Query, meta: Sq8Meta, codes: []const u8) f32 {
+    return switch (pq.metric) {
+        .euclidean => @sqrt(euclideanSqU8F32(pq.q_eff, meta.offset, meta.scale, codes)),
+        .cosine => blk: {
+            if (pq.is_zero or (meta.flags & Sq8Meta.FLAG_ZERO_VECTOR != 0)) break :blk 0.0;
+            const dot = meta.offset * pq.q_sum + meta.scale * dotU8F32(pq.q_eff, codes);
+            break :blk 1.0 - std.math.clamp(dot, -1.0, 1.0);
+        },
+        .inner_product => blk: {
+            if (pq.is_zero or (meta.flags & Sq8Meta.FLAG_ZERO_VECTOR != 0)) break :blk 0.0;
+            const dot = meta.offset * pq.q_sum + meta.scale * dotU8F32(pq.q_eff, codes);
+            break :blk 0.0 - dot;
+        },
+    };
+}
+
+/// Evaluate 4 SQ8 distances against a single prepared query in one interleaved pass.
+pub fn sq8DistanceBatch4(
+    pq: PreparedSq8Query,
+    metas: [4]Sq8Meta,
+    codes: [4][]const u8,
+) [4]f32 {
+    switch (pq.metric) {
+        .euclidean => {
+            const sq = euclideanSqU8F32Batch4(pq.q_eff, metas, codes[0], codes[1], codes[2], codes[3]);
+            return .{ @sqrt(sq[0]), @sqrt(sq[1]), @sqrt(sq[2]), @sqrt(sq[3]) };
+        },
+        .cosine => {
+            if (pq.is_zero) return .{ 0.0, 0.0, 0.0, 0.0 };
+            const raw_dots = dotU8F32Batch4(pq.q_eff, codes[0], codes[1], codes[2], codes[3]);
+            var out: [4]f32 = undefined;
+            inline for (0..4) |k| {
+                if (metas[k].flags & Sq8Meta.FLAG_ZERO_VECTOR != 0) {
+                    out[k] = 0.0;
+                } else {
+                    const dot = metas[k].offset * pq.q_sum + metas[k].scale * raw_dots[k];
+                    out[k] = 1.0 - std.math.clamp(dot, -1.0, 1.0);
+                }
+            }
+            return out;
+        },
+        .inner_product => {
+            if (pq.is_zero) return .{ 0.0, 0.0, 0.0, 0.0 };
+            const raw_dots = dotU8F32Batch4(pq.q_eff, codes[0], codes[1], codes[2], codes[3]);
+            var out: [4]f32 = undefined;
+            inline for (0..4) |k| {
+                if (metas[k].flags & Sq8Meta.FLAG_ZERO_VECTOR != 0) {
+                    out[k] = 0.0;
+                } else {
+                    const dot = metas[k].offset * pq.q_sum + metas[k].scale * raw_dots[k];
+                    out[k] = 0.0 - dot;
+                }
+            }
+            return out;
+        },
+    }
+}
+
+/// Guaranteed analytical upper bound `ε` on `|exact_f32_distance - sq8_distance|`
+/// for this query and target vector.
+pub fn sq8ErrorBound(pq: PreparedSq8Query, meta: Sq8Meta) f32 {
+    return switch (pq.metric) {
+        .euclidean => meta.l2_err,
+        .cosine => if (pq.is_zero or (meta.flags & Sq8Meta.FLAG_ZERO_VECTOR != 0)) 0.0 else meta.l2_err,
+        .inner_product => if (pq.is_zero or (meta.flags & Sq8Meta.FLAG_ZERO_VECTOR != 0)) 0.0 else pq.q_norm * meta.l2_err,
+    };
+}
+
+// ============================================================================
 // Tests
 // ============================================================================
 
@@ -614,5 +1092,143 @@ test "kernels match a scalar reference at every unroll remainder" {
             try testing.expectApproxEqAbs(ref_dot[t], dots[t], tol);
             try testing.expectApproxEqAbs(ref_l2[t], l2s[t], tol);
         }
+    }
+}
+
+test "Sq8Meta round-trip serialization" {
+    const meta = Sq8Meta{
+        .offset = -0.125,
+        .scale = 0.00098,
+        .l2_err = 0.0087,
+        .flags = Sq8Meta.FLAG_ZERO_VECTOR,
+    };
+    var buf: [Sq8Meta.SIZE]u8 = undefined;
+    meta.write(&buf);
+    const decoded = Sq8Meta.read(&buf);
+    try testing.expectEqual(meta.offset, decoded.offset);
+    try testing.expectEqual(meta.scale, decoded.scale);
+    try testing.expectEqual(meta.l2_err, decoded.l2_err);
+    try testing.expectEqual(meta.flags, decoded.flags);
+}
+
+test "SQ8 distance and analytical error bounds hold across metrics, lengths, and edge vectors" {
+    var prng = std.Random.DefaultPrng.init(0x51A8_2026);
+    const r = prng.random();
+
+    const test_lengths = [_]usize{ 1, 2, 7, 8, 13, 31, 32, 33, 128, 384, 1536 };
+    const metrics = [_]Sq8Metric{ .euclidean, .cosine, .inner_product };
+
+    var q_buf: [1536]f32 = undefined;
+    var norm_buf: [1536]f32 = undefined;
+    var v_bufs: [4][1536]f32 = undefined;
+    var c_bufs: [4][1536]u8 = undefined;
+
+    for (metrics) |metric| {
+        for (test_lengths) |len| {
+            for (0..8) |trial| {
+                // Mix normal random, constant, zero, and single-spike outlier vectors.
+                for (0..len) |i| {
+                    q_buf[i] = if (trial == 0) 0.0 else (r.float(f32) * 20.0 - 10.0);
+                }
+                for (0..4) |t| {
+                    for (0..len) |i| {
+                        v_bufs[t][i] = switch ((trial + t) % 5) {
+                            0 => 0.0, // zero vector
+                            1 => 3.5, // constant vector (span == 0)
+                            2 => if (i == len / 2) 250.0 else (r.float(f32) * 0.1 - 0.05), // extreme spike
+                            else => (r.float(f32) * 20.0 - 10.0),
+                        };
+                    }
+                }
+
+                const q = q_buf[0..len];
+                const pq = PreparedSq8Query.init(metric, q, norm_buf[0..len]);
+
+                var metas: [4]Sq8Meta = undefined;
+                var code_slices: [4][]const u8 = undefined;
+                for (0..4) |t| {
+                    metas[t] = quantizeSq8(metric, v_bufs[t][0..len], c_bufs[t][0..len]);
+                    code_slices[t] = c_bufs[t][0..len];
+                }
+
+                const batch = sq8DistanceBatch4(pq, metas, code_slices);
+                for (0..4) |t| {
+                    const v = v_bufs[t][0..len];
+                    const single = sq8Distance(pq, metas[t], code_slices[t]);
+                    try testing.expectApproxEqAbs(single, batch[t], 1e-4 * @max(@abs(single), 1.0));
+
+                    const exact: f32 = switch (metric) {
+                        .euclidean => euclideanDistance(q, v),
+                        .cosine => cosineDistance(q, v),
+                        .inner_product => innerProductDistance(q, v),
+                    };
+                    const bound = sq8ErrorBound(pq, metas[t]);
+                    const diff = @abs(exact - single);
+                    try testing.expect(diff <= bound);
+                }
+            }
+        }
+    }
+}
+
+test "SQ8 1536d top-30 rescore recovers exact top-10 neighbors" {
+    const allocator = testing.allocator;
+    const dims: usize = 1536;
+    const num_vecs: usize = 200;
+
+    const vectors = try allocator.alloc([dims]f32, num_vecs);
+    defer allocator.free(vectors);
+    const codes = try allocator.alloc([dims]u8, num_vecs);
+    defer allocator.free(codes);
+    const metas = try allocator.alloc(Sq8Meta, num_vecs);
+    defer allocator.free(metas);
+
+    var prng = std.Random.DefaultPrng.init(42);
+    const r = prng.random();
+
+    var query: [dims]f32 = undefined;
+    for (&query) |*x| x.* = r.float(f32) * 2.0 - 1.0;
+
+    for (0..num_vecs) |idx| {
+        // Plant close clusters and random points so distances span tight margins.
+        const blend: f32 = if (idx < 25) 0.15 + @as(f32, @floatFromInt(idx)) * 0.01 else 1.0;
+        for (0..dims) |d| {
+            const noise = r.float(f32) * 2.0 - 1.0;
+            vectors[idx][d] = query[d] * (1.0 - blend) + noise * blend;
+        }
+        metas[idx] = quantizeSq8(.cosine, &vectors[idx], &codes[idx]);
+    }
+
+    var norm_buf: [dims]f32 = undefined;
+    const pq = PreparedSq8Query.init(.cosine, &query, &norm_buf);
+
+    const Scored = struct {
+        id: usize,
+        dist: f32,
+        fn lessThan(_: void, a: @This(), b: @This()) bool {
+            return a.dist < b.dist;
+        }
+    };
+
+    var exact_all: [num_vecs]Scored = undefined;
+    var sq8_all: [num_vecs]Scored = undefined;
+    for (0..num_vecs) |idx| {
+        exact_all[idx] = .{ .id = idx, .dist = cosineDistance(&query, &vectors[idx]) };
+        sq8_all[idx] = .{ .id = idx, .dist = sq8Distance(pq, metas[idx], &codes[idx]) };
+    }
+    std.mem.sort(Scored, &exact_all, {}, Scored.lessThan);
+    std.mem.sort(Scored, &sq8_all, {}, Scored.lessThan);
+
+    // Rescore top-30 SQ8 finalists with exact f32 cosineDistance.
+    var rescored: [30]Scored = undefined;
+    for (0..30) |i| {
+        const cand_id = sq8_all[i].id;
+        rescored[i] = .{ .id = cand_id, .dist = cosineDistance(&query, &vectors[cand_id]) };
+    }
+    std.mem.sort(Scored, &rescored, {}, Scored.lessThan);
+
+    for (0..10) |i| {
+        try testing.expectEqual(exact_all[i].id, rescored[i].id);
+        try testing.expectEqual(exact_all[i].dist, rescored[i].dist);
     }
 }

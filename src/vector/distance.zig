@@ -789,6 +789,87 @@ pub fn sq8ErrorBound(pq: PreparedSq8Query, meta: Sq8Meta) f32 {
     };
 }
 
+/// Evaluate distance directly between two SQ8 vectors without decompressing
+/// either into an `f32` buffer (used during HNSW heuristic neighbor selection,
+/// connection pruning, and deletion repair).
+pub fn sq8PairDistance(
+    metric: Sq8Metric,
+    meta_a: Sq8Meta,
+    codes_a: []const u8,
+    meta_b: Sq8Meta,
+    codes_b: []const u8,
+) f32 {
+    std.debug.assert(codes_a.len == codes_b.len);
+    const len = codes_a.len;
+
+    const off_a: SimdF32 = @splat(meta_a.offset);
+    const sc_a: SimdF32 = @splat(meta_a.scale);
+    const off_b: SimdF32 = @splat(meta_b.offset);
+    const sc_b: SimdF32 = @splat(meta_b.scale);
+
+    switch (metric) {
+        .euclidean => {
+            var acc = [4]SimdF32{ @splat(0.0), @splat(0.0), @splat(0.0), @splat(0.0) };
+            var i: usize = 0;
+            while (i + UNROLL <= len) : (i += UNROLL) {
+                inline for (0..4) |j| {
+                    const at = i + j * SIMD_WIDTH;
+                    const va = off_a + sc_a * loadU8AsF32(codes_a, at);
+                    const vb = off_b + sc_b * loadU8AsF32(codes_b, at);
+                    const diff = va - vb;
+                    acc[j] += diff * diff;
+                }
+            }
+            while (i + SIMD_WIDTH <= len) : (i += SIMD_WIDTH) {
+                const va = off_a + sc_a * loadU8AsF32(codes_a, i);
+                const vb = off_b + sc_b * loadU8AsF32(codes_b, i);
+                const diff = va - vb;
+                acc[0] += diff * diff;
+            }
+            var sum = @reduce(.Add, (acc[0] + acc[1]) + (acc[2] + acc[3]));
+            while (i < len) : (i += 1) {
+                const va = meta_a.offset + meta_a.scale * @as(f32, @floatFromInt(codes_a[i]));
+                const vb = meta_b.offset + meta_b.scale * @as(f32, @floatFromInt(codes_b[i]));
+                const diff = va - vb;
+                sum += diff * diff;
+            }
+            return @sqrt(sum);
+        },
+        .cosine, .inner_product => {
+            if ((meta_a.flags & Sq8Meta.FLAG_ZERO_VECTOR != 0) or
+                (meta_b.flags & Sq8Meta.FLAG_ZERO_VECTOR != 0))
+            {
+                return if (metric == .cosine) 1.0 else 0.0;
+            }
+            var acc = [4]SimdF32{ @splat(0.0), @splat(0.0), @splat(0.0), @splat(0.0) };
+            var i: usize = 0;
+            while (i + UNROLL <= len) : (i += UNROLL) {
+                inline for (0..4) |j| {
+                    const at = i + j * SIMD_WIDTH;
+                    const va = off_a + sc_a * loadU8AsF32(codes_a, at);
+                    const vb = off_b + sc_b * loadU8AsF32(codes_b, at);
+                    acc[j] += va * vb;
+                }
+            }
+            while (i + SIMD_WIDTH <= len) : (i += SIMD_WIDTH) {
+                const va = off_a + sc_a * loadU8AsF32(codes_a, i);
+                const vb = off_b + sc_b * loadU8AsF32(codes_b, i);
+                acc[0] += va * vb;
+            }
+            var dot = @reduce(.Add, (acc[0] + acc[1]) + (acc[2] + acc[3]));
+            while (i < len) : (i += 1) {
+                const va = meta_a.offset + meta_a.scale * @as(f32, @floatFromInt(codes_a[i]));
+                const vb = meta_b.offset + meta_b.scale * @as(f32, @floatFromInt(codes_b[i]));
+                dot += va * vb;
+            }
+            return if (metric == .cosine)
+                1.0 - std.math.clamp(dot, -1.0, 1.0)
+            else
+                0.0 - dot;
+        },
+    }
+}
+
 // ============================================================================
 // Tests
 // ============================================================================

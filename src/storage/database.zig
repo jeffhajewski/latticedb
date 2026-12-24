@@ -1783,6 +1783,24 @@ pub const Database = struct {
                         }
                         if (!loaded) {
                             try self.rebuildHnswIndex(vs, hnsw);
+                        } else if (vs.hasSq8()) {
+                            // Verify every loaded HNSW node has its SQ8 hot record.
+                            var sq8_complete = true;
+                            var n_it = hnsw.nodes.keyIterator();
+                            while (n_it.next()) |vid| {
+                                if (vs.getSq8Location(vid.*) == null) {
+                                    sq8_complete = false;
+                                    break;
+                                }
+                            }
+                            if (!sq8_complete) {
+                                if (!options.read_only) {
+                                    vs.rebuildSq8FromF32(sq8_metric) catch |err| return mapVectorStorageError(err);
+                                } else {
+                                    vs.sq8.?.deinit();
+                                    vs.sq8 = null;
+                                }
+                            }
                         }
                     }
                 }
@@ -8389,16 +8407,28 @@ pub const Database = struct {
         ef_search: ?u16,
         filter: ?VectorFilter,
     ) DatabaseError![]VectorSearchResult {
+        return self.vectorSearchWhereBoundedInTxn(txn, query_vector, k, ef_search, filter, null);
+    }
+
+    pub fn vectorSearchWhereBoundedInTxn(
+        self: *Self,
+        txn: ?*Transaction,
+        query_vector: []const f32,
+        k: u32,
+        ef_search: ?u16,
+        filter: ?VectorFilter,
+        max_distance: ?f32,
+    ) DatabaseError![]VectorSearchResult {
         try self.validateVectorValue(query_vector);
 
         const overlay = (if (txn) |t| self.getTxnOverlay(t) else null) orelse
-            return self.vectorSearchWhere(query_vector, k, ef_search, filter);
+            return self.vectorSearchWhereBounded(query_vector, k, ef_search, filter, max_distance);
         if (overlay.vector_states.count() == 0) {
-            return self.vectorSearchWhere(query_vector, k, ef_search, filter);
+            return self.vectorSearchWhereBounded(query_vector, k, ef_search, filter, max_distance);
         }
 
         const extra: u32 = @intCast(overlay.vector_states.count());
-        const base_results = try self.vectorSearchWhere(query_vector, k +| extra, ef_search, filter);
+        const base_results = try self.vectorSearchWhereBounded(query_vector, k +| extra, ef_search, filter, max_distance);
         defer self.freeVectorSearchResults(base_results);
 
         var merged: std.ArrayListUnmanaged(VectorSearchResult) = .empty;
@@ -8487,16 +8517,29 @@ pub const Database = struct {
         ids: []const NodeId,
         member: ?VectorFilter,
     ) DatabaseError![]VectorSearchResult {
+        return self.vectorSearchAmongBoundedInTxn(txn, query_vector, k, ef_search, ids, member, null);
+    }
+
+    pub fn vectorSearchAmongBoundedInTxn(
+        self: *Self,
+        txn: ?*Transaction,
+        query_vector: []const f32,
+        k: u32,
+        ef_search: ?u16,
+        ids: []const NodeId,
+        member: ?VectorFilter,
+        max_distance: ?f32,
+    ) DatabaseError![]VectorSearchResult {
         try self.validateVectorValue(query_vector);
         const hnsw = &(self.hnsw_index orelse return DatabaseError.MissingIndex);
 
         if (!exactScanPays(ids.len, hnsw.vector_count, ef_search orelse hnsw.config.ef_search, hnsw.config.m_max0)) {
-            if (member) |m| return self.vectorSearchWhereInTxn(txn, query_vector, k, ef_search, m);
+            if (member) |m| return self.vectorSearchWhereBoundedInTxn(txn, query_vector, k, ef_search, m, max_distance);
             var set: std.AutoHashMapUnmanaged(NodeId, void) = .{};
             defer set.deinit(self.allocator);
             set.ensureTotalCapacity(self.allocator, @intCast(ids.len)) catch return DatabaseError.OutOfMemory;
             for (ids) |id| set.putAssumeCapacity(id, {});
-            return self.vectorSearchWhereInTxn(txn, query_vector, k, ef_search, .{
+            return self.vectorSearchWhereBoundedInTxn(txn, query_vector, k, ef_search, .{
                 .context = &set,
                 .allowsFn = struct {
                     fn allows(context: *const anyopaque, node_id: NodeId) bool {
@@ -8504,7 +8547,7 @@ pub const Database = struct {
                         return s.contains(node_id);
                     }
                 }.allows,
-            });
+            }, max_distance);
         }
 
         const overlay = if (txn) |t| self.getTxnOverlay(t) else null;
@@ -8541,7 +8584,7 @@ pub const Database = struct {
         // the store does not is skipped, as `vectorSearch` skips it.
         var want: u32 = k;
         while (true) {
-            const raw = hnsw.searchExact(query_vector, want, committed.items) catch |err| return mapVectorSearchError(err);
+            const raw = hnsw.searchExactBounded(query_vector, want, committed.items, max_distance) catch |err| return mapVectorSearchError(err);
             defer hnsw.freeResults(raw);
             const before = merged.items.len;
             var kept: u32 = 0;
@@ -8611,35 +8654,57 @@ pub const Database = struct {
         ef_search: ?u16,
         filter: ?VectorFilter,
     ) DatabaseError![]VectorSearchResult {
+        return self.vectorSearchWhereBounded(query_vector, k, ef_search, filter, null);
+    }
+
+    pub fn vectorSearchWhereBounded(
+        self: *Self,
+        query_vector: []const f32,
+        k: u32,
+        ef_search: ?u16,
+        filter: ?VectorFilter,
+        max_distance: ?f32,
+    ) DatabaseError![]VectorSearchResult {
         try self.validateVectorValue(query_vector);
         const hnsw = &(self.hnsw_index orelse return DatabaseError.MissingIndex);
-
-        // The index widens its beam to the number of results asked for, so
-        // asking for every vector would make each query exhaustive. A full beam
-        // still leaves slack for skipping nodes that no longer exist.
-        const beam: u64 = @max(k, ef_search orelse hnsw.config.ef_search);
-        const search_limit: u32 = @intCast(@min(hnsw.vector_count, beam));
-        const raw_results = hnsw.searchFiltered(query_vector, search_limit, ef_search, filter) catch |err| {
-            return switch (err) {
-                HnswError.EmptyIndex => self.allocator.alloc(VectorSearchResult, 0) catch return DatabaseError.OutOfMemory,
-                HnswError.NotFound => self.allocator.alloc(VectorSearchResult, 0) catch return DatabaseError.OutOfMemory,
-                HnswError.DimensionMismatch => DatabaseError.InvalidArgument,
-                HnswError.OutOfMemory => DatabaseError.OutOfMemory,
-                else => DatabaseError.IoError,
-            };
-        };
-        defer hnsw.freeResults(raw_results);
-
-        var filtered: std.ArrayListUnmanaged(VectorSearchResult) = .empty;
-        errdefer filtered.deinit(self.allocator);
-
-        for (raw_results) |result| {
-            if (filtered.items.len >= k) break;
-            if (!(try self.nodeExists(result.node_id))) continue;
-            filtered.append(self.allocator, result) catch return DatabaseError.OutOfMemory;
+        if (k == 0 or hnsw.vector_count == 0) {
+            return self.allocator.alloc(VectorSearchResult, 0) catch return DatabaseError.OutOfMemory;
         }
 
-        return filtered.toOwnedSlice(self.allocator) catch return DatabaseError.OutOfMemory;
+        const beam: u64 = @max(k, ef_search orelse hnsw.config.ef_search);
+        const max_limit: u32 = @intCast(@min(hnsw.vector_count, beam));
+
+        // Request `k` first so two-stage SQ8 branch-and-bound rescores only the
+        // finalists needed for `k` (while HNSW still walks the full `ef` beam).
+        // Only widen to `max_limit` in the rare case an orphaned HNSW ID is skipped.
+        var ask: u32 = @min(k, max_limit);
+        while (true) {
+            const raw_results = hnsw.searchFilteredBounded(query_vector, ask, ef_search, filter, max_distance) catch |err| {
+                return switch (err) {
+                    HnswError.EmptyIndex => self.allocator.alloc(VectorSearchResult, 0) catch return DatabaseError.OutOfMemory,
+                    HnswError.NotFound => self.allocator.alloc(VectorSearchResult, 0) catch return DatabaseError.OutOfMemory,
+                    HnswError.DimensionMismatch => DatabaseError.InvalidArgument,
+                    HnswError.OutOfMemory => DatabaseError.OutOfMemory,
+                    else => DatabaseError.IoError,
+                };
+            };
+            defer hnsw.freeResults(raw_results);
+
+            var filtered: std.ArrayListUnmanaged(VectorSearchResult) = .empty;
+            errdefer filtered.deinit(self.allocator);
+
+            for (raw_results) |result| {
+                if (filtered.items.len >= k) break;
+                if (!(try self.nodeExists(result.node_id))) continue;
+                filtered.append(self.allocator, result) catch return DatabaseError.OutOfMemory;
+            }
+
+            if (filtered.items.len >= k or raw_results.len < ask or ask >= max_limit) {
+                return filtered.toOwnedSlice(self.allocator) catch return DatabaseError.OutOfMemory;
+            }
+            filtered.deinit(self.allocator);
+            ask = max_limit;
+        }
     }
 
     /// Free vector search results allocated by vectorSearch.

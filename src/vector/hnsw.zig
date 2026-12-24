@@ -29,6 +29,7 @@ const PageHeader = page.PageHeader;
 const BufferPool = buffer_pool.BufferPool;
 const VectorStorage = vec_storage.VectorStorage;
 const VectorLocation = vec_storage.VectorLocation;
+const BorrowedSq8 = vec_storage.BorrowedSq8;
 const LatchMode = locking.LatchMode;
 
 pub const NodeId = types.NodeId;
@@ -162,12 +163,23 @@ fn ResultHeap(comptime furthest_first: bool) type {
     };
 }
 
+/// Candidate produced by the SQ8 beam stage, carrying its guaranteed
+/// exact-distance lower bound `sq8_distance - err_bound` for branch-and-bound
+/// finalist rescoring.
+const Sq8Candidate = struct {
+    node_id: u64,
+    distance: f32,
+    lower_bound: f32,
+};
+
 /// What one layer search works in: kept by the index between searches so a
 /// search allocates nothing once these have grown to its beam.
 const SearchScratch = struct {
     candidates: ResultHeap(false) = .{},
     results: ResultHeap(true) = .{},
     visited: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    sq8_bounds: std.AutoHashMapUnmanaged(u64, f32) = .empty,
+    sq8_beam: std.ArrayListUnmanaged(Sq8Candidate) = .empty,
 
     /// A search that visits more than this many nodes (one that a filter
     /// made walk much of the graph) gives the visited set back afterwards
@@ -178,6 +190,8 @@ const SearchScratch = struct {
         self.candidates.clear();
         self.results.clear();
         self.visited.clearRetainingCapacity();
+        self.sq8_bounds.clearRetainingCapacity();
+        self.sq8_beam.clearRetainingCapacity();
     }
 
     fn trim(self: *SearchScratch, allocator: Allocator) void {
@@ -185,12 +199,18 @@ const SearchScratch = struct {
             self.visited.deinit(allocator);
             self.visited = .empty;
         }
+        if (self.sq8_bounds.capacity() > KEEP_VISITED) {
+            self.sq8_bounds.deinit(allocator);
+            self.sq8_bounds = .empty;
+        }
     }
 
     fn deinit(self: *SearchScratch, allocator: Allocator) void {
         self.candidates.deinit(allocator);
         self.results.deinit(allocator);
         self.visited.deinit(allocator);
+        self.sq8_bounds.deinit(allocator);
+        self.sq8_beam.deinit(allocator);
     }
 };
 
@@ -972,6 +992,11 @@ pub const HnswIndex = struct {
     scratch: SearchScratch = .{},
     scratch_taken: std.atomic.Value(bool) = .init(false),
 
+    /// Diagnostic counters from the most recent search: hot SQ8 candidates
+    /// evaluated vs cold exact `f32` finalists rescored.
+    last_sq8_evaluated: u64 = 0,
+    last_f32_rescored: u64 = 0,
+
     const Self = @This();
     /// The part of a page laid out here; see `PAGE_SIZE` in vector/storage.zig.
     const PAGE_SIZE: usize = 4096;
@@ -1137,6 +1162,88 @@ pub const HnswIndex = struct {
         return self.distance_fn(query, borrowed.data);
     }
 
+    fn sq8Metric(self: *const Self) simd_distance.Sq8Metric {
+        return switch (self.config.metric) {
+            .euclidean => .euclidean,
+            .cosine => .cosine,
+            .inner_product => .inner_product,
+        };
+    }
+
+    const Sq8BatchEntry = struct {
+        neighbor_id: u64,
+        borrowed: BorrowedSq8,
+    };
+
+    fn borrowNodeSq8(self: *const Self, node_id: u64) HnswError!BorrowedSq8 {
+        return self.vector_storage.borrowSq8ById(node_id) catch |err| switch (err) {
+            error.NotFound => HnswError.NotFound,
+            error.OutOfMemory => HnswError.OutOfMemory,
+            error.BufferPoolError => HnswError.BufferPoolError,
+            else => HnswError.StorageError,
+        };
+    }
+
+    fn borrowNeighborSq8(self: *Self, neighbor_ids: []const u64, buf: []Sq8BatchEntry) HnswError!usize {
+        var count: usize = 0;
+        errdefer releaseSq8Batch(buf[0..count]);
+        for (neighbor_ids) |nid| {
+            if (count >= buf.len) break;
+            if (!self.nodes.contains(nid)) continue;
+            const borrowed = self.vector_storage.borrowSq8ById(nid) catch |err| return switch (err) {
+                error.OutOfMemory => HnswError.OutOfMemory,
+                error.BufferPoolError => HnswError.BufferPoolError,
+                else => HnswError.StorageError,
+            };
+            buf[count] = .{ .neighbor_id = nid, .borrowed = borrowed };
+            count += 1;
+        }
+        return count;
+    }
+
+    fn releaseSq8Batch(entries: []const Sq8BatchEntry) void {
+        for (entries) |e| e.borrowed.release();
+    }
+
+    fn batchComputeSq8Distances(
+        pq: simd_distance.PreparedSq8Query,
+        entries: []const Sq8BatchEntry,
+        out_dist: []f32,
+        out_lower: ?[]f32,
+    ) void {
+        const n = entries.len;
+        var i: usize = 0;
+        while (i + 4 <= n) : (i += 4) {
+            const metas = [4]simd_distance.Sq8Meta{
+                entries[i + 0].borrowed.meta,
+                entries[i + 1].borrowed.meta,
+                entries[i + 2].borrowed.meta,
+                entries[i + 3].borrowed.meta,
+            };
+            const codes = [4][]const u8{
+                entries[i + 0].borrowed.codes,
+                entries[i + 1].borrowed.codes,
+                entries[i + 2].borrowed.codes,
+                entries[i + 3].borrowed.codes,
+            };
+            const dists = simd_distance.sq8DistanceBatch4(pq, metas, codes);
+            inline for (0..4) |k| {
+                out_dist[i + k] = dists[k];
+                if (out_lower) |lb| {
+                    lb[i + k] = dists[k] - simd_distance.sq8ErrorBound(pq, metas[k]);
+                }
+            }
+        }
+        while (i < n) : (i += 1) {
+            const meta = entries[i].borrowed.meta;
+            const d = simd_distance.sq8Distance(pq, meta, entries[i].borrowed.codes);
+            out_dist[i] = d;
+            if (out_lower) |lb| {
+                lb[i] = d - simd_distance.sq8ErrorBound(pq, meta);
+            }
+        }
+    }
+
     /// Calculate distance between two stored nodes by their IDs
     fn distanceBetweenNodes(self: *Self, id_a: u64, id_b: u64) HnswError!f32 {
         const node_a = self.getNode(id_a) orelse return HnswError.NotFound;
@@ -1238,6 +1345,10 @@ pub const HnswIndex = struct {
             return out_buf[0..0];
         }
 
+        if (self.vector_storage.hasSq8()) {
+            return self.selectNeighborsHeuristicIntoSq8(target_id, candidates, limit, out_buf);
+        }
+
         const BorrowedVector = VectorStorage.BorrowedVector;
 
         var selected_len: usize = 0;
@@ -1315,6 +1426,78 @@ pub const HnswIndex = struct {
         return out_buf[0..selected_len];
     }
 
+    fn selectNeighborsHeuristicIntoSq8(
+        self: *Self,
+        target_id: u64,
+        candidates: []const SearchResult,
+        limit: usize,
+        out_buf: []u64,
+    ) HnswError![]u64 {
+        const metric = self.sq8Metric();
+        var selected_len: usize = 0;
+        var selected_sq8_buf: [MAX_NEIGHBORS]BorrowedSq8 = undefined;
+        var selected_sq8_len: usize = 0;
+        defer {
+            for (selected_sq8_buf[0..selected_sq8_len]) |v| v.release();
+        }
+
+        var stack_used: [256]bool = undefined;
+        const heap_used: ?[]bool = if (candidates.len <= stack_used.len)
+            null
+        else
+            (self.allocator.alloc(bool, candidates.len) catch return HnswError.OutOfMemory);
+        defer if (heap_used) |hu| self.allocator.free(hu);
+        const used = if (heap_used) |hu| hu else stack_used[0..candidates.len];
+        @memset(used, false);
+
+        for (candidates, 0..) |candidate, idx| {
+            if (selected_len >= limit) break;
+            if (candidate.node_id == target_id) {
+                used[idx] = true;
+                continue;
+            }
+            if (!self.nodes.contains(candidate.node_id)) continue;
+            const cand_sq8 = try self.borrowNodeSq8(candidate.node_id);
+
+            var is_diverse = true;
+            for (selected_sq8_buf[0..selected_sq8_len]) |sel_sq8| {
+                const dist_to_selected = simd_distance.sq8PairDistance(
+                    metric,
+                    cand_sq8.meta,
+                    cand_sq8.codes,
+                    sel_sq8.meta,
+                    sel_sq8.codes,
+                );
+                if (dist_to_selected < candidate.distance) {
+                    is_diverse = false;
+                    break;
+                }
+            }
+
+            if (is_diverse) {
+                out_buf[selected_len] = candidate.node_id;
+                selected_len += 1;
+                selected_sq8_buf[selected_sq8_len] = cand_sq8;
+                selected_sq8_len += 1;
+                used[idx] = true;
+            } else {
+                cand_sq8.release();
+            }
+        }
+
+        if (selected_len < limit) {
+            for (candidates, 0..) |candidate, idx| {
+                if (selected_len >= limit) break;
+                if (used[idx]) continue;
+                if (candidate.node_id == target_id) continue;
+                if (!self.nodes.contains(candidate.node_id)) continue;
+                out_buf[selected_len] = candidate.node_id;
+                selected_len += 1;
+            }
+        }
+        return out_buf[0..selected_len];
+    }
+
     // ========================================================================
     // Connection Management
     // ========================================================================
@@ -1370,30 +1553,55 @@ pub const HnswIndex = struct {
             // At capacity — use batch SIMD distances + stack heuristic pruning
             if (self.getNode(neighbor) == null) return;
             const node_entry = self.getNode(node_id) orelse return;
-            const node_vec = self.vector_storage.borrowByLocation(node_entry.vector_loc) catch |err| return switch (err) {
-                error.OutOfMemory => HnswError.OutOfMemory,
-                error.BufferPoolError => HnswError.BufferPoolError,
-                else => HnswError.StorageError,
-            };
-            defer node_vec.release();
 
             var all_ids_buf: [MAX_NEIGHBORS + 1]u64 = undefined;
             @memcpy(all_ids_buf[0..neighbors.len], neighbors);
             all_ids_buf[neighbors.len] = neighbor;
             const all_ids = all_ids_buf[0 .. neighbors.len + 1];
 
-            var batch_buf: [MAX_NEIGHBORS + 1]BatchEntry = undefined;
-            var dist_buf: [MAX_NEIGHBORS + 1]f32 = undefined;
-            const batch_count = try self.borrowNeighborVectors(all_ids, &batch_buf);
-            self.batchComputeDistances(node_vec.data, batch_buf[0..batch_count], dist_buf[0..batch_count]);
-            releaseBatch(batch_buf[0..batch_count]);
-
             var candidates_buf: [MAX_NEIGHBORS + 1]SearchResult = undefined;
-            for (batch_buf[0..batch_count], dist_buf[0..batch_count], 0..) |be, dist, idx| {
-                candidates_buf[idx] = .{
-                    .node_id = be.neighbor_id,
-                    .distance = dist,
+            var batch_count: usize = 0;
+
+            if (self.vector_storage.hasSq8()) {
+                const metric = self.sq8Metric();
+                const node_sq8 = try self.borrowNodeSq8(node_id);
+                defer node_sq8.release();
+
+                var sq8_batch: [MAX_NEIGHBORS + 1]Sq8BatchEntry = undefined;
+                batch_count = try self.borrowNeighborSq8(all_ids, &sq8_batch);
+                defer releaseSq8Batch(sq8_batch[0..batch_count]);
+                for (sq8_batch[0..batch_count], 0..) |be, idx| {
+                    candidates_buf[idx] = .{
+                        .node_id = be.neighbor_id,
+                        .distance = simd_distance.sq8PairDistance(
+                            metric,
+                            node_sq8.meta,
+                            node_sq8.codes,
+                            be.borrowed.meta,
+                            be.borrowed.codes,
+                        ),
+                    };
+                }
+            } else {
+                const node_vec = self.vector_storage.borrowByLocation(node_entry.vector_loc) catch |err| return switch (err) {
+                    error.OutOfMemory => HnswError.OutOfMemory,
+                    error.BufferPoolError => HnswError.BufferPoolError,
+                    else => HnswError.StorageError,
                 };
+                defer node_vec.release();
+
+                var batch_buf: [MAX_NEIGHBORS + 1]BatchEntry = undefined;
+                var dist_buf: [MAX_NEIGHBORS + 1]f32 = undefined;
+                batch_count = try self.borrowNeighborVectors(all_ids, &batch_buf);
+                self.batchComputeDistances(node_vec.data, batch_buf[0..batch_count], dist_buf[0..batch_count]);
+                releaseBatch(batch_buf[0..batch_count]);
+
+                for (batch_buf[0..batch_count], dist_buf[0..batch_count], 0..) |be, dist, idx| {
+                    candidates_buf[idx] = .{
+                        .node_id = be.neighbor_id,
+                        .distance = dist,
+                    };
+                }
             }
             const candidates = candidates_buf[0..batch_count];
 
@@ -1461,11 +1669,32 @@ pub const HnswIndex = struct {
     /// graph. The fewer nodes the filter allows, the more of the graph that
     /// takes; for a small allowed set `searchExact` costs less.
     pub fn searchFiltered(self: *Self, query: []const f32, k: u32, ef_override: ?u16, filter: ?Filter) HnswError![]SearchResult {
+        return self.searchFilteredBounded(query, k, ef_override, filter, null);
+    }
+
+    /// Two-stage HNSW search with optional distance threshold cutoff (`max_distance`):
+    /// 1. When the hot inline SQ8 tier is present, traverses upper layers and the
+    ///    layer-0 beam using zero-copy SIMD SQ8 kernels exclusively in hot pages.
+    /// 2. Rescores finalists with exact `f32` via cold buffer-pool reads, using
+    ///    guaranteed analytical lower bounds (`sq8_dist - ε`) to skip cold `f32`
+    ///    fetches for candidates that provably cannot enter the top `k` or
+    ///    satisfy `<= max_distance`.
+    pub fn searchFilteredBounded(
+        self: *Self,
+        query: []const f32,
+        k: u32,
+        ef_override: ?u16,
+        filter: ?Filter,
+        max_distance: ?f32,
+    ) HnswError![]SearchResult {
         if (!types.isValidVectorDimensions(self.config.dimensions) or query.len != self.config.dimensions) {
             return HnswError.DimensionMismatch;
         }
 
-        if (self.entry_point == null) {
+        self.last_sq8_evaluated = 0;
+        self.last_f32_rescored = 0;
+
+        if (self.entry_point == null or k == 0) {
             return self.allocator.alloc(SearchResult, 0) catch return HnswError.OutOfMemory;
         }
 
@@ -1476,7 +1705,31 @@ pub const HnswIndex = struct {
         const k_ef: u16 = @intCast(@min(k, std.math.maxInt(u16)));
         const ef = @max(requested_ef, k_ef);
 
-        // For cosine metric, normalize query to match stored normalized vectors
+        if (self.vector_storage.hasSq8()) {
+            var norm_buf: [4096]f32 = undefined;
+            const pq = simd_distance.PreparedSq8Query.init(self.sq8Metric(), query, norm_buf[0..query.len]);
+            const search_query = pq.q_eff;
+
+            var current = self.entry_point.?;
+            var current_layer: i16 = @intCast(self.max_layer);
+            while (current_layer > 0) : (current_layer -= 1) {
+                current = try self.searchLayerGreedySq8(pq, current, @intCast(current_layer));
+            }
+
+            // Ensure oversampling headroom in cheap hot SQ8 when k approaches ef.
+            const oversampled: u32 = @max(@as(u32, ef), @as(u32, k_ef) +| @max(@as(u32, k_ef) / 2, 16));
+            const sq8_ef: u16 = @intCast(@min(oversampled, std.math.maxInt(u16)));
+
+            var local: SearchScratch = .{};
+            defer local.deinit(self.allocator);
+            const scratch = self.takeScratch(&local);
+            defer self.giveScratch(scratch);
+
+            const sq8_beam = try self.searchLayerIntoSq8(scratch, pq, current, 0, sq8_ef, filter);
+            return self.rescoreSq8Beam(scratch, search_query, sq8_beam, k, max_distance);
+        }
+
+        // Legacy / fallback exact-f32 HNSW path
         var norm_buf: [4096]f32 = undefined;
         const search_query = if (self.config.metric == .cosine) blk: {
             @memcpy(norm_buf[0..query.len], query);
@@ -1507,12 +1760,164 @@ pub const HnswIndex = struct {
         return results;
     }
 
+    fn rescoreSq8Beam(
+        self: *Self,
+        scratch: *SearchScratch,
+        search_query: []const f32,
+        sq8_beam: []Sq8Candidate,
+        k: u32,
+        max_distance: ?f32,
+    ) HnswError![]SearchResult {
+        if (sq8_beam.len == 0 or k == 0) {
+            return self.allocator.alloc(SearchResult, 0) catch return HnswError.OutOfMemory;
+        }
+
+        // Sort candidates by analytical lower bound ascending so we can stop
+        // rescoring the instant `lower_bound > kth_exact` (or `> max_distance`).
+        std.mem.sort(Sq8Candidate, sq8_beam, {}, struct {
+            fn lessThan(_: void, a: Sq8Candidate, b: Sq8Candidate) bool {
+                if (a.lower_bound != b.lower_bound) return a.lower_bound < b.lower_bound;
+                return a.distance < b.distance;
+            }
+        }.lessThan);
+
+        const target_count: usize = @min(@as(usize, k), sq8_beam.len);
+        const exact_best = &scratch.results;
+        exact_best.clear();
+
+        var unrescored_tail_start: ?usize = null;
+
+        for (sq8_beam, 0..) |cand, idx| {
+            if (max_distance) |cutoff| {
+                if (cand.lower_bound > cutoff) {
+                    // Every remaining candidate has exact_dist >= lower_bound > cutoff.
+                    unrescored_tail_start = idx;
+                    break;
+                }
+            }
+            if (exact_best.count() >= target_count and cand.lower_bound > exact_best.top().?.distance) {
+                // Every remaining candidate has exact_dist >= lower_bound > kth_exact.
+                break;
+            }
+
+            const node = self.getNode(cand.node_id) orelse continue;
+            const borrowed = self.vector_storage.borrowColdByLocation(node.vector_loc) catch |err| return switch (err) {
+                error.OutOfMemory => HnswError.OutOfMemory,
+                error.BufferPoolError => HnswError.BufferPoolError,
+                else => HnswError.StorageError,
+            };
+            const exact_dist = self.distance_fn(search_query, borrowed.data);
+            borrowed.release();
+            self.last_f32_rescored += 1;
+
+            if (exact_best.count() < target_count) {
+                exact_best.push(self.allocator, .{ .node_id = cand.node_id, .distance = exact_dist }) catch
+                    return HnswError.OutOfMemory;
+            } else if (exact_dist < exact_best.top().?.distance) {
+                _ = exact_best.pop();
+                exact_best.push(self.allocator, .{ .node_id = cand.node_id, .distance = exact_dist }) catch
+                    return HnswError.OutOfMemory;
+            }
+        }
+
+        // If `max_distance` stopped rescoring before filling `target_count`,
+        // pad up to `target_count` with guaranteed-above-cutoff lower bounds so
+        // callers widening `k` see that `target_count` nodes exist beyond cutoff.
+        var total_out = exact_best.count();
+        if (unrescored_tail_start) |tail_idx| {
+            if (total_out < target_count) {
+                const avail = sq8_beam.len - tail_idx;
+                total_out += @min(target_count - total_out, avail);
+            }
+        }
+
+        const out = self.allocator.alloc(SearchResult, total_out) catch return HnswError.OutOfMemory;
+        const exact_count = exact_best.count();
+        var pos = exact_count;
+        while (exact_best.pop()) |r| {
+            pos -= 1;
+            out[pos] = r;
+        }
+        if (unrescored_tail_start) |tail_idx| {
+            var write_at = exact_count;
+            var read_at = tail_idx;
+            while (write_at < total_out and read_at < sq8_beam.len) : ({
+                write_at += 1;
+                read_at += 1;
+            }) {
+                out[write_at] = .{
+                    .node_id = sq8_beam[read_at].node_id,
+                    .distance = sq8_beam[read_at].lower_bound,
+                };
+            }
+        }
+
+        std.mem.sort(SearchResult, out, {}, struct {
+            fn lessThan(_: void, a: SearchResult, b: SearchResult) bool {
+                return a.distance < b.distance;
+            }
+        }.lessThan);
+        return out;
+    }
+
     /// The k nearest of `ids` by measuring each, nearest first. Ids not in
     /// the index are skipped; each id should appear once.
     pub fn searchExact(self: *Self, query: []const f32, k: u32, ids: []const u64) HnswError![]SearchResult {
+        return self.searchExactBounded(query, k, ids, null);
+    }
+
+    pub fn searchExactBounded(
+        self: *Self,
+        query: []const f32,
+        k: u32,
+        ids: []const u64,
+        max_distance: ?f32,
+    ) HnswError![]SearchResult {
         if (!types.isValidVectorDimensions(self.config.dimensions) or query.len != self.config.dimensions) {
             return HnswError.DimensionMismatch;
         }
+        self.last_sq8_evaluated = 0;
+        self.last_f32_rescored = 0;
+        if (k == 0 or ids.len == 0) {
+            return self.allocator.alloc(SearchResult, 0) catch return HnswError.OutOfMemory;
+        }
+
+        // When the hot SQ8 tier is available and `ids` is meaningfully larger
+        // than `k`, evaluate all `ids` in hot SQ8 and rescore only branch-and-bound
+        // finalists with exact `f32` (100% mathematically exact).
+        if (self.vector_storage.hasSq8() and ids.len > @as(usize, k) +| 4) {
+            var norm_buf: [4096]f32 = undefined;
+            const pq = simd_distance.PreparedSq8Query.init(self.sq8Metric(), query, norm_buf[0..query.len]);
+
+            var local: SearchScratch = .{};
+            defer local.deinit(self.allocator);
+            const scratch = self.takeScratch(&local);
+            defer self.giveScratch(scratch);
+            scratch.reset();
+
+            scratch.sq8_beam.ensureTotalCapacity(self.allocator, ids.len) catch return HnswError.OutOfMemory;
+            var sq8_batch: [MAX_NEIGHBORS]Sq8BatchEntry = undefined;
+            var dist_buf: [MAX_NEIGHBORS]f32 = undefined;
+            var lower_buf: [MAX_NEIGHBORS]f32 = undefined;
+            var start: usize = 0;
+            while (start < ids.len) {
+                const chunk = ids[start..@min(ids.len, start + MAX_NEIGHBORS)];
+                start += chunk.len;
+                const count = try self.borrowNeighborSq8(chunk, &sq8_batch);
+                batchComputeSq8Distances(pq, sq8_batch[0..count], dist_buf[0..count], lower_buf[0..count]);
+                releaseSq8Batch(sq8_batch[0..count]);
+                self.last_sq8_evaluated += count;
+                for (sq8_batch[0..count], dist_buf[0..count], lower_buf[0..count]) |be, dist, lb| {
+                    scratch.sq8_beam.appendAssumeCapacity(.{
+                        .node_id = be.neighbor_id,
+                        .distance = dist,
+                        .lower_bound = lb,
+                    });
+                }
+            }
+            return self.rescoreSq8Beam(scratch, pq.q_eff, scratch.sq8_beam.items, k, max_distance);
+        }
+
         var norm_buf: [4096]f32 = undefined;
         const search_query = if (self.config.metric == .cosine) blk: {
             @memcpy(norm_buf[0..query.len], query);
@@ -1712,6 +2117,165 @@ pub const HnswIndex = struct {
         return out.items;
     }
 
+    fn searchLayerGreedySq8(
+        self: *Self,
+        pq: simd_distance.PreparedSq8Query,
+        entry: u64,
+        layer: u8,
+    ) HnswError!u64 {
+        var current = entry;
+        var current_node = self.getNode(entry) orelse return HnswError.NotFound;
+        var current_dist = blk: {
+            const entry_sq8 = try self.borrowNodeSq8(entry);
+            defer entry_sq8.release();
+            self.last_sq8_evaluated += 1;
+            break :blk simd_distance.sq8Distance(pq, entry_sq8.meta, entry_sq8.codes);
+        };
+
+        var conn_buf: [MAX_NEIGHBORS]u64 = undefined;
+        var batch_buf: [MAX_NEIGHBORS]Sq8BatchEntry = undefined;
+        var dist_buf: [MAX_NEIGHBORS]f32 = undefined;
+
+        var improved = true;
+        while (improved) {
+            improved = false;
+            const neighbors = try self.connection_pool.getConnectionsInto(current_node.connections_loc, layer, &conn_buf);
+            const count = try self.borrowNeighborSq8(neighbors, &batch_buf);
+            batchComputeSq8Distances(pq, batch_buf[0..count], dist_buf[0..count], null);
+            releaseSq8Batch(batch_buf[0..count]);
+            self.last_sq8_evaluated += count;
+
+            for (batch_buf[0..count], dist_buf[0..count]) |be, dist| {
+                if (dist < current_dist) {
+                    const next_node = self.getNode(be.neighbor_id) orelse continue;
+                    if (layer > next_node.max_layer) continue;
+                    current = be.neighbor_id;
+                    current_node = next_node;
+                    current_dist = dist;
+                    improved = true;
+                }
+            }
+        }
+        return current;
+    }
+
+    fn searchLayerSq8AsResults(
+        self: *Self,
+        pq: simd_distance.PreparedSq8Query,
+        entry: u64,
+        layer: u8,
+        ef: u16,
+    ) HnswError![]SearchResult {
+        var local: SearchScratch = .{};
+        defer local.deinit(self.allocator);
+        const scratch = self.takeScratch(&local);
+        defer self.giveScratch(scratch);
+        const sq8_found = try self.searchLayerIntoSq8(scratch, pq, entry, layer, ef, null);
+        const out = self.allocator.alloc(SearchResult, sq8_found.len) catch return HnswError.OutOfMemory;
+        for (sq8_found, out) |cand, *r| {
+            r.* = .{ .node_id = cand.node_id, .distance = cand.distance };
+        }
+        return out;
+    }
+
+    fn searchLayerIntoSq8(
+        self: *Self,
+        scratch: *SearchScratch,
+        pq: simd_distance.PreparedSq8Query,
+        entry: u64,
+        layer: u8,
+        ef: u16,
+        filter: ?Filter,
+    ) HnswError![]Sq8Candidate {
+        _ = self.getNode(entry) orelse return HnswError.NotFound;
+        const allocator = self.allocator;
+        scratch.reset();
+        const candidates = &scratch.candidates;
+        const results = &scratch.results;
+        const visited = &scratch.visited;
+        const bounds = &scratch.sq8_bounds;
+        visited.ensureTotalCapacity(allocator, @as(u32, @intCast(ef)) * 2) catch return HnswError.OutOfMemory;
+        bounds.ensureTotalCapacity(allocator, @as(u32, @intCast(ef)) * 2) catch return HnswError.OutOfMemory;
+
+        const entry_info = blk: {
+            const entry_sq8 = try self.borrowNodeSq8(entry);
+            defer entry_sq8.release();
+            self.last_sq8_evaluated += 1;
+            const d = simd_distance.sq8Distance(pq, entry_sq8.meta, entry_sq8.codes);
+            const lb = d - simd_distance.sq8ErrorBound(pq, entry_sq8.meta);
+            break :blk .{ .dist = d, .lb = lb };
+        };
+        const entry_result = SearchResult{ .node_id = entry, .distance = entry_info.dist };
+        candidates.push(allocator, entry_result) catch return HnswError.OutOfMemory;
+        if (filter == null or filter.?.allows(entry)) {
+            results.push(allocator, entry_result) catch return HnswError.OutOfMemory;
+            bounds.put(allocator, entry, entry_info.lb) catch return HnswError.OutOfMemory;
+        }
+        visited.put(allocator, entry, {}) catch return HnswError.OutOfMemory;
+
+        var sl_conn_buf: [MAX_NEIGHBORS]u64 = undefined;
+        var unvisited_buf: [MAX_NEIGHBORS]u64 = undefined;
+        var batch_buf: [MAX_NEIGHBORS]Sq8BatchEntry = undefined;
+        var dist_buf: [MAX_NEIGHBORS]f32 = undefined;
+        var lower_buf: [MAX_NEIGHBORS]f32 = undefined;
+
+        while (candidates.pop()) |closest| {
+            const furthest_dist = if (results.top()) |r| r.distance else 0;
+            if (results.count() >= ef and closest.distance > furthest_dist) {
+                break;
+            }
+
+            const node = self.getNode(closest.node_id) orelse continue;
+            if (layer > node.max_layer) continue;
+            const neighbors = try self.connection_pool.getConnectionsInto(node.connections_loc, layer, &sl_conn_buf);
+
+            var unvisited_count: usize = 0;
+            for (neighbors) |neighbor| {
+                const gop = visited.getOrPut(allocator, neighbor) catch return HnswError.OutOfMemory;
+                if (gop.found_existing) continue;
+                unvisited_buf[unvisited_count] = neighbor;
+                unvisited_count += 1;
+            }
+            if (unvisited_count == 0) continue;
+
+            const batch_count = try self.borrowNeighborSq8(unvisited_buf[0..unvisited_count], &batch_buf);
+            batchComputeSq8Distances(pq, batch_buf[0..batch_count], dist_buf[0..batch_count], lower_buf[0..batch_count]);
+            releaseSq8Batch(batch_buf[0..batch_count]);
+            self.last_sq8_evaluated += batch_count;
+
+            for (batch_buf[0..batch_count], dist_buf[0..batch_count], lower_buf[0..batch_count]) |be, dist, lb| {
+                const current_furthest = if (results.top()) |r| r.distance else 0;
+                if (results.count() < ef or dist < current_furthest) {
+                    const result = SearchResult{ .node_id = be.neighbor_id, .distance = dist };
+                    candidates.push(allocator, result) catch return HnswError.OutOfMemory;
+                    if (filter == null or filter.?.allows(be.neighbor_id)) {
+                        results.push(allocator, result) catch return HnswError.OutOfMemory;
+                        bounds.put(allocator, be.neighbor_id, lb) catch return HnswError.OutOfMemory;
+                        if (results.count() > ef) {
+                            if (results.pop()) |evicted| {
+                                _ = bounds.remove(evicted.node_id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        scratch.sq8_beam.clearRetainingCapacity();
+        scratch.sq8_beam.ensureTotalCapacity(allocator, results.count()) catch return HnswError.OutOfMemory;
+        scratch.sq8_beam.items.len = results.count();
+        var i = scratch.sq8_beam.items.len;
+        while (results.pop()) |r| {
+            i -= 1;
+            scratch.sq8_beam.items[i] = .{
+                .node_id = r.node_id,
+                .distance = r.distance,
+                .lower_bound = bounds.get(r.node_id) orelse r.distance,
+            };
+        }
+        return scratch.sq8_beam.items;
+    }
+
     // ========================================================================
     // Insert Algorithm
     // ========================================================================
@@ -1734,7 +2298,7 @@ pub const HnswIndex = struct {
             break :blk norm_buf[0..vector.len];
         } else vector;
 
-        const borrowed = self.vector_storage.borrowByLocation(existing.vector_loc) catch return false;
+        const borrowed = self.vector_storage.borrowColdByLocation(existing.vector_loc) catch return false;
         defer borrowed.release();
         return std.mem.eql(u8, std.mem.sliceAsBytes(borrowed.data), std.mem.sliceAsBytes(stored_form));
     }
@@ -1845,6 +2409,8 @@ pub const HnswIndex = struct {
             break :blk norm_buf[0..vector.len];
         } else vector;
 
+        self.vector_storage.ensureSq8Stored(vector_id, search_vector) catch return HnswError.StorageError;
+
         const snapshot = self.beginMutation();
         defer self.endMutation();
 
@@ -1887,11 +2453,20 @@ pub const HnswIndex = struct {
         }
 
         var current = self.entry_point.?;
+        const use_sq8 = self.vector_storage.hasSq8();
+        var pq_norm_buf: [4096]f32 = undefined;
+        const pq: simd_distance.PreparedSq8Query = if (use_sq8)
+            simd_distance.PreparedSq8Query.init(self.sq8Metric(), search_vector, pq_norm_buf[0..search_vector.len])
+        else
+            undefined;
 
         // Phase 1: Descend from top to insertion level (greedy)
         var current_layer: i16 = @intCast(self.max_layer);
         while (current_layer > level) : (current_layer -= 1) {
-            current = try self.searchLayerGreedy(search_vector, current, @intCast(current_layer));
+            current = if (use_sq8)
+                try self.searchLayerGreedySq8(pq, current, @intCast(current_layer))
+            else
+                try self.searchLayerGreedy(search_vector, current, @intCast(current_layer));
         }
 
         // Phase 2: Insert at each layer from level down to 0
@@ -1900,7 +2475,10 @@ pub const HnswIndex = struct {
             const layer_u8: u8 = @intCast(insert_layer);
 
             // Find ef_construction nearest neighbors
-            const candidates = try self.searchLayer(search_vector, current, layer_u8, self.config.ef_construction);
+            const candidates = if (use_sq8)
+                try self.searchLayerSq8AsResults(pq, current, layer_u8, self.config.ef_construction)
+            else
+                try self.searchLayer(search_vector, current, layer_u8, self.config.ef_construction);
             defer self.allocator.free(candidates);
 
             // Select diverse neighbors using heuristic (Algorithm 4)
@@ -2053,48 +2631,103 @@ pub const HnswIndex = struct {
         const max_conn: u16 = if (layer == 0) self.config.m_max0 else self.config.m;
         var replacement: ?u64 = null;
         if (kept < max_conn) {
-            const node_vec = self.vector_storage.borrowByLocation(node.vector_loc) catch return HnswError.StorageError;
-            defer node_vec.release();
-
-            // The removed node's neighbours, nearest first.
             var candidates_buf: [MAX_NEIGHBORS]SearchResult = undefined;
             var candidate_count: usize = 0;
-            for (removed_neighbors) |candidate_id| {
-                if (candidate_id == node_id or candidate_id == removed_id) continue;
-                if (std.mem.indexOfScalar(u64, kept_buf[0..kept], candidate_id) != null) continue;
-                const candidate = self.nodes.get(candidate_id) orelse continue;
-                if (layer > candidate.max_layer) continue;
-                candidates_buf[candidate_count] = .{
-                    .node_id = candidate_id,
-                    .distance = try self.distanceTo(node_vec.data, candidate.vector_loc),
-                };
-                candidate_count += 1;
-            }
-            const candidates = candidates_buf[0..candidate_count];
-            std.mem.sort(SearchResult, candidates, {}, struct {
-                fn lessThan(_: void, a: SearchResult, b: SearchResult) bool {
-                    return a.distance < b.distance;
-                }
-            }.lessThan);
 
-            // Take the nearest one that covers a direction the remaining
-            // neighbours do not, by the same rule as neighbour selection: it
-            // is closer to this node than to any neighbour it keeps.
-            for (candidates) |candidate| {
-                const candidate_entry = self.nodes.get(candidate.node_id).?;
-                const candidate_vec = self.vector_storage.borrowByLocation(candidate_entry.vector_loc) catch return HnswError.StorageError;
-                defer candidate_vec.release();
-                var diverse = true;
-                for (kept_buf[0..kept]) |kept_id| {
-                    const kept_entry = self.nodes.get(kept_id).?;
-                    if (try self.distanceTo(candidate_vec.data, kept_entry.vector_loc) < candidate.distance) {
-                        diverse = false;
+            if (self.vector_storage.hasSq8()) {
+                const metric = self.sq8Metric();
+                const node_sq8 = try self.borrowNodeSq8(node_id);
+                defer node_sq8.release();
+
+                for (removed_neighbors) |candidate_id| {
+                    if (candidate_id == node_id or candidate_id == removed_id) continue;
+                    if (std.mem.indexOfScalar(u64, kept_buf[0..kept], candidate_id) != null) continue;
+                    const candidate = self.nodes.get(candidate_id) orelse continue;
+                    if (layer > candidate.max_layer) continue;
+                    const cand_sq8 = try self.borrowNodeSq8(candidate_id);
+                    defer cand_sq8.release();
+                    candidates_buf[candidate_count] = .{
+                        .node_id = candidate_id,
+                        .distance = simd_distance.sq8PairDistance(
+                            metric,
+                            node_sq8.meta,
+                            node_sq8.codes,
+                            cand_sq8.meta,
+                            cand_sq8.codes,
+                        ),
+                    };
+                    candidate_count += 1;
+                }
+                const candidates = candidates_buf[0..candidate_count];
+                std.mem.sort(SearchResult, candidates, {}, struct {
+                    fn lessThan(_: void, a: SearchResult, b: SearchResult) bool {
+                        return a.distance < b.distance;
+                    }
+                }.lessThan);
+
+                for (candidates) |candidate| {
+                    const cand_sq8 = try self.borrowNodeSq8(candidate.node_id);
+                    defer cand_sq8.release();
+                    var diverse = true;
+                    for (kept_buf[0..kept]) |kept_id| {
+                        const kept_sq8 = try self.borrowNodeSq8(kept_id);
+                        defer kept_sq8.release();
+                        const d = simd_distance.sq8PairDistance(
+                            metric,
+                            cand_sq8.meta,
+                            cand_sq8.codes,
+                            kept_sq8.meta,
+                            kept_sq8.codes,
+                        );
+                        if (d < candidate.distance) {
+                            diverse = false;
+                            break;
+                        }
+                    }
+                    if (diverse) {
+                        replacement = candidate.node_id;
                         break;
                     }
                 }
-                if (diverse) {
-                    replacement = candidate.node_id;
-                    break;
+            } else {
+                const node_vec = self.vector_storage.borrowByLocation(node.vector_loc) catch return HnswError.StorageError;
+                defer node_vec.release();
+
+                // The removed node's neighbours, nearest first.
+                for (removed_neighbors) |candidate_id| {
+                    if (candidate_id == node_id or candidate_id == removed_id) continue;
+                    if (std.mem.indexOfScalar(u64, kept_buf[0..kept], candidate_id) != null) continue;
+                    const candidate = self.nodes.get(candidate_id) orelse continue;
+                    if (layer > candidate.max_layer) continue;
+                    candidates_buf[candidate_count] = .{
+                        .node_id = candidate_id,
+                        .distance = try self.distanceTo(node_vec.data, candidate.vector_loc),
+                    };
+                    candidate_count += 1;
+                }
+                const candidates = candidates_buf[0..candidate_count];
+                std.mem.sort(SearchResult, candidates, {}, struct {
+                    fn lessThan(_: void, a: SearchResult, b: SearchResult) bool {
+                        return a.distance < b.distance;
+                    }
+                }.lessThan);
+
+                for (candidates) |candidate| {
+                    const candidate_entry = self.nodes.get(candidate.node_id).?;
+                    const candidate_vec = self.vector_storage.borrowByLocation(candidate_entry.vector_loc) catch return HnswError.StorageError;
+                    defer candidate_vec.release();
+                    var diverse = true;
+                    for (kept_buf[0..kept]) |kept_id| {
+                        const kept_entry = self.nodes.get(kept_id).?;
+                        if (try self.distanceTo(candidate_vec.data, kept_entry.vector_loc) < candidate.distance) {
+                            diverse = false;
+                            break;
+                        }
+                    }
+                    if (diverse) {
+                        replacement = candidate.node_id;
+                        break;
+                    }
                 }
             }
             if (replacement) |id| {

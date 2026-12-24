@@ -584,8 +584,8 @@ pub const VectorSearchWithInput = struct {
     ) OperatorError!void {
         self.freeResults();
         const results = switch (among) {
-            .set => |set| self.database.vectorSearchAmongInTxn(ctx.txn, query_vector, k, null, set.ids, set.member),
-            .filter => |f| self.database.vectorSearchWhereInTxn(ctx.txn, query_vector, k, null, .{ .context = f, .allowsFn = LabelFilter.allows }),
+            .set => |set| self.database.vectorSearchAmongBoundedInTxn(ctx.txn, query_vector, k, null, set.ids, set.member, self.threshold),
+            .filter => |f| self.database.vectorSearchWhereBoundedInTxn(ctx.txn, query_vector, k, null, .{ .context = f, .allowsFn = LabelFilter.allows }, self.threshold),
         } catch |err|
             return ctx.storageFailure(err, "searching the vector index", .{});
         self.results = results;

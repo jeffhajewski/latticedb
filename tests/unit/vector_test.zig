@@ -484,3 +484,77 @@ test "hnsw with more neighbours per list than its read buffers still searches" {
     defer index.freeResults(results);
     try std.testing.expectEqual(@as(usize, 10), results.len);
 }
+
+test "two-stage 1536d HNSW traverses SQ8 hot tier and branch-and-bound rescores exact f32" {
+    const allocator = std.testing.allocator;
+    const dims = 1536;
+    const count = 120;
+
+    var db = try helpers.TempDb.initWithPoolSize(allocator, "hnsw_two_stage_1536d", 32 * 1024 * 1024);
+    defer db.deinit();
+    var vs = try VectorStorage.initTwoTier(allocator, db.bp, dims, .cosine);
+    defer vs.deinit();
+
+    var index = HnswIndex.init(allocator, db.bp, &vs, .{
+        .dimensions = dims,
+        .m = 16,
+        .m_max0 = 32,
+        .ef_construction = 128,
+        .ef_search = 64,
+        .metric = .cosine,
+    });
+    defer index.deinit();
+
+    const vectors = try allocator.alloc([dims]f32, count);
+    defer allocator.free(vectors);
+    const ids = try allocator.alloc(u64, count);
+    defer allocator.free(ids);
+
+    var prng = std.Random.DefaultPrng.init(0x2026_1536);
+    const rand = prng.random();
+    for (0..count) |i| {
+        for (0..dims) |d| {
+            vectors[i][d] = rand.float(f32) * 2.0 - 1.0;
+        }
+        ids[i] = i + 1;
+        try index.insert(ids[i], &vectors[i]);
+    }
+
+    // Build a query close to vector 0 with light perturbation.
+    var query: [dims]f32 = undefined;
+    for (0..dims) |d| {
+        query[d] = vectors[0][d] * 0.90 + (rand.float(f32) * 2.0 - 1.0) * 0.10;
+    }
+
+    // 1. Two-stage HNSW k-NN search returns bit-exact f32 distances while
+    //    pruning the majority of the 64-node beam from cold f32 rescoring.
+    const results = try index.search(&query, 5, 64);
+    defer index.freeResults(results);
+    try std.testing.expectEqual(@as(usize, 5), results.len);
+    try std.testing.expectEqual(@as(u64, 1), results[0].node_id);
+    try std.testing.expect(index.last_sq8_evaluated >= 64);
+    try std.testing.expect(index.last_f32_rescored >= 5);
+    try std.testing.expect(index.last_f32_rescored < 25);
+
+    for (results) |r| {
+        const expected = index.distanceForSearch(&query, &vectors[r.node_id - 1]);
+        try std.testing.expectApproxEqAbs(expected, r.distance, 1e-6);
+    }
+
+    // 2. Two-stage searchExact over all 120 IDs returns the exact ground-truth
+    //    top-5 while rescoring only a handful of cold f32 vectors.
+    const exact_top5 = try index.searchExact(&query, 5, ids);
+    defer index.freeResults(exact_top5);
+    try std.testing.expectEqual(@as(usize, 5), exact_top5.len);
+    try std.testing.expectEqual(@as(u64, 120), index.last_sq8_evaluated);
+    try std.testing.expect(index.last_f32_rescored < 20);
+    try std.testing.expectEqual(exact_top5[0].node_id, results[0].node_id);
+
+    // 3. Tight max_distance threshold prunes cold f32 reads to only matching finalists.
+    const tight_cutoff = results[0].distance + 0.005;
+    const bounded = try index.searchFilteredBounded(&query, 50, 64, null, tight_cutoff);
+    defer index.freeResults(bounded);
+    try std.testing.expect(bounded.len >= 1);
+    try std.testing.expectEqual(@as(u64, 1), bounded[0].node_id);
+    try std.testing.expect(index.last_f32_rescored <= 5);
+}

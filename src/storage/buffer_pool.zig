@@ -574,6 +574,7 @@ pub const BufferPool = struct {
         }
         self.overflow.clearRetainingCapacity();
         self.overflow_holes = 0;
+        self.last_cold_frame = INVALID_FRAME;
         // Every page is gone, so the table starts over, without tombstones
         // and at its usual size.
         self.page_table.clearRetainingCapacity();

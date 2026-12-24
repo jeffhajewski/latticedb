@@ -1392,6 +1392,10 @@ pub const HnswIndex = struct {
 
             var is_diverse = true;
             for (selected_vecs_buf[0..selected_vecs_len]) |sel_vec| {
+                if (std.mem.eql(u8, std.mem.sliceAsBytes(cand_vec.data), std.mem.sliceAsBytes(sel_vec.data))) {
+                    is_diverse = false;
+                    break;
+                }
                 const dist_to_selected = self.distance_fn(cand_vec.data, sel_vec.data);
                 if (dist_to_selected < candidate.distance) {
                     is_diverse = false;
@@ -1461,6 +1465,14 @@ pub const HnswIndex = struct {
 
             var is_diverse = true;
             for (selected_sq8_buf[0..selected_sq8_len]) |sel_sq8| {
+                const same_quantized = cand_sq8.meta.offset == sel_sq8.meta.offset and
+                    cand_sq8.meta.scale == sel_sq8.meta.scale and
+                    cand_sq8.meta.flags == sel_sq8.meta.flags and
+                    std.mem.eql(u8, cand_sq8.codes, sel_sq8.codes);
+                if (same_quantized) {
+                    is_diverse = false;
+                    break;
+                }
                 const dist_to_selected = simd_distance.sq8PairDistance(
                     metric,
                     cand_sq8.meta,
@@ -1554,9 +1566,12 @@ pub const HnswIndex = struct {
             if (self.getNode(neighbor) == null) return;
             const node_entry = self.getNode(node_id) orelse return;
 
+            // Place the newly inserted `neighbor` first so on exact distance ties
+            // (duplicate / near-duplicate vectors) it wins an incoming edge rather
+            // than leaving > M_max0 duplicates as 0-in-degree orphan nodes.
             var all_ids_buf: [MAX_NEIGHBORS + 1]u64 = undefined;
-            @memcpy(all_ids_buf[0..neighbors.len], neighbors);
-            all_ids_buf[neighbors.len] = neighbor;
+            all_ids_buf[0] = neighbor;
+            @memcpy(all_ids_buf[1 .. neighbors.len + 1], neighbors);
             const all_ids = all_ids_buf[0 .. neighbors.len + 1];
 
             var candidates_buf: [MAX_NEIGHBORS + 1]SearchResult = undefined;

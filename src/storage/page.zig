@@ -270,14 +270,19 @@ pub const FileHeader = extern struct {
         self.vector_sq8_segment_page = types.NULL_PAGE;
     }
 
-    /// Non-zero sync tag tying `vector_sq8_segment_page` to the header fields
-    /// an older release modifies whenever it flushes changes.
+    /// Non-zero sync tag tying `vector_sq8_segment_page` to structural header
+    /// fields (excluding `modified_timestamp` so a clean open/close stays
+    /// byte-identical apart from the timestamp).
     pub fn computeSq8SyncTag(self: *const FileHeader) u16 {
-        var h: u32 = self.checkpoint_seq ^ self.vector_segment_page ^ self.vector_sq8_segment_page ^ self.freelist_page;
-        h ^= @truncate(self.modified_timestamp);
-        h ^= @truncate(self.modified_timestamp >> 32);
+        var h: u32 = self.checkpoint_seq ^
+            self.vector_segment_page ^
+            self.vector_sq8_segment_page ^
+            self.freelist_page ^
+            self.getTreeRoot(.hnsw_node) ^
+            self.getTreeRoot(.node);
         h ^= @truncate(self.wal_frame_count);
         h ^= @truncate(self.node_count);
+        h ^= @truncate(self.next_node_id);
         const tag: u16 = @truncate(h ^ (h >> 16));
         return if (tag == 0) 1 else tag;
     }

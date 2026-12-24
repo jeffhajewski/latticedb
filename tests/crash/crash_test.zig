@@ -52,6 +52,8 @@ fn simulateCrash(path: []const u8) !void {
     header.schema_page = NULL_PAGE;
     header.fts_segment_page = NULL_PAGE;
     header.vector_segment_page = NULL_PAGE;
+    header.vector_sq8_segment_page = NULL_PAGE;
+    header.vector_sq8_sync_tag = 0;
 
     // Write modified header back
     @memcpy(header_buf[0..@sizeOf(FileHeader)], std.mem.asBytes(&header));
@@ -735,6 +737,128 @@ test "fragmented vector replacements and removals replay from WAL" {
     try std.testing.expectEqual(@as(usize, 1), results.len);
     try std.testing.expectEqual(keep_id, results[0].node_id);
     try std.testing.expectApproxEqAbs(@as(f32, 0), results[0].distance, 0.00001);
+}
+
+test "1536d two-tier SQ8+f32 WAL kill recovery and stale-tag self-healing preserve exact vectors" {
+    const allocator = std.testing.allocator;
+    const path = "/tmp/lattice_crash_1536d_sq8.ltdb";
+    const killed = "/tmp/lattice_crash_1536d_sq8_killed.ltdb";
+    cleanup(path);
+    defer cleanup(path);
+    cleanup(killed);
+    defer cleanup(killed);
+
+    const dims: u16 = 1536;
+    const config = DatabaseConfig{
+        .enable_fts = false,
+        .enable_vector = true,
+        .vector_dimensions = dims,
+        .auto_checkpoint = null,
+    };
+
+    var v_base = [_]f32{0} ** dims;
+    v_base[0] = 0.8;
+    v_base[1] = 0.6;
+    lattice.vector.distance.normalize(&v_base);
+
+    var v_updated = [_]f32{0} ** dims;
+    v_updated[10] = 0.6;
+    v_updated[11] = 0.8;
+    lattice.vector.distance.normalize(&v_updated);
+
+    var v_uncheckpointed = [_]f32{0} ** dims;
+    v_uncheckpointed[1534] = 0.28;
+    v_uncheckpointed[1535] = 0.96;
+    lattice.vector.distance.normalize(&v_uncheckpointed);
+
+    var n1: NodeId = undefined;
+    var n2: NodeId = undefined;
+    var n3: NodeId = undefined;
+
+    {
+        var db = try Database.open(allocator, path, .{ .create = true, .config = config });
+        defer db.close();
+
+        var txn = try db.beginTransaction(.read_write);
+        n1 = try db.createNode(&txn, &.{"Chunk"});
+        n2 = try db.createNode(&txn, &.{"Chunk"});
+        try db.setNodeVectorInTxn(&txn, n1, &v_base);
+        try db.setNodeVectorInTxn(&txn, n2, &v_base);
+        try db.commitTransaction(&txn);
+        try db.checkpointWal(.truncate);
+
+        // Post-checkpoint WAL mutations: update n1, delete n2, insert n3.
+        txn = try db.beginTransaction(.read_write);
+        try db.setNodeVectorInTxn(&txn, n1, &v_updated);
+        try db.deleteNode(&txn, n2);
+        n3 = try db.createNode(&txn, &.{"Chunk"});
+        try db.setNodeVectorInTxn(&txn, n3, &v_uncheckpointed);
+        try db.commitTransaction(&txn);
+
+        copyAsIfKilled(allocator, path, killed) catch |err| return skipIfLockedOnWindows(err);
+    }
+
+    // 1. Reopen the killed snapshot: WAL replay updates both hot SQ8 and cold f32 tiers.
+    {
+        var db = try Database.open(allocator, killed, .{});
+        defer db.close();
+
+        try std.testing.expect(db.vector_storage != null and db.vector_storage.?.hasSq8());
+        try std.testing.expect(!(try db.nodeExists(n2)));
+
+        const got1 = (try db.getNodeVectorInTxn(null, n1)).?;
+        defer allocator.free(got1);
+        for (v_updated, got1) |exp_x, act_x| try std.testing.expectApproxEqAbs(exp_x, act_x, 1e-6);
+
+        const got3 = (try db.getNodeVectorInTxn(null, n3)).?;
+        defer allocator.free(got3);
+        for (v_uncheckpointed, got3) |exp_x, act_x| try std.testing.expectApproxEqAbs(exp_x, act_x, 1e-6);
+
+        const r1 = try db.vectorSearch(&v_updated, 2, null);
+        defer db.freeVectorSearchResults(r1);
+        try std.testing.expectEqual(@as(usize, 2), r1.len);
+        try std.testing.expectEqual(n1, r1[0].node_id);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), r1[0].distance, 1e-6);
+
+        const r3 = try db.vectorSearch(&v_uncheckpointed, 2, null);
+        defer db.freeVectorSearchResults(r3);
+        try std.testing.expectEqual(n3, r3[0].node_id);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), r3[0].distance, 1e-6);
+    }
+
+    // 2. Simulate an older format-5 writer flushing the file without updating
+    // vector_sq8_sync_tag: read-only open falls back to exact f32, and read-write
+    // open automatically resynchronizes the hot SQ8 tier.
+    {
+        const file = try @import("compat").fs.cwd().openFile(killed, .{ .mode = .read_write });
+        defer file.close();
+        var page0: [4096]u8 = undefined;
+        _ = try file.preadAll(&page0, 0);
+        var header: FileHeader = undefined;
+        @memcpy(std.mem.asBytes(&header), page0[0..@sizeOf(FileHeader)]);
+        header.vector_sq8_sync_tag ^= 0x55AA;
+        @memcpy(page0[0..@sizeOf(FileHeader)], std.mem.asBytes(&header));
+        try file.pwriteAll(&page0, 0);
+    }
+
+    {
+        var ro_db = try Database.open(allocator, killed, .{ .read_only = true });
+        defer ro_db.close();
+        try std.testing.expect(!ro_db.vector_storage.?.hasSq8());
+        const ro_res = try ro_db.vectorSearch(&v_updated, 2, null);
+        defer ro_db.freeVectorSearchResults(ro_res);
+        try std.testing.expectEqual(n1, ro_res[0].node_id);
+    }
+
+    {
+        var rw_db = try Database.open(allocator, killed, .{});
+        defer rw_db.close();
+        try std.testing.expect(rw_db.vector_storage.?.hasSq8());
+        const rw_res = try rw_db.vectorSearch(&v_uncheckpointed, 2, null);
+        defer rw_db.freeVectorSearchResults(rw_res);
+        try std.testing.expectEqual(n3, rw_res[0].node_id);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), rw_res[0].distance, 1e-6);
+    }
 }
 
 test "committed transaction recovered after crash" {

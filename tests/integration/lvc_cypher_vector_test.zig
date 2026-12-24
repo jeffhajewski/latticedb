@@ -901,3 +901,175 @@ test "rrf() hybrid ranking fusion and Filter scratch arena over large scans" {
         db.query("RETURN rrf(0)"),
     );
 }
+
+test "1536d two-tier SQ8+f32 observability, legacy compaction upgrade, and exact distances" {
+    const path = "/tmp/lattice_lvc_1536d_sq8_two_tier_test.ltdb";
+    cleanup(path);
+    defer cleanup(path);
+
+    const vec_dims: u16 = 1536;
+    const config = lattice.storage.database.DatabaseConfig{
+        .enable_wal = true,
+        .enable_fts = false,
+        .enable_vector = true,
+        .vector_dimensions = vec_dims,
+        .vector_metric = .cosine,
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x51A8_1536);
+    const rand = prng.random();
+
+    const count: usize = 48;
+    const vecs = try std.testing.allocator.alloc([vec_dims]f32, count);
+    defer std.testing.allocator.free(vecs);
+    var node_ids: [count]NodeId = undefined;
+
+    for (0..count) |i| {
+        for (0..vec_dims) |d| {
+            // Cluster 0..5 tightly around axis 0 so a < 0.25 cosine threshold matches them selectively.
+            const base: f32 = if (i < 5 and d < 64) 1.5 else 0.0;
+            vecs[i][d] = base + (rand.float(f32) * 2.0 - 1.0) * 0.35;
+        }
+        lattice.vector.distance.normalize(&vecs[i]);
+    }
+
+    var query_vec: [vec_dims]f32 = undefined;
+    {
+        for (0..vec_dims) |d| {
+            query_vec[d] = vecs[0][d] + (rand.float(f32) * 2.0 - 1.0) * 0.015;
+        }
+        lattice.vector.distance.normalize(&query_vec);
+    }
+
+    {
+        var db = try Database.open(std.testing.allocator, path, .{ .create = true, .config = config });
+        defer db.close();
+
+        try std.testing.expect(db.vector_storage != null and db.vector_storage.?.hasSq8());
+
+        for (0..count) |i| {
+            const labels = [_][]const u8{"DocChunk"};
+            const nid = try db.createNode(null, &labels);
+            try db.setNodeProperty(null, nid, "cid", .{ .int_val = @intCast(i) });
+            try db.setNodeVector(nid, &vecs[i]);
+            node_ids[i] = nid;
+        }
+
+        // 1. CALL db.indexes() reports the two-tier hnsw_sq8_f32 vector index.
+        {
+            var idx_res = try db.query("CALL db.indexes() YIELD type, entityType, labelOrType, property, encoding WHERE type = 'vector'");
+            defer idx_res.deinit();
+            try std.testing.expectEqual(@as(usize, 1), idx_res.rowCount());
+            try std.testing.expectEqualStrings("vector", idx_res.rows[0].values[0].string_val);
+            try std.testing.expectEqualStrings("NODE", idx_res.rows[0].values[1].string_val);
+            try std.testing.expectEqualStrings("*", idx_res.rows[0].values[2].string_val);
+            try std.testing.expectEqualStrings("embedding", idx_res.rows[0].values[3].string_val);
+            try std.testing.expectEqualStrings("hnsw_sq8_f32", idx_res.rows[0].values[4].string_val);
+        }
+
+        // 2. EXPLAIN and PROFILE surface two-tier SQ8+f32 and rescore counters.
+        var params = std.StringHashMap(lattice.core.types.PropertyValue).init(std.testing.allocator);
+        defer params.deinit();
+        try params.put("q", .{ .vector_val = &query_vec });
+
+        {
+            var exp = try db.query("EXPLAIN MATCH (c:DocChunk) WHERE c.embedding <=> $q < 0.25 RETURN c.cid");
+            defer exp.deinit();
+            var saw_two_tier = false;
+            for (exp.rows) |row| {
+                if (std.mem.indexOf(u8, row.values[0].string_val, "VectorSearch") != null and
+                    std.mem.indexOf(u8, row.values[1].string_val, "two-tier SQ8+f32") != null and
+                    std.mem.indexOf(u8, row.values[1].string_val, "HNSW label pushdown") != null)
+                {
+                    saw_two_tier = true;
+                }
+            }
+            try std.testing.expect(saw_two_tier);
+
+            var prof = try db.queryWithParams(
+                "PROFILE MATCH (c:DocChunk) WHERE c.embedding <=> $q < 0.25 RETURN c.cid, c.embedding <=> $q AS d ORDER BY d LIMIT 5",
+                &params,
+            );
+            defer prof.deinit();
+            var saw_rescore_stats = false;
+            for (prof.rows) |row| {
+                if (std.mem.indexOf(u8, row.values[0].string_val, "VectorSearch") != null and
+                    std.mem.indexOf(u8, row.values[1].string_val, "sq8_eval=") != null and
+                    std.mem.indexOf(u8, row.values[1].string_val, "f32_rescored=") != null)
+                {
+                    saw_rescore_stats = true;
+                }
+            }
+            try std.testing.expect(saw_rescore_stats);
+        }
+
+        // 3. Returned distances and 1536d embeddings are bit-exact f32.
+        {
+            var res = try db.queryWithParams(
+                "MATCH (c:DocChunk) WHERE c.embedding <=> $q < 0.25 RETURN c.cid, c.embedding <=> $q AS d, c.embedding ORDER BY d LIMIT 5",
+                &params,
+            );
+            defer res.deinit();
+            try std.testing.expect(res.rowCount() >= 1);
+            try std.testing.expectEqual(@as(i64, 0), res.rows[0].values[0].int_val);
+
+            const stored_v0 = (try db.getNodeVectorInTxn(null, node_ids[0])).?;
+            defer std.testing.allocator.free(stored_v0);
+            const expected_d0: f64 = @floatCast(lattice.vector.distance.cosineDistance(&query_vec, stored_v0));
+            try std.testing.expectApproxEqAbs(expected_d0, res.rows[0].values[1].float_val, 1e-6);
+            try std.testing.expectEqualSlices(f32, stored_v0, res.rows[0].values[2].vector_val);
+            for (vecs[0], stored_v0) |exp_x, act_x| {
+                try std.testing.expectApproxEqAbs(exp_x, act_x, 1e-6);
+            }
+        }
+    }
+
+    // 4. Simulate a legacy pre-SQ8 format-5 database file by clearing the header's
+    // SQ8 segment pointer; verify it opens cleanly in hnsw_f32 mode and upgrades
+    // in-place to hnsw_sq8_f32 upon db.compact(), persisting across reopen.
+    {
+        const file = try @import("compat").fs.cwd().openFile(path, .{ .mode = .read_write });
+        defer file.close();
+        var page0: [4096]u8 = undefined;
+        _ = try file.preadAll(&page0, 0);
+        var header: lattice.storage.page.FileHeader = undefined;
+        @memcpy(std.mem.asBytes(&header), page0[0..@sizeOf(lattice.storage.page.FileHeader)]);
+        header.vector_sq8_segment_page = lattice.core.types.NULL_PAGE;
+        header.vector_sq8_sync_tag = 0;
+        @memcpy(page0[0..@sizeOf(lattice.storage.page.FileHeader)], std.mem.asBytes(&header));
+        try file.pwriteAll(&page0, 0);
+    }
+
+    {
+        var db = try Database.open(std.testing.allocator, path, .{ .config = config });
+        defer db.close();
+
+        try std.testing.expect(!db.vector_storage.?.hasSq8());
+        {
+            var idx_before = try db.query("CALL db.indexes() YIELD encoding WHERE encoding = 'hnsw_f32'");
+            defer idx_before.deinit();
+            try std.testing.expectEqual(@as(usize, 1), idx_before.rowCount());
+        }
+
+        _ = try db.compact();
+        try std.testing.expect(db.vector_storage.?.hasSq8());
+        {
+            var idx_after = try db.query("CALL db.indexes() YIELD encoding WHERE encoding = 'hnsw_sq8_f32'");
+            defer idx_after.deinit();
+            try std.testing.expectEqual(@as(usize, 1), idx_after.rowCount());
+        }
+    }
+
+    // Reopen read-only and verify upgraded hot SQ8 tier persisted durably.
+    {
+        var db = try Database.open(std.testing.allocator, path, .{ .read_only = true });
+        defer db.close();
+
+        try std.testing.expect(db.vector_storage != null and db.vector_storage.?.hasSq8());
+        const results = try db.vectorSearch(&query_vec, 5, 32);
+        defer db.freeVectorSearchResults(results);
+        try std.testing.expectEqual(node_ids[0], results[0].node_id);
+        const expected_d0 = lattice.vector.distance.cosineDistance(&query_vec, &vecs[0]);
+        try std.testing.expectApproxEqAbs(expected_d0, results[0].distance, 1e-6);
+    }
+}

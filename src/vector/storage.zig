@@ -676,7 +676,6 @@ pub const VectorStorage = struct {
         }
         if (self.sq8) |*tier| {
             tier.deinit();
-            self.sq8 = null;
         }
     }
 
@@ -715,13 +714,21 @@ pub const VectorStorage = struct {
         errdefer storage.deinit();
 
         if (sq8_first_page != NULL_PAGE and Sq8Tier.supportsInline(dimensions)) {
-            storage.sq8 = try Sq8Tier.open(allocator, bp, sq8_first_page, dimensions, metric);
             if (!sq8_sync_valid) {
                 if (allow_rebuild) {
+                    if (Sq8Tier.open(allocator, bp, sq8_first_page, dimensions, metric)) |tier| {
+                        storage.sq8 = tier;
+                    } else |err| {
+                        if (err == VectorStorageError.OutOfMemory) return err;
+                    }
                     try storage.rebuildSq8FromF32(metric);
-                } else {
-                    storage.sq8.?.deinit();
-                    storage.sq8 = null;
+                }
+            } else if (Sq8Tier.open(allocator, bp, sq8_first_page, dimensions, metric)) |tier| {
+                storage.sq8 = tier;
+            } else |err| {
+                if (err == VectorStorageError.OutOfMemory) return err;
+                if (allow_rebuild) {
+                    try storage.rebuildSq8FromF32(metric);
                 }
             }
         }

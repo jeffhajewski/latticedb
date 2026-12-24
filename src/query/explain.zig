@@ -293,26 +293,39 @@ fn describeOperator(
 
     if (castOp(vector_ops.VectorSearch, op)) |vs| {
         const target = try formatSlot(arena, planner, vs.output_slot);
+        const has_sq8 = if (planner.storage.database) |db|
+            (if (db.vector_storage) |*vst| vst.hasSq8() else false)
+        else
+            false;
         return .{
             .name = "VectorSearch",
-            .details = try std.fmt.allocPrint(arena, "{s} (k={d})", .{ target, vs.k }),
+            .details = try std.fmt.allocPrint(arena, "{s} (k={d}{s})", .{
+                target,
+                vs.k,
+                if (has_sq8) ", two-tier SQ8+f32" else "",
+            }),
         };
     }
 
     if (castOp(vector_ops.VectorSearchWithInput, op)) |vw| {
         const target = try formatSlot(arena, planner, vw.output_slot);
         const over_label = if (scan_ops.LabelScan.of(vw.input)) |ls| ls.output_slot == vw.output_slot else false;
+        const has_sq8 = if (planner.storage.database) |db|
+            (if (db.vector_storage) |*vst| vst.hasSq8() else false)
+        else
+            false;
         const bound_str: []const u8 = if (vw.bound.threshold) |t| switch (t.value) {
             .literal => |v| try std.fmt.allocPrint(arena, "{s} {d:.4}", .{ if (t.inclusive) "<=" else "<", v }),
             .parameter => |p| try std.fmt.allocPrint(arena, "{s} ${s}", .{ if (t.inclusive) "<=" else "<", p }),
         } else "top-k";
         return .{
             .name = "VectorSearch",
-            .details = try std.fmt.allocPrint(arena, "{s}.embedding <=> {s} ({s}{s})", .{
+            .details = try std.fmt.allocPrint(arena, "{s}.embedding <=> {s} ({s}{s}{s})", .{
                 target,
                 if (vw.param_name) |p| p else "[literal]",
                 bound_str,
                 if (over_label) ", HNSW label pushdown" else "",
+                if (has_sq8) ", two-tier SQ8+f32" else "",
             }),
         };
     }
@@ -813,6 +826,7 @@ pub fn explainPlan(
 pub fn buildProfileResult(
     result_allocator: Allocator,
     entries: []const *ProfileEntry,
+    database: ?*const database_mod.Database,
 ) Allocator.Error!QueryResult {
     const columns = try allocColumns(result_allocator, &.{ "operator", "details", "rows", "elapsed_us" });
     errdefer {
@@ -832,7 +846,25 @@ pub fn buildProfileResult(
         errdefer result_allocator.free(values);
         const op_str = try result_allocator.dupe(u8, entry.operator_label);
         errdefer result_allocator.free(op_str);
-        const det_str = try result_allocator.dupe(u8, entry.details);
+        const inner_op = entry.inner.unwrapped();
+        const is_vec_op = castOp(vector_ops.VectorSearch, inner_op) != null or
+            castOp(vector_ops.VectorSearchWithInput, inner_op) != null;
+        const det_str = blk: {
+            if (is_vec_op) {
+                if (database) |db| {
+                    if (db.hnsw_index) |*hnsw| {
+                        if (hnsw.last_sq8_evaluated > 0) {
+                            break :blk try std.fmt.allocPrint(
+                                result_allocator,
+                                "{s} [sq8_eval={d}, f32_rescored={d}]",
+                                .{ entry.details, hnsw.last_sq8_evaluated, hnsw.last_f32_rescored },
+                            );
+                        }
+                    }
+                }
+            }
+            break :blk try result_allocator.dupe(u8, entry.details);
+        };
         const elapsed_us: i64 = @intCast(@min(
             @as(i128, std.math.maxInt(i64)),
             @max(@as(i128, 0), @divTrunc(entry.inclusive_ns, 1000)),

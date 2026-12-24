@@ -7,13 +7,14 @@
 //!   in use.
 //! - `db.propertyKeys()`: `propertyKey`, every property key some node or
 //!   relationship has. This reads every node and relationship.
-//! - `db.indexes()`: `type` (`property` or `fulltext`), `entityType` (`NODE`
-//!   or `RELATIONSHIP`), `labelOrType`, `property`, `encoding`: every
-//!   declared property and full-text index. A property index's encoding is
-//!   `ordered_dense` (a label's, created by this release), `ordered` (a
-//!   relationship type's), or `digest` (created by 0.16.0: equality only
-//!   until `lattice compact --upgrade-indexes` rebuilds it); a full-text
-//!   index's is `fulltext`.
+//! - `db.indexes()`: `type` (`property`, `fulltext`, or `vector`),
+//!   `entityType` (`NODE` or `RELATIONSHIP`), `labelOrType`, `property`,
+//!   `encoding`: every declared property, full-text, and vector index. A
+//!   property index's encoding is `ordered_dense` (a label's, created by this
+//!   release), `ordered` (a relationship type's), or `digest` (created by
+//!   0.16.0: equality only until `lattice compact --upgrade-indexes` rebuilds
+//!   it); a full-text index's is `fulltext`; a vector index's is
+//!   `hnsw_sq8_f32` (two-tier hot SQ8 + exact f32) or `hnsw_f32`.
 //!
 //! Only listing procedures exist; searching is done with `@@` and `<=>` in
 //! WHERE.
@@ -195,7 +196,7 @@ pub const ProcedureCall = struct {
         while (it.next()) |id| try self.addSymbolRow(ctx, rows, &.{}, &.{id.*});
     }
 
-    /// Every declared property index and full-text index.
+    /// Every declared property, full-text, and vector index.
     fn indexes(self: *Self, ctx: *ExecutionContext, rows: *Rows) OperatorError!void {
         const db = self.database;
         if (db.property_index) |*index| {
@@ -218,6 +219,10 @@ pub const ProcedureCall = struct {
                     try self.addIndexRow(ctx, rows, "fulltext", kind == .node, d.scope_id, d.property_id, "fulltext");
                 }
             }
+        }
+        if (db.vector_storage) |*vs| {
+            const encoding: []const u8 = if (vs.hasSq8()) "hnsw_sq8_f32" else "hnsw_f32";
+            try self.addRow(rows, &.{ "vector", "NODE", "*", "embedding", encoding });
         }
     }
 

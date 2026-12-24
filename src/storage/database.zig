@@ -2534,6 +2534,16 @@ pub const Database = struct {
         if (self.txn_overlays.count() != 0) return DatabaseError.TransactionConflict;
 
         try self.reclaimUnreachableFts();
+        if (self.vector_storage) |*vs| {
+            if (!vs.hasSq8() and vector_storage_mod.Sq8Tier.supportsInline(vs.dimensions)) {
+                const sq8_metric: vector_distance.Sq8Metric = if (self.hnsw_index) |*hnsw| switch (hnsw.config.metric) {
+                    .cosine => .cosine,
+                    .euclidean => .euclidean,
+                    .inner_product => .inner_product,
+                } else .cosine;
+                vs.rebuildSq8FromF32(sq8_metric) catch |err| return mapVectorStorageError(err);
+            }
+        }
         try self.persistHnswIndex();
         self.saveTreeRoots() catch return DatabaseError.IoError;
         try self.checkpointWal(.truncate);
@@ -10502,7 +10512,7 @@ pub const Database = struct {
         // Built before the commit, because the rows are read back through the
         // transaction's own view of the data.
         const converted = if (ast_query.mode == .profile)
-            explain_mod.buildProfileResult(self.allocator, profile_entries.items) catch return QueryError.OutOfMemory
+            explain_mod.buildProfileResult(self.allocator, profile_entries.items, self) catch return QueryError.OutOfMemory
         else
             try self.convertResult(&exec_result, &planner);
 

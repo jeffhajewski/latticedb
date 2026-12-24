@@ -802,38 +802,72 @@ pub fn sq8PairDistance(
     std.debug.assert(codes_a.len == codes_b.len);
     const len = codes_a.len;
 
-    const off_a: SimdF32 = @splat(meta_a.offset);
-    const sc_a: SimdF32 = @splat(meta_a.scale);
-    const off_b: SimdF32 = @splat(meta_b.offset);
-    const sc_b: SimdF32 = @splat(meta_b.scale);
-
     switch (metric) {
         .euclidean => {
-            var acc = [4]SimdF32{ @splat(0.0), @splat(0.0), @splat(0.0), @splat(0.0) };
+            const Vec8U8 = @Vector(8, u8);
+            const Vec8U16 = @Vector(8, u16);
+            const Vec8U32 = @Vector(8, u32);
+
+            var sum_a_vec: Vec8U32 = @splat(0);
+            var sum_b_vec: Vec8U32 = @splat(0);
+            var sum_aa0: Vec8U32 = @splat(0);
+            var sum_aa1: Vec8U32 = @splat(0);
+            var sum_bb0: Vec8U32 = @splat(0);
+            var sum_bb1: Vec8U32 = @splat(0);
+            var sum_ab0: Vec8U32 = @splat(0);
+            var sum_ab1: Vec8U32 = @splat(0);
+
             var i: usize = 0;
-            while (i + UNROLL <= len) : (i += UNROLL) {
-                inline for (0..4) |j| {
-                    const at = i + j * SIMD_WIDTH;
-                    const va = off_a + sc_a * loadU8AsF32(codes_a, at);
-                    const vb = off_b + sc_b * loadU8AsF32(codes_b, at);
-                    const diff = va - vb;
-                    acc[j] += diff * diff;
-                }
+            while (i + 32 <= len) : (i += 32) {
+                const a0: Vec8U16 = @as(Vec8U8, codes_a[i..][0..8].*);
+                const b0: Vec8U16 = @as(Vec8U8, codes_b[i..][0..8].*);
+                const a1: Vec8U16 = @as(Vec8U8, codes_a[i + 8 ..][0..8].*);
+                const b1: Vec8U16 = @as(Vec8U8, codes_b[i + 8 ..][0..8].*);
+                const a2: Vec8U16 = @as(Vec8U8, codes_a[i + 16 ..][0..8].*);
+                const b2: Vec8U16 = @as(Vec8U8, codes_b[i + 16 ..][0..8].*);
+                const a3: Vec8U16 = @as(Vec8U8, codes_a[i + 24 ..][0..8].*);
+                const b3: Vec8U16 = @as(Vec8U8, codes_b[i + 24 ..][0..8].*);
+
+                sum_a_vec += @as(Vec8U32, (a0 + a1) + (a2 + a3));
+                sum_b_vec += @as(Vec8U32, (b0 + b1) + (b2 + b3));
+                sum_aa0 += @as(Vec8U32, a0 * a0) + @as(Vec8U32, a1 * a1);
+                sum_aa1 += @as(Vec8U32, a2 * a2) + @as(Vec8U32, a3 * a3);
+                sum_bb0 += @as(Vec8U32, b0 * b0) + @as(Vec8U32, b1 * b1);
+                sum_bb1 += @as(Vec8U32, b2 * b2) + @as(Vec8U32, b3 * b3);
+                sum_ab0 += @as(Vec8U32, a0 * b0) + @as(Vec8U32, a1 * b1);
+                sum_ab1 += @as(Vec8U32, a2 * b2) + @as(Vec8U32, a3 * b3);
             }
-            while (i + SIMD_WIDTH <= len) : (i += SIMD_WIDTH) {
-                const va = off_a + sc_a * loadU8AsF32(codes_a, i);
-                const vb = off_b + sc_b * loadU8AsF32(codes_b, i);
-                const diff = va - vb;
-                acc[0] += diff * diff;
-            }
-            var sum = @reduce(.Add, (acc[0] + acc[1]) + (acc[2] + acc[3]));
+            var sum_a: u32 = @reduce(.Add, sum_a_vec);
+            var sum_b: u32 = @reduce(.Add, sum_b_vec);
+            var sum_aa: u32 = @reduce(.Add, sum_aa0 + sum_aa1);
+            var sum_bb: u32 = @reduce(.Add, sum_bb0 + sum_bb1);
+            var sum_ab: u32 = @reduce(.Add, sum_ab0 + sum_ab1);
             while (i < len) : (i += 1) {
-                const va = meta_a.offset + meta_a.scale * @as(f32, @floatFromInt(codes_a[i]));
-                const vb = meta_b.offset + meta_b.scale * @as(f32, @floatFromInt(codes_b[i]));
-                const diff = va - vb;
-                sum += diff * diff;
+                const ca: u32 = codes_a[i];
+                const cb: u32 = codes_b[i];
+                sum_a += ca;
+                sum_b += cb;
+                sum_aa += ca * ca;
+                sum_bb += cb * cb;
+                sum_ab += ca * cb;
             }
-            return @sqrt(sum);
+
+            const oa: f64 = meta_a.offset;
+            const sa: f64 = meta_a.scale;
+            const ob: f64 = meta_b.offset;
+            const sb: f64 = meta_b.scale;
+            const delta: f64 = oa - ob;
+            const n_f64: f64 = @floatFromInt(len);
+            const sum_sq: f64 = @max(
+                0.0,
+                n_f64 * delta * delta +
+                    2.0 * delta * sa * @as(f64, @floatFromInt(sum_a)) -
+                    2.0 * delta * sb * @as(f64, @floatFromInt(sum_b)) +
+                    sa * sa * @as(f64, @floatFromInt(sum_aa)) +
+                    sb * sb * @as(f64, @floatFromInt(sum_bb)) -
+                    2.0 * sa * sb * @as(f64, @floatFromInt(sum_ab)),
+            );
+            return @floatCast(@sqrt(sum_sq));
         },
         .cosine, .inner_product => {
             if ((meta_a.flags & Sq8Meta.FLAG_ZERO_VECTOR != 0) or
@@ -841,27 +875,53 @@ pub fn sq8PairDistance(
             {
                 return if (metric == .cosine) 1.0 else 0.0;
             }
-            var acc = [4]SimdF32{ @splat(0.0), @splat(0.0), @splat(0.0), @splat(0.0) };
+            const Vec8U8 = @Vector(8, u8);
+            const Vec8U16 = @Vector(8, u16);
+            const Vec8U32 = @Vector(8, u32);
+
+            var sum_ab0: Vec8U32 = @splat(0);
+            var sum_ab1: Vec8U32 = @splat(0);
+            var sum_a_vec: Vec8U32 = @splat(0);
+            var sum_b_vec: Vec8U32 = @splat(0);
+
             var i: usize = 0;
-            while (i + UNROLL <= len) : (i += UNROLL) {
-                inline for (0..4) |j| {
-                    const at = i + j * SIMD_WIDTH;
-                    const va = off_a + sc_a * loadU8AsF32(codes_a, at);
-                    const vb = off_b + sc_b * loadU8AsF32(codes_b, at);
-                    acc[j] += va * vb;
-                }
+            while (i + 32 <= len) : (i += 32) {
+                const a0: Vec8U16 = @as(Vec8U8, codes_a[i..][0..8].*);
+                const b0: Vec8U16 = @as(Vec8U8, codes_b[i..][0..8].*);
+                const a1: Vec8U16 = @as(Vec8U8, codes_a[i + 8 ..][0..8].*);
+                const b1: Vec8U16 = @as(Vec8U8, codes_b[i + 8 ..][0..8].*);
+                const a2: Vec8U16 = @as(Vec8U8, codes_a[i + 16 ..][0..8].*);
+                const b2: Vec8U16 = @as(Vec8U8, codes_b[i + 16 ..][0..8].*);
+                const a3: Vec8U16 = @as(Vec8U8, codes_a[i + 24 ..][0..8].*);
+                const b3: Vec8U16 = @as(Vec8U8, codes_b[i + 24 ..][0..8].*);
+
+                sum_a_vec += @as(Vec8U32, (a0 + a1) + (a2 + a3));
+                sum_b_vec += @as(Vec8U32, (b0 + b1) + (b2 + b3));
+                sum_ab0 += @as(Vec8U32, a0 * b0) + @as(Vec8U32, a1 * b1);
+                sum_ab1 += @as(Vec8U32, a2 * b2) + @as(Vec8U32, a3 * b3);
             }
-            while (i + SIMD_WIDTH <= len) : (i += SIMD_WIDTH) {
-                const va = off_a + sc_a * loadU8AsF32(codes_a, i);
-                const vb = off_b + sc_b * loadU8AsF32(codes_b, i);
-                acc[0] += va * vb;
-            }
-            var dot = @reduce(.Add, (acc[0] + acc[1]) + (acc[2] + acc[3]));
+            var sum_a: u32 = @reduce(.Add, sum_a_vec);
+            var sum_b: u32 = @reduce(.Add, sum_b_vec);
+            var sum_ab: u32 = @reduce(.Add, sum_ab0 + sum_ab1);
             while (i < len) : (i += 1) {
-                const va = meta_a.offset + meta_a.scale * @as(f32, @floatFromInt(codes_a[i]));
-                const vb = meta_b.offset + meta_b.scale * @as(f32, @floatFromInt(codes_b[i]));
-                dot += va * vb;
+                const ca: u32 = codes_a[i];
+                const cb: u32 = codes_b[i];
+                sum_a += ca;
+                sum_b += cb;
+                sum_ab += ca * cb;
             }
+
+            const oa: f64 = meta_a.offset;
+            const sa: f64 = meta_a.scale;
+            const ob: f64 = meta_b.offset;
+            const sb: f64 = meta_b.scale;
+            const n_f64: f64 = @floatFromInt(len);
+            const dot: f32 = @floatCast(
+                n_f64 * oa * ob +
+                    oa * sb * @as(f64, @floatFromInt(sum_b)) +
+                    ob * sa * @as(f64, @floatFromInt(sum_a)) +
+                    sa * sb * @as(f64, @floatFromInt(sum_ab)),
+            );
             return if (metric == .cosine)
                 1.0 - std.math.clamp(dot, -1.0, 1.0)
             else

@@ -30,7 +30,7 @@ const Allocator = std.mem.Allocator;
 // Benchmark Parameters
 // ============================================================================
 
-const DIMENSIONS: u16 = 128;
+const DEFAULT_DIMENSIONS: u16 = 128;
 const M: u16 = 16;
 const M_MAX0: u16 = 32;
 const DEFAULT_EF_CONSTRUCTION: u16 = 200;
@@ -252,11 +252,19 @@ const BenchIndex = struct {
     index: *HnswIndex,
     path: []const u8,
 
-    fn init(allocator: Allocator, scale: usize, ef_search: u16) !BenchIndex {
-        return initWithEfC(allocator, scale, ef_search, DEFAULT_EF_CONSTRUCTION);
+    fn init(allocator: Allocator, scale: usize, ef_search: u16, dimensions: u16, pool_mb: ?usize, f32_only: bool) !BenchIndex {
+        return initWithEfC(allocator, scale, ef_search, DEFAULT_EF_CONSTRUCTION, dimensions, pool_mb, f32_only);
     }
 
-    fn initWithEfC(allocator: Allocator, scale: usize, ef_search: u16, ef_construction: u16) !BenchIndex {
+    fn initWithEfC(
+        allocator: Allocator,
+        scale: usize,
+        ef_search: u16,
+        ef_construction: u16,
+        dimensions: u16,
+        pool_mb: ?usize,
+        f32_only: bool,
+    ) !BenchIndex {
         var path_buf: [128]u8 = undefined;
         const timestamp = @import("compat").milliTimestamp();
         const random_val = @import("compat").randomInt(u32);
@@ -273,8 +281,10 @@ const BenchIndex = struct {
         pm.* = try PageManager.init(allocator, vfs_impl, path_copy, .{ .create = true });
         errdefer pm.deinit();
 
-        // Size buffer pool generously for the scale
-        const pool_bytes: usize = if (scale >= 1_000_000)
+        // Size buffer pool generously for the scale unless explicitly overridden
+        const pool_bytes: usize = if (pool_mb) |mb|
+            mb * 1024 * 1024
+        else if (scale >= 1_000_000)
             @as(usize, 4) * 1024 * 1024 * 1024 // 4GB for 1M+
         else
             @min(
@@ -285,13 +295,18 @@ const BenchIndex = struct {
         const bp = try allocator.create(BufferPool);
         errdefer allocator.destroy(bp);
         bp.* = try BufferPool.init(allocator, pm, pool_bytes);
+        errdefer bp.deinit();
 
         const vs = try allocator.create(VectorStorage);
         errdefer allocator.destroy(vs);
-        vs.* = try VectorStorage.init(allocator, bp, DIMENSIONS);
+        vs.* = if (f32_only)
+            try VectorStorage.init(allocator, bp, dimensions)
+        else
+            try VectorStorage.initTwoTier(allocator, bp, dimensions, .cosine);
+        errdefer vs.deinit();
 
         const config = HnswConfig{
-            .dimensions = DIMENSIONS,
+            .dimensions = dimensions,
             .m = M,
             .m_max0 = M_MAX0,
             .ef_construction = ef_construction,
@@ -316,6 +331,7 @@ const BenchIndex = struct {
 
     fn deinit(self: *BenchIndex) void {
         self.index.deinit();
+        self.vs.deinit();
         self.bp.deinit();
         self.pm.deinit();
 
@@ -349,12 +365,19 @@ const BenchContext = struct {
     }
 };
 
-fn buildBenchContext(allocator: Allocator, scale: usize, ef_construction: u16) !BenchContext {
-    var bench = try BenchIndex.initWithEfC(allocator, scale, DEFAULT_EF_SEARCH, ef_construction);
+fn buildBenchContext(
+    allocator: Allocator,
+    scale: usize,
+    ef_construction: u16,
+    dimensions: u16,
+    pool_mb: ?usize,
+    f32_only: bool,
+) !BenchContext {
+    var bench = try BenchIndex.initWithEfC(allocator, scale, DEFAULT_EF_SEARCH, ef_construction, dimensions, pool_mb, f32_only);
     errdefer bench.deinit();
 
     var rng = std.Random.DefaultPrng.init(SEED);
-    const vectors = try generateClusteredVectors(allocator, scale, DIMENSIONS, &rng);
+    const vectors = try generateClusteredVectors(allocator, scale, dimensions, &rng);
     errdefer freeVectors(allocator, vectors);
 
     // --- Insertion ---
@@ -369,7 +392,7 @@ fn buildBenchContext(allocator: Allocator, scale: usize, ef_construction: u16) !
     const insert_end = @import("compat").nanoTimestamp();
     const insert_ns: u64 = @intCast(insert_end - insert_start);
 
-    const queries = try generateQueryVectors(allocator, NUM_SEARCH_QUERIES, vectors, DIMENSIONS, &rng);
+    const queries = try generateQueryVectors(allocator, NUM_SEARCH_QUERIES, vectors, dimensions, &rng);
 
     return BenchContext{
         .bench = bench,
@@ -515,16 +538,21 @@ const EfCResult = struct {
     recall: f64,
 };
 
-fn runEfConstructionSensitivity(allocator: Allocator) ![]EfCResult {
+fn runEfConstructionSensitivity(
+    allocator: Allocator,
+    dimensions: u16,
+    pool_mb: ?usize,
+    f32_only: bool,
+) ![]EfCResult {
     const scale = EF_CONSTRUCTION_SCALE;
     std.debug.print("\n  Building ef_construction sensitivity ({d} vectors)...\n", .{scale});
 
     // Generate vectors once, reuse across all ef_c values
     var rng = std.Random.DefaultPrng.init(SEED);
-    const vectors = try generateClusteredVectors(allocator, scale, DIMENSIONS, &rng);
+    const vectors = try generateClusteredVectors(allocator, scale, dimensions, &rng);
     defer freeVectors(allocator, vectors);
 
-    const queries = try generateQueryVectors(allocator, NUM_SEARCH_QUERIES, vectors, DIMENSIONS, &rng);
+    const queries = try generateQueryVectors(allocator, NUM_SEARCH_QUERIES, vectors, dimensions, &rng);
     defer freeVectors(allocator, queries);
 
     var results = try allocator.alloc(EfCResult, EF_CONSTRUCTION_VALUES.len);
@@ -533,7 +561,7 @@ fn runEfConstructionSensitivity(allocator: Allocator) ![]EfCResult {
     for (EF_CONSTRUCTION_VALUES, 0..) |ef_c, idx| {
         std.debug.print("  Testing ef_construction={d}...\n", .{ef_c});
 
-        var bench = try BenchIndex.initWithEfC(allocator, scale, DEFAULT_EF_SEARCH, ef_c);
+        var bench = try BenchIndex.initWithEfC(allocator, scale, DEFAULT_EF_SEARCH, ef_c, dimensions, pool_mb, f32_only);
         defer bench.deinit();
 
         // Insert
@@ -587,12 +615,13 @@ fn runEfConstructionSensitivity(allocator: Allocator) ![]EfCResult {
 // Output Formatting
 // ============================================================================
 
-fn printHeader() void {
+fn printHeader(dimensions: u16, f32_only: bool) void {
+    const tier_label: []const u8 = if (f32_only) "f32-only" else "SQ8+f32 ";
     std.debug.print("\n", .{});
     std.debug.print("╔══════════════════════════════════════════════════════════╗\n", .{});
     std.debug.print("║       HNSW Vector Performance Benchmark                ║\n", .{});
     std.debug.print("╠══════════════════════════════════════════════════════════╣\n", .{});
-    std.debug.print("║ Dimensions: {d:<4} Metric: cosine  M: {d:<3}               ║\n", .{ DIMENSIONS, M });
+    std.debug.print("║ Dimensions: {d:<4} Metric: cosine  M: {d:<3} Tier: {s}   ║\n", .{ dimensions, M, tier_label });
     std.debug.print("╚══════════════════════════════════════════════════════════╝\n", .{});
 }
 
@@ -677,7 +706,10 @@ pub fn main(init: std.process.Init) !void {
     var run_ef_search = true;
     var run_ef_c_sweep = true;
     var ef_construction: u16 = DEFAULT_EF_CONSTRUCTION;
+    var dimensions: u16 = DEFAULT_DIMENSIONS;
     var single_scale: ?usize = null;
+    var pool_mb: ?usize = null;
+    var f32_only = false;
 
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--quick")) {
@@ -694,6 +726,14 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--ef-c")) {
             const ef_arg = args.next() orelse continue;
             ef_construction = std.fmt.parseInt(u16, ef_arg, 10) catch DEFAULT_EF_CONSTRUCTION;
+        } else if (std.mem.eql(u8, arg, "--dims")) {
+            const dims_arg = args.next() orelse continue;
+            dimensions = std.fmt.parseInt(u16, dims_arg, 10) catch DEFAULT_DIMENSIONS;
+        } else if (std.mem.eql(u8, arg, "--pool-mb")) {
+            const pool_arg = args.next() orelse continue;
+            pool_mb = std.fmt.parseInt(usize, pool_arg, 10) catch null;
+        } else if (std.mem.eql(u8, arg, "--f32-only")) {
+            f32_only = true;
         } else if (std.mem.eql(u8, arg, "--scale")) {
             const scale_arg = args.next() orelse continue;
             single_scale = std.fmt.parseInt(usize, scale_arg, 10) catch null;
@@ -707,9 +747,12 @@ pub fn main(init: std.process.Init) !void {
         break :blk &single_scale_arr;
     } else if (quick) &QUICK_SCALES else &ALL_SCALES;
 
-    printHeader();
+    printHeader(dimensions, f32_only);
     if (ef_construction != DEFAULT_EF_CONSTRUCTION) {
         std.debug.print("  (ef_construction override: {d})\n", .{ef_construction});
+    }
+    if (pool_mb) |mb| {
+        std.debug.print("  (buffer pool override: {d} MB)\n", .{mb});
     }
     if (quick) {
         std.debug.print("  (quick mode — skipping 1M scale)\n", .{});
@@ -736,7 +779,7 @@ pub fn main(init: std.process.Init) !void {
                 last_ctx = null;
             }
 
-            var ctx = try buildBenchContext(allocator, scale, ef_construction);
+            var ctx = try buildBenchContext(allocator, scale, ef_construction, dimensions, pool_mb, f32_only);
 
             if (run_scales) {
                 scale_results[si] = try measureScale(allocator, &ctx, scale);
@@ -769,7 +812,7 @@ pub fn main(init: std.process.Init) !void {
 
     // --- ef_construction sensitivity ---
     if (run_ef_c_sweep) {
-        const efc_results = try runEfConstructionSensitivity(allocator);
+        const efc_results = try runEfConstructionSensitivity(allocator, dimensions, pool_mb, f32_only);
         defer allocator.free(efc_results);
         printEfCResults(efc_results);
     }

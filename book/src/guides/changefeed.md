@@ -448,6 +448,57 @@ event drops everything there is and no more: events written afterwards are kept.
 - A reader that is exactly at the edge (it handled event `oldest - 1`) reads
   on without an error.
 
+## Reactive `ChangefeedWorker`
+
+All four language bindings (Python, TypeScript, Go, and Java) provide a
+`ChangefeedWorker` that wraps `__lattice_changes` polling, durable consumer
+offset persistence, declarative event filtering, and atomic write-transaction
+enrichment into a single abstraction:
+
+- **Durable offset resume:** reads `get_stream_offset("__lattice_changes", consumer)`
+  (falling back to `start_after_sequence`, default `0`) so restarted workers
+  pick up cleanly where they left off.
+- **Batch-atomic enrichments + offset checkpoint:** invokes `handler(events, txn)`
+  inside an active write transaction and commits the handler's graph/vector
+  mutations together with `set_stream_offset("__lattice_changes", consumer, last_seq)`
+  atomically. If the handler throws or returns an error, the transaction rolls
+  back and neither the enrichments nor the offset commit.
+- **Declarative filtering & feedback-loop prevention:** filter events by
+  `kinds`, `labels` (resolved across both the batch and live node labels),
+  `edge_types` / `edgeTypes`, `properties`, and `ignore_properties` /
+  `ignoreProperties`. Listing properties written by the handler itself in
+  `ignore_properties` (for example, `["summary"]`) skips those self-generated
+  changefeed events on the next batch while still advancing the durable offset,
+  preventing enrichment loops.
+- **Trimmed-offset recovery:** set `on_trimmed="reset"` (`onTrimmed: 'reset'`,
+  `OnTrimmedReset`, `OnTrimmedPolicy.RESET`) to automatically reset to sequence
+  `0` (oldest retained event) when retention trims past a stale consumer cursor,
+  or keep `"error"` (the default) to fail explicitly.
+
+```python
+from latticedb import ChangefeedWorker, Database
+from latticedb.embedding import hash_embed
+
+with Database("knowledge.lattice", create=True, enable_vectors=True, vector_dimensions=128) as db:
+    def enrich(events, txn):
+        for ev in events:
+            nid = ev.payload["node_id"]
+            body = ev.payload["new_value"]
+            txn.set_property(nid, "summary", body[:80])
+            txn.set_vector(nid, "embedding", hash_embed(body, dimensions=128))
+
+    worker = ChangefeedWorker(
+        db,
+        "article-enricher",
+        enrich,
+        labels=["Article"],
+        properties=["body"],
+        ignore_properties=["summary"],
+        on_trimmed="reset",
+    )
+    worker.drain()  # or worker.step(), or `with worker:` for background polling
+```
+
 ## The stored format
 
 Events are stored in the database's stream-events B+Tree, next to user streams.

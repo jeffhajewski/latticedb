@@ -162,7 +162,7 @@ the measurements.
 
 ## Transaction Scope
 
-Keep write transactions short. Only one write transaction can be open at a time, and while one is open, beginning another fails immediately with a lock-timeout error rather than waiting:
+Keep write transactions short. Only one write transaction can be open at a time, and while one is open, beginning another fails immediately with a lock-timeout error rather than waiting. Read-only queries, vector searches, and full-text searches acquire a shared `RwLock` and execute concurrently across CPU cores inside a process:
 
 ```python
 # Good: small, focused transactions
@@ -179,9 +179,24 @@ with db.write() as txn:
     txn.commit()
 ```
 
+## Inspecting Plans with `EXPLAIN` and `PROFILE`
+
+Prefix any Cypher query with `EXPLAIN` to inspect the chosen physical operator
+tree (`operator`, `details`) without executing mutations, or `PROFILE` to run
+the query and measure per-operator output row counts and inclusive elapsed
+microseconds (`operator`, `details`, `rows`, `elapsed_us`). On two-tier vector
+indexes, `PROFILE` also reports `[sq8_eval=..., f32_rescored=...]` on
+`VectorSearch` operators so you can see how many candidates were pruned by the
+hot `VSQ8` tier before reading exact `f32` pages.
+
 ## Memory Usage
 
-A 128-dimensional vector takes about 1.1 KB of file with its index. What a process
+HNSW traversal runs over a compact hot `VSQ8` tier (~1 byte per dimension plus a
+16-byte `Sq8Meta` header per vector, ~4x smaller than raw `f32`), while exact
+`f32` pages are read through cold-read buffer-pool protection only for the final
+branch-and-bound shortlist so they do not evict hot graph or index pages.
+A 128-dimensional vector takes about 1.1 KB of file with both tiers and its HNSW
+index. What a process
 holds is bounded by the page cache, plus a few MB:
 
 | Vectors (128-d) | File | Memory, default 100 MB cache | Search p50, default cache | With a larger cache |

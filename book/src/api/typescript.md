@@ -212,7 +212,7 @@ was not.
 - `db.serialize()` - Return the whole database as bytes
 - `await db.read(fn)` - Execute a read-only transaction
 - `await db.write(fn)` - Execute a read-write transaction
-- `await db.query(cypher, params?)` - Execute a Cypher query
+- `await db.query(cypher, params?)` - Execute a Cypher query asynchronously on a worker thread via packed `LPR1` batch FFI (non-blocking on the Node.js event loop; read-only queries run concurrently across cores)
 - `await db.getNodesByLabel(label)` - IDs of every node with a label
 - `await db.vectorSearch(vector, options?)` - k-NN vector search
 - `await db.ftsSearch(label, property, query, options?)` - Full-text search of one declared index
@@ -415,6 +415,33 @@ order that can be replayed as it comes: the edges it deletes, the nodes that
 exist after it, the edges that exist after it, then the nodes it deletes, each
 group by ascending id. How much of the changefeed to keep is set with
 `changefeedRetention`; see [The Changefeed](../guides/changefeed.md).
+
+`ChangefeedWorker` runs a durable, batch-atomic reactive consumer over
+`__lattice_changes`, committing handler enrichments together with the updated
+consumer offset in one write transaction and skipping self-written properties
+listed in `ignoreProperties`:
+
+```typescript
+import { ChangefeedWorker } from "@hajewski/latticedb";
+
+const worker = new ChangefeedWorker(
+  db,
+  {
+    consumer: "article-enricher",
+    labels: ["Article"],
+    properties: ["body"],
+    ignoreProperties: ["summary"],
+    onTrimmed: "reset",
+  },
+  async (events, txn) => {
+    for (const ev of events) {
+      const payload = ev.payload as Record<string, unknown>;
+      await txn.setProperty(payload.node_id as bigint, "summary", "done");
+    }
+  }
+);
+await worker.drain(); // or worker.step(), or worker.start() / await worker.stop()
+```
 
 ### Cypher Queries
 

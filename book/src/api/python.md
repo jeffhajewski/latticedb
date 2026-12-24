@@ -191,7 +191,7 @@ was not.
 - `open()` / `close()` - Open/close the database (also works as context manager)
 - `read()` - Start a read-only transaction (context manager)
 - `write()` - Start a read-write transaction (context manager)
-- `query(cypher, parameters=None)` - Execute a Cypher query in its own transaction, read-write only if the query writes. If the commit fails, the transaction is rolled back before the error is raised, so the writer slot is free for the next write
+- `query(cypher, parameters=None)` - Execute a Cypher query in its own transaction, read-write only if the query writes. Decodes results from a single packed `LPR1` buffer, and read-only queries execute in parallel across threads under a shared `RwLock`. If a write commit fails, the transaction is rolled back before the error is raised, so the writer slot is free for the next write
 - `serialize()` - Return the whole database as bytes
 - `get_nodes_by_label(label)` - IDs of every node with a label
 - `vector_search(vector, *, k=10, ef_search=64)` - k-NN vector search
@@ -379,6 +379,29 @@ exist after it, the edges that exist after it, then the nodes it deletes, each
 group by ascending id. How much of the changefeed to keep is set with
 `changefeed_retention`; see [The Changefeed](../guides/changefeed.md).
 
+`ChangefeedWorker` builds a durable, batch-atomic reactive consumer over
+`__lattice_changes`, committing handler enrichments together with the updated
+consumer offset in one write transaction and skipping self-written properties
+listed in `ignore_properties`:
+
+```python
+from latticedb import ChangefeedWorker
+
+worker = ChangefeedWorker(
+    db,
+    "article-enricher",
+    lambda events, txn: [
+        txn.set_property(ev.payload["node_id"], "summary", "done")
+        for ev in events
+    ],
+    labels=["Article"],
+    properties=["body"],
+    ignore_properties=["summary"],
+    on_trimmed="reset",
+)
+worker.drain()  # or worker.step(), or `with worker:` for background polling
+```
+
 ### Cypher Queries
 
 ```python
@@ -509,5 +532,5 @@ text.
 ## Requirements
 
 - Python 3.9+
-- NumPy (a required dependency)
+- NumPy (optional; required only when reading, writing, or searching vectors)
 - The native LatticeDB library (`liblattice.dylib` / `liblattice.so` / `lattice.dll`), bundled in the published wheels

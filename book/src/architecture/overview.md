@@ -90,7 +90,9 @@ the commit record is forced to disk, and only then are they applied:
 ### Simple Concurrency Model
 
 A database allows one read-write transaction at a time; a second one is refused
-rather than queued. The C API also serialises the calls on a database handle
-behind one mutex. Below that, each buffer-pool frame has a reader-writer latch,
-which protects a page while it is being read or modified. There are no complex lock
-hierarchies - simplicity over maximum concurrency.
+rather than queued. The C API coordinates calls on a database handle with a
+reader-writer lock (`RwLock`), so read-only queries, vector searches, full-text
+searches, and stream reads execute concurrently across CPU cores while mutating
+calls acquire exclusive access. Below that, each buffer-pool frame has a
+reader-writer latch and an atomic pin count, protecting page memory while
+multiple threads read or a writer modifies a frame.

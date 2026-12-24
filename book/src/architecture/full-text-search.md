@@ -705,7 +705,9 @@ always more. Dividing by `max_distance` instead, as earlier releases did,
 scored a match at the full distance 0: returned, but ranked with documents
 that matched nothing.
 
-**Levenshtein distance** counts the minimum single-character edits needed:
+**Levenshtein distance** counts the minimum single-character (decoded Unicode
+code point, via `levenshteinCodepoints`) edits needed, so accented or non-Latin
+UTF-8 characters count as one character rather than two to four bytes:
 - **Insertion**: "helo" → "hello" (distance 1)
 - **Deletion**: "hello" → "helo" (distance 1)
 - **Substitution**: "hello" → "hallo" (distance 1)

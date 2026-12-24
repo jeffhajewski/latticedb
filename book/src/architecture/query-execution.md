@@ -170,7 +170,8 @@ close(): Free the buffer or the slice
 A query that writes collects its ids up front so that nodes it creates, relabels
 or deletes while scanning cannot change which nodes the scan visits. Streaming
 relies on nothing else changing the overlay or the index during a read-only
-query, which holds because the C API runs one call per database handle at a time.
+query, which holds because concurrent read-only calls share the database
+handle's `RwLock` while any mutating call holds it exclusively.
 
 **PropertyIndexScan**: Used instead of a label scan when an explicit property
 index covers an equality on the pattern's label (inline `{k: v}` or a `WHERE`
@@ -266,7 +267,10 @@ fn next(self: *Filter, ctx: *ExecutionContext) !?*Row {
 }
 ```
 
-Supports short-circuit evaluation for `AND`/`OR`.
+Supports short-circuit evaluation for `AND`/`OR`, and evaluates each candidate
+row inside a reusable scratch arena (clearing cached record slices and resetting
+the scratch arena whenever a row is rejected) so selective scans allocate
+constant memory regardless of how many rows they filter out.
 
 **LabelFilter** checks a node's label through the label index
 (`Database.nodeHasLabelInTxn`, which asks the transaction's overlay first)
@@ -353,14 +357,20 @@ When the far end of the relationship is a node that is already bound, the expand
 keeps only edges that lead to it, and a bound node at the start of a pattern is
 checked against its labels and properties rather than scanned again.
 
-`VariableLengthExpand` handles `-[*min..max]->` patterns. It is a depth-first
-search over a stack of frames that tracks the edges on the current path: an edge
-already on the path is skipped, nodes may repeat, and every step whose length is
-within the bounds emits a row, so a node reached by two paths is returned twice.
-There is no hop cap; an unbounded pattern ends because a path cannot use more
-relationships than exist, though the number of paths can grow exponentially on a
-dense graph. Edge lists are read only for frames that can still extend. When the
-target node carries labels, the planner adds a `LabelFilter` above the expand.
+`VariableLengthExpand` handles `-[*min..max]->` patterns. By default it runs a
+depth-first search over a stack of frames that tracks the edges on the current
+path: an edge already on the path is skipped, nodes may repeat, and every step
+whose length is within the bounds emits a row, so a node reached by two paths is
+returned twice. When `RETURN DISTINCT` or `WITH DISTINCT` projects only endpoint
+nodes without binding a named path or relationship-list variable (and no other
+relationship in the same `MATCH` shares edge-uniqueness constraints with it),
+the planner switches `VariableLengthExpand` to a visited-set **breadth-first
+reachability walk (`O(V + E)`)**, visiting each reachable node once instead of
+enumerating every simple path. There is no hop cap; an unbounded pattern ends
+because a path cannot use more relationships than exist, though full path
+enumeration can grow exponentially on a dense graph. Edge lists are read only
+for frames that can still extend. When the target node carries labels, the
+planner adds a `LabelFilter` above the expand.
 
 This is a **one-to-many** operator: one input row can produce multiple output rows.
 
@@ -684,7 +694,7 @@ true
 - Numeric and conversion: `abs()`, `toInteger()`, `toFloat()`, `toString()`, `coalesce()`
 - String: `toUpper()`, `toLower()`, `trim()`, `replace()`, `substring()`, `split()`
 - List: `size()`, `head()`, `last()`, `tail()`, `range()`
-- Search: `score()`
+- Search and hybrid ranking: `score()`, `rrf()` (Reciprocal Rank Fusion over 1-based positive ranks with `k = 60.0`; `null` ranks contribute `0.0`)
 
 Each built-in function is described once, in `builtin_functions` in
 `expression.zig` (name, argument counts, signature text). Semantic analysis checks
@@ -728,12 +738,15 @@ Under an `OR` the planner keeps the label scan on purpose, because the other
 branch can admit entities the index never names and seeking would silently drop
 them.
 
-Vector search does not avoid the scan. The `<=>` pattern is recognised only when
-it is the whole `WHERE` clause and its threshold is a number or a parameter; it
-is then planned as `VectorSearchWithInput` over the label (or all-nodes) scan,
-which searches among the scan's nodes only (see
-[Vector Search Operator](#vector-search-operator)). Any other `<=>` predicate is
-evaluated by `Filter`, row by row and exactly.
+Vector search (`<=>`) is recognised both when it is the whole `WHERE` clause and
+when it appears as a branch of a conjunctive `AND` predicate (provided its
+threshold, if any, is a number or a parameter). The cost-based planner can plan
+`VectorSearchWithInput` over the candidate node scan (pushing label membership
+and `SKIP + LIMIT` top-`k` bounds directly into HNSW search) and evaluate any
+remaining `AND` conjuncts as residual filters, or start from an even more
+selective index anchor on another pattern variable and evaluate `<=>` after
+expansion. `<=>` predicates under `OR` or `NOT`, or with computed threshold
+expressions, are evaluated by `Filter` row by row and exactly.
 
 ### Type Coercion
 
@@ -960,32 +973,48 @@ drains its input while opening (Aggregate, Distinct, Sort, Materialize,
 CrossProduct) therefore closes that input itself when the drain fails, so a
 query that fails during open leaves nothing open behind it.
 
+## Cost-Based Hybrid Planning, `EXPLAIN`, and `PROFILE`
+
+### Conjunctive Decomposition & Anchor Selection
+
+When planning a `MATCH` with an optional `WHERE`, the planner decomposes
+top-level `AND` conjuncts across every pattern variable and estimates the output
+cardinality of each candidate access path:
+
+1. `NodeIdSeek` (`id(n) = ...` or `id(n) IN [...]`)
+2. Explicit property index equality (`PropertyIndexScan`) or range/prefix
+   (`IndexRangeScan`)
+3. `FtsIndexSeek` (`n.prop @@ ...`)
+4. `VectorSearchWithInput` (`n.embedding <=> $q [< threshold]`, with HNSW label
+   pushdown and top-`k` bound pushdown)
+5. `LabelScan` (using exact per-label counts from `LabelIndex`), `EdgeTypeScan`,
+   or `AllNodesScan`
+
+For connected multi-hop patterns such as `(c:Chunk)-[:PART_OF]->(d:Document)`,
+the planner need not start at the left-most variable: if a downstream variable
+has a lower estimated cardinality (for example, an indexed equality on `d` or a
+selective vector/FTS anchor on `c`), it anchors the plan at the lowest-cost
+node and expands relationships **bidirectionally** (outgoing or incoming) to bind
+the rest of the pattern, attaching unconsumed conjuncts as residual `Filter`
+operators.
+
+### `EXPLAIN` and `PROFILE` (`src/query/explain.zig`)
+
+- `EXPLAIN <query>` runs the parser, semantic analyzer, and planner, then walks
+  the physical operator tree to return `("operator", "details")` rows indented
+  by depth without opening or executing any mutation operators.
+- `PROFILE <query>` wraps every operator in the physical plan with a lightweight
+  `ProfileEntry` VTable interceptor that counts emitted rows and inclusive
+  nanoseconds, executes the query normally, and returns
+  `("operator", "details", "rows", "elapsed_us")` rows (annotating two-tier
+  `VectorSearch` operators with `[sq8_eval=..., f32_rescored=...]`).
+
 ## Future Optimizations
 
-The current planner uses simple heuristics. Future improvements could include:
+### Multi-Hop Join Reordering Beyond Anchor Selection
 
-### Predicate Pushdown
-
-Move filters closer to scans:
-```
-Before: Filter(a.x > 10) → Expand → LabelScan
-After:  Expand → Filter(a.x > 10) → LabelScan
-```
-
-### Cost-Based Index Selection
-
-The planner already selects explicit property indexes for eligible inline and
-immediately following `WHERE` equalities, ranges and prefixes, and for an
-`ORDER BY ... LIMIT` in either direction. Its rule has no statistics: an equality first,
-then a range on the property the query sorts by (read in order), then the first
-indexed property with a range, then an ordered read for the sort; a range is
-always preferred to the label scan. A future cost model could choose between
-available label and property indexes using cardinality and selectivity
-statistics instead.
-
-### Join Ordering
-
-For multi-pattern queries, order joins by estimated cardinality.
+Extend cardinality-guided ordering from anchor selection and bidirectional
+single-chain expansion to arbitrary multi-branch star and cyclic joins.
 
 ### Vectorized Execution
 
@@ -1155,7 +1184,10 @@ and data. Schema changes, such as creating or dropping an index, invalidate the
 cache.
 
 A prepared query takes a shorter path. `Database.prepareCached` parses and
-analyses through the cache and returns the entry pinned; the C API keeps it on
+analyses through the thread-safe query cache (whose LRU metadata is guarded by
+its own mutex so concurrent readers under `rwlock.lockShared()` can look up and
+retain ref-counted `CachedQuery` entries in parallel) and returns the entry
+pinned; the C API keeps it on
 the query handle, `lattice_query_writes` answers from its AST, execution runs it
 through `executePreparedDetailedInTxn` (steps 4 to 9 above), and
 `lattice_query_free` unpins it. A pinned entry survives cache clears and
@@ -1195,8 +1227,9 @@ const storage_ctx = StorageContext{
 | `src/storage/database.zig` | Database.query() API, QueryResult types |
 | `src/query/executor.zig` | Operator interface, Row, ExecutionContext |
 | `src/query/expression.zig` | Expression evaluator |
-| `src/query/planner.zig` | AST to operator tree transformation |
-| `src/query/cache.zig` | Parsed-query cache |
+| `src/query/planner.zig` | Cost-based AST to operator tree transformation |
+| `src/query/explain.zig` | `EXPLAIN` plan formatter and `PROFILE` operator instrumentation |
+| `src/query/cache.zig` | Thread-safe ref-counted parsed-query cache |
 | `src/query/operators/scan.zig` | AllNodesScan, LabelScan, PropertyIndexScan |
 | `src/query/operators/filter.zig` | Filter, LabelFilter |
 | `src/query/operators/project.zig` | Project operator |

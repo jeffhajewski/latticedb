@@ -138,5 +138,7 @@ Changes are logged before being applied. This means:
 
 ### Simple Concurrency Model
 
-Each page has a reader-writer latch. Multiple readers OR one writer. No complex
-lock hierarchies - simplicity over maximum concurrency.
+A database handle uses a reader-writer lock (`RwLock`) together with per-page
+reader-writer latches: multiple read-only queries, vector searches, and
+full-text searches execute concurrently across CPU cores inside a process, while
+at most one write transaction mutates state at a time.

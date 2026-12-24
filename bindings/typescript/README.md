@@ -200,7 +200,7 @@ Node IDs, edge IDs and stream sequence numbers are `bigint`.
 - `await db.close()` - Close the database connection
 - `await db.read(fn)` - Execute a read-only transaction
 - `await db.write(fn)` - Execute a read-write transaction
-- `await db.query(cypher, params?)` - Execute a Cypher query
+- `await db.query(cypher, params?)` - Execute a Cypher query asynchronously on a worker thread via packed `LPR1` batch FFI (non-blocking on the Node.js event loop; read-only queries run in parallel across cores)
 - `await db.getNodesByLabel(label)` - IDs of every node with a label
 - `await db.vectorSearch(vector, options?)` - k-NN vector search
 - `await db.createNodeFtsIndex(label, property)` / `dropNodeFtsIndex(...)` / `hasNodeFtsIndex(...)` - Manage full-text indexes on node properties
@@ -417,6 +417,11 @@ const result = await db.query(
   'MATCH (n:Document) WHERE n.content @@ "machine learning" RETURN n.title'
 );
 
+// Inspect or profile physical execution plans, and fuse rankings with rrf()
+const plan = await db.query('EXPLAIN MATCH (n:Document) WHERE n.content @@ "learning" RETURN n.title');
+const profile = await db.query('PROFILE MATCH (n:Document) WHERE n.content @@ "learning" RETURN n.title');
+const fused = await db.query('RETURN rrf(1, 3) AS score');
+
 // Data mutation
 await db.query('CREATE (n:Person {name: "Charlie", age: 35})');
 await db.query('MATCH (n:Person {name: "Charlie"}) SET n.age = 36');
@@ -515,6 +520,46 @@ nodes it deletes, each group by ascending id. So an edge is created after both
 its nodes and deleted before either. See the
 [changefeed guide](https://docs.latticedb.org/guides/changefeed) for the details
 and for retention policies.
+
+#### Reactive `ChangefeedWorker`
+
+`ChangefeedWorker` polls `__lattice_changes` from a durable consumer offset,
+filters events declaratively, invokes `handler(events, txn)` inside a write
+transaction, and commits both your graph/vector enrichments and the updated
+consumer offset atomically. Use `ignoreProperties` to skip properties written by
+the handler itself and prevent enrichment feedback loops:
+
+```typescript
+import { ChangefeedWorker } from "@hajewski/latticedb";
+import { hashEmbed } from "@hajewski/latticedb/embedding";
+
+const worker = new ChangefeedWorker(
+  db,
+  {
+    consumer: "article-enricher",
+    labels: ["Article"],
+    properties: ["body"],
+    ignoreProperties: ["summary"],
+    onTrimmed: "reset", // or "error" (default)
+  },
+  async (events, txn) => {
+    for (const ev of events) {
+      const payload = ev.payload as Record<string, unknown>;
+      const nodeId = payload.node_id as bigint;
+      const body = String(payload.new_value ?? "");
+      await txn.setProperty(nodeId, "summary", body.slice(0, 80));
+      await txn.setVector(nodeId, "embedding", hashEmbed(body, 128));
+    }
+  }
+);
+
+await worker.step();  // process at most one batch
+await worker.drain(); // process all pending batches
+
+worker.start();       // or run continuously without blocking the event loop
+// ...
+await worker.stop();
+```
 
 ## Supported Property Types
 

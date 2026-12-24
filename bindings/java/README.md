@@ -74,12 +74,15 @@ mvn -q compile exec:java@run-example -Dexec.args=/tmp/knowledge.db
 ## API overview
 
 - `Database`: open/close, serialize/deserialize, `beginRead`/`beginWrite`, `read`/`write` (auto-managed
-  transactions), `query`, `vectorSearch`, full-text index create/drop/exists for node and
+  transactions), `query` (packed `LPR1` batch FFI with parallel multi-thread read execution and `EXPLAIN`/`PROFILE`/`rrf()` support), `vectorSearch`, full-text index create/drop/exists for node and
   edge properties, `ftsSearch`/`ftsSearchFuzzy`,
   `getNodesByLabel`, property-index create/drop, durable streams
   (`readStream`, `getLastSequence`, `getStreamOffset`, `changes`), changefeed
   retention (`changefeedStatus`, `trimChangefeed`),
   query-cache stats/clear, `checkpoint`/`setAutoCheckpoint`.
+- `ChangefeedWorker`: durable, batch-atomic reactive worker (`ChangefeedWorker.builder(db, consumer, handler)`)
+  with declarative `kinds`, `labels`, `edgeTypes`, `properties`, and `ignoreProperties` filtering,
+  `OnTrimmedPolicy` (`ERROR` or `RESET`), synchronous `step()`/`drain()`, and daemon-thread `start()`/`stop()`.
 - `Transaction`: node/edge CRUD with properties (nested `List`/`Map` values,
   `byte[]`, `float[]` supported), labels, vectors (`setVector`, `getVector`,
   `removeVector`), equality-index

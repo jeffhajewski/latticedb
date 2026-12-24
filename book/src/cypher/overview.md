@@ -35,6 +35,7 @@ RETURN friend.name
 | ORDER BY | Sort results, with `NULLS FIRST` or `NULLS LAST` |
 | LIMIT | Limit number of results |
 | SKIP | Skip first N results |
+| EXPLAIN / PROFILE | Inspect the physical execution plan (`EXPLAIN`), or run the query with per-operator row and timing telemetry (`PROFILE`) |
 
 A query may begin with `MATCH`, `OPTIONAL MATCH`, `CREATE`, `MERGE`, `UNWIND`,
 `WITH`, `RETURN`, `CALL` or `FOREACH`; `RETURN 1 + 2` on its own returns one row.
@@ -62,6 +63,25 @@ inside a larger query it names them with `YIELD`:
 CALL db.labels() YIELD label
 RETURN label ORDER BY label
 ```
+
+`CALL db.indexes()` lists every declared property index, full-text index, and
+vector index (`type` is `"property"`, `"fulltext"`, or `"vector"`, with
+`encoding` set to `"hnsw_sq8_f32"` or `"hnsw_f32"` for vector indexes).
+
+### Plan Inspection (`EXPLAIN` and `PROFILE`)
+
+Prefix any query with `EXPLAIN` to build and return its indented physical
+operator plan (`operator`, `details`) without executing mutations:
+
+```cypher
+EXPLAIN MATCH (c:Chunk)-[:PART_OF]->(d:Document)
+WHERE c.embedding <=> $q < 0.4 AND d.content @@ "graph"
+RETURN d.title
+```
+
+Prefix any query with `PROFILE` to execute it normally and return per-operator
+telemetry (`operator`, `details`, `rows`, `elapsed_us`), including
+`[sq8_eval=..., f32_rescored=...]` on two-tier `VectorSearch` operators.
 
 ### Expressions beyond the basics
 
@@ -100,8 +120,8 @@ with an error that names it:
 - `LOAD CSV`; import files with `lattice import` or through the API
 - type predicates (`x IS :: INTEGER`) and `||` for concatenation (use `+`)
 - schema and administration statements: `CREATE INDEX`, `CREATE CONSTRAINT`,
-  `DROP`, `SHOW`, `USE`, `EXPLAIN`, `PROFILE`, `GRANT` and the like. Indexes are
-  created through the API.
+  `DROP`, `SHOW`, `USE`, `GRANT` and the like. Indexes are created through the
+  API (`EXPLAIN` and `PROFILE` *are* supported).
 - the GQL clauses `FINISH`, `FILTER`, `LET` and `INSERT`, and the legacy `START`
 - temporal and spatial values and the functions on them (`date()`, `point()`)
 - an integer with a leading zero, `012`: openCypher 9 read it as octal and other
@@ -218,6 +238,7 @@ See [Full-Text Search](./full-text-search.md) for details.
 | `size(x)` | Length of a list, or characters in a string |
 | `toInteger(x)` | Convert to integer |
 | `toFloat(x)` | Convert to float |
+| `rrf(rank1, rank2, ...)` | Reciprocal Rank Fusion score over 1-based positive ranks (`k = 60`, nulls contribute `0.0`) |
 
 Function names are not case-sensitive. See [Functions](./functions.md) for the
 full list.

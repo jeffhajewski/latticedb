@@ -318,7 +318,8 @@ these measurements.
 - MERGE, WITH, UNWIND, aggregations (`count`, `sum`, `avg`, `min`, `max`, `collect`)
 
 **Vector Search**
-- HNSW approximate nearest neighbor, with `ef_search` tunable per query
+- Two-tier HNSW vector engine: hot affine `VSQ8` quantized codes for ~4x smaller memory working set and SIMD integer graph traversal, paired with cold exact `f32` storage and analytical branch-and-bound rescoring for zero recall loss
+- `ef_search` tunable per query; `PROFILE` reports hot-tier `sq8_eval` vs exact `f32_rescored` counts
 - Cosine, Euclidean or dot-product distance, chosen when the index is created; the
   file records the index, so reopening needs no vector options
 - Set, read and remove a node's vector from any binding, or from Cypher with
@@ -329,12 +330,15 @@ these measurements.
 **Full-Text Search**
 - BM25-ranked inverted index; words split by Unicode, lowercased and accent-folded, with English stop words dropped
 - One query language everywhere: `OR`, `-exclusions`, `"phrases"`, `prefix*` and `fuzzy~`
-- Fuzzy search with configurable Levenshtein distance
+- Fuzzy search with configurable Unicode codepoint Levenshtein distance
 
 **Cypher Query Language**
 - MATCH, OPTIONAL MATCH, WHERE, RETURN, CREATE, DELETE, SET, REMOVE, MERGE, WITH, UNWIND, FOREACH
+- `EXPLAIN` and `PROFILE` modes for physical operator plan inspection and per-operator row/timing telemetry
+- Cost-based hybrid planner decomposing conjunctive `WHERE` clauses across vector (`<=>`), full-text (`@@`), and ordered property indexes, with bidirectional expansion and `O(V + E)` BFS `DISTINCT` variable-length reachability
 - ORDER BY, LIMIT, SKIP, DETACH DELETE, UNION, CASE, `CALL { }` subqueries
 - Named paths, `shortestPath`, list and pattern comprehensions, `EXISTS`, `COUNT` and `COLLECT` subqueries, map projection, label expressions
+- Built-in `rrf(rank1, rank2, ...)` Reciprocal Rank Fusion function for single-query hybrid retrieval
 - Vector distance operator: `<=>`
 - Full-text search operator: `@@`
 - Regular expressions: `=~`
@@ -344,6 +348,10 @@ these measurements.
 **Operations**
 - Single-file storage with write-ahead log for crash recovery, tested by cutting
   the power at every sync point of a simulated disk
+- Parallel multi-core in-process readers (`RwLock`) alongside a single serialized writer
+- Packed `LPR1` batch query FFI eliminating per-row/per-cell FFI round-trips across Python, TypeScript, Go, and Java, with non-blocking worker-thread query execution in Node.js
+- Reactive `ChangefeedWorker` in Python, TypeScript, Go, and Java with durable consumer offsets, atomic batch enrichment + checkpointing, and `ignore_properties` feedback-loop prevention
+- `lattice check` verifies page checksums plus two-tier `VSQ8`, `VOF1` overflow `f32`, and HNSW vector integrity; `lattice compact` upgrades older vector databases with a `VSQ8` hot tier online
 - Choose per database whether a commit waits for the disk (`sync_mode`), and on
   macOS whether syncs flush the drive's cache (`full_fsync`)
 - Read-only opens of a crashed database see every committed transaction, without

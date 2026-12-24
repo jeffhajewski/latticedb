@@ -123,7 +123,7 @@ const config = lattice.HnswConfig{
     .m_max0 = 32,              // Connections at layer 0
     .ef_construction = 200,    // Search width during insert
     .ef_search = 64,           // Search width during query
-    .ml = 1.0 / @log(2.0),     // Level multiplier, ≈ 1.4427 (the default)
+    .ml = 0.0,                 // Level multiplier (0 derives 1 / ln(M) ≈ 0.3607)
     .metric = .cosine,         // Distance metric
 };
 ```
@@ -135,12 +135,13 @@ const config = lattice.HnswConfig{
 | `m_max0` | 32 | Max connections at layer 0 (typically 2×m) |
 | `ef_construction` | 200 | Beam width during insert (higher = better graph quality) |
 | `ef_search` | 64 | Beam width during search (higher = better recall, slower) |
-| `ml` | 1/ln 2 ≈ 1.4427 | Level multiplier; a new node's top layer is `floor(-ln(U) × ml)` |
+| `ml` | `0.0` (`1/ln M` ≈ 0.3607) | Level multiplier (`0` derives `1/ln M`); a new node's top layer is `floor(-ln(U) × ml)` |
 | `metric` | `.cosine` | Distance metric: `.euclidean`, `.cosine`, `.inner_product` |
 
-With `ml = 1/ln 2`, about half of all vectors reach layer 1 or higher, a
-quarter reach layer 2, and so on. (The HNSW paper suggests `ml = 1/ln M`, which
-for M = 16 is ≈ 0.36 and puts about 6% of vectors above layer 0.)
+With the default `ml = 1/ln M` (derived automatically when `ml = 0.0`), at
+`M = 16` (`ml ≈ 0.3607`) about 1/16 (6.25%) of vectors reach layer 1 or higher,
+1/256 reach layer 2, and so on, matching the HNSW paper's recommendation and
+keeping upper layers compact and fast to descend.
 
 `m` and `m_max0` are capped at 64: neighbour lists are read into fixed 64-entry
 buffers during insert and search, so `init` lowers a larger value to 64. With
@@ -317,6 +318,40 @@ The graph itself is stored apart from the vectors:
   vector page chain the first time a store needs it, so storing a vector reuses
   a deleted record without scanning the chain.
 
+### Two-Tier `VSQ8` Hot Tier and Exact `f32` Cold Tier
+
+For all inline-eligible dimensions (up to 3,960 dimensions on 4 KB pages),
+`VectorStorage` maintains a two-tier layout that shrinks the active HNSW
+traversal working set by ~4x with **zero recall loss**:
+
+1. **Hot `VSQ8` tier (`vector_sq8` chain, layout marker `0x5653_5138`)**:
+   stores per-vector affine scalar-quantized `u8` codes alongside a 16-byte
+   `Sq8Meta` header (`offset: f32`, `scale: f32`, `sum_q: u32`,
+   `norm_sq: f32` / `flags`), padded to 4-byte alignment.
+2. **Cold exact `f32` tier (`vector_data` chain + `VOF1` overflow pages)**:
+   retains the full-precision `f32` vectors untouched on disk.
+
+Search runs in two stages:
+
+- **Stage 1 (Hot `VSQ8` HNSW traversal):** Upper-layer greedy descent and
+  layer-0 beam search (`ef_search`) read only `VSQ8` pages, scoring 4 neighbors
+  at a time with SIMD integer dot-product and L2 kernels.
+- **Stage 2 (Analytical branch-and-bound `f32` rescoring):** For every
+  shortlisted candidate, LatticeDB computes a rigorous mathematical lower
+  distance bound (`d_lower`) from the candidate's quantization step error bound
+  and sorts candidates by `d_lower`. Exact `f32` pages are fetched via
+  `BufferPool.fetchPageCold` (so cold `f32` reads do not set the clock reference
+  bit or evict hot HNSW/`VSQ8`/B+Tree pages) **only** while
+  `d_lower <= kth_exact_distance`. Provably dominated candidates skip `f32` I/O
+  entirely while guaranteeing the exact same top-`k` ranking as pure `f32`
+  rescoring.
+
+Older Format-5 databases without a `VSQ8` chain continue to search directly over
+`f32`, and `lattice compact` populates the `VSQ8` hot tier automatically online.
+`lattice check` verifies both tiers (`f32`/`VOF1` chains, `VSQ8` headers and
+`Sq8Meta` invariants, cross-chain cycle absence, `f32 <-> VSQ8` live-ID parity,
+and HNSW node count parity).
+
 ## Performance Characteristics
 
 | Operation | Complexity | Notes |
@@ -457,11 +492,13 @@ Implementation details:
    walks through the rest. The crossover is where the two measured the same at
    10k and 100k vectors of 128 dimensions. A threshold with no `LIMIT` still
    doubles `k` until the farthest result passes it.
-5. **Single-threaded**: No concurrent insert/search yet
+5. **Single writer, parallel readers**: Concurrent read threads execute HNSW
+   searches in parallel under the database handle's shared `RwLock`, while
+   inserts and removals run under the exclusive write lock.
 
 ## Future Enhancements
 
-1. **Concurrent access**: Reader-writer locks for parallel search
-2. **Product quantization**: Compress vectors for larger datasets
-3. **Predicate push-down**: a `<=>` predicate combined with others through `AND`
-   is evaluated row by row; those predicates could become the search's filter
+1. **Sub-byte / product quantization**: Optional PQ or binary quantization tiers
+   for multi-million-vector datasets where even 1 byte per dimension exceeds RAM
+2. **Parallel bulk HNSW construction**: Multi-threaded graph construction during
+   initial bulk loads

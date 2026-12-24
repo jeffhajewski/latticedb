@@ -100,7 +100,11 @@ given, and a `LatticeException` with `ErrorCode.UNSUPPORTED` when the policy is
 `"off"`. Each transaction's events are its net effect, in an order that can be
 replayed as it comes: the edges it deletes, the nodes that exist after it, the
 edges that exist after it, then the nodes it deletes, each group by ascending
-id.
+id. `ChangefeedWorker.builder(db, consumer, handler)` builds a durable,
+batch-atomic reactive worker over `__lattice_changes` with `kinds`, `labels`,
+`edgeTypes`, `properties`, and `ignoreProperties` filtering, `OnTrimmedPolicy`
+(`ERROR` or `RESET`), synchronous `step()` / `drain()`, and background
+`start()` / `stop()`.
 
 `close()` is refused with `ErrorCode.INVALID_ARG` while a transaction or result
 from the database is still open. The `Database` then keeps its handle, so you can
@@ -164,7 +168,10 @@ List<VectorSearchResult> near =
                 VectorSearchOptions.defaults().k(5));
 ```
 
-`Database.query` picks a read or write transaction from the query itself.
+`Database.query` picks a read or write mode from the query itself through packed
+`LPR1` batch JNI execution, running read-only queries concurrently across
+threads under a shared `RwLock` and mutating queries atomically in a write
+transaction.
 `Transaction` has its own `query`, `ftsSearch`, `ftsSearchFuzzy` and `queryVector`
 for searching inside a transaction, including its uncommitted writes.
 

@@ -129,6 +129,7 @@ RETURN n.name, toFloat(n.age) AS float_age
 | `length(p)` | The number of relationships in a named path |
 | `nodes(p)` / `relationships(p)` | The nodes or the relationships of a named path, as a list; see [Variable-Length Paths](./variable-length-paths.md) |
 | `score(d)` | The BM25 score of the full-text search that matched `d`; see [Full-Text Search](./full-text-search.md#reading-the-score) |
+| `rrf(rank1[, rank2, ...])` | Reciprocal Rank Fusion over 1-based positive ranks (`k = 60.0`): sums `1.0 / (60.0 + rank)`, ignoring `null` arguments (`0.0` contribution) so partial matches across vector, full-text, and graph branches fuse cleanly; ranks `< 1` fail the query |
 
 `IN` tests list membership (`n.age IN [30, 40]`). `=~` matches a regular
 expression; see [WHERE](./where.md#regular-expressions). Lists and maps compare

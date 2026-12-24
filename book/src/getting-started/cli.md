@@ -767,7 +767,11 @@ knowing before you run it on real data:
 
 With `--upgrade-indexes` it first rebuilds every property index still in an older
 encoding, so that one created by 0.16.0 answers ranges and sorting too, and
-reports how many it rebuilt as `Indexes rebuilt:`.
+reports how many it rebuilt as `Indexes rebuilt:`. On a database with a vector
+index created before the two-tier `VSQ8` hot tier was added (inline dimensions
+up to 3,960 on 4 KB pages), `compact` also automatically builds the `VSQ8` hot
+tier from the stored exact `f32` vectors without changing recall or requiring a
+format migration.
 
 ### Upgrading an older file to format 5
 
@@ -1062,7 +1066,7 @@ lattice count social.lattice --format=csv >> counts.csv
 | `backup <path>` | Copy to another file while the database stays open |
 | `replicate <path>` | Keep a directory up to date with the database |
 | `restore <dir>` | Rebuild a database from a replication directory |
-| `check <path>` | Verify page checksums in the main file |
+| `check <path>` | Verify page checksums and two-tier `VSQ8`, `VOF1` overflow `f32`, and HNSW vector integrity |
 | `query <path>` | Open an interactive Cypher shell |
 | `exec <path>` | Run one query and exit |
 | `import <path>` | Load data from JSON, JSONL, CSV, Turtle or N-Triples |

@@ -433,6 +433,11 @@ const frame = try bp.fetchPage(page_id, .shared);
 defer bp.unpinPage(frame, false);
 const value = readValueFromPage(frame.data);
 
+// Cold read (e.g. Stage-2 exact f32 vector rescoring): leaves the clock
+// reference bit unset on cache misses so cold scans do not evict hot index pages
+const cold_frame = try bp.fetchPageCold(page_id, .shared);
+defer bp.unpinPage(cold_frame, false);
+
 // Modify a page
 const frame = try bp.fetchPage(page_id, .exclusive);
 defer bp.unpinPage(frame, true);  // true = dirty

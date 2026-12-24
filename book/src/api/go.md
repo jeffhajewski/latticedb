@@ -270,7 +270,10 @@ result, err := db.Query(
 ```
 
 `Tx.Query` runs a query inside a transaction you already have open, so it sees
-that transaction's own uncommitted changes.
+that transaction's own uncommitted changes. Both `DB.Query` and `Tx.Query`
+decode results from a single packed `LPR1` batch buffer without per-cell cgo
+round-trips, and read-only `DB.Query` calls execute concurrently across
+goroutines under a shared `RwLock`.
 
 ## Traversal
 
@@ -402,6 +405,31 @@ be replayed as it comes: the edges it deletes, the nodes that exist after it,
 the edges that exist after it, then the nodes it deletes, each group by
 ascending id. `TrimStream` discards records every
 consumer has passed; nothing trims automatically.
+
+`NewChangefeedWorker` wraps `__lattice_changes` polling, durable consumer offset
+updates, declarative filtering (`Kinds`, `Labels`, `EdgeTypes`, `Properties`,
+and `IgnoreProperties` for feedback-loop prevention), and atomic write
+transactions into one worker (`Step`, `Drain`, or `Run(ctx)`):
+
+```go
+worker, err := latticedb.NewChangefeedWorker(db, latticedb.ChangefeedWorkerOptions{
+    Consumer:         "article-enricher",
+    Labels:           []string{"Article"},
+    Properties:       []string{"body"},
+    IgnoreProperties: []string{"summary"},
+    OnTrimmed:        latticedb.OnTrimmedReset,
+}, func(events []latticedb.StreamRecord, tx *latticedb.Tx) error {
+    for _, ev := range events {
+        payload := ev.Payload.(map[string]latticedb.Value)
+        nid := latticedb.NodeID(uint64(payload["node_id"].(int64)))
+        if err := tx.SetProperty(nid, "summary", "done"); err != nil {
+            return err
+        }
+    }
+    return nil
+})
+_, err = worker.Drain(0)
+```
 
 ## Errors
 

@@ -134,3 +134,13 @@ RETURN d.title
 ```
 
 See [Full-Text Search](./full-text-search.md).
+
+## Hybrid Conjunctive Planning
+
+When `WHERE` combines multiple conditions with `AND` — such as a `<=>` vector
+bound, a `@@` full-text predicate, and an indexed property comparison — the
+cost-based planner decomposes the conjunction across all eligible indexes,
+estimates each candidate anchor's cardinality, starts from the most selective
+index (expanding relationships in either direction as needed), and evaluates the
+remaining predicates as residual filters. Use `EXPLAIN` or `PROFILE` before a
+query to see the chosen anchor and expansion order.

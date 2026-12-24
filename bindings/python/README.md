@@ -162,7 +162,7 @@ recover it on disk.
 - `open()` / `close()` - Open/close the database (also works as context manager)
 - `read()` - Start a read-only transaction (context manager)
 - `write()` - Start a read-write transaction (context manager)
-- `query(cypher, parameters=None)` - Execute a Cypher query in its own transaction, read-write only if the query writes. If the commit fails, the transaction is rolled back before the error is raised, so the writer slot is free for the next write
+- `query(cypher, parameters=None)` - Execute a Cypher query in its own transaction, read-write only if the query writes. Uses packed `LPR1` batch FFI decoding, and read-only queries execute concurrently across threads under a shared `RwLock`. If a write commit fails, the transaction is rolled back before the error is raised, so the writer slot is free for the next write
 - `get_nodes_by_label(label)` - IDs of every node with a label
 - `vector_search(vector, *, k=10, ef_search=64)` - k-NN vector search
 - `create_node_fts_index(label, prop)` / `drop_node_fts_index(label, prop)` / `has_node_fts_index(label, prop)` - Manage full-text indexes on node properties
@@ -369,6 +369,11 @@ result = db.query(
     'MATCH (n:Document) WHERE n.content @@ "machine learning" RETURN n.title'
 )
 
+# Hybrid rank fusion + plan inspection / profiling
+plan = db.query('EXPLAIN MATCH (n:Document) WHERE n.content @@ "learning" RETURN n.title')
+profile = db.query('PROFILE MATCH (n:Document) WHERE n.content @@ "learning" RETURN n.title')
+fused = db.query("RETURN rrf(1, 3) AS score")
+
 # Data mutation
 db.query("CREATE (n:Person {name: 'Charlie', age: 35})")
 db.query("MATCH (n:Person {name: 'Charlie'}) SET n.age = 36")
@@ -460,6 +465,43 @@ its nodes and deleted before either. See the
 [changefeed guide](https://docs.latticedb.org/guides/changefeed) for the details
 and for retention policies.
 
+#### Reactive `ChangefeedWorker`
+
+`ChangefeedWorker` polls `__lattice_changes` from a durable consumer offset,
+filters events declaratively, invokes `handler(events, txn)` inside a write
+transaction, and commits both your graph/vector enrichments and the updated
+consumer offset atomically. Use `ignore_properties` to skip properties written
+by the handler itself and prevent enrichment feedback loops:
+
+```python
+from latticedb import ChangefeedWorker, Database
+from latticedb.embedding import hash_embed
+
+with Database("knowledge.db", create=True, enable_vectors=True, vector_dimensions=128) as db:
+    def enrich(events, txn):
+        for ev in events:
+            node_id = ev.payload["node_id"]
+            body = ev.payload["new_value"]
+            txn.set_property(node_id, "summary", body[:80])
+            txn.set_vector(node_id, "embedding", hash_embed(body, dimensions=128))
+
+    worker = ChangefeedWorker(
+        db,
+        "article-enricher",
+        enrich,
+        labels=["Article"],
+        properties=["body"],
+        ignore_properties=["summary"],
+        on_trimmed="reset",  # or "error" (default)
+    )
+
+    worker.step()   # process at most one batch synchronously
+    worker.drain()  # process all pending batches without waiting
+
+    with worker:    # or run continuously on a background daemon thread
+        ...
+```
+
 ## Supported Property Types
 
 - `None` - Null value
@@ -525,7 +567,7 @@ does not belong to one place in the query.
 ## Requirements
 
 - Python 3.9+
-- NumPy (a required dependency)
+- NumPy (optional; required only when reading, writing, or searching vectors)
 - The native LatticeDB library (`liblattice.dylib` / `liblattice.so` / `lattice.dll`), bundled in the published wheels
 
 ## License

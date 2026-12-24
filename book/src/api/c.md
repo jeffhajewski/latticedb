@@ -378,8 +378,8 @@ lattice_commit(txn);
 ```
 
 Transaction modes:
-- `LATTICE_TXN_READ_ONLY` — read-only, can run concurrently
-- `LATTICE_TXN_READ_WRITE` — read-write, serialized
+- `LATTICE_TXN_READ_ONLY` — read-only, executes concurrently across threads under a shared `RwLock`
+- `LATTICE_TXN_READ_WRITE` — read-write, serialized under an exclusive write lock
 
 Any other mode value is rejected with `LATTICE_ERROR_INVALID_ARG`.
 
@@ -1056,6 +1056,51 @@ contains, while an execution failure might not.
 
 The returned strings belong to the query handle and stay valid until the next
 `lattice_query_execute` on it, or until you free it.
+
+### Packed Batch Query Execution (`LPR1`)
+
+Language bindings and high-throughput callers that want to avoid `O(rows * cols)`
+FFI calls can serialize an entire result set into one little-endian `LPR1` byte
+buffer (`LATTICE_PACKED_RESULT_MAGIC = 0x4C505231u`, version `1`):
+
+```c
+lattice_query_param params[1] = {{
+    .name = "name",
+    .value = { .type = LATTICE_VALUE_STRING, .data.string_val = { "Alice", 5 } }
+}};
+
+lattice_packed_result* packed = NULL;
+lattice_error rc = lattice_database_query_packed(
+    db,
+    "MATCH (n:Person) WHERE n.name = $name RETURN n.age AS age",
+    57,
+    params,
+    1,
+    &packed
+);
+
+if (rc != LATTICE_OK) {
+    if (packed != NULL) {
+        lattice_query_error_stage stage = lattice_packed_result_error_stage(packed);
+        const char* msg = lattice_packed_result_error_message(packed);
+        lattice_packed_result_free(packed);
+    }
+} else {
+    const uint8_t* bytes = NULL;
+    size_t len = 0;
+    lattice_packed_result_data(packed, &bytes, &len);
+    // Decode LPR1 header (16 bytes), column names, and row-major cells...
+    lattice_packed_result_free(packed);
+}
+```
+
+- `lattice_database_query_packed` prepares via the query cache, binds parameters,
+  runs read-only queries concurrently under `rwlock.lockShared()`, and upgrades
+  to an atomic read-write transaction for mutating queries — all in one call.
+- `lattice_query_execute_packed(query, txn, &packed)` executes an already
+  prepared query inside an explicit `lattice_txn*` into a packed `LPR1` handle
+  (recording any failure diagnostics on `query`, just like
+  `lattice_query_execute`).
 
 ## Searching Inside a Transaction
 

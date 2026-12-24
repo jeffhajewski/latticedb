@@ -163,6 +163,27 @@ stored in a compact binary encoding. Both are documented in the book, which is
 kept up to date: [The Changefeed](../book/src/guides/changefeed.md), published
 at <https://docs.latticedb.org/guides/changefeed>.
 
+## Reactive `ChangefeedWorker`
+
+All four language bindings (Python, TypeScript, Go, and Java) include a high-level
+`ChangefeedWorker` built on top of `__lattice_changes` and durable consumer
+offsets:
+
+- **Durable resume:** reads and persists the consumer offset on
+  `__lattice_changes`, resuming where it left off after restarts.
+- **Batch-atomic enrichment:** runs `handler(events, txn)` inside a write
+  transaction and commits the handler's graph/vector enrichments together with
+  the updated consumer offset in one atomic transaction. If the handler fails,
+  neither the enrichments nor the offset commit.
+- **Declarative filtering & loop prevention:** filters events by `kinds`,
+  `labels`, `edge_types` (`edgeTypes`), `properties`, and `ignore_properties`
+  (`ignoreProperties`). Ignoring properties written by the worker itself (such
+  as `"summary"` or `"extracted_at"`) prevents enrichment feedback loops while
+  still advancing the durable offset past skipped batches.
+- **Trimmed-cursor policy:** supports `"error"` (default) and `"reset"` (resets
+  cursor to `0` to resume from the oldest retained event after a changefeed
+  trim).
+
 ## V1 Scope
 
 The V1 stream surface is intentionally small. It provides durable named streams,

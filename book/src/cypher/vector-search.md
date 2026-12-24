@@ -33,11 +33,14 @@ node stays, and vector search no longer returns it. See
 A query vector must have the database's dimensions and finite components. A
 vector containing NaN or infinity fails the query, as it fails `set_vector`.
 
-When the whole `WHERE` clause is a `<=>` predicate (`n.embedding <=> q < t`,
-`<= t`, or `n.embedding <=> q` on its own), with `q` a parameter or a list literal
-and `t` a number or a parameter, the planner answers it with the HNSW index. The
-rows the `MATCH` pattern produces are the candidates, and the search looks only
-among their nodes:
+When `WHERE` contains a `<=>` predicate (`n.embedding <=> q < t`, `<= t`, or
+`n.embedding <=> q` on its own, either as the whole `WHERE` or as an `AND`
+branch of a conjunctive `WHERE`), with `q` a parameter or a list literal and `t`
+a number or a parameter, the cost-based planner can answer it with the two-tier
+HNSW index (traversing hot `VSQ8` quantized codes with SIMD integer kernels and
+exact-rescoring shortlist candidates against cold `f32` vectors with zero recall
+loss). The rows the `MATCH` pattern produces are the candidates, and the search
+looks only among their nodes:
 
 - **With a threshold**: every candidate within it. `<` excludes a distance of
   exactly `t` and `<=` includes it. A null threshold matches nothing.
@@ -71,11 +74,14 @@ the search reads only as much of the label as it takes to tell that it is
 large, so a label holding half of 100,000 nodes answers `LIMIT 10` in about
 0.5 ms, and one holding 100 of them in 10 to 20 µs.
 
-Any other form is evaluated row by row, exactly, by computing each candidate's
-distance: a threshold that is an expression (`< 0.25 * 2`), or a `<=>` predicate
-combined with others through `AND`. `<=>` has the same precedence as the
-comparison operators and groups left to right, so write the distance first, or in
-parentheses: `0.5 > n.embedding <=> $q` compares `0.5 > n.embedding` first.
+Any other form — such as a threshold expression (`< 0.25 * 2`), or a `<=>`
+predicate nested under `OR` or `NOT` — is evaluated row by row, exactly, by
+computing each candidate's distance. (Conjunctive `AND` predicates *are*
+decomposed so HNSW can drive the query while residual `AND` terms filter the
+matches, or another more selective index can drive the pattern first.) `<=>` has
+the same precedence as the comparison operators and groups left to right, so
+write the distance first, or in parentheses: `0.5 > n.embedding <=> $q` compares
+`0.5 > n.embedding` first.
 
 The `WHERE` of an `OPTIONAL MATCH`, of the short form of `EXISTS { ... }` or
 `COUNT { ... }` (a pattern and a `WHERE`), of a pattern comprehension and of a

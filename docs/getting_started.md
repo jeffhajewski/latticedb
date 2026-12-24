@@ -57,7 +57,7 @@ Run a query from a file:
 $LATTICE exec /tmp/lattice-quickstart.lattice --file=examples/cli/authored_docs.cypher
 ```
 
-Verify the main database file checksums:
+Verify page checksums and two-tier vector / HNSW index integrity:
 
 ```bash
 $LATTICE check /tmp/lattice-quickstart.lattice

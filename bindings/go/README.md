@@ -12,11 +12,12 @@ This is a cgo-backed client built on the stable C ABI. The current API supports:
 - read/write transactions
 - nodes, edges, and nested property values
 - explicit node and edge property indexes with equality lookup
-- Cypher queries with nested parameters and materialized results
-- vector storage and search
+- Cypher queries with nested parameters, packed `LPR1` batch materialization, `EXPLAIN`/`PROFILE` plan inspection, and `rrf()` hybrid rank fusion
+- parallel multi-core read queries across goroutines via shared `RwLock`
+- vector storage and two-tier `VSQ8` + exact `f32` search
 - full-text search and fuzzy search
 - bulk insertion of vector-bearing nodes
-- durable streams and graph changefeeds
+- durable streams, graph changefeeds, and reactive `ChangefeedWorker`
 - built-in hash embeddings
 - HTTP embedding client
 
@@ -194,6 +195,7 @@ For a larger end-to-end example, see [examples/go](../../examples/go).
 - Durable streams use explicit cursors: `DB.ReadStream`, `DB.GetStreamOffset`, `DB.Changes`, `Tx.PublishStream`, `Tx.SetStreamOffset`, and `Tx.TrimStream`.
 - `OpenOptions.ChangefeedRetention` sets how much of the changefeed the file keeps: `"all"` (the default), `"off"`, `"last:N"` or `"age:7d"`; empty keeps the file's policy. `DB.ChangefeedStatus` reports the policy and the range of events held, and `DB.TrimChangefeed` applies the policy in full now. `DB.Changes` returns an error matching `ErrChangesTrimmed` (code `ErrorNotFound`) when retention has dropped the events after the sequence it is given, and `ErrorUnsupported` when the policy is `"off"`.
 - `DB.Changes` returns a transaction's net effect in a replayable order: the edges it deletes, the nodes that exist after it, the edges that exist after it, then the nodes it deletes, each group by ascending id, so an edge is created after both its nodes and deleted before either (see the [changefeed guide](https://docs.latticedb.org/guides/changefeed)).
+- `NewChangefeedWorker(db, opts, handler)` builds a reactive `ChangefeedWorker` that reads `__lattice_changes` from a durable consumer offset, filters events by `Kinds`, `Labels`, `EdgeTypes`, `Properties`, and `IgnoreProperties` (preventing enrichment feedback loops), runs `handler(events, tx)` inside a write transaction, and commits enrichments together with the new consumer offset atomically. Use `Step(timeout)`, `Drain(maxBatches)`, or `Run(ctx)` for continuous background processing, and `OnTrimmedReset` to recover from trimmed offsets.
 - A commit is durable once it is in the log (the `-wal` file beside the database); a checkpoint writes the pages the log's commits changed into the database file. By default a commit runs one once the log reaches an eighth of the page cache, never less than 1000 frames (one frame per page, 4096 bytes) and never more than 64 MB: 3,200 frames with the default 100 MB cache, 16,384 with 512 MB or more. The `LATTICE_AUTO_CHECKPOINT_FRAMES` environment variable sets a fixed frame count instead (`0` for none), and `DB.SetAutoCheckpoint(maxWALFrames, minInterval)` wins over it from then on: a commit checkpoints once the log holds `maxWALFrames` frames and no sooner than `minInterval` (rounded up to whole milliseconds) after the last automatic one; `maxWALFrames` 0 switches automatic checkpoints off, and `Close` still folds the log into the file. It has no effect on a read-only database. A larger interval means fewer checkpoints, each a longer pause for the commit that runs it, a longer `-wal` file and more to replay after a crash; a smaller one means shorter pauses, more often.
 - `DB.Checkpoint(mode)` checkpoints now and returns `CheckpointStats` (`PagesFlushed`, `Duration`, `CheckpointLSN`, `WALTruncated`). `CheckpointPassive` writes the changed pages unless one is in use (then nothing, 0 pages) and leaves the log in place; `CheckpointFull` writes every changed page and leaves the log in place; `CheckpointTruncate` does what `CheckpointFull` does and then empties the log, the only mode that bounds its size. Any other mode, or a negative `minInterval`, returns `ErrorInvalidArg` without calling the library; a read-only database returns `ErrorReadOnly`, and a transaction that already has records in the log `ErrorLockTimeout`.
 

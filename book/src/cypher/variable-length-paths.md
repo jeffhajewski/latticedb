@@ -120,14 +120,21 @@ five paths per pair.
 
 ## Performance
 
-Paths are expanded depth-first, one path at a time. There is no hop limit: an
-unbounded `*` or `*n..` ends because a path cannot use more relationships than
-exist. The number of paths, though, can grow exponentially with the size of a
-densely connected graph, so give unbounded patterns over large, well-connected
-graphs an upper bound.
+By default, paths are expanded depth-first, one path at a time. There is no hop
+limit: an unbounded `*` or `*n..` ends because a path cannot use more
+relationships than exist. The number of paths, though, can grow exponentially
+with the size of a densely connected graph, so give unbounded patterns over
+large, well-connected graphs an upper bound.
+
+When a query projects `RETURN DISTINCT` (or `WITH DISTINCT`) over endpoint nodes
+without binding a named path variable or relationship-list variable (and without
+other multi-hop relationships sharing uniqueness constraints in the same
+`MATCH`), the planner automatically switches `VarLengthExpand` to a visited-set
+**breadth-first reachability walk (`O(V + E)`)**, visiting each reachable node
+once instead of enumerating every simple path.
 
 - Short paths (1-3 hops): microseconds
-- The cost grows with the number of paths, not the number of reachable nodes
-- `DISTINCT` removes the duplicate rows that several paths to one node produce
+- Endpoint-only `DISTINCT` reachability: `O(V + E)` in reachable nodes and edges
+- Full path / relationship-list enumeration: grows with the number of paths
 
 On a graph of 10K nodes with 5 outgoing edges each, `MATCH (a:Person {uid: $uid})-[:KNOWS*1..5]->(b) RETURN count(b)` enumerates about 3,900 paths in 0.47 ms (0.60 ms at 100K nodes), about 0.12 to 0.15 us per path. See [Benchmarks](../performance/benchmarks.md#graph-traversal) for how this was measured.

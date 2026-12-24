@@ -4220,3 +4220,282 @@ test "c_api: a prepared query is parsed once and outlives cache clears and evict
     try std.testing.expectEqual(lattice_query_error_stage.parse, c_api.lattice_query_last_error_stage(broken));
     try std.testing.expect(c_api.lattice_query_last_error_has_location(broken));
 }
+
+fn intVal(v: i64) lattice_value {
+    return .{
+        .value_type = .int,
+        .data = .{ .int_val = v },
+    };
+}
+
+fn stringVal(s: []const u8) lattice_value {
+    return .{
+        .value_type = .string,
+        .data = .{ .string_val = .{ .ptr = s.ptr, .len = s.len } },
+    };
+}
+
+test "c_api: parallel multi-core readers execute concurrently alongside interleaved writers" {
+    const path = "/tmp/lattice_capi_parallel_rwlock_stress.ltdb";
+    removeScratchDb(path);
+    defer removeScratchDb(path);
+
+    const dims: u16 = 32;
+    const options = lattice_open_options_v2{
+        .struct_size = @sizeOf(lattice_open_options_v2),
+        .create = true,
+        .read_only = false,
+        .page_size = 4096,
+        // Small cache (1 MB) forces concurrent buffer-pool clean-frame evictions
+        // and cold/hot vector page fetches across threads.
+        .cache_size_mb = 1,
+        .enable_wal = true,
+        .enable_vector = true,
+        .vector_dimensions = dims,
+    };
+
+    var db: ?*lattice_database = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_open_v2(path, &options, &db));
+    defer _ = c_api.lattice_close(db);
+
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_property_index_create(db, "Doc", "seq"));
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_fts_index_create(db, "Doc", "body"));
+
+    const initial_nodes: usize = 64;
+    var base_ids: [initial_nodes]lattice_node_id = undefined;
+    {
+        var txn: ?*lattice_txn = null;
+        try std.testing.expectEqual(lattice_error.ok, c_api.lattice_begin(db, .read_write, &txn));
+        for (0..initial_nodes) |i| {
+            var nid: lattice_node_id = 0;
+            try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_create(txn, "Doc", &nid));
+            base_ids[i] = nid;
+
+            var seq_val = intVal(@intCast(i));
+            try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_set_property(txn, nid, "seq", &seq_val));
+
+            var body_buf: [64]u8 = undefined;
+            const body = try std.fmt.bufPrint(&body_buf, "parallel lattice document token{d}", .{i % 8});
+            var body_val = stringVal(body);
+            try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_set_property(txn, nid, "body", &body_val));
+
+            var vec = [_]f32{0.0} ** dims;
+            vec[i % dims] = 1.0;
+            vec[(i + 1) % dims] = 0.25;
+            try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_set_vector(txn, nid, "embedding", &vec, dims));
+
+            if (i > 0) {
+                var eid: c_api.lattice_edge_id = 0;
+                try std.testing.expectEqual(lattice_error.ok, c_api.lattice_edge_create(txn, base_ids[i - 1], nid, "NEXT", &eid));
+            }
+        }
+        try std.testing.expectEqual(lattice_error.ok, c_api.lattice_commit(txn));
+    }
+
+    const SharedCtx = struct {
+        db: ?*lattice_database,
+        base_ids: []const lattice_node_id,
+        failed: std.atomic.Value(bool) = .init(false),
+        writers_done: std.atomic.Value(bool) = .init(false),
+        total_reads: std.atomic.Value(usize) = .init(0),
+
+        fn readerMain(ctx: *@This(), tid: usize) void {
+            var q_cypher: ?*lattice_query = null;
+            if (c_api.lattice_query_prepare(
+                ctx.db,
+                "MATCH (d:Doc)-[:NEXT]->(n:Doc) WHERE d.seq >= $low RETURN d.seq, n.seq ORDER BY d.seq LIMIT 8",
+                &q_cypher,
+            ) != .ok) {
+                ctx.failed.store(true, .release);
+                return;
+            }
+            defer c_api.lattice_query_free(q_cypher);
+
+            var probe = [_]f32{0.0} ** dims;
+            probe[tid % dims] = 1.0;
+            probe[(tid + 1) % dims] = 0.25;
+
+            var iter: usize = 0;
+            while (iter < 40 or !ctx.writers_done.load(.acquire)) : (iter += 1) {
+                // 1. Direct HNSW two-tier SQ8+f32 vector search under shared lock
+                var vres: ?*c_api.lattice_vector_result = null;
+                if (c_api.lattice_vector_search(ctx.db, &probe, dims, 5, 32, &vres) != .ok) {
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+                if (c_api.lattice_vector_result_count(vres) < 5) {
+                    c_api.lattice_vector_result_free(vres);
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+                c_api.lattice_vector_result_free(vres);
+
+                // 2. Direct FTS search under shared lock
+                const fts_q = "parallel";
+                var fres: ?*c_api.lattice_fts_result = null;
+                if (c_api.lattice_fts_search(ctx.db, "Doc", "body", fts_q.ptr, fts_q.len, 10, &fres) != .ok) {
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+                if (c_api.lattice_fts_result_count(fres) == 0) {
+                    c_api.lattice_fts_result_free(fres);
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+                c_api.lattice_fts_result_free(fres);
+
+                // 3. Read-only transaction executing Cypher + property index + edge + node property reads
+                var low_val = intVal(@intCast((iter + tid) % 30));
+                if (c_api.lattice_query_bind(q_cypher, "low", &low_val) != .ok) {
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+
+                var ro_txn: ?*lattice_txn = null;
+                if (c_api.lattice_begin(ctx.db, .read_only, &ro_txn) != .ok) {
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+
+                var qres: ?*lattice_result = null;
+                if (c_api.lattice_query_execute(q_cypher, ro_txn, &qres) != .ok) {
+                    _ = c_api.lattice_rollback(ro_txn);
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+                var rows: usize = 0;
+                while (c_api.lattice_result_next(qres)) : (rows += 1) {
+                    var v0: lattice_value = undefined;
+                    if (c_api.lattice_result_get(qres, 0, &v0) != .ok or v0.value_type != .int) {
+                        c_api.lattice_result_free(qres);
+                        _ = c_api.lattice_rollback(ro_txn);
+                        ctx.failed.store(true, .release);
+                        return;
+                    }
+                }
+                c_api.lattice_result_free(qres);
+                if (rows == 0) {
+                    _ = c_api.lattice_rollback(ro_txn);
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+
+                // Direct node + property index + outgoing edges read inside the same read_only txn
+                const target_nid = ctx.base_ids[(iter + tid) % (ctx.base_ids.len - 1)];
+                var prop_out: lattice_value = undefined;
+                if (c_api.lattice_node_get_property(ro_txn, target_nid, "body", &prop_out) != .ok) {
+                    _ = c_api.lattice_rollback(ro_txn);
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+                c_api.lattice_value_free(&prop_out);
+
+                var eres: ?*c_api.lattice_edge_result = null;
+                if (c_api.lattice_edge_get_outgoing(ro_txn, target_nid, &eres) != .ok) {
+                    _ = c_api.lattice_rollback(ro_txn);
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+                if (c_api.lattice_edge_result_count(eres) == 0) {
+                    c_api.lattice_edge_result_free(eres);
+                    _ = c_api.lattice_rollback(ro_txn);
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+                c_api.lattice_edge_result_free(eres);
+
+                var seek_val = intVal(@intCast(tid % 16));
+                var found_ids: ?[*]lattice_node_id = null;
+                var found_count: usize = 0;
+                if (c_api.lattice_nodes_find_by_label_property(ro_txn, "Doc", "seq", &seek_val, 4, &found_ids, &found_count) != .ok or found_count == 0) {
+                    if (found_ids != null) c_api.lattice_free_node_ids(found_ids, found_count);
+                    _ = c_api.lattice_rollback(ro_txn);
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+                c_api.lattice_free_node_ids(found_ids, found_count);
+
+                if (c_api.lattice_rollback(ro_txn) != .ok) {
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+
+                // 4. Concurrent non-blocking changefeed poll
+                const cf = "__lattice_changes";
+                var batch: ?*c_api.lattice_stream_batch = null;
+                if (c_api.lattice_stream_read(ctx.db, cf.ptr, cf.len, 0, 8, 0, &batch) != .ok) {
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+                c_api.lattice_stream_batch_free(batch);
+
+                _ = ctx.total_reads.fetchAdd(1, .monotonic);
+            }
+        }
+
+        fn writerMain(ctx: *@This()) void {
+            defer ctx.writers_done.store(true, .release);
+            for (0..24) |w| {
+                var txn: ?*lattice_txn = null;
+                if (c_api.lattice_begin(ctx.db, .read_write, &txn) != .ok) {
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+                var nid: lattice_node_id = 0;
+                if (c_api.lattice_node_create(txn, "Doc", &nid) != .ok) {
+                    _ = c_api.lattice_rollback(txn);
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+                var seq_val = intVal(@intCast(1000 + w));
+                if (c_api.lattice_node_set_property(txn, nid, "seq", &seq_val) != .ok) {
+                    _ = c_api.lattice_rollback(txn);
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+                var body_val = stringVal("parallel writer document");
+                if (c_api.lattice_node_set_property(txn, nid, "body", &body_val) != .ok) {
+                    _ = c_api.lattice_rollback(txn);
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+                var vec = [_]f32{0.0} ** dims;
+                vec[w % dims] = 1.0;
+                if (c_api.lattice_node_set_vector(txn, nid, "embedding", &vec, dims) != .ok) {
+                    _ = c_api.lattice_rollback(txn);
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+                var eid: c_api.lattice_edge_id = 0;
+                if (c_api.lattice_edge_create(txn, ctx.base_ids[w % ctx.base_ids.len], nid, "NEXT", &eid) != .ok) {
+                    _ = c_api.lattice_rollback(txn);
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+                if (c_api.lattice_commit(txn) != .ok) {
+                    _ = c_api.lattice_rollback(txn);
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+            }
+        }
+    };
+
+    var shared = SharedCtx{
+        .db = db,
+        .base_ids = &base_ids,
+    };
+
+    const reader_count = 6;
+    var reader_threads: [reader_count]std.Thread = undefined;
+    for (0..reader_count) |t| {
+        reader_threads[t] = try std.Thread.spawn(.{}, SharedCtx.readerMain, .{ &shared, t });
+    }
+    const writer_thread = try std.Thread.spawn(.{}, SharedCtx.writerMain, .{&shared});
+
+    writer_thread.join();
+    for (reader_threads) |th| th.join();
+
+    try std.testing.expect(!shared.failed.load(.acquire));
+    try std.testing.expect(shared.total_reads.load(.acquire) >= reader_count * 40);
+}

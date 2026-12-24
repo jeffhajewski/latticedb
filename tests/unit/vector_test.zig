@@ -532,9 +532,9 @@ test "two-stage 1536d HNSW traverses SQ8 hot tier and branch-and-bound rescores 
     defer index.freeResults(results);
     try std.testing.expectEqual(@as(usize, 5), results.len);
     try std.testing.expectEqual(@as(u64, 1), results[0].node_id);
-    try std.testing.expect(index.last_sq8_evaluated >= 64);
-    try std.testing.expect(index.last_f32_rescored >= 5);
-    try std.testing.expect(index.last_f32_rescored < 25);
+    try std.testing.expect(index.lastSq8Evaluated() >= 64);
+    try std.testing.expect(index.lastF32Rescored() >= 5);
+    try std.testing.expect(index.lastF32Rescored() < 25);
 
     for (results) |r| {
         const expected = index.distanceForSearch(&query, &vectors[r.node_id - 1]);
@@ -546,8 +546,8 @@ test "two-stage 1536d HNSW traverses SQ8 hot tier and branch-and-bound rescores 
     const exact_top5 = try index.searchExact(&query, 5, ids);
     defer index.freeResults(exact_top5);
     try std.testing.expectEqual(@as(usize, 5), exact_top5.len);
-    try std.testing.expectEqual(@as(u64, 120), index.last_sq8_evaluated);
-    try std.testing.expect(index.last_f32_rescored < 20);
+    try std.testing.expectEqual(@as(u64, 120), index.lastSq8Evaluated());
+    try std.testing.expect(index.lastF32Rescored() < 20);
     try std.testing.expectEqual(exact_top5[0].node_id, results[0].node_id);
 
     // 3. Tight max_distance threshold prunes cold f32 reads to only matching finalists.
@@ -556,5 +556,5 @@ test "two-stage 1536d HNSW traverses SQ8 hot tier and branch-and-bound rescores 
     defer index.freeResults(bounded);
     try std.testing.expect(bounded.len >= 1);
     try std.testing.expectEqual(@as(u64, 1), bounded[0].node_id);
-    try std.testing.expect(index.last_f32_rescored <= 5);
+    try std.testing.expect(index.lastF32Rescored() <= 5);
 }

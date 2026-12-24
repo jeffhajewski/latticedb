@@ -6667,6 +6667,7 @@ pub const Database = struct {
     /// checked against their staged state. The first call for a declaration
     /// notes every node staged so far.
     fn overlayNodeCandidates(self: *Self, overlay: *TxnOverlay, definition: PropertyIndexDefinition, value: PropertyValue) DatabaseError![]const u64 {
+        if (overlay.node_states.count() == 0) return &.{};
         if (!overlay.node_lookup.covers(definition)) {
             overlay.node_lookup.cover(self.allocator, definition) catch return DatabaseError.OutOfMemory;
             var iter = overlay.node_states.iterator();
@@ -6681,6 +6682,7 @@ pub const Database = struct {
     }
 
     fn overlayEdgeCandidates(self: *Self, overlay: *TxnOverlay, definition: PropertyIndexDefinition, value: PropertyValue) DatabaseError![]const u64 {
+        if (overlay.edge_states.count() == 0) return &.{};
         if (!overlay.edge_lookup.covers(definition)) {
             overlay.edge_lookup.cover(self.allocator, definition) catch return DatabaseError.OutOfMemory;
             var iter = overlay.edge_states.iterator();

@@ -5,7 +5,9 @@ pub const io = std.Options.debug_io;
 const has_io_fs = @hasDecl(std.Io, "Dir");
 const has_thread_condition = @hasDecl(std.Thread, "Condition");
 const has_io_mutex = @hasDecl(std.Io, "Mutex");
+const has_io_rwlock = @hasDecl(std.Io, "RwLock");
 const MutexState = if (has_io_mutex) std.Io.Mutex else std.Thread.Mutex;
+const RwLockState = if (has_io_rwlock) std.Io.RwLock else std.Thread.RwLock;
 const ConditionState = if (has_thread_condition) std.Thread.Condition else void;
 
 /// A blocking mutex. Uncontended, lock and unlock are one atomic operation
@@ -28,6 +30,61 @@ pub const Mutex = struct {
             self.state.unlock(io);
         } else {
             self.state.unlock();
+        }
+    }
+};
+
+/// A blocking writer-preferring reader-writer lock. Multiple readers execute
+/// concurrently under `lockShared`; writers take exclusive access under `lock`
+/// without starving behind continuous read traffic.
+pub const RwLock = struct {
+    state: RwLockState = if (has_io_rwlock) .init else .{},
+
+    pub fn lock(self: *RwLock) void {
+        if (has_io_rwlock) {
+            self.state.lockUncancelable(io);
+        } else {
+            self.state.lock();
+        }
+    }
+
+    pub fn tryLock(self: *RwLock) bool {
+        if (has_io_rwlock) {
+            return self.state.tryLock(io);
+        } else {
+            return self.state.tryLock();
+        }
+    }
+
+    pub fn unlock(self: *RwLock) void {
+        if (has_io_rwlock) {
+            self.state.unlock(io);
+        } else {
+            self.state.unlock();
+        }
+    }
+
+    pub fn lockShared(self: *RwLock) void {
+        if (has_io_rwlock) {
+            self.state.lockSharedUncancelable(io);
+        } else {
+            self.state.lockShared();
+        }
+    }
+
+    pub fn tryLockShared(self: *RwLock) bool {
+        if (has_io_rwlock) {
+            return self.state.tryLockShared(io);
+        } else {
+            return self.state.tryLockShared();
+        }
+    }
+
+    pub fn unlockShared(self: *RwLock) void {
+        if (has_io_rwlock) {
+            self.state.unlockShared(io);
+        } else {
+            self.state.unlockShared();
         }
     }
 };

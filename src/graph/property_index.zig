@@ -395,6 +395,7 @@ pub const PropertyIndex = struct {
     /// on every write does not read the catalog for every entity, and costs
     /// nothing at all when nothing is declared. Dropped on create and drop.
     cache: DefinitionCache = .{},
+    cache_mutex: @import("compat").Mutex = .{},
 
     const Self = @This();
 
@@ -431,7 +432,7 @@ pub const PropertyIndex = struct {
             .digest => &.{},
             .ordered, .ordered_dense => &.{@intFromEnum(definition.encoding)},
         };
-        self.cache.loaded = false;
+        self.invalidateCache();
         self.catalog.insert(&key, value) catch |err| return mapBTreeError(err);
     }
 
@@ -443,11 +444,17 @@ pub const PropertyIndex = struct {
             .digest => &.{},
             .ordered, .ordered_dense => &.{@intFromEnum(definition.encoding)},
         };
-        self.cache.loaded = false;
+        self.invalidateCache();
         self.catalog.put(&key, value) catch |err| return mapBTreeError(err);
     }
 
-    fn loadCache(self: *Self) PropertyIndexError!void {
+    fn invalidateCache(self: *Self) void {
+        self.cache_mutex.lock();
+        self.cache.loaded = false;
+        self.cache_mutex.unlock();
+    }
+
+    fn loadCacheLocked(self: *Self) PropertyIndexError!void {
         var cache = DefinitionCache{};
         inline for (.{ EntityKind.node, EntityKind.edge }) |kind| {
             var iter: DefinitionIterator = undefined;
@@ -467,13 +474,27 @@ pub const PropertyIndex = struct {
         self.cache = cache;
     }
 
-    /// The declarations of one kind from the cache, or null when they do not
-    /// fit and the catalog has to be walked.
-    fn cachedDefinitions(self: *Self, kind: EntityKind) PropertyIndexError!?[]const Definition {
-        if (!self.cache.loaded) try self.loadCache();
+    fn copyCachedDefinitions(
+        self: *Self,
+        kind: EntityKind,
+        out_buf: *[CACHED_DEFINITIONS]Definition,
+    ) PropertyIndexError!?[]const Definition {
+        self.cache_mutex.lock();
+        defer self.cache_mutex.unlock();
+        if (!self.cache.loaded) try self.loadCacheLocked();
         return switch (kind) {
-            .node => if (self.cache.node_overflow) null else self.cache.nodes[0..self.cache.node_count],
-            .edge => if (self.cache.edge_overflow) null else self.cache.edges[0..self.cache.edge_count],
+            .node => blk: {
+                if (self.cache.node_overflow) break :blk null;
+                const n = self.cache.node_count;
+                @memcpy(out_buf[0..n], self.cache.nodes[0..n]);
+                break :blk out_buf[0..n];
+            },
+            .edge => blk: {
+                if (self.cache.edge_overflow) break :blk null;
+                const n = self.cache.edge_count;
+                @memcpy(out_buf[0..n], self.cache.edges[0..n]);
+                break :blk out_buf[0..n];
+            },
         };
     }
 
@@ -484,7 +505,8 @@ pub const PropertyIndex = struct {
         context: anytype,
         comptime visit: fn (@TypeOf(context), Definition) PropertyIndexError!void,
     ) PropertyIndexError!void {
-        if (try self.cachedDefinitions(kind)) |definitions| {
+        var buf: [CACHED_DEFINITIONS]Definition = undefined;
+        if (try self.copyCachedDefinitions(kind, &buf)) |definitions| {
             for (definitions) |definition| try visit(context, definition);
             return;
         }
@@ -496,7 +518,8 @@ pub const PropertyIndex = struct {
 
     /// Whether any index of `kind` is declared.
     pub fn anyDeclared(self: *Self, kind: EntityKind) PropertyIndexError!bool {
-        const definitions = (try self.cachedDefinitions(kind)) orelse return true;
+        var buf: [CACHED_DEFINITIONS]Definition = undefined;
+        const definitions = (try self.copyCachedDefinitions(kind, &buf)) orelse return true;
         return definitions.len > 0;
     }
 
@@ -513,7 +536,7 @@ pub const PropertyIndex = struct {
 
     pub fn dropDefinition(self: *Self, definition: Definition) PropertyIndexError!void {
         const key = definitionKey(definition);
-        self.cache.loaded = false;
+        self.invalidateCache();
         self.catalog.delete(&key) catch |err| return mapBTreeError(err);
         try self.clearEntries(definition);
     }

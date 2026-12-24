@@ -993,9 +993,19 @@ pub const HnswIndex = struct {
     scratch_taken: std.atomic.Value(bool) = .init(false),
 
     /// Diagnostic counters from the most recent search: hot SQ8 candidates
-    /// evaluated vs cold exact `f32` finalists rescored.
-    last_sq8_evaluated: u64 = 0,
-    last_f32_rescored: u64 = 0,
+    /// evaluated vs cold exact `f32` finalists rescored. Accumulated on the
+    /// caller's stack during traversal and published once per search so
+    /// concurrent multi-core searches do not contend on a shared cache line.
+    last_sq8_evaluated: std.atomic.Value(u64) = .init(0),
+    last_f32_rescored: std.atomic.Value(u64) = .init(0),
+
+    pub fn lastSq8Evaluated(self: *const Self) u64 {
+        return self.last_sq8_evaluated.load(.acquire);
+    }
+
+    pub fn lastF32Rescored(self: *const Self) u64 {
+        return self.last_f32_rescored.load(.acquire);
+    }
 
     const Self = @This();
     /// The part of a page laid out here; see `PAGE_SIZE` in vector/storage.zig.
@@ -1706,8 +1716,8 @@ pub const HnswIndex = struct {
             return HnswError.DimensionMismatch;
         }
 
-        self.last_sq8_evaluated = 0;
-        self.last_f32_rescored = 0;
+        self.last_sq8_evaluated.store(0, .release);
+        self.last_f32_rescored.store(0, .release);
 
         if (self.entry_point == null or k == 0) {
             return self.allocator.alloc(SearchResult, 0) catch return HnswError.OutOfMemory;
@@ -1724,11 +1734,13 @@ pub const HnswIndex = struct {
             var norm_buf: [4096]f32 = undefined;
             const pq = simd_distance.PreparedSq8Query.init(self.sq8Metric(), query, norm_buf[0..query.len]);
             const search_query = pq.q_eff;
+            var sq8_eval: u64 = 0;
+            var f32_rescored: u64 = 0;
 
             var current = self.entry_point.?;
             var current_layer: i16 = @intCast(self.max_layer);
             while (current_layer > 0) : (current_layer -= 1) {
-                current = try self.searchLayerGreedySq8(pq, current, @intCast(current_layer));
+                current = try self.searchLayerGreedySq8(pq, current, @intCast(current_layer), &sq8_eval);
             }
 
             // Ensure oversampling headroom in cheap hot SQ8 when k approaches ef.
@@ -1740,8 +1752,11 @@ pub const HnswIndex = struct {
             const scratch = self.takeScratch(&local);
             defer self.giveScratch(scratch);
 
-            const sq8_beam = try self.searchLayerIntoSq8(scratch, pq, current, 0, sq8_ef, filter);
-            return self.rescoreSq8Beam(scratch, search_query, sq8_beam, k, max_distance);
+            const sq8_beam = try self.searchLayerIntoSq8(scratch, pq, current, 0, sq8_ef, filter, &sq8_eval);
+            const results = try self.rescoreSq8Beam(scratch, search_query, sq8_beam, k, max_distance, &f32_rescored);
+            self.last_sq8_evaluated.store(sq8_eval, .release);
+            self.last_f32_rescored.store(f32_rescored, .release);
+            return results;
         }
 
         // Legacy / fallback exact-f32 HNSW path
@@ -1782,6 +1797,7 @@ pub const HnswIndex = struct {
         sq8_beam: []Sq8Candidate,
         k: u32,
         max_distance: ?f32,
+        f32_rescored_out: ?*u64,
     ) HnswError![]SearchResult {
         if (sq8_beam.len == 0 or k == 0) {
             return self.allocator.alloc(SearchResult, 0) catch return HnswError.OutOfMemory;
@@ -1823,7 +1839,7 @@ pub const HnswIndex = struct {
             };
             const exact_dist = self.distance_fn(search_query, borrowed.data);
             borrowed.release();
-            self.last_f32_rescored += 1;
+            if (f32_rescored_out) |cnt| cnt.* += 1;
 
             if (exact_best.count() < target_count) {
                 exact_best.push(self.allocator, .{ .node_id = cand.node_id, .distance = exact_dist }) catch
@@ -1891,8 +1907,8 @@ pub const HnswIndex = struct {
         if (!types.isValidVectorDimensions(self.config.dimensions) or query.len != self.config.dimensions) {
             return HnswError.DimensionMismatch;
         }
-        self.last_sq8_evaluated = 0;
-        self.last_f32_rescored = 0;
+        self.last_sq8_evaluated.store(0, .release);
+        self.last_f32_rescored.store(0, .release);
         if (k == 0 or ids.len == 0) {
             return self.allocator.alloc(SearchResult, 0) catch return HnswError.OutOfMemory;
         }
@@ -1903,6 +1919,8 @@ pub const HnswIndex = struct {
         if (self.vector_storage.hasSq8() and ids.len > @as(usize, k) +| 4) {
             var norm_buf: [4096]f32 = undefined;
             const pq = simd_distance.PreparedSq8Query.init(self.sq8Metric(), query, norm_buf[0..query.len]);
+            var sq8_eval: u64 = 0;
+            var f32_rescored: u64 = 0;
 
             var local: SearchScratch = .{};
             defer local.deinit(self.allocator);
@@ -1921,7 +1939,7 @@ pub const HnswIndex = struct {
                 const count = try self.borrowNeighborSq8(chunk, &sq8_batch);
                 batchComputeSq8Distances(pq, sq8_batch[0..count], dist_buf[0..count], lower_buf[0..count]);
                 releaseSq8Batch(sq8_batch[0..count]);
-                self.last_sq8_evaluated += count;
+                sq8_eval += count;
                 for (sq8_batch[0..count], dist_buf[0..count], lower_buf[0..count]) |be, dist, lb| {
                     scratch.sq8_beam.appendAssumeCapacity(.{
                         .node_id = be.neighbor_id,
@@ -1930,7 +1948,10 @@ pub const HnswIndex = struct {
                     });
                 }
             }
-            return self.rescoreSq8Beam(scratch, pq.q_eff, scratch.sq8_beam.items, k, max_distance);
+            const results = try self.rescoreSq8Beam(scratch, pq.q_eff, scratch.sq8_beam.items, k, max_distance, &f32_rescored);
+            self.last_sq8_evaluated.store(sq8_eval, .release);
+            self.last_f32_rescored.store(f32_rescored, .release);
+            return results;
         }
 
         var norm_buf: [4096]f32 = undefined;
@@ -2137,13 +2158,14 @@ pub const HnswIndex = struct {
         pq: simd_distance.PreparedSq8Query,
         entry: u64,
         layer: u8,
+        sq8_eval_out: ?*u64,
     ) HnswError!u64 {
         var current = entry;
         var current_node = self.getNode(entry) orelse return HnswError.NotFound;
         var current_dist = blk: {
             const entry_sq8 = try self.borrowNodeSq8(entry);
             defer entry_sq8.release();
-            self.last_sq8_evaluated += 1;
+            if (sq8_eval_out) |cnt| cnt.* += 1;
             break :blk simd_distance.sq8Distance(pq, entry_sq8.meta, entry_sq8.codes);
         };
 
@@ -2158,7 +2180,7 @@ pub const HnswIndex = struct {
             const count = try self.borrowNeighborSq8(neighbors, &batch_buf);
             batchComputeSq8Distances(pq, batch_buf[0..count], dist_buf[0..count], null);
             releaseSq8Batch(batch_buf[0..count]);
-            self.last_sq8_evaluated += count;
+            if (sq8_eval_out) |cnt| cnt.* += count;
 
             for (batch_buf[0..count], dist_buf[0..count]) |be, dist| {
                 if (dist < current_dist) {
@@ -2185,7 +2207,7 @@ pub const HnswIndex = struct {
         defer local.deinit(self.allocator);
         const scratch = self.takeScratch(&local);
         defer self.giveScratch(scratch);
-        const sq8_found = try self.searchLayerIntoSq8(scratch, pq, entry, layer, ef, null);
+        const sq8_found = try self.searchLayerIntoSq8(scratch, pq, entry, layer, ef, null, null);
         const out = self.allocator.alloc(SearchResult, sq8_found.len) catch return HnswError.OutOfMemory;
         for (sq8_found, out) |cand, *r| {
             r.* = .{ .node_id = cand.node_id, .distance = cand.distance };
@@ -2201,6 +2223,7 @@ pub const HnswIndex = struct {
         layer: u8,
         ef: u16,
         filter: ?Filter,
+        sq8_eval_out: ?*u64,
     ) HnswError![]Sq8Candidate {
         _ = self.getNode(entry) orelse return HnswError.NotFound;
         const allocator = self.allocator;
@@ -2215,7 +2238,7 @@ pub const HnswIndex = struct {
         const entry_info = blk: {
             const entry_sq8 = try self.borrowNodeSq8(entry);
             defer entry_sq8.release();
-            self.last_sq8_evaluated += 1;
+            if (sq8_eval_out) |cnt| cnt.* += 1;
             const d = simd_distance.sq8Distance(pq, entry_sq8.meta, entry_sq8.codes);
             const lb = d - simd_distance.sq8ErrorBound(pq, entry_sq8.meta);
             break :blk .{ .dist = d, .lb = lb };
@@ -2256,7 +2279,7 @@ pub const HnswIndex = struct {
             const batch_count = try self.borrowNeighborSq8(unvisited_buf[0..unvisited_count], &batch_buf);
             batchComputeSq8Distances(pq, batch_buf[0..batch_count], dist_buf[0..batch_count], lower_buf[0..batch_count]);
             releaseSq8Batch(batch_buf[0..batch_count]);
-            self.last_sq8_evaluated += batch_count;
+            if (sq8_eval_out) |cnt| cnt.* += batch_count;
 
             for (batch_buf[0..batch_count], dist_buf[0..batch_count], lower_buf[0..batch_count]) |be, dist, lb| {
                 const current_furthest = if (results.top()) |r| r.distance else 0;
@@ -2479,7 +2502,7 @@ pub const HnswIndex = struct {
         var current_layer: i16 = @intCast(self.max_layer);
         while (current_layer > level) : (current_layer -= 1) {
             current = if (use_sq8)
-                try self.searchLayerGreedySq8(pq, current, @intCast(current_layer))
+                try self.searchLayerGreedySq8(pq, current, @intCast(current_layer), null)
             else
                 try self.searchLayerGreedy(search_vector, current, @intCast(current_layer));
         }

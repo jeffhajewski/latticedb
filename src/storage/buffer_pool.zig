@@ -68,7 +68,7 @@ pub const BufferFrame = struct {
 
     /// Check if frame is pinned
     pub fn isPinned(self: *const BufferFrame) bool {
-        return self.pin_count.load(.monotonic) > 0;
+        return self.pin_count.load(.acquire) > 0;
     }
 };
 
@@ -284,10 +284,8 @@ pub const BufferPool = struct {
         // The page is in the table before its bytes are in the frame, and a
         // fetch of the same page that found it there read whatever the frame
         // held before. The frame is latched exclusively until the read is
-        // done, and such a fetch waits on the latch. Nobody else holds the
-        // latch of a frame that was free or evicted, so this takes it at once.
-        const latched = frame.latch.tryAcquireExclusive();
-        std.debug.assert(latched);
+        // done, and such a fetch waits on the latch.
+        self.acquireLatch(frame, .exclusive);
 
         self.mutex.unlock();
 
@@ -300,7 +298,7 @@ pub const BufferPool = struct {
             self.mutex.lock();
             self.forgetPage(page_id);
             frame.page_id = NULL_PAGE;
-            const others = frame.pin_count.fetchSub(1, .monotonic) - 1;
+            const others = frame.pin_count.fetchSub(1, .release) - 1;
             frame.latch.releaseExclusive();
             if (others == 0) self.returnFrame(frame_id);
             self.mutex.unlock();
@@ -335,7 +333,7 @@ pub const BufferPool = struct {
         }
         if (frame.page_id != page_id) {
             self.releaseLatch(frame);
-            _ = frame.pin_count.fetchSub(1, .monotonic);
+            _ = frame.pin_count.fetchSub(1, .release);
             return self.fetchPageWithHint(page_id, mode, cold);
         }
         return frame;
@@ -353,8 +351,9 @@ pub const BufferPool = struct {
         // For simplicity, we release based on current state
         self.releaseLatch(frame);
 
-        // Decrement pin count
-        const prev = frame.pin_count.fetchSub(1, .monotonic);
+        // Decrement pin count with release ordering so concurrent getFreeFrame
+        // acquire loads observe all prior frame reads/latch releases.
+        const prev = frame.pin_count.fetchSub(1, .release);
         std.debug.assert(prev > 0);
     }
 
@@ -825,7 +824,7 @@ pub const BufferPool = struct {
             if (self.last_cold_frame < self.frame_count) {
                 const candidate = &self.frames[self.last_cold_frame];
                 if (candidate.page_id != NULL_PAGE and
-                    candidate.pin_count.load(.monotonic) == 0 and
+                    candidate.pin_count.load(.acquire) == 0 and
                     !candidate.dirty and
                     candidate.usage_count == 0)
                 {
@@ -840,7 +839,7 @@ pub const BufferPool = struct {
                 const idx = (self.clock_hand + probe) % self.frame_count;
                 const candidate = &self.frames[idx];
                 if (candidate.page_id != NULL_PAGE and
-                    candidate.pin_count.load(.monotonic) == 0 and
+                    candidate.pin_count.load(.acquire) == 0 and
                     !candidate.dirty and
                     candidate.usage_count == 0)
                 {
@@ -858,7 +857,7 @@ pub const BufferPool = struct {
                 self.advanceClock();
                 const candidate = &self.frames[idx];
                 if (candidate.page_id != NULL_PAGE and
-                    candidate.pin_count.load(.monotonic) == 0 and
+                    candidate.pin_count.load(.acquire) == 0 and
                     !candidate.dirty)
                 {
                     self.forgetPage(candidate.page_id);
@@ -879,7 +878,7 @@ pub const BufferPool = struct {
             const frame_id: FrameId = @intCast(self.clock_hand);
 
             // Skip if pinned
-            if (frame.pin_count.load(.monotonic) > 0) {
+            if (frame.pin_count.load(.acquire) > 0) {
                 if (!frame.dirty) passed_over_held_clean += 1;
                 self.advanceClock();
                 iterations += 1;

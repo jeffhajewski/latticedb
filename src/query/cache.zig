@@ -53,17 +53,17 @@ pub const CacheEntry = struct {
 
     /// Pin this entry (increment ref count) to prevent eviction.
     pub fn pin(self: *CacheEntry) void {
-        _ = self.ref_count.fetchAdd(1, .monotonic);
+        _ = self.ref_count.fetchAdd(1, .acq_rel);
     }
 
     /// Unpin this entry (decrement ref count).
     pub fn unpin(self: *CacheEntry) void {
-        _ = self.ref_count.fetchSub(1, .monotonic);
+        _ = self.ref_count.fetchSub(1, .release);
     }
 
     /// Check if this entry is currently pinned.
     pub fn isPinned(self: *const CacheEntry) bool {
-        return self.ref_count.load(.monotonic) > 0;
+        return self.ref_count.load(.acquire) > 0;
     }
 };
 

@@ -9,6 +9,7 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const compat = @import("compat");
 const Mutex = compat.Mutex;
+const RwLock = compat.RwLock;
 
 const lattice = @import("lattice");
 
@@ -111,11 +112,14 @@ var handle_registry_mutex: Mutex = .{};
 const DatabaseHandle = struct {
     header: HandleHeader,
     db: *Database,
-    mutex: Mutex,
-    active_children: usize,
-    /// Calls inside `lattice_stream_read`, which wait without holding `mutex`.
-    /// Close wakes them and waits for them to leave. Guarded by `mutex`.
-    stream_readers: usize,
+    /// Writer-preferring RwLock: parallel read-only calls run concurrently
+    /// under `lockShared`; mutations, DDL, and transaction begin/end take
+    /// exclusive access under `lock`.
+    rwlock: RwLock,
+    active_children: std.atomic.Value(usize),
+    /// Calls inside `lattice_stream_read`, which wait without holding `rwlock`.
+    /// Close wakes them and waits for them to leave.
+    stream_readers: std.atomic.Value(usize),
     /// Set by close so waiting stream readers stop waiting.
     closing: std.atomic.Value(bool),
 };
@@ -131,6 +135,7 @@ const TxnHandle = struct {
 /// Internal query handle storing prepared query state
 const QueryHandle = struct {
     header: HandleHeader,
+    mutex: Mutex = .{},
     cypher: []const u8,
     cypher_owned: bool,
     db_handle: *DatabaseHandle,
@@ -148,6 +153,9 @@ const QueryHandle = struct {
     /// parses once and lattice_query_writes and every execute reuse it.
     /// Null when it could not be cached; those calls then parse the text.
     prepared: ?Database.PreparedQuery = null,
+    /// Cached at prepare time so `lattice_query_execute` and
+    /// `lattice_query_writes` know without re-parsing whether the query mutates.
+    writes_data: bool = false,
 
     fn init(cypher: []const u8, cypher_owned: bool, db_handle: *DatabaseHandle) QueryHandle {
         return .{
@@ -1236,6 +1244,19 @@ fn toHandle(comptime T: type, ptr: anytype) ?*T {
     return lookupLocked(T, addr);
 }
 
+/// Atomically resolve and remove a live handle from the registry so concurrent
+/// `*_free` calls on the same token cannot double-free it.
+fn takeHandle(comptime T: type, ptr: anytype) ?*T {
+    const addr = @intFromPtr(ptr);
+    if (addr == 0) return null;
+
+    handle_registry_mutex.lock();
+    defer handle_registry_mutex.unlock();
+    const handle = lookupLocked(T, addr) orelse return null;
+    _ = handle_registry.remove(addr);
+    return handle;
+}
+
 /// What the caller is given for `handle`: its token.
 fn toOpaque(comptime T: type, handle: anytype) *T {
     std.debug.assert(handle.header.token != 0);
@@ -1299,9 +1320,9 @@ fn detachDb(handle: *DatabaseHandle) void {
 var retired_db_handle: DatabaseHandle = .{
     .header = .{ .magic = HandleMagic, .kind = .database, .state = .closed, .pins = 0, .detached = false, .token = 0 },
     .db = undefined,
-    .mutex = .{},
-    .active_children = 0,
-    .stream_readers = 0,
+    .rwlock = .{},
+    .active_children = .init(0),
+    .stream_readers = .init(0),
     .closing = .init(true),
 };
 var retired_txn_handle: TxnHandle = .{
@@ -1361,13 +1382,13 @@ fn releaseTxn(handle: *TxnHandle) void {
 
 fn releaseDbChildLocked(db_handle: *DatabaseHandle, counted_child: *bool) void {
     if (!counted_child.*) return;
-    std.debug.assert(db_handle.active_children > 0);
-    db_handle.active_children -= 1;
+    const prev = db_handle.active_children.fetchSub(1, .acq_rel);
+    std.debug.assert(prev > 0);
     counted_child.* = false;
 }
 
 /// End a transaction handle after commit or rollback. Called with the database
-/// mutex held by a call that has the handle pinned; the handle leaves the
+/// write lock held by a call that has the handle pinned; the handle leaves the
 /// registry here and its memory goes when that call releases it.
 fn retireTxnHandleLocked(txn_handle: *TxnHandle) void {
     const db_handle = txn_handle.db_handle;
@@ -1391,19 +1412,54 @@ fn ensureActiveTxnLocked(txn_handle: *TxnHandle) lattice_error {
     return .ok;
 }
 
+const DbLockMode = enum {
+    shared,
+    exclusive,
+};
+
+fn lockDb(db_handle: *DatabaseHandle, mode: DbLockMode) void {
+    switch (mode) {
+        .shared => db_handle.rwlock.lockShared(),
+        .exclusive => db_handle.rwlock.lock(),
+    }
+}
+
+fn unlockDb(db_handle: *DatabaseHandle, mode: DbLockMode) void {
+    switch (mode) {
+        .shared => db_handle.rwlock.unlockShared(),
+        .exclusive => db_handle.rwlock.unlock(),
+    }
+}
+
 fn lockActiveTxnDb(txn_handle: *TxnHandle) lattice_error {
     const db_handle = txn_handle.db_handle;
-    db_handle.mutex.lock();
+    db_handle.rwlock.lock();
     const active_txn_result = ensureActiveTxnLocked(txn_handle);
     if (active_txn_result != .ok) {
-        db_handle.mutex.unlock();
+        db_handle.rwlock.unlock();
         return active_txn_result;
     }
     return .ok;
 }
 
 fn unlockTxnDb(txn_handle: *TxnHandle) void {
-    txn_handle.db_handle.mutex.unlock();
+    txn_handle.db_handle.rwlock.unlock();
+}
+
+fn lockActiveTxnDbRead(txn_handle: *TxnHandle, mode_out: *DbLockMode) lattice_error {
+    const db_handle = txn_handle.db_handle;
+    const mode: DbLockMode = if (txn_handle != &retired_txn_handle and txn_handle.txn.mode == .read_only)
+        .shared
+    else
+        .exclusive;
+    lockDb(db_handle, mode);
+    const active_txn_result = ensureActiveTxnLocked(txn_handle);
+    if (active_txn_result != .ok) {
+        unlockDb(db_handle, mode);
+        return active_txn_result;
+    }
+    mode_out.* = mode;
+    return .ok;
 }
 
 /// The buffer pool size an options struct's `cache_size_mb` asks for. A size
@@ -1601,9 +1657,9 @@ fn adoptDatabase(db: *Database, db_out: *?*lattice_database) lattice_error {
     handle.* = .{
         .header = HandleHeader.init(.database),
         .db = db,
-        .mutex = .{},
-        .active_children = 0,
-        .stream_readers = 0,
+        .rwlock = .{},
+        .active_children = .init(0),
+        .stream_readers = .init(0),
         .closing = .init(false),
     };
     const register_result = registerHandle(DatabaseHandle, handle);
@@ -1696,18 +1752,18 @@ pub export fn lattice_close(db: ?*lattice_database) lattice_error {
     const handle = acquireDb(db) orelse return .err_invalid_arg;
     defer releaseDb(handle);
 
-    handle.mutex.lock();
+    handle.rwlock.lock();
     if (handle.header.state != .active) {
-        handle.mutex.unlock();
+        handle.rwlock.unlock();
         return .err_invalid_arg;
     }
-    if (handle.active_children != 0) {
-        handle.mutex.unlock();
+    if (handle.active_children.load(.acquire) != 0) {
+        handle.rwlock.unlock();
         return .err_invalid_arg;
     }
     handle.header.state = .closed;
     wakeStreamReadersForCloseLocked(handle);
-    handle.mutex.unlock();
+    handle.rwlock.unlock();
 
     var close_error: ?lattice_error = null;
     handle.db.sync() catch {
@@ -1742,8 +1798,8 @@ pub export fn lattice_checkpoint(
         _ => return .err_invalid_arg,
     };
 
-    handle.mutex.lock();
-    defer handle.mutex.unlock();
+    handle.rwlock.lock();
+    defer handle.rwlock.unlock();
     const active = ensureActiveDbLocked(handle);
     if (active != .ok) return active;
     if (handle.db.read_only) return .err_read_only;
@@ -1769,8 +1825,8 @@ pub export fn lattice_set_auto_checkpoint(
     const handle = acquireDb(db) orelse return .err_invalid_arg;
     defer releaseDb(handle);
 
-    handle.mutex.lock();
-    defer handle.mutex.unlock();
+    handle.rwlock.lock();
+    defer handle.rwlock.unlock();
     const active = ensureActiveDbLocked(handle);
     if (active != .ok) return active;
 
@@ -1786,17 +1842,17 @@ pub export fn lattice_set_auto_checkpoint(
 /// `mutex` held and the handle already marked closed, which is what the
 /// readers check when they wake.
 fn wakeStreamReadersForCloseLocked(handle: *DatabaseHandle) void {
-    if (handle.stream_readers == 0) return;
+    if (handle.stream_readers.load(.acquire) == 0) return;
 
     handle.closing.store(true, .release);
     handle.db.stream_mutex.lock();
     handle.db.stream_cond.broadcast();
     handle.db.stream_mutex.unlock();
 
-    while (handle.stream_readers != 0) {
-        handle.mutex.unlock();
+    while (handle.stream_readers.load(.acquire) != 0) {
+        handle.rwlock.unlock();
         compat.sleep(std.time.ns_per_ms);
-        handle.mutex.lock();
+        handle.rwlock.lock();
     }
 }
 
@@ -1815,8 +1871,8 @@ pub export fn lattice_begin(
 
     const db_handle = acquireDb(db) orelse return .err_invalid_arg;
     defer releaseDb(db_handle);
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
+    db_handle.rwlock.lock();
+    defer db_handle.rwlock.unlock();
     const active_db_result = ensureActiveDbLocked(db_handle);
     if (active_db_result != .ok) return active_db_result;
 
@@ -1852,7 +1908,7 @@ pub export fn lattice_begin(
                         global_allocator.destroy(txn_handle);
                         return register_result;
                     }
-                    db_handle.active_children += 1;
+                    _ = db_handle.active_children.fetchAdd(1, .acq_rel);
                     out.* = toOpaque(lattice_txn, txn_handle);
                     return .ok;
                 }
@@ -1881,7 +1937,7 @@ pub export fn lattice_begin(
         global_allocator.destroy(txn_handle);
         return register_result;
     }
-    db_handle.active_children += 1;
+    _ = db_handle.active_children.fetchAdd(1, .acq_rel);
 
     out.* = toOpaque(lattice_txn, txn_handle);
     return .ok;
@@ -1892,8 +1948,8 @@ pub export fn lattice_commit(txn: ?*lattice_txn) lattice_error {
     const txn_handle = acquireTxn(txn) orelse return .err_invalid_arg;
     defer releaseTxn(txn_handle);
     const db_handle = txn_handle.db_handle;
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
+    db_handle.rwlock.lock();
+    defer db_handle.rwlock.unlock();
 
     const active_result = ensureActiveTxnLocked(txn_handle);
     if (active_result != .ok) return active_result;
@@ -1921,8 +1977,8 @@ pub export fn lattice_rollback(txn: ?*lattice_txn) lattice_error {
     const txn_handle = acquireTxn(txn) orelse return .err_invalid_arg;
     defer releaseTxn(txn_handle);
     const db_handle = txn_handle.db_handle;
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
+    db_handle.rwlock.lock();
+    defer db_handle.rwlock.unlock();
 
     const active_result = ensureActiveTxnLocked(txn_handle);
     if (active_result != .ok) return active_result;
@@ -2127,9 +2183,10 @@ pub export fn lattice_node_get_property(
 
     const key_slice = cStrToSlice(key) orelse return .err_invalid_arg;
 
-    const active_txn_result = lockActiveTxnDb(txn_handle);
+    var lock_mode: DbLockMode = undefined;
+    const active_txn_result = lockActiveTxnDbRead(txn_handle, &lock_mode);
     if (active_txn_result != .ok) return active_txn_result;
-    defer unlockTxnDb(txn_handle);
+    defer unlockDb(txn_handle.db_handle, lock_mode);
 
     const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
 
@@ -2169,9 +2226,10 @@ pub export fn lattice_node_get_properties(
     const txn_handle = acquireTxn(txn) orelse return .err_invalid_arg;
     defer releaseTxn(txn_handle);
 
-    const active_txn_result = lockActiveTxnDb(txn_handle);
+    var lock_mode: DbLockMode = undefined;
+    const active_txn_result = lockActiveTxnDbRead(txn_handle, &lock_mode);
     if (active_txn_result != .ok) return active_txn_result;
-    defer unlockTxnDb(txn_handle);
+    defer unlockDb(txn_handle.db_handle, lock_mode);
 
     const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
     const db = txn_handle.db_handle.db;
@@ -2194,9 +2252,10 @@ pub export fn lattice_node_exists(
     const txn_handle = acquireTxn(txn) orelse return .err_invalid_arg;
     defer releaseTxn(txn_handle);
 
-    const active_txn_result = lockActiveTxnDb(txn_handle);
+    var lock_mode: DbLockMode = undefined;
+    const active_txn_result = lockActiveTxnDbRead(txn_handle, &lock_mode);
     if (active_txn_result != .ok) return active_txn_result;
-    defer unlockTxnDb(txn_handle);
+    defer unlockDb(txn_handle.db_handle, lock_mode);
 
     const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
 
@@ -2227,8 +2286,8 @@ pub export fn lattice_get_nodes_by_label(
 
     const label_slice = label[0..label_len];
 
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
+    db_handle.rwlock.lockShared();
+    defer db_handle.rwlock.unlockShared();
     const active = ensureActiveDbLocked(db_handle);
     if (active != .ok) return active;
 
@@ -2272,9 +2331,10 @@ pub export fn lattice_get_nodes_by_label_txn(
 
     const label_slice = label[0..label_len];
 
-    const active_txn_result = lockActiveTxnDb(txn_handle);
+    var lock_mode: DbLockMode = undefined;
+    const active_txn_result = lockActiveTxnDbRead(txn_handle, &lock_mode);
     if (active_txn_result != .ok) return active_txn_result;
-    defer unlockTxnDb(txn_handle);
+    defer unlockDb(txn_handle.db_handle, lock_mode);
 
     const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
     const owned = txn_handle.db_handle.db.getNodesByLabelInTxn(txn_ptr, label_slice) catch |err| {
@@ -2309,9 +2369,10 @@ pub export fn lattice_get_all_nodes_txn(
     node_ids_out.* = null;
     count_out.* = 0;
 
-    const active_txn_result = lockActiveTxnDb(txn_handle);
+    var lock_mode: DbLockMode = undefined;
+    const active_txn_result = lockActiveTxnDbRead(txn_handle, &lock_mode);
     if (active_txn_result != .ok) return active_txn_result;
-    defer unlockTxnDb(txn_handle);
+    defer unlockDb(txn_handle.db_handle, lock_mode);
 
     const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
     const owned = txn_handle.db_handle.db.getAllNodeIdsInTxn(txn_ptr) catch |err| {
@@ -2345,8 +2406,8 @@ pub export fn lattice_node_property_index_create(
     const label_slice = cStrToSlice(label) orelse return .err_invalid_arg;
     const property_slice = cStrToSlice(property) orelse return .err_invalid_arg;
 
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
+    db_handle.rwlock.lock();
+    defer db_handle.rwlock.unlock();
     const active = ensureActiveDbLocked(db_handle);
     if (active != .ok) return active;
     db_handle.db.createNodePropertyIndex(label_slice, property_slice) catch |err| return mapDatabaseError(err);
@@ -2363,8 +2424,8 @@ pub export fn lattice_node_property_index_drop(
     const label_slice = cStrToSlice(label) orelse return .err_invalid_arg;
     const property_slice = cStrToSlice(property) orelse return .err_invalid_arg;
 
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
+    db_handle.rwlock.lock();
+    defer db_handle.rwlock.unlock();
     const active = ensureActiveDbLocked(db_handle);
     if (active != .ok) return active;
     db_handle.db.dropNodePropertyIndex(label_slice, property_slice) catch |err| return mapDatabaseError(err);
@@ -2381,8 +2442,8 @@ pub export fn lattice_node_fts_index_create(
     const label_slice = cStrToSlice(label) orelse return .err_invalid_arg;
     const property_slice = cStrToSlice(property) orelse return .err_invalid_arg;
 
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
+    db_handle.rwlock.lock();
+    defer db_handle.rwlock.unlock();
     const active = ensureActiveDbLocked(db_handle);
     if (active != .ok) return active;
     db_handle.db.createNodeFtsIndex(label_slice, property_slice) catch |err| return mapDatabaseError(err);
@@ -2399,8 +2460,8 @@ pub export fn lattice_node_fts_index_drop(
     const label_slice = cStrToSlice(label) orelse return .err_invalid_arg;
     const property_slice = cStrToSlice(property) orelse return .err_invalid_arg;
 
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
+    db_handle.rwlock.lock();
+    defer db_handle.rwlock.unlock();
     const active = ensureActiveDbLocked(db_handle);
     if (active != .ok) return active;
     db_handle.db.dropNodeFtsIndex(label_slice, property_slice) catch |err| return mapDatabaseError(err);
@@ -2418,8 +2479,8 @@ pub export fn lattice_node_fts_index_exists(
     const label_slice = cStrToSlice(label) orelse return .err_invalid_arg;
     const property_slice = cStrToSlice(property) orelse return .err_invalid_arg;
 
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
+    db_handle.rwlock.lockShared();
+    defer db_handle.rwlock.unlockShared();
     const active = ensureActiveDbLocked(db_handle);
     if (active != .ok) return active;
     exists_out.* = db_handle.db.hasNodeFtsIndex(label_slice, property_slice) catch |err| return mapDatabaseError(err);
@@ -2436,8 +2497,8 @@ pub export fn lattice_edge_fts_index_create(
     const type_slice = cStrToSlice(edge_type) orelse return .err_invalid_arg;
     const property_slice = cStrToSlice(property) orelse return .err_invalid_arg;
 
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
+    db_handle.rwlock.lock();
+    defer db_handle.rwlock.unlock();
     const active = ensureActiveDbLocked(db_handle);
     if (active != .ok) return active;
     db_handle.db.createEdgeFtsIndex(type_slice, property_slice) catch |err| return mapDatabaseError(err);
@@ -2454,8 +2515,8 @@ pub export fn lattice_edge_fts_index_drop(
     const type_slice = cStrToSlice(edge_type) orelse return .err_invalid_arg;
     const property_slice = cStrToSlice(property) orelse return .err_invalid_arg;
 
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
+    db_handle.rwlock.lock();
+    defer db_handle.rwlock.unlock();
     const active = ensureActiveDbLocked(db_handle);
     if (active != .ok) return active;
     db_handle.db.dropEdgeFtsIndex(type_slice, property_slice) catch |err| return mapDatabaseError(err);
@@ -2473,8 +2534,8 @@ pub export fn lattice_edge_fts_index_exists(
     const type_slice = cStrToSlice(edge_type) orelse return .err_invalid_arg;
     const property_slice = cStrToSlice(property) orelse return .err_invalid_arg;
 
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
+    db_handle.rwlock.lockShared();
+    defer db_handle.rwlock.unlockShared();
     const active = ensureActiveDbLocked(db_handle);
     if (active != .ok) return active;
     exists_out.* = db_handle.db.hasEdgeFtsIndex(type_slice, property_slice) catch |err| return mapDatabaseError(err);
@@ -2501,9 +2562,10 @@ pub export fn lattice_nodes_find_by_label_property(
 
     var zig_value = cValueToOwnedZigValue(c_value, global_allocator) catch |err| return mapValueConversionError(err);
     defer zig_value.deinit(global_allocator);
-    const active = lockActiveTxnDb(txn_handle);
+    var lock_mode: DbLockMode = undefined;
+    const active = lockActiveTxnDbRead(txn_handle, &lock_mode);
     if (active != .ok) return active;
-    defer unlockTxnDb(txn_handle);
+    defer unlockDb(txn_handle.db_handle, lock_mode);
 
     const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
     const owned = txn_handle.db_handle.db.findNodesByLabelProperty(
@@ -2538,9 +2600,10 @@ pub export fn lattice_node_get_labels(
     const txn_handle = acquireTxn(txn) orelse return .err_invalid_arg;
     defer releaseTxn(txn_handle);
 
-    const active_txn_result = lockActiveTxnDb(txn_handle);
+    var lock_mode: DbLockMode = undefined;
+    const active_txn_result = lockActiveTxnDbRead(txn_handle, &lock_mode);
     if (active_txn_result != .ok) return active_txn_result;
-    defer unlockTxnDb(txn_handle);
+    defer unlockDb(txn_handle.db_handle, lock_mode);
 
     const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
 
@@ -2596,8 +2659,8 @@ pub export fn lattice_serialize(
     const handle = acquireDb(db) orelse return .err_invalid_arg;
     defer releaseDb(handle);
 
-    handle.mutex.lock();
-    defer handle.mutex.unlock();
+    handle.rwlock.lock();
+    defer handle.rwlock.unlock();
     if (handle.header.state != .active) return .err_invalid_arg;
 
     const bytes = handle.db.serialize(global_allocator) catch |err| {
@@ -2747,8 +2810,8 @@ fn streamPublishGetSequenceImpl(
     defer zig_payload.deinit(global_allocator);
 
     const db_handle = txn_handle.db_handle;
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
+    db_handle.rwlock.lock();
+    defer db_handle.rwlock.unlock();
     const active_txn_result = ensureActiveTxnLocked(txn_handle);
     if (active_txn_result != .ok) return active_txn_result;
     if (rejectFakeStreamTxn(txn_handle)) |err| return err;
@@ -2805,18 +2868,18 @@ pub export fn lattice_stream_read(
 
     // Registered as a reader for the whole call, waiting included, so close
     // wakes this call and waits for it instead of freeing the database under it.
-    db_handle.mutex.lock();
+    db_handle.rwlock.lockShared();
     const active = ensureActiveDbLocked(db_handle);
     if (active != .ok) {
-        db_handle.mutex.unlock();
+        db_handle.rwlock.unlockShared();
         return active;
     }
-    db_handle.stream_readers += 1;
-    db_handle.mutex.unlock();
+    _ = db_handle.stream_readers.fetchAdd(1, .acq_rel);
+    db_handle.rwlock.unlockShared();
     defer {
-        db_handle.mutex.lock();
-        db_handle.stream_readers -= 1;
-        db_handle.mutex.unlock();
+        db_handle.rwlock.lockShared();
+        _ = db_handle.stream_readers.fetchSub(1, .acq_rel);
+        db_handle.rwlock.unlockShared();
     }
 
     var batch: StreamBatch = undefined;
@@ -2829,9 +2892,9 @@ pub export fn lattice_stream_read(
 /// records to arrive.
 ///
 /// `Database.readStream` can wait by itself, but it reads without the database
-/// mutex and so races with commits. Here each attempt reads under the mutex,
-/// like every other call, and the wait between attempts does not hold it, so a
-/// writer can commit what the reader is waiting for. The commit epoch is
+/// lock and so races with commits. Here each attempt reads under a shared lock,
+/// like every other read call, and the wait between attempts does not hold it,
+/// so a writer can commit what the reader is waiting for. The commit epoch is
 /// sampled before each attempt, so a commit that lands between an attempt and
 /// the wait is not slept through. Close sets `closing`, which ends the wait;
 /// the next attempt then finds the handle closed.
@@ -2851,16 +2914,16 @@ fn readStreamWaiting(
     db.stream_mutex.unlock();
 
     while (true) {
-        db_handle.mutex.lock();
+        db_handle.rwlock.lockShared();
         if (db_handle.header.state != .active) {
-            db_handle.mutex.unlock();
+            db_handle.rwlock.unlockShared();
             return .err_invalid_arg;
         }
         var batch = db.readStream(stream, after_sequence, limit, 0) catch |err| {
-            db_handle.mutex.unlock();
+            db_handle.rwlock.unlockShared();
             return mapDatabaseError(err);
         };
-        db_handle.mutex.unlock();
+        db_handle.rwlock.unlockShared();
 
         if (batch.records.len > 0 or compat.nanoTimestamp() >= deadline) {
             batch_out.* = batch;
@@ -2951,8 +3014,7 @@ pub export fn lattice_stream_batch_get(
 }
 
 pub export fn lattice_stream_batch_free(batch: ?*lattice_stream_batch) void {
-    const handle = toHandle(StreamBatchHandle, batch) orelse return;
-    unregisterHandle(StreamBatchHandle, handle);
+    const handle = takeHandle(StreamBatchHandle, batch) orelse return;
     freeStreamCValues(handle.c_values);
     handle.batch.deinit();
     global_allocator.destroy(handle);
@@ -2974,8 +3036,8 @@ pub export fn lattice_stream_get_offset(
     exists_out.* = false;
     sequence_out.* = 0;
 
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
+    db_handle.rwlock.lockShared();
+    defer db_handle.rwlock.unlockShared();
     const active = ensureActiveDbLocked(db_handle);
     if (active != .ok) return active;
 
@@ -3000,8 +3062,8 @@ pub export fn lattice_stream_get_last_sequence(
     const stream_slice = cArgBytes(stream, stream_len) orelse return .err_invalid_arg;
     sequence_out.* = 0;
 
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
+    db_handle.rwlock.lockShared();
+    defer db_handle.rwlock.unlockShared();
     const active = ensureActiveDbLocked(db_handle);
     if (active != .ok) return active;
 
@@ -3023,8 +3085,8 @@ pub export fn lattice_changefeed_status(
     const db_handle = acquireDb(db) orelse return .err_invalid_arg;
     defer releaseDb(db_handle);
 
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
+    db_handle.rwlock.lockShared();
+    defer db_handle.rwlock.unlockShared();
     const active = ensureActiveDbLocked(db_handle);
     if (active != .ok) return active;
 
@@ -3047,8 +3109,8 @@ pub export fn lattice_changefeed_trim(
     defer releaseDb(db_handle);
     if (removed_out) |out| out.* = 0;
 
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
+    db_handle.rwlock.lock();
+    defer db_handle.rwlock.unlock();
     const active = ensureActiveDbLocked(db_handle);
     if (active != .ok) return active;
 
@@ -3071,8 +3133,8 @@ pub export fn lattice_stream_set_offset(
     const consumer_slice = cArgBytes(consumer, consumer_len) orelse return .err_invalid_arg;
 
     const db_handle = txn_handle.db_handle;
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
+    db_handle.rwlock.lock();
+    defer db_handle.rwlock.unlock();
     const active_txn_result = ensureActiveTxnLocked(txn_handle);
     if (active_txn_result != .ok) return active_txn_result;
     if (rejectFakeStreamTxn(txn_handle)) |err| return err;
@@ -3097,8 +3159,8 @@ pub export fn lattice_stream_trim(
     const stream_slice = cArgBytes(stream, stream_len) orelse return .err_invalid_arg;
 
     const db_handle = txn_handle.db_handle;
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
+    db_handle.rwlock.lock();
+    defer db_handle.rwlock.unlock();
     const active_txn_result = ensureActiveTxnLocked(txn_handle);
     if (active_txn_result != .ok) return active_txn_result;
     if (rejectFakeStreamTxn(txn_handle)) |err| return err;
@@ -3174,9 +3236,10 @@ pub export fn lattice_node_get_vector(
 
     if (!isVectorKey(key)) return .err_unsupported;
 
-    const active_txn_result = lockActiveTxnDb(txn_handle);
+    var lock_mode: DbLockMode = undefined;
+    const active_txn_result = lockActiveTxnDbRead(txn_handle, &lock_mode);
     if (active_txn_result != .ok) return active_txn_result;
-    defer unlockTxnDb(txn_handle);
+    defer unlockDb(txn_handle.db_handle, lock_mode);
 
     const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
     const db = txn_handle.db_handle.db;
@@ -3307,8 +3370,8 @@ pub export fn lattice_vector_search(
     // Convert C pointer to Zig slice
     const query_vector = cEmbeddingVectorToSlice(vector, dimensions) orelse return .err_invalid_arg;
 
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
+    db_handle.rwlock.lockShared();
+    defer db_handle.rwlock.unlockShared();
     const active = ensureActiveDbLocked(db_handle);
     if (active != .ok) return active;
 
@@ -3355,9 +3418,10 @@ pub export fn lattice_vector_search_txn(
     const query_vector = cEmbeddingVectorToSlice(vector, dimensions) orelse return .err_invalid_arg;
     const ef = if (ef_search == 0) null else ef_search;
 
-    const active_txn_result = lockActiveTxnDb(txn_handle);
+    var lock_mode: DbLockMode = undefined;
+    const active_txn_result = lockActiveTxnDbRead(txn_handle, &lock_mode);
     if (active_txn_result != .ok) return active_txn_result;
-    defer unlockTxnDb(txn_handle);
+    defer unlockDb(txn_handle.db_handle, lock_mode);
 
     const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
     const results = txn_handle.db_handle.db.vectorSearchInTxn(txn_ptr, query_vector, k, ef) catch |err| {
@@ -3413,8 +3477,7 @@ pub export fn lattice_vector_result_get(
 pub export fn lattice_vector_result_free(
     result: ?*lattice_vector_result,
 ) void {
-    const result_handle = toHandle(VectorResultHandle, result) orelse return;
-    unregisterHandle(VectorResultHandle, result_handle);
+    const result_handle = takeHandle(VectorResultHandle, result) orelse return;
 
     // Free the results slice (allocated by Database.vectorSearch)
     global_allocator.free(result_handle.results);
@@ -3452,8 +3515,8 @@ pub export fn lattice_fts_search(
 
     const query_slice = query_text[0..query_len];
 
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
+    db_handle.rwlock.lockShared();
+    defer db_handle.rwlock.unlockShared();
     const active_db_result = ensureActiveDbLocked(db_handle);
     if (active_db_result != .ok) return active_db_result;
 
@@ -3487,9 +3550,10 @@ pub export fn lattice_fts_search_txn(
 
     const query_slice = query_text[0..query_len];
 
-    const active_txn_result = lockActiveTxnDb(txn_handle);
+    var lock_mode: DbLockMode = undefined;
+    const active_txn_result = lockActiveTxnDbRead(txn_handle, &lock_mode);
     if (active_txn_result != .ok) return active_txn_result;
-    defer unlockTxnDb(txn_handle);
+    defer unlockDb(txn_handle.db_handle, lock_mode);
 
     const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
     const results = txn_handle.db_handle.db.ftsSearchIndexInTxn(
@@ -3527,8 +3591,8 @@ pub export fn lattice_fts_search_fuzzy(
     const eff_max_dist: u32 = if (max_distance == 0) 2 else max_distance;
     const eff_min_len: u32 = if (min_term_length == 0) 4 else min_term_length;
 
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
+    db_handle.rwlock.lockShared();
+    defer db_handle.rwlock.unlockShared();
     const active_db_result = ensureActiveDbLocked(db_handle);
     if (active_db_result != .ok) return active_db_result;
 
@@ -3569,9 +3633,10 @@ pub export fn lattice_fts_search_fuzzy_txn(
     const eff_max_dist: u32 = if (max_distance == 0) 2 else max_distance;
     const eff_min_len: u32 = if (min_term_length == 0) 4 else min_term_length;
 
-    const active_txn_result = lockActiveTxnDb(txn_handle);
+    var lock_mode: DbLockMode = undefined;
+    const active_txn_result = lockActiveTxnDbRead(txn_handle, &lock_mode);
     if (active_txn_result != .ok) return active_txn_result;
-    defer unlockTxnDb(txn_handle);
+    defer unlockDb(txn_handle.db_handle, lock_mode);
 
     const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
     const results = txn_handle.db_handle.db.ftsSearchIndexFuzzy(
@@ -3618,7 +3683,7 @@ fn wrapFtsResults(
         global_allocator.destroy(result_handle);
         return register_result;
     }
-    db_handle.active_children += 1;
+    _ = db_handle.active_children.fetchAdd(1, .acq_rel);
 
     result_out.* = toOpaque(lattice_fts_result, result_handle);
     return .ok;
@@ -3651,11 +3716,10 @@ pub export fn lattice_fts_result_get(
 pub export fn lattice_fts_result_free(
     result: ?*lattice_fts_result,
 ) void {
-    const result_handle = toHandle(FtsResultHandle, result) orelse return;
+    const result_handle = takeHandle(FtsResultHandle, result) orelse return;
     const db_handle = result_handle.db_handle;
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
-    unregisterHandle(FtsResultHandle, result_handle);
+    db_handle.rwlock.lockShared();
+    defer db_handle.rwlock.unlockShared();
     releaseDbChildLocked(db_handle, &result_handle.counted_child);
 
     // Free the results through database (uses FTS index's allocator)
@@ -3766,9 +3830,10 @@ pub export fn lattice_edge_get_property(
     defer releaseTxn(txn_handle);
     const key_slice = cStrToSlice(key) orelse return .err_invalid_arg;
 
-    const active_txn_result = lockActiveTxnDb(txn_handle);
+    var lock_mode: DbLockMode = undefined;
+    const active_txn_result = lockActiveTxnDbRead(txn_handle, &lock_mode);
     if (active_txn_result != .ok) return active_txn_result;
-    defer unlockTxnDb(txn_handle);
+    defer unlockDb(txn_handle.db_handle, lock_mode);
 
     const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
 
@@ -3799,9 +3864,10 @@ pub export fn lattice_edge_get_properties(
     const txn_handle = acquireTxn(txn) orelse return .err_invalid_arg;
     defer releaseTxn(txn_handle);
 
-    const active_txn_result = lockActiveTxnDb(txn_handle);
+    var lock_mode: DbLockMode = undefined;
+    const active_txn_result = lockActiveTxnDbRead(txn_handle, &lock_mode);
     if (active_txn_result != .ok) return active_txn_result;
-    defer unlockTxnDb(txn_handle);
+    defer unlockDb(txn_handle.db_handle, lock_mode);
 
     const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
     const db = txn_handle.db_handle.db;
@@ -3850,8 +3916,8 @@ pub export fn lattice_edge_property_index_create(
     const type_slice = cStrToSlice(edge_type) orelse return .err_invalid_arg;
     const property_slice = cStrToSlice(property) orelse return .err_invalid_arg;
 
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
+    db_handle.rwlock.lock();
+    defer db_handle.rwlock.unlock();
     const active = ensureActiveDbLocked(db_handle);
     if (active != .ok) return active;
     db_handle.db.createEdgePropertyIndex(type_slice, property_slice) catch |err| return mapDatabaseError(err);
@@ -3868,8 +3934,8 @@ pub export fn lattice_edge_property_index_drop(
     const type_slice = cStrToSlice(edge_type) orelse return .err_invalid_arg;
     const property_slice = cStrToSlice(property) orelse return .err_invalid_arg;
 
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
+    db_handle.rwlock.lock();
+    defer db_handle.rwlock.unlock();
     const active = ensureActiveDbLocked(db_handle);
     if (active != .ok) return active;
     db_handle.db.dropEdgePropertyIndex(type_slice, property_slice) catch |err| return mapDatabaseError(err);
@@ -3896,9 +3962,10 @@ pub export fn lattice_edges_find_by_type_property(
 
     var zig_value = cValueToOwnedZigValue(c_value, global_allocator) catch |err| return mapValueConversionError(err);
     defer zig_value.deinit(global_allocator);
-    const active = lockActiveTxnDb(txn_handle);
+    var lock_mode: DbLockMode = undefined;
+    const active = lockActiveTxnDbRead(txn_handle, &lock_mode);
     if (active != .ok) return active;
-    defer unlockTxnDb(txn_handle);
+    defer unlockDb(txn_handle.db_handle, lock_mode);
 
     const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
     const owned = txn_handle.db_handle.db.findEdgesByTypeProperty(
@@ -3968,7 +4035,7 @@ fn finishEdgeResultHandleLocked(
         global_allocator.destroy(result_handle);
         return register_result;
     }
-    txn_handle.db_handle.active_children += 1;
+    _ = txn_handle.db_handle.active_children.fetchAdd(1, .acq_rel);
 
     result_out.* = toOpaque(lattice_edge_result, result_handle);
     return .ok;
@@ -3985,11 +4052,10 @@ pub export fn lattice_edge_get_outgoing(
     const txn_handle = acquireTxn(txn) orelse return .err_invalid_arg;
     defer releaseTxn(txn_handle);
 
-    const db_handle = txn_handle.db_handle;
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
-    const active_txn_result = ensureActiveTxnLocked(txn_handle);
+    var lock_mode: DbLockMode = undefined;
+    const active_txn_result = lockActiveTxnDbRead(txn_handle, &lock_mode);
     if (active_txn_result != .ok) return active_txn_result;
+    defer unlockDb(txn_handle.db_handle, lock_mode);
 
     const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
 
@@ -4011,11 +4077,10 @@ pub export fn lattice_edge_get_incoming(
     const txn_handle = acquireTxn(txn) orelse return .err_invalid_arg;
     defer releaseTxn(txn_handle);
 
-    const db_handle = txn_handle.db_handle;
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
-    const active_txn_result = ensureActiveTxnLocked(txn_handle);
+    var lock_mode: DbLockMode = undefined;
+    const active_txn_result = lockActiveTxnDbRead(txn_handle, &lock_mode);
     if (active_txn_result != .ok) return active_txn_result;
+    defer unlockDb(txn_handle.db_handle, lock_mode);
 
     const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
 
@@ -4040,11 +4105,10 @@ pub export fn lattice_edge_get_outgoing_by_type(
     defer releaseTxn(txn_handle);
     const type_slice = cStrToSlice(edge_type) orelse return .err_invalid_arg;
 
-    const db_handle = txn_handle.db_handle;
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
-    const active_txn_result = ensureActiveTxnLocked(txn_handle);
+    var lock_mode: DbLockMode = undefined;
+    const active_txn_result = lockActiveTxnDbRead(txn_handle, &lock_mode);
     if (active_txn_result != .ok) return active_txn_result;
+    defer unlockDb(txn_handle.db_handle, lock_mode);
 
     const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
     const edges = txn_handle.db_handle.db.getOutgoingEdgesByTypeInTxn(txn_ptr, node_id, type_slice, limit) catch |err| {
@@ -4068,11 +4132,10 @@ pub export fn lattice_edge_get_incoming_by_type(
     defer releaseTxn(txn_handle);
     const type_slice = cStrToSlice(edge_type) orelse return .err_invalid_arg;
 
-    const db_handle = txn_handle.db_handle;
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
-    const active_txn_result = ensureActiveTxnLocked(txn_handle);
+    var lock_mode: DbLockMode = undefined;
+    const active_txn_result = lockActiveTxnDbRead(txn_handle, &lock_mode);
     if (active_txn_result != .ok) return active_txn_result;
+    defer unlockDb(txn_handle.db_handle, lock_mode);
 
     const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
     const edges = txn_handle.db_handle.db.getIncomingEdgesByTypeInTxn(txn_ptr, node_id, type_slice, limit) catch |err| {
@@ -4098,11 +4161,10 @@ pub export fn lattice_edge_scan(
     else
         cStrToSlice(edge_type) orelse return .err_invalid_arg;
 
-    const db_handle = txn_handle.db_handle;
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
-    const active_txn_result = ensureActiveTxnLocked(txn_handle);
+    var lock_mode: DbLockMode = undefined;
+    const active_txn_result = lockActiveTxnDbRead(txn_handle, &lock_mode);
     if (active_txn_result != .ok) return active_txn_result;
+    defer unlockDb(txn_handle.db_handle, lock_mode);
 
     const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
     const edges = txn_handle.db_handle.db.scanEdgesInTxn(txn_ptr, type_slice, limit) catch |err| {
@@ -4157,11 +4219,10 @@ pub export fn lattice_edge_result_get(
 
 /// Free an edge result set
 pub export fn lattice_edge_result_free(result: ?*lattice_edge_result) void {
-    const result_handle = toHandle(EdgeResultHandle, result) orelse return;
+    const result_handle = takeHandle(EdgeResultHandle, result) orelse return;
     const db_handle = result_handle.db_handle;
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
-    unregisterHandle(EdgeResultHandle, result_handle);
+    db_handle.rwlock.lockShared();
+    defer db_handle.rwlock.unlockShared();
     releaseDbChildLocked(db_handle, &result_handle.counted_child);
 
     // Free the edge infos through database
@@ -4188,8 +4249,8 @@ pub export fn lattice_query_prepare(
     defer releaseDb(db_handle);
     const cypher_slice = cStrToSlice(cypher) orelse return .err_invalid_arg;
 
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
+    db_handle.rwlock.lockShared();
+    defer db_handle.rwlock.unlockShared();
     const active_db_result = ensureActiveDbLocked(db_handle);
     if (active_db_result != .ok) return active_db_result;
 
@@ -4210,11 +4271,15 @@ pub export fn lattice_query_prepare(
         global_allocator.destroy(query_handle);
         return register_result;
     }
-    db_handle.active_children += 1;
+    _ = db_handle.active_children.fetchAdd(1, .acq_rel);
 
     // Parse now, once. A query that does not parse still prepares: its
     // error is reported by execute, with its location, as it always was.
     query_handle.prepared = db_handle.db.prepareCached(cypher_copy);
+    query_handle.writes_data = if (query_handle.prepared) |p|
+        p.writes()
+    else
+        db_handle.db.queryWrites(cypher_copy);
 
     query_out.* = toOpaque(lattice_query, query_handle);
     return .ok;
@@ -4231,6 +4296,8 @@ pub export fn lattice_query_bind(
     const c_value = value orelse return .err_invalid_arg;
 
     const owned_value = cValueToOwnedZigValue(c_value, global_allocator) catch |err| return mapValueConversionError(err);
+    query_handle.mutex.lock();
+    defer query_handle.mutex.unlock();
     return query_handle.storeOwnedParameter(name_slice, owned_value);
 }
 
@@ -4247,6 +4314,8 @@ pub export fn lattice_query_bind_vector(
     const vector_slice = cEmbeddingVectorToSlice(vector, dimensions) orelse return .err_invalid_arg;
 
     const owned_value = (PropertyValue{ .vector_val = vector_slice }).clone(global_allocator) catch return .err_out_of_memory;
+    query_handle.mutex.lock();
+    defer query_handle.mutex.unlock();
     return query_handle.storeOwnedParameter(name_slice, owned_value);
 }
 
@@ -4267,9 +4336,18 @@ pub export fn lattice_query_execute(
         return .err_invalid_arg;
     }
 
+    query_handle.mutex.lock();
+    defer query_handle.mutex.unlock();
+
     const db_handle = query_handle.db_handle;
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
+    const lock_mode: DbLockMode = if (txn_handle != &retired_txn_handle and
+        txn_handle.txn.mode == .read_only and
+        !query_handle.writes_data)
+        .shared
+    else
+        .exclusive;
+    lockDb(db_handle, lock_mode);
+    defer unlockDb(db_handle, lock_mode);
     const active_db_result = ensureActiveDbLocked(db_handle);
     if (active_db_result != .ok) return active_db_result;
     const active_txn_result = ensureActiveTxnLocked(txn_handle);
@@ -4349,6 +4427,8 @@ pub export fn lattice_query_execute(
 /// Get the last query diagnostic stage for a prepared query handle.
 pub export fn lattice_query_last_error_stage(query: ?*lattice_query) lattice_query_error_stage {
     const query_handle = toHandle(QueryHandle, query) orelse return .none;
+    query_handle.mutex.lock();
+    defer query_handle.mutex.unlock();
     return query_handle.last_error_stage;
 }
 
@@ -4356,6 +4436,8 @@ pub export fn lattice_query_last_error_stage(query: ?*lattice_query) lattice_que
 /// Returns null if no error details are available.
 pub export fn lattice_query_last_error_message(query: ?*lattice_query) [*c]const u8 {
     const query_handle = toHandle(QueryHandle, query) orelse return null;
+    query_handle.mutex.lock();
+    defer query_handle.mutex.unlock();
     return if (query_handle.last_error_message) |msg| msg.ptr else null;
 }
 
@@ -4363,10 +4445,11 @@ pub export fn lattice_query_last_error_message(query: ?*lattice_query) [*c]const
 /// Returns null if no stage-specific code is available.
 pub export fn lattice_query_last_error_code(query: ?*lattice_query) [*c]const u8 {
     const query_handle = toHandle(QueryHandle, query) orelse return null;
+    query_handle.mutex.lock();
+    defer query_handle.mutex.unlock();
     return if (query_handle.last_error_code) |code| code.ptr else null;
 }
 
-/// Whether the last query diagnostic includes source location fields.
 /// Whether executing this query could change the database.
 ///
 /// Bindings call this to choose between a read-only and a read-write
@@ -4375,45 +4458,53 @@ pub export fn lattice_query_last_error_code(query: ?*lattice_query) [*c]const u8
 /// opened in the meantime.
 pub export fn lattice_query_writes(query: ?*lattice_query) bool {
     const query_handle = toHandle(QueryHandle, query) orelse return false;
+    query_handle.mutex.lock();
+    defer query_handle.mutex.unlock();
 
-    query_handle.db_handle.mutex.lock();
-    defer query_handle.db_handle.mutex.unlock();
+    query_handle.db_handle.rwlock.lockShared();
+    defer query_handle.db_handle.rwlock.unlockShared();
     if (ensureActiveDbLocked(query_handle.db_handle) != .ok) return false;
 
-    if (query_handle.prepared) |prepared| return prepared.writes();
-    return query_handle.db_handle.db.queryWrites(query_handle.cypher);
+    return query_handle.writes_data;
 }
 
 pub export fn lattice_query_last_error_has_location(query: ?*lattice_query) bool {
     const query_handle = toHandle(QueryHandle, query) orelse return false;
+    query_handle.mutex.lock();
+    defer query_handle.mutex.unlock();
     return query_handle.last_error_has_location;
 }
 
 /// Get last diagnostic line (1-based). Returns 0 when unavailable.
 pub export fn lattice_query_last_error_line(query: ?*lattice_query) u32 {
     const query_handle = toHandle(QueryHandle, query) orelse return 0;
+    query_handle.mutex.lock();
+    defer query_handle.mutex.unlock();
     return query_handle.last_error_line;
 }
 
 /// Get last diagnostic column (1-based). Returns 0 when unavailable.
 pub export fn lattice_query_last_error_column(query: ?*lattice_query) u32 {
     const query_handle = toHandle(QueryHandle, query) orelse return 0;
+    query_handle.mutex.lock();
+    defer query_handle.mutex.unlock();
     return query_handle.last_error_column;
 }
 
 /// Get last diagnostic token span length. Returns 0 when unavailable.
 pub export fn lattice_query_last_error_length(query: ?*lattice_query) u32 {
     const query_handle = toHandle(QueryHandle, query) orelse return 0;
+    query_handle.mutex.lock();
+    defer query_handle.mutex.unlock();
     return query_handle.last_error_length;
 }
 
 /// Free a prepared query
 pub export fn lattice_query_free(query: ?*lattice_query) void {
-    const query_handle = toHandle(QueryHandle, query) orelse return;
+    const query_handle = takeHandle(QueryHandle, query) orelse return;
+    query_handle.mutex.lock();
     const db_handle = query_handle.db_handle;
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
-    unregisterHandle(QueryHandle, query_handle);
+    db_handle.rwlock.lockShared();
     releaseDbChildLocked(db_handle, &query_handle.counted_child);
 
     // The database cannot have closed: close refuses while a query is open.
@@ -4421,9 +4512,11 @@ pub export fn lattice_query_free(query: ?*lattice_query) void {
         db_handle.db.releasePrepared(prepared);
         query_handle.prepared = null;
     }
+    db_handle.rwlock.unlockShared();
 
     // Clean up parameters
     query_handle.deinit();
+    query_handle.mutex.unlock();
 
     if (query_handle.cypher_owned) {
         global_allocator.free(@constCast(query_handle.cypher));
@@ -4487,8 +4580,7 @@ pub export fn lattice_result_get(
 
 /// Free a result set
 pub export fn lattice_result_free(result: ?*lattice_result) void {
-    const result_handle = toHandle(ResultHandle, result) orelse return;
-    unregisterHandle(ResultHandle, result_handle);
+    const result_handle = takeHandle(ResultHandle, result) orelse return;
 
     result_handle.borrowed_value_arena.deinit();
     for (result_handle.column_names_z) |name| {
@@ -4512,8 +4604,8 @@ pub export fn lattice_query_cache_clear(db: ?*lattice_database) lattice_error {
     const db_handle = acquireDb(db) orelse return .err_invalid_arg;
     defer releaseDb(db_handle);
 
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
+    db_handle.rwlock.lock();
+    defer db_handle.rwlock.unlock();
     const active = ensureActiveDbLocked(db_handle);
     if (active != .ok) return active;
 
@@ -4531,8 +4623,8 @@ pub export fn lattice_query_cache_stats(
     const db_handle = acquireDb(db) orelse return .err_invalid_arg;
     defer releaseDb(db_handle);
 
-    db_handle.mutex.lock();
-    defer db_handle.mutex.unlock();
+    db_handle.rwlock.lockShared();
+    defer db_handle.rwlock.unlockShared();
     const active = ensureActiveDbLocked(db_handle);
     if (active != .ok) return active;
 
@@ -4751,8 +4843,7 @@ pub export fn lattice_embedding_client_embed(
 pub export fn lattice_embedding_client_free(
     client: ?*lattice_embedding_client,
 ) void {
-    const handle = toHandle(EmbeddingClientHandle, client) orelse return;
-    unregisterHandle(EmbeddingClientHandle, handle);
+    const handle = takeHandle(EmbeddingClientHandle, client) orelse return;
     handle.client.deinit();
     handle.config_arena.deinit();
     global_allocator.destroy(handle);

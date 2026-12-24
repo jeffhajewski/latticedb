@@ -853,11 +853,12 @@ pub fn buildProfileResult(
             if (is_vec_op) {
                 if (database) |db| {
                     if (db.hnsw_index) |*hnsw| {
-                        if (hnsw.last_sq8_evaluated > 0) {
+                        const sq8_eval = hnsw.lastSq8Evaluated();
+                        if (sq8_eval > 0) {
                             break :blk try std.fmt.allocPrint(
                                 result_allocator,
                                 "{s} [sq8_eval={d}, f32_rescored={d}]",
-                                .{ entry.details, hnsw.last_sq8_evaluated, hnsw.last_f32_rescored },
+                                .{ entry.details, sq8_eval, hnsw.lastF32Rescored() },
                             );
                         }
                     }

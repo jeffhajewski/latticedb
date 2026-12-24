@@ -34,6 +34,7 @@ pub const CachedEdge = struct {
 pub const AdjacencyCache = struct {
     map: std.AutoHashMap(NodeId, []CachedEdge),
     allocator: Allocator,
+    mutex: @import("compat").Mutex = .{},
 
     const Self = @This();
 
@@ -45,6 +46,8 @@ pub const AdjacencyCache = struct {
     }
 
     pub fn deinit(self: *Self) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
         var it = self.map.valueIterator();
         while (it.next()) |edges| {
             self.allocator.free(edges.*);
@@ -53,14 +56,20 @@ pub const AdjacencyCache = struct {
     }
 
     /// Get cached outgoing edges, or null if not cached.
-    pub fn get(self: *const Self, node_id: NodeId) ?[]const CachedEdge {
+    pub fn get(self: *Self, node_id: NodeId) ?[]const CachedEdge {
+        self.mutex.lock();
+        defer self.mutex.unlock();
         return self.map.get(node_id);
     }
 
     /// Populate cache entry for a single node from the edge store.
     pub fn populateNode(self: *Self, edge_store: *EdgeStore, node_id: NodeId) !void {
-        // Skip if already cached
-        if (self.map.contains(node_id)) return;
+        self.mutex.lock();
+        if (self.map.contains(node_id)) {
+            self.mutex.unlock();
+            return;
+        }
+        self.mutex.unlock();
 
         var edges_list = std.ArrayListUnmanaged(CachedEdge).empty;
         errdefer edges_list.deinit(self.allocator);
@@ -75,7 +84,18 @@ pub const AdjacencyCache = struct {
             });
         }
 
-        try self.map.put(node_id, try edges_list.toOwnedSlice(self.allocator));
+        const owned = try edges_list.toOwnedSlice(self.allocator);
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const gop = self.map.getOrPut(node_id) catch |err| {
+            self.allocator.free(owned);
+            return err;
+        };
+        if (gop.found_existing) {
+            self.allocator.free(owned);
+            return;
+        }
+        gop.value_ptr.* = owned;
     }
 
     /// Populate cache entries for multiple nodes from the edge store.
@@ -93,6 +113,8 @@ pub const AdjacencyCache = struct {
 
     /// Invalidate a single node's cache entry (call on edge create/delete).
     pub fn invalidate(self: *Self, node_id: NodeId) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
         if (self.map.fetchRemove(node_id)) |entry| {
             self.allocator.free(entry.value);
         }
@@ -100,6 +122,8 @@ pub const AdjacencyCache = struct {
 
     /// Clear all cached entries.
     pub fn clear(self: *Self) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
         var it = self.map.valueIterator();
         while (it.next()) |edges| {
             self.allocator.free(edges.*);

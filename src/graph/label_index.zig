@@ -257,6 +257,20 @@ pub const LabelIndex = struct {
         }
         return count;
     }
+
+    /// Count nodes with a given label up to `cap`, stopping early so planner
+    /// cardinality probes remain O(1)-bounded on large labels.
+    pub fn countNodesByLabelCapped(self: *Self, label_id: SymbolId, cap: u64) LabelIndexError!u64 {
+        if (cap == 0) return 0;
+        var iter = try self.iterNodesByLabel(label_id);
+        defer iter.deinit();
+
+        var count: u64 = 0;
+        while (count < cap and try iter.next() != null) {
+            count += 1;
+        }
+        return count;
+    }
 };
 
 /// Map B+Tree errors to LabelIndex errors
@@ -425,4 +439,7 @@ test "label index getNodesByLabel works at maxInt(SymbolId)" {
     defer allocator.free(nodes);
     try std.testing.expectEqualSlices(NodeId, &[_]NodeId{ 42, 99 }, nodes);
     try std.testing.expectEqual(@as(u64, 2), try index.countNodesByLabel(max_label));
+    try std.testing.expectEqual(@as(u64, 0), try index.countNodesByLabelCapped(max_label, 0));
+    try std.testing.expectEqual(@as(u64, 1), try index.countNodesByLabelCapped(max_label, 1));
+    try std.testing.expectEqual(@as(u64, 2), try index.countNodesByLabelCapped(max_label, 10));
 }

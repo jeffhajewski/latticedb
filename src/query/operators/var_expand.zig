@@ -122,6 +122,10 @@ pub const VariableLengthExpand = struct {
     /// Where to put the relationships of the path, as a list, for the
     /// relationship's variable (`-[r*1..3]->`). Null when it has none.
     rels_slot: ?u8 = null,
+    /// True when the planner traverses a variable-length pattern right-to-left
+    /// so `rels_slot` and `walk_slot` emit relationships and nodes in the
+    /// left-to-right AST orientation.
+    reverse_walk_output: bool = false,
 
     const Self = @This();
 
@@ -329,8 +333,14 @@ pub const VariableLengthExpand = struct {
             const hops = if (frames.len > 0) frames.len - 1 else 0;
             const arena = ctx.row_arena.allocator();
             const rels = arena.alloc(EvalResult, hops) catch return OperatorError.OutOfMemory;
-            for (frames[frames.len - hops ..], rels) |frame, *rel| {
-                rel.* = .{ .edge_ref = frame.via_edge.? };
+            if (self.reverse_walk_output) {
+                for (0..hops) |idx| {
+                    rels[idx] = .{ .edge_ref = frames[frames.len - 1 - idx].via_edge.? };
+                }
+            } else {
+                for (frames[frames.len - hops ..], rels) |frame, *rel| {
+                    rel.* = .{ .edge_ref = frame.via_edge.? };
+                }
             }
             const list = arena.create(EvalResult) catch return OperatorError.OutOfMemory;
             list.* = .{ .list_val = rels };
@@ -350,9 +360,18 @@ pub const VariableLengthExpand = struct {
         const frames = self.path_stack.items;
         const nodes = try self.allocator.alloc(NodeId, frames.len);
         const edges = try self.allocator.alloc(EdgeId, frames.len -| 1);
-        for (frames, 0..) |frame, i| {
-            nodes[i] = frame.node_id;
-            if (i > 0) edges[i - 1] = frame.via_edge.?;
+        if (self.reverse_walk_output) {
+            for (0..frames.len) |i| {
+                nodes[i] = frames[frames.len - 1 - i].node_id;
+            }
+            for (0..edges.len) |i| {
+                edges[i] = frames[frames.len - 1 - i].via_edge.?;
+            }
+        } else {
+            for (frames, 0..) |frame, i| {
+                nodes[i] = frame.node_id;
+                if (i > 0) edges[i - 1] = frame.via_edge.?;
+            }
         }
         const path = try self.allocator.create(executor.Path);
         path.* = .{ .nodes = nodes, .edges = edges };

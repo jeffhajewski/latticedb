@@ -213,6 +213,14 @@ pub const QueryPlanner = struct {
     fts_filter_count: u32 = 0,
     /// How many index seeks a LIMIT bounds (see `boundSeek`), for tests.
     fts_bounded_seeks: u32 = 0,
+    /// Which node index in the most recent multi-node pattern was chosen as
+    /// the anchor scan (0 for leftmost), for tests and diagnostics.
+    last_anchor_index: usize = 0,
+    /// How many thresholded vector searches were pushed below Expand onto an
+    /// anchor node scan, for tests.
+    vector_pushed_downs: u32 = 0,
+    /// Slots whose vector search was already pushed onto the MATCH's anchor scan.
+    pushed_vector_slot_mask: u16 = 0,
     /// The query each slot's vector search uses; see
     /// ExecutionContext.vector_queries.
     vector_queries: executor.VectorQueries = .{},
@@ -316,6 +324,9 @@ pub const QueryPlanner = struct {
         self.output_columns = 0;
         self.output_column_names = [_]?[]const u8{null} ** MAX_SLOTS;
         self.consumed_conjuncts.clearRetainingCapacity();
+        self.last_anchor_index = 0;
+        self.vector_pushed_downs = 0;
+        self.pushed_vector_slot_mask = 0;
         self.order_hint = orderHintFor(query.clauses);
         self.order_cutoff_key = null;
         self.query_sorts = hasOrderBy(query.clauses);
@@ -394,7 +405,7 @@ pub const QueryPlanner = struct {
                         }
                     else
                         null;
-                    current_op = try self.planMatch(m, current_op, where_hint);
+                    current_op = try self.planMatchWithPushdown(m, current_op, where_hint, where_hint != null);
                 },
                 .where => |w| current_op = try self.planWhere(w, current_op, vectorLimitHint(clauses[clause_idx + 1 ..])),
                 .return_ => |r| {
@@ -616,8 +627,19 @@ pub const QueryPlanner = struct {
         input: ?Operator,
         where_hint: ?*const ast.Expression,
     ) PlannerError!Operator {
+        return self.planMatchWithPushdown(match, input, where_hint, false);
+    }
+
+    fn planMatchWithPushdown(
+        self: *Self,
+        match: *const ast.MatchClause,
+        input: ?Operator,
+        where_hint: ?*const ast.Expression,
+        allow_vector_pushdown: bool,
+    ) PlannerError!Operator {
         var op = input;
         self.fts_seek_mask = 0;
+        self.pushed_vector_slot_mask = 0;
 
         var edges: std.ArrayList(*const ast.EdgePattern) = .empty;
         for (match.patterns) |pattern| {
@@ -631,11 +653,15 @@ pub const QueryPlanner = struct {
         var state = MatchEdges{
             .edges = edges.items,
             .slots = self.allocator.alloc(?u8, edges.items.len) catch return PlannerError.OutOfMemory,
+            .planned_flags = self.allocator.alloc(bool, edges.items.len) catch return PlannerError.OutOfMemory,
         };
         @memset(state.slots, null);
+        @memset(state.planned_flags, false);
 
         for (match.patterns) |pattern| {
-            op = try self.planPattern(pattern, op, where_hint, &state);
+            const pattern_edges = pattern.elements.len / 2;
+            op = try self.planPatternWithOptions(pattern, op, where_hint, &state, allow_vector_pushdown);
+            state.edge_base += pattern_edges;
         }
 
         return op orelse PlannerError.InvalidQuery;
@@ -1189,8 +1215,11 @@ pub const QueryPlanner = struct {
         /// The slot each planned relationship's edge, or variable-length
         /// path, went to.
         slots: []?u8,
-        /// How many relationships have been planned.
-        planned: usize = 0,
+        /// Whether relationship `k` has already been planned (edges may be
+        /// planned in anchor-outward order rather than strictly 0..n).
+        planned_flags: []bool,
+        /// Starting index in `edges` for the current pattern in `match.patterns`.
+        edge_base: usize = 0,
 
         fn typesOverlap(a: []const []const u8, b: []const []const u8) bool {
             if (a.len == 0 or b.len == 0) return true;
@@ -1202,21 +1231,31 @@ pub const QueryPlanner = struct {
             return false;
         }
 
-        /// Whether relationship `k` must keep its edge in a slot, because a
-        /// later relationship of the clause could match the same edge.
-        fn needsSlot(self: *const MatchEdges, k: usize) bool {
-            const edge = self.edges[k];
-            for (self.edges[k + 1 ..]) |later| {
-                if (typesOverlap(edge.types, later.types)) return true;
+        fn anyPlannedBefore(self: *const MatchEdges, up_to: usize) bool {
+            for (self.planned_flags[0..up_to]) |flag| {
+                if (flag) return true;
             }
             return false;
         }
 
-        /// The slots of earlier relationships that relationship `k` must not
-        /// repeat.
+        /// Whether relationship `k` must keep its edge in a slot, because
+        /// another not-yet-planned relationship of the clause could match the
+        /// same edge.
+        fn needsSlot(self: *const MatchEdges, k: usize) bool {
+            const edge = self.edges[k];
+            for (self.edges, self.planned_flags, 0..) |other, is_planned, j| {
+                if (j == k or is_planned) continue;
+                if (typesOverlap(edge.types, other.types)) return true;
+            }
+            return false;
+        }
+
+        /// The slots of already-planned relationships that relationship `k`
+        /// must not repeat.
         fn distinctFrom(self: *const MatchEdges, allocator: Allocator, k: usize) PlannerError![]const u8 {
             var slots: std.ArrayList(u8) = .empty;
-            for (self.edges[0..k], self.slots[0..k]) |earlier, slot| {
+            for (self.edges, self.slots, self.planned_flags, 0..) |earlier, slot, is_planned, j| {
+                if (j == k or !is_planned) continue;
                 const s = slot orelse continue;
                 if (!typesOverlap(earlier.types, self.edges[k].types)) continue;
                 slots.append(allocator, s) catch return PlannerError.OutOfMemory;
@@ -1224,6 +1263,760 @@ pub const QueryPlanner = struct {
             return slots.items;
         }
     };
+
+    const LABEL_ESTIMATE_CAP: u64 = 4096;
+
+    const AnchorCost = struct {
+        tier: u8,
+        rows: u64,
+        has_inline_filter: bool = false,
+
+        fn betterThan(candidate: AnchorCost, best: AnchorCost) bool {
+            if (candidate.tier != best.tier) return candidate.tier < best.tier;
+            if (candidate.tier == 7) {
+                if (candidate.rows == 0 and best.rows > 0) return true;
+                if (best.rows >= 32 and candidate.rows *| 4 < best.rows) return true;
+                if (best.rows >= 32 and candidate.rows == best.rows and candidate.has_inline_filter and !best.has_inline_filter) return true;
+                return false;
+            }
+            return candidate.rows < best.rows;
+        }
+    };
+
+    fn smallestLabelEstimate(self: *Self, labels: []const []const u8) struct { index: usize, count: u64 } {
+        const symbol_table = self.storage.symbol_table orelse return .{ .index = 0, .count = LABEL_ESTIMATE_CAP };
+        const li = self.storage.label_index orelse return .{ .index = 0, .count = LABEL_ESTIMATE_CAP };
+        var best_index: usize = 0;
+        var best_count: u64 = std.math.maxInt(u64);
+        for (labels, 0..) |label_name, idx| {
+            const label_id = symbol_table.lookup(label_name) catch |err| switch (err) {
+                symbols.SymbolError.NotFound => symbols.NULL_SYMBOL,
+                else => continue,
+            };
+            const count: u64 = if (label_id == symbols.NULL_SYMBOL)
+                0
+            else
+                li.countNodesByLabelCapped(label_id, LABEL_ESTIMATE_CAP) catch LABEL_ESTIMATE_CAP;
+            if (idx == 0 or count < best_count) {
+                best_index = idx;
+                best_count = count;
+            }
+        }
+        return .{ .index = best_index, .count = if (best_count == std.math.maxInt(u64)) LABEL_ESTIMATE_CAP else best_count };
+    }
+
+    fn findPushableVectorConjunct(
+        self: *Self,
+        variable_name: []const u8,
+        expr: *const ast.Expression,
+    ) ?ConjunctiveVector {
+        if (expr.* == .binary and expr.binary.operator == .and_) {
+            return self.findPushableVectorConjunct(variable_name, expr.binary.left) orelse
+                self.findPushableVectorConjunct(variable_name, expr.binary.right);
+        }
+        const vinfo = self.detectVectorSearch(expr) orelse return null;
+        const named = vinfo.variable_name orelse return null;
+        if (!std.mem.eql(u8, named, variable_name)) return null;
+        if (!self.isIndexedVectorConjunct(vinfo)) return null;
+        const slot = vinfo.variable_slot orelse return null;
+        if (self.pushed_vector_slot_mask & slotBit(slot) != 0) return null;
+        return .{ .expr = expr, .info = vinfo };
+    }
+
+    fn peekRangeScanTier(
+        self: *Self,
+        variable_name: []const u8,
+        labels: []const []const u8,
+        where_hint: ?*const ast.Expression,
+        first_scan: bool,
+    ) ?u8 {
+        const search_branch = if (where_hint) |condition| hasSearchBranch(condition) else false;
+        var hint: ?OrderHint = null;
+        if (first_scan and !search_branch) {
+            if (self.order_hint) |h| {
+                if (std.mem.eql(u8, h.variable, variable_name)) hint = h;
+            }
+        }
+
+        var conjuncts: [MAX_RANGE_CONJUNCTS]RangeConjunct = undefined;
+        var count: usize = 0;
+        if (where_hint) |condition| {
+            collectRangeConjuncts(variable_name, condition, false, &conjuncts, &count);
+        }
+
+        if (hint) |h| {
+            if (self.orderedIndexLabel(labels, h.property, false) != null and hasConjunctOn(conjuncts[0..count], h.property)) {
+                return 5;
+            }
+        }
+        for (conjuncts[0..count]) |conjunct| {
+            if (self.orderedIndexLabel(labels, conjunct.property, false) != null) {
+                return 5;
+            }
+        }
+        if (hint) |h| {
+            if (self.orderedIndexLabel(labels, h.property, true) != null) {
+                return 6;
+            }
+        }
+        return null;
+    }
+
+    fn estimateNodeAnchorCost(
+        self: *Self,
+        pattern: ast.Pattern,
+        node_idx: usize,
+        num_nodes: usize,
+        pre_bound_in_op: bool,
+        next_node_pre_bound: bool,
+        where_hint: ?*const ast.Expression,
+        op_is_null: bool,
+        allow_vector_pushdown: bool,
+        match_edges: *const MatchEdges,
+    ) AnchorCost {
+        if (pre_bound_in_op) return .{ .tier = 0, .rows = 0 };
+
+        const node_pattern = pattern.elements[node_idx * 2].node;
+        const node_var_name = node_pattern.variable;
+        const database = self.storage.database;
+
+        // Tier 1: NodeIdSeek
+        if (node_var_name) |variable_name| {
+            if (where_hint) |condition| {
+                if (!hasSearchConjunctOn(variable_name, condition)) {
+                    if (findWhereIdSeek(variable_name, condition)) |seek| {
+                        const rows: u64 = if (seek.list)
+                            (if (seek.value.* == .list) @intCast(seek.value.list.elements.len) else 8)
+                        else
+                            1;
+                        return .{ .tier = 1, .rows = rows };
+                    }
+                }
+            }
+        }
+
+        // Tier 2: PropertyIndexScan (equality)
+        if (node_pattern.labels.len > 0) {
+            if (database) |db| {
+                if (node_pattern.properties) |properties| {
+                    for (node_pattern.labels) |label_name| {
+                        for (properties) |property| {
+                            if (!isIndependentExpression(property.value)) continue;
+                            if (db.hasNodePropertyIndex(label_name, property.key) catch false) {
+                                return .{ .tier = 2, .rows = 2 };
+                            }
+                        }
+                    }
+                }
+            }
+            if (node_var_name) |variable_name| {
+                if (where_hint) |condition| {
+                    if (self.findWherePropertyIndex(variable_name, node_pattern.labels, condition) != null) {
+                        return .{ .tier = 2, .rows = 2 };
+                    }
+                }
+            }
+        }
+
+        // Tier 3: FtsIndexSeek
+        if (node_pattern.labels.len > 0) {
+            if (node_var_name) |variable_name| {
+                if (where_hint) |condition| {
+                    var seek_infos: [MAX_FTS_DISJUNCTS]FtsSearchInfo = undefined;
+                    var seek_count: usize = 0;
+                    self.collectWhereFtsSeeks(variable_name, condition, &seek_infos, &seek_count);
+                    var best_fts_rows: ?u64 = null;
+                    for (seek_infos[0..seek_count]) |info| {
+                        const resolved = self.resolveFtsIndex(info) catch continue;
+                        var covers = false;
+                        for (node_pattern.labels) |label_name| {
+                            if (std.mem.eql(u8, label_name, resolved.scope)) {
+                                covers = true;
+                                break;
+                            }
+                        }
+                        if (!covers) continue;
+                        const est: u64 = if (info.query_text) |lit|
+                            (if (database) |db| db.ftsEstimateMatches(.node, resolved.scope, resolved.property, lit) else null) orelse 32
+                        else
+                            32;
+                        if (best_fts_rows == null or est < best_fts_rows.?) best_fts_rows = est;
+                    }
+                    if (best_fts_rows) |rows| return .{ .tier = 3, .rows = rows };
+                }
+            }
+        }
+
+        // Tier 4: Pushable thresholded VectorSearch
+        if (num_nodes > 1 and allow_vector_pushdown) {
+            if (node_var_name) |variable_name| {
+                if (where_hint) |condition| {
+                    if (self.findPushableVectorConjunct(variable_name, condition) != null) {
+                        return .{ .tier = 4, .rows = 64 };
+                    }
+                }
+            }
+        }
+
+        // Tier 5 & 6: Ordered node property range scan / ORDER BY index scan
+        if (node_pattern.labels.len > 0) {
+            if (node_var_name) |variable_name| {
+                if (self.peekRangeScanTier(variable_name, node_pattern.labels, where_hint, op_is_null)) |tier| {
+                    return .{ .tier = tier, .rows = if (tier == 5) 128 else 256 };
+                }
+            }
+        }
+
+        // Check EdgeRangeScan / EdgeTypeScan eligibility at node 0 when unlabelled
+        if (node_idx == 0 and num_nodes > 1 and op_is_null and
+            node_pattern.labels.len == 0 and node_pattern.properties == null and node_pattern.label_expr == null and
+            !match_edges.anyPlannedBefore(match_edges.edge_base))
+        {
+            const edge_0 = pattern.elements[1].edge;
+            if (edge_0.quantifier == null and edge_0.types.len > 0 and edge_0.direction != .both and !next_node_pre_bound) {
+                if (edge_0.types.len == 1) {
+                    if ((self.chooseEdgeRangeScan(edge_0.types[0], edge_0.variable, edge_0.properties, where_hint) catch null) != null) {
+                        return .{ .tier = 5, .rows = 128 };
+                    }
+                }
+                return .{ .tier = 8, .rows = 1_000_000 };
+            }
+        }
+
+        // Tier 7: LabelScan
+        if (node_pattern.labels.len > 0) {
+            const smallest = self.smallestLabelEstimate(node_pattern.labels);
+            const has_inline_filter = (node_pattern.properties != null and node_pattern.properties.?.len > 0) or
+                node_pattern.label_expr != null;
+            return .{
+                .tier = 7,
+                .rows = smallest.count,
+                .has_inline_filter = has_inline_filter,
+            };
+        }
+
+        // Tier 9: AllNodesScan
+        return .{ .tier = 9, .rows = std.math.maxInt(u64) };
+    }
+
+    fn allInlinePropertiesIndependent(node_pattern: *const ast.NodePattern) bool {
+        const props = node_pattern.properties orelse return true;
+        for (props) |prop| {
+            if (!isIndependentExpression(prop.value)) return false;
+        }
+        return true;
+    }
+
+    fn appendNodeInlineAndLabelExprFilters(
+        self: *Self,
+        input_op: Operator,
+        slot: u8,
+        node_pattern: *const ast.NodePattern,
+    ) PlannerError!Operator {
+        var op = input_op;
+        var node_var_name = node_pattern.variable;
+        if (node_pattern.properties) |props| {
+            if (node_var_name == null) {
+                node_var_name = try self.bindInternalVariable(slot, .node);
+            }
+            const var_name = node_var_name orelse return PlannerError.InvalidQuery;
+            for (props) |prop| {
+                const loc = node_pattern.location;
+                const var_expr = self.allocator.create(ast.Expression) catch return PlannerError.OutOfMemory;
+                var_expr.* = .{ .variable = .{ .name = var_name, .location = loc } };
+
+                const prop_access = self.allocator.create(ast.PropertyAccess) catch return PlannerError.OutOfMemory;
+                prop_access.* = .{ .object = var_expr, .property = prop.key, .location = loc };
+
+                const prop_expr = self.allocator.create(ast.Expression) catch return PlannerError.OutOfMemory;
+                prop_expr.* = .{ .property_access = prop_access };
+
+                const bin_expr = self.allocator.create(ast.BinaryExpr) catch return PlannerError.OutOfMemory;
+                bin_expr.* = .{ .left = prop_expr, .operator = .eq, .right = prop.value, .location = loc };
+
+                const predicate = self.allocator.create(ast.Expression) catch return PlannerError.OutOfMemory;
+                predicate.* = .{ .binary = bin_expr };
+
+                const prop_filter = filter_ops.Filter.init(self.allocator, op, predicate) catch return PlannerError.OutOfMemory;
+                op = prop_filter.operator();
+            }
+        }
+
+        if (node_pattern.label_expr) |labels| {
+            const var_name = node_var_name orelse try self.bindInternalVariable(slot, .node);
+            const subject = try self.newExpression(.{ .variable = .{ .name = var_name, .location = node_pattern.location } });
+            const label_test = self.allocator.create(ast.LabelTest) catch return PlannerError.OutOfMemory;
+            label_test.* = .{ .subject = subject, .labels = labels, .location = node_pattern.location };
+            const predicate = try self.newExpression(.{ .label_test = label_test });
+            const label_filter = filter_ops.Filter.init(self.allocator, op, predicate) catch return PlannerError.OutOfMemory;
+            op = label_filter.operator();
+        }
+        return op;
+    }
+
+    fn appendTargetNodeFilters(
+        self: *Self,
+        input_op: Operator,
+        slot: u8,
+        node_pattern: *const ast.NodePattern,
+    ) PlannerError!Operator {
+        var op = input_op;
+        if (node_pattern.labels.len > 0) {
+            const symbol_table = self.storage.symbol_table orelse return PlannerError.MissingStorage;
+            for (node_pattern.labels) |label_name| {
+                const label_id = symbol_table.lookup(label_name) catch |err| switch (err) {
+                    symbols.SymbolError.NotFound => symbols.NULL_SYMBOL,
+                    else => return PlannerError.InternalError,
+                };
+                const label_filter = filter_ops.LabelFilter.init(self.allocator, op, slot, label_id) catch {
+                    return PlannerError.OutOfMemory;
+                };
+                label_filter.label_name = label_name;
+                op = label_filter.operator();
+            }
+        }
+        return self.appendNodeInlineAndLabelExprFilters(op, slot, node_pattern);
+    }
+
+    fn planAnchorNode(
+        self: *Self,
+        node_pattern: *const ast.NodePattern,
+        slot: u8,
+        already_populated_in_op: bool,
+        existing_op: ?Operator,
+        where_hint: ?*const ast.Expression,
+        push_vector: bool,
+        starts_with_all_nodes: *bool,
+    ) PlannerError!Operator {
+        const node_var_name = node_pattern.variable;
+        starts_with_all_nodes.* = false;
+
+        if (already_populated_in_op and existing_op != null) {
+            return self.appendTargetNodeFilters(existing_op.?, slot, node_pattern);
+        }
+
+        const id_seek: ?IdSeek = blk: {
+            const variable_name = node_var_name orelse break :blk null;
+            const condition = where_hint orelse break :blk null;
+            if (hasSearchConjunctOn(variable_name, condition)) break :blk null;
+            break :blk findWhereIdSeek(variable_name, condition);
+        };
+
+        const pushed_vector: ?ConjunctiveVector = if (push_vector and node_var_name != null and where_hint != null)
+            self.findPushableVectorConjunct(node_var_name.?, where_hint.?)
+        else
+            null;
+
+        var new_op: Operator = undefined;
+        if (node_pattern.labels.len > 0) {
+            _ = self.storage.label_index orelse return PlannerError.MissingStorage;
+            const symbol_table = self.storage.symbol_table orelse return PlannerError.MissingStorage;
+            const database = self.storage.database orelse return PlannerError.MissingStorage;
+
+            var scan_label_index: usize = 0;
+            var indexed_property: ?IndexedProperty = null;
+            if (id_seek == null) if (node_pattern.properties) |properties| {
+                search: for (node_pattern.labels, 0..) |label_name, label_idx| {
+                    for (properties) |property| {
+                        if (!isIndependentExpression(property.value)) continue;
+                        if (database.hasNodePropertyIndex(label_name, property.key) catch false) {
+                            scan_label_index = label_idx;
+                            indexed_property = .{
+                                .name = property.key,
+                                .value = property.value,
+                            };
+                            break :search;
+                        }
+                    }
+                }
+            };
+            if (indexed_property == null and id_seek == null) {
+                if (node_var_name) |variable_name| {
+                    if (where_hint) |condition| {
+                        if (self.findWherePropertyIndex(variable_name, node_pattern.labels, condition)) |candidate| {
+                            scan_label_index = candidate.label_index;
+                            indexed_property = .{
+                                .name = candidate.property_name,
+                                .value = candidate.value,
+                            };
+                        }
+                    }
+                }
+            }
+
+            var fts_candidates: [MAX_FTS_DISJUNCTS][]const fts_ops.Search = undefined;
+            var fts_candidate_count: usize = 0;
+            if (indexed_property == null and id_seek == null) {
+                if (node_var_name) |variable_name| {
+                    if (where_hint) |condition| {
+                        var seek_infos: [MAX_FTS_DISJUNCTS]FtsSearchInfo = undefined;
+                        var seek_count: usize = 0;
+                        self.collectWhereFtsSeeks(variable_name, condition, &seek_infos, &seek_count);
+
+                        var seek_label: ?[]const u8 = null;
+                        for (seek_infos[0..seek_count]) |info| {
+                            const resolved = self.resolveFtsIndex(info) catch continue;
+                            var search = resolved;
+                            search.param_name = info.param_name;
+                            search.literal_query = info.query_text;
+                            if (seek_label) |chosen_label| {
+                                if (!std.mem.eql(u8, chosen_label, search.scope)) continue;
+                            }
+                            for (node_pattern.labels, 0..) |label_name, label_idx| {
+                                if (!std.mem.eql(u8, label_name, search.scope)) continue;
+                                const group = self.allocator.alloc(fts_ops.Search, 1) catch {
+                                    return PlannerError.OutOfMemory;
+                                };
+                                group[0] = search;
+                                fts_candidates[fts_candidate_count] = group;
+                                fts_candidate_count += 1;
+                                if (seek_label == null) {
+                                    seek_label = search.scope;
+                                    scan_label_index = label_idx;
+                                }
+                                break;
+                            }
+                            if (fts_candidate_count == fts_candidates.len) break;
+                        }
+                    }
+                }
+            }
+
+            var range_choice: ?RangeChoice = null;
+            if (indexed_property == null and fts_candidate_count == 0 and id_seek == null) {
+                if (node_var_name) |variable_name| {
+                    range_choice = try self.chooseRangeScan(variable_name, node_pattern.labels, where_hint, existing_op == null);
+                    if (range_choice) |choice| scan_label_index = choice.label_index;
+                }
+            }
+
+            if (indexed_property == null and fts_candidate_count == 0 and range_choice == null and id_seek == null and node_pattern.labels.len > 1) {
+                scan_label_index = self.smallestLabelEstimate(node_pattern.labels).index;
+            }
+
+            const scan_label_name = node_pattern.labels[scan_label_index];
+            const label_id = symbol_table.lookup(scan_label_name) catch |err| switch (err) {
+                symbols.SymbolError.NotFound => symbols.NULL_SYMBOL,
+                else => return PlannerError.InternalError,
+            };
+
+            new_op = if (id_seek) |seek| blk: {
+                const id_scan = scan_ops.NodeIdSeek.init(self.allocator, slot, seek.value, seek.list, database) catch
+                    return PlannerError.OutOfMemory;
+                self.last_scan_kind = .node_id_seek;
+                break :blk id_scan.operator();
+            } else if (fts_candidate_count > 0) blk: {
+                const owned = self.allocator.alloc([]const fts_ops.Search, fts_candidate_count) catch {
+                    return PlannerError.OutOfMemory;
+                };
+                @memcpy(owned, fts_candidates[0..fts_candidate_count]);
+                const seek = fts_ops.FtsIndexSeek.init(
+                    self.allocator,
+                    slot,
+                    owned,
+                    fts_ops.NO_RESULT_LIMIT,
+                    database,
+                ) catch return PlannerError.OutOfMemory;
+                self.last_scan_kind = .fts_index_seek;
+                if (fts_candidate_count == 1) {
+                    self.fts_seeks[slot] = fts_candidates[0][0];
+                    self.fts_seek_ops[slot] = seek;
+                    self.fts_seek_mask |= @as(u16, 1) << @intCast(slot);
+                }
+                break :blk seek.operator();
+            } else if (indexed_property) |property| blk: {
+                const property_scan = scan_ops.PropertyIndexScan.init(
+                    self.allocator,
+                    slot,
+                    scan_label_name,
+                    property.name,
+                    property.value,
+                    database,
+                ) catch return PlannerError.OutOfMemory;
+                self.last_scan_kind = .property_index_scan;
+                break :blk property_scan.operator();
+            } else if (range_choice) |choice| blk: {
+                const range_scan = range_ops.IndexRangeScan.init(
+                    self.allocator,
+                    slot,
+                    scan_label_name,
+                    choice.property,
+                    choice.conditions,
+                    choice.descending,
+                    database,
+                ) catch return PlannerError.OutOfMemory;
+                range_scan.id_order = choice.id_order;
+                self.last_scan_kind = if (choice.conditions.len == 0) .property_order_scan else .property_range_scan;
+                break :blk range_scan.operator();
+            } else blk: {
+                const label_scan = scan_ops.LabelScan.init(self.allocator, slot, label_id, database) catch {
+                    return PlannerError.OutOfMemory;
+                };
+                label_scan.label_name = scan_label_name;
+                self.last_scan_kind = .label_scan;
+                break :blk label_scan.operator();
+            };
+
+            for (node_pattern.labels, 0..) |label_name, label_idx| {
+                if (label_idx == scan_label_index and id_seek == null) continue;
+                const extra_id = symbol_table.lookup(label_name) catch |err| switch (err) {
+                    symbols.SymbolError.NotFound => symbols.NULL_SYMBOL,
+                    else => return PlannerError.InternalError,
+                };
+                const extra_filter = filter_ops.LabelFilter.init(self.allocator, new_op, slot, extra_id) catch {
+                    return PlannerError.OutOfMemory;
+                };
+                extra_filter.label_name = label_name;
+                new_op = extra_filter.operator();
+            }
+        } else if (id_seek) |seek| {
+            const database = self.storage.database orelse return PlannerError.MissingStorage;
+            const id_scan = scan_ops.NodeIdSeek.init(self.allocator, slot, seek.value, seek.list, database) catch
+                return PlannerError.OutOfMemory;
+            self.last_scan_kind = .node_id_seek;
+            new_op = id_scan.operator();
+        } else {
+            _ = self.storage.node_tree orelse return PlannerError.MissingStorage;
+            const database = self.storage.database orelse return PlannerError.MissingStorage;
+            const all_scan = scan_ops.AllNodesScan.init(self.allocator, slot, database) catch {
+                return PlannerError.OutOfMemory;
+            };
+            new_op = all_scan.operator();
+            starts_with_all_nodes.* = existing_op == null and pushed_vector == null and
+                node_pattern.properties == null and node_pattern.label_expr == null;
+        }
+
+        const inline_independent = existing_op == null or allInlinePropertiesIndependent(node_pattern);
+        if (inline_independent) {
+            new_op = try self.appendNodeInlineAndLabelExprFilters(new_op, slot, node_pattern);
+            if (pushed_vector) |pv| {
+                new_op = try self.planVectorSearch(new_op, pv.info, .{});
+                self.pushed_vector_slot_mask |= slotBit(slot);
+                self.vector_pushed_downs += 1;
+                self.consumed_conjuncts.append(self.allocator, pv.expr) catch return PlannerError.OutOfMemory;
+            }
+        }
+
+        var combined_op: Operator = if (existing_op) |prev_op| blk: {
+            const cross = cross_product_ops.CrossProduct.init(self.allocator, prev_op, new_op) catch {
+                return PlannerError.OutOfMemory;
+            };
+            break :blk cross.operator();
+        } else new_op;
+
+        if (!inline_independent) {
+            combined_op = try self.appendNodeInlineAndLabelExprFilters(combined_op, slot, node_pattern);
+            if (pushed_vector) |pv| {
+                combined_op = try self.planVectorSearch(combined_op, pv.info, .{});
+                self.pushed_vector_slot_mask |= slotBit(slot);
+                self.vector_pushed_downs += 1;
+                self.consumed_conjuncts.append(self.allocator, pv.expr) catch return PlannerError.OutOfMemory;
+            }
+        }
+
+        return combined_op;
+    }
+
+    fn planEdgeStep(
+        self: *Self,
+        input_op: Operator,
+        pattern: ast.Pattern,
+        local_edge_index: usize,
+        edge_pattern: *const ast.EdgePattern,
+        source_slot: u8,
+        target_slot: u8,
+        ast_left_slot: u8,
+        ast_right_slot: u8,
+        target_is_bound: bool,
+        reverse_traversal: bool,
+        allow_type_scan: bool,
+        where_hint: ?*const ast.Expression,
+        match_edges: *MatchEdges,
+        out_path_step: *path_ops.Step,
+    ) PlannerError!Operator {
+        var op = input_op;
+
+        var edge_slot: ?u8 = null;
+        var edge_var_name: ?[]const u8 = null;
+        var rels_slot: ?u8 = null;
+        var rels_name: ?[]const u8 = null;
+        if (edge_pattern.quantifier != null and (edge_pattern.variable != null or edge_pattern.properties != null)) {
+            rels_slot = try self.allocateNamedSlot(edge_pattern.variable);
+            if (edge_pattern.variable) |name| {
+                try self.bindVariable(name, rels_slot.?, .alias);
+                rels_name = name;
+            } else {
+                rels_name = try self.bindInternalVariable(rels_slot.?, .alias);
+            }
+        } else if (edge_pattern.variable) |name| {
+            edge_slot = try self.allocateNamedSlot(name);
+            try self.bindVariable(name, edge_slot.?, .edge);
+            edge_var_name = name;
+            self.pattern_edge_types.put(name, edge_pattern.types) catch {
+                return PlannerError.OutOfMemory;
+            };
+            if (edge_pattern.types.len > 0) {
+                self.edge_bindings.put(name, .{
+                    .source_slot = if (edge_pattern.direction == .incoming) ast_right_slot else ast_left_slot,
+                    .target_slot = if (edge_pattern.direction == .incoming) ast_left_slot else ast_right_slot,
+                    .edge_type = edge_pattern.types[0],
+                }) catch return PlannerError.OutOfMemory;
+            }
+        } else if (edge_pattern.properties) |props| {
+            if (props.len > 0) {
+                edge_slot = try self.allocateSlot();
+                edge_var_name = try self.bindInternalVariable(edge_slot.?, .edge);
+            }
+        }
+
+        if (edge_slot == null and pattern.path_variable != null and edge_pattern.quantifier == null) {
+            edge_slot = try self.allocateSlot();
+            _ = try self.bindInternalVariable(edge_slot.?, .edge);
+        }
+
+        const global_edge_index = match_edges.edge_base + local_edge_index;
+        var path_slot: ?u8 = null;
+        if (edge_pattern.quantifier != null) {
+            if (match_edges.needsSlot(global_edge_index)) {
+                path_slot = try self.allocateSlot();
+                _ = try self.bindInternalVariable(path_slot.?, .alias);
+            }
+            match_edges.slots[global_edge_index] = path_slot;
+        } else {
+            if (edge_slot == null and match_edges.needsSlot(global_edge_index)) {
+                edge_slot = try self.allocateSlot();
+                _ = try self.bindInternalVariable(edge_slot.?, .edge);
+            }
+            match_edges.slots[global_edge_index] = edge_slot;
+        }
+        const distinct_from = try match_edges.distinctFrom(self.allocator, global_edge_index);
+        match_edges.planned_flags[global_edge_index] = true;
+
+        const edge_types = try self.resolveEdgeTypes(edge_pattern.types);
+        const expand_dir: expand_ops.ExpandDirection = switch (edge_pattern.direction) {
+            .outgoing => if (reverse_traversal) .incoming else .outgoing,
+            .incoming => if (reverse_traversal) .outgoing else .incoming,
+            .both => .both,
+        };
+
+        _ = self.storage.edge_store orelse return PlannerError.MissingStorage;
+        const database = self.storage.database orelse return PlannerError.MissingStorage;
+
+        const type_scan = allow_type_scan and !reverse_traversal and local_edge_index == 0 and
+            edge_pattern.quantifier == null and edge_types.len > 0 and
+            expand_dir != .both and !target_is_bound and distinct_from.len == 0;
+        const edge_range = if (type_scan and edge_types.len == 1)
+            try self.chooseEdgeRangeScan(edge_pattern.types[0], edge_var_name, edge_pattern.properties, where_hint)
+        else
+            null;
+
+        if (edge_range) |choice| {
+            op.deinit(self.allocator);
+            const scan = range_ops.IndexRangeScan.init(
+                self.allocator,
+                source_slot,
+                edge_pattern.types[0],
+                choice.property,
+                choice.conditions,
+                false,
+                database,
+            ) catch return PlannerError.OutOfMemory;
+            scan.edges = .{ .end_slot = target_slot, .edge_slot = edge_slot, .incoming = expand_dir == .incoming };
+            op = scan.operator();
+            self.last_scan_kind = .edge_range_scan;
+            if (pattern.path_variable != null) {
+                out_path_step.* = .{ .single = .{ .edge_slot = edge_slot.?, .node_slot = ast_right_slot } };
+            }
+        } else if (type_scan) {
+            op.deinit(self.allocator);
+            const scan = edge_type_scan_ops.EdgeTypeScan.init(
+                self.allocator,
+                source_slot,
+                target_slot,
+                edge_slot,
+                edge_types,
+                expand_dir == .incoming,
+                database,
+            ) catch return PlannerError.OutOfMemory;
+            scan.type_names = edge_pattern.types;
+            op = scan.operator();
+            self.last_scan_kind = .edge_type_scan;
+            if (pattern.path_variable != null) {
+                out_path_step.* = .{ .single = .{ .edge_slot = edge_slot.?, .node_slot = ast_right_slot } };
+            }
+        } else if (edge_pattern.quantifier) |quant| {
+            const var_expand = var_expand_ops.VariableLengthExpand.init(
+                self.allocator,
+                op,
+                source_slot,
+                target_slot,
+                .{ .types = edge_types, .type_names = edge_pattern.types, .distinct_from = distinct_from, .target_bound = target_is_bound },
+                expand_dir,
+                database,
+                quant.min_hops,
+                quant.max_hops,
+            ) catch {
+                return PlannerError.OutOfMemory;
+            };
+            var_expand.path_slot = path_slot;
+            var_expand.rels_slot = rels_slot;
+            var_expand.reverse_walk_output = reverse_traversal;
+            if (pattern.path_variable != null) {
+                const walk_slot = try self.allocateSlot();
+                _ = try self.bindInternalVariable(walk_slot, .alias);
+                var_expand.walk_slot = walk_slot;
+                out_path_step.* = .{ .walk = walk_slot };
+            }
+            op = var_expand.operator();
+        } else {
+            const expand = expand_ops.Expand.init(
+                self.allocator,
+                op,
+                source_slot,
+                target_slot,
+                edge_slot,
+                .{ .types = edge_types, .type_names = edge_pattern.types, .distinct_from = distinct_from, .target_bound = target_is_bound },
+                expand_dir,
+                database,
+            ) catch {
+                return PlannerError.OutOfMemory;
+            };
+            if (pattern.path_variable != null) {
+                out_path_step.* = .{ .single = .{ .edge_slot = edge_slot.?, .node_slot = ast_right_slot } };
+            }
+            op = expand.operator();
+        }
+
+        if (edge_pattern.quantifier != null) {
+            if (edge_pattern.properties) |props| {
+                if (props.len > 0) op = try self.filterEachRelationship(op, rels_name.?, props, edge_pattern.location);
+            }
+        } else if (edge_pattern.properties) |props| {
+            const var_name = edge_var_name orelse return PlannerError.InvalidQuery;
+            const loc = edge_pattern.location;
+            for (props) |prop| {
+                const var_expr = self.allocator.create(ast.Expression) catch return PlannerError.OutOfMemory;
+                var_expr.* = .{ .variable = .{ .name = var_name, .location = loc } };
+
+                const prop_access = self.allocator.create(ast.PropertyAccess) catch return PlannerError.OutOfMemory;
+                prop_access.* = .{ .object = var_expr, .property = prop.key, .location = loc };
+
+                const prop_expr = self.allocator.create(ast.Expression) catch return PlannerError.OutOfMemory;
+                prop_expr.* = .{ .property_access = prop_access };
+
+                const bin_expr = self.allocator.create(ast.BinaryExpr) catch return PlannerError.OutOfMemory;
+                bin_expr.* = .{ .left = prop_expr, .operator = .eq, .right = prop.value, .location = loc };
+
+                const predicate = self.allocator.create(ast.Expression) catch return PlannerError.OutOfMemory;
+                predicate.* = .{ .binary = bin_expr };
+
+                const prop_filter = filter_ops.Filter.init(self.allocator, op, predicate) catch return PlannerError.OutOfMemory;
+                op = prop_filter.operator();
+            }
+        }
+
+        return op;
+    }
 
     /// Plan a single pattern
     fn planPattern(
@@ -1233,608 +2026,174 @@ pub const QueryPlanner = struct {
         where_hint: ?*const ast.Expression,
         match_edges: *MatchEdges,
     ) PlannerError!Operator {
+        return self.planPatternWithOptions(pattern, input, where_hint, match_edges, false);
+    }
+
+    fn planPatternWithOptions(
+        self: *Self,
+        pattern: ast.Pattern,
+        input: ?Operator,
+        where_hint: ?*const ast.Expression,
+        match_edges: *MatchEdges,
+        allow_vector_pushdown: bool,
+    ) PlannerError!Operator {
         if (pattern.shortest != .none) return self.planShortestPath(pattern, input, where_hint, match_edges);
-        var op = input;
-        var prev_node_slot: ?u8 = null;
-        // The pattern starts with a scan of every node and nothing on top of
-        // it, which a relationship type can replace.
-        var starts_with_all_nodes = false;
-        // A named path is put together from the slots its pattern fills.
-        var path_start: ?u8 = null;
-        var path_steps: std.ArrayList(path_ops.Step) = .empty;
+        if (pattern.elements.len == 0 or pattern.elements.len % 2 == 0) return PlannerError.InvalidQuery;
 
-        for (pattern.elements, 0..) |element, element_index| {
-            switch (element) {
-                .node => |node_pattern| {
-                    // A node variable bound earlier (in this clause or a
-                    // previous one) is that same node: no scan, only checks.
-                    const bound_slot: ?u8 = if (node_pattern.variable) |name| self.boundNodeSlot(name) else null;
+        const num_nodes = (pattern.elements.len + 1) / 2;
+        const num_edges = pattern.elements.len / 2;
 
-                    // If prev_node_slot is set, this node follows an edge.
-                    // Use the target slot from the Expand operator instead of allocating a new slot.
-                    const slot = if (prev_node_slot != null and op != null)
-                        prev_node_slot.? // Use target slot from preceding edge's Expand
-                    else if (bound_slot) |bound|
-                        bound
-                    else
-                        try self.allocateNamedSlot(node_pattern.variable);
-                    var node_var_name: ?[]const u8 = null;
+        // Pre-bind node slots and pattern_labels in left-to-right pattern order
+        // so slot assignment remains deterministic regardless of which node is
+        // chosen as the anchor, and cost estimation can resolve FTS and vector
+        // predicates on every node in the pattern.
+        var populated_slots: u16 = if (input != null) self.used_slots else 0;
+        const node_slots = self.allocator.alloc(u8, num_nodes) catch return PlannerError.OutOfMemory;
+        const node_pre_bound = self.allocator.alloc(bool, num_nodes) catch return PlannerError.OutOfMemory;
 
-                    // Bind variable if present
-                    if (node_pattern.variable) |name| {
-                        node_var_name = name;
-                        if (bound_slot == null) {
-                            try self.bindVariable(name, slot, .node);
-                        }
-                        if (bound_slot == null or node_pattern.labels.len > 0) {
-                            self.pattern_labels.put(name, node_pattern.labels) catch {
-                                return PlannerError.OutOfMemory;
-                            };
-                        }
-                    }
+        for (0..num_nodes) |i| {
+            const elem = pattern.elements[i * 2];
+            const node_pattern = switch (elem) {
+                .node => |n| n,
+                .edge => return PlannerError.InvalidQuery,
+            };
+            const existing_slot: ?u8 = if (node_pattern.variable) |name| self.boundNodeSlot(name) else null;
+            const was_in_input = if (existing_slot) |s| (populated_slots & slotBit(s)) != 0 else false;
+            node_pre_bound[i] = was_in_input;
 
-                    // Determine if we need to create a scan or filter
-                    const is_target_of_edge = prev_node_slot != null and op != null;
+            const slot = existing_slot orelse try self.allocateNamedSlot(node_pattern.variable);
+            node_slots[i] = slot;
 
-                    // `WHERE id(n) = k` names the node outright: read it, and
-                    // nothing else, whatever indexes the pattern could use.
-                    // Not beside a vector or full-text search, which plans its
-                    // own access path from the WHERE.
-                    const id_seek: ?IdSeek = blk: {
-                        const variable_name = node_var_name orelse break :blk null;
-                        const condition = where_hint orelse break :blk null;
-                        if (hasSearchConjunctOn(variable_name, condition)) break :blk null;
-                        break :blk findWhereIdSeek(variable_name, condition);
-                    };
-
-                    if (is_target_of_edge or (bound_slot != null and op != null)) {
-                        // The node comes from the input: the target of an
-                        // Expand, or a node bound earlier. Labels the pattern
-                        // names are checked with filters.
-                        if (node_pattern.labels.len > 0) {
-                            const symbol_table = self.storage.symbol_table orelse return PlannerError.MissingStorage;
-                            const label_id = symbol_table.lookup(node_pattern.labels[0]) catch |err| switch (err) {
-                                symbols.SymbolError.NotFound => symbols.NULL_SYMBOL,
-                                else => return PlannerError.InternalError,
-                            };
-
-                            // Create a label filter for the target node
-                            const label_filter = filter_ops.LabelFilter.init(self.allocator, op.?, slot, label_id) catch {
-                                return PlannerError.OutOfMemory;
-                            };
-                            label_filter.label_name = node_pattern.labels[0];
-                            op = label_filter.operator();
-
-                            // Chain filters for additional labels (AND semantics)
-                            for (node_pattern.labels[1..]) |label_name| {
-                                const extra_id = symbol_table.lookup(label_name) catch |err| switch (err) {
-                                    symbols.SymbolError.NotFound => symbols.NULL_SYMBOL,
-                                    else => return PlannerError.InternalError,
-                                };
-                                const extra_filter = filter_ops.LabelFilter.init(self.allocator, op.?, slot, extra_id) catch {
-                                    return PlannerError.OutOfMemory;
-                                };
-                                extra_filter.label_name = label_name;
-                                op = extra_filter.operator();
-                            }
-                        }
-                        // If no labels, no filter needed - just use the Expand output as-is
-                    } else if (node_pattern.labels.len > 0) {
-                        // Node with labels - create a label scan
-                        _ = self.storage.label_index orelse return PlannerError.MissingStorage;
-                        const symbol_table = self.storage.symbol_table orelse return PlannerError.MissingStorage;
-
-                        const database = self.storage.database orelse return PlannerError.MissingStorage;
-                        var scan_label_index: usize = 0;
-                        var indexed_property: ?IndexedProperty = null;
-                        if (id_seek == null) if (node_pattern.properties) |properties| {
-                            search: for (node_pattern.labels, 0..) |label_name, label_idx| {
-                                for (properties) |property| {
-                                    if (!isIndependentExpression(property.value)) continue;
-                                    if (database.hasNodePropertyIndex(label_name, property.key) catch false) {
-                                        scan_label_index = label_idx;
-                                        indexed_property = .{
-                                            .name = property.key,
-                                            .value = property.value,
-                                        };
-                                        break :search;
-                                    }
-                                }
-                            }
-                        };
-                        if (indexed_property == null and id_seek == null) {
-                            if (node_var_name) |variable_name| {
-                                if (where_hint) |condition| {
-                                    if (self.findWherePropertyIndex(
-                                        variable_name,
-                                        node_pattern.labels,
-                                        condition,
-                                    )) |candidate| {
-                                        scan_label_index = candidate.label_index;
-                                        indexed_property = .{
-                                            .name = candidate.property_name,
-                                            .value = candidate.value,
-                                        };
-                                    }
-                                }
-                            }
-                        }
-
-                        // A declared full-text index answers the question and
-                        // names the label, so seeking it replaces the label scan
-                        // rather than sitting on top of one.
-                        var fts_candidates: [MAX_FTS_DISJUNCTS][]const fts_ops.Search = undefined;
-                        var fts_candidate_count: usize = 0;
-                        if (indexed_property == null and id_seek == null) {
-                            if (node_var_name) |variable_name| {
-                                if (where_hint) |condition| {
-                                    var seek_infos: [MAX_FTS_DISJUNCTS]FtsSearchInfo = undefined;
-                                    var seek_count: usize = 0;
-                                    self.collectWhereFtsSeeks(variable_name, condition, &seek_infos, &seek_count);
-
-                                    // Every candidate has to cover the same label.
-                                    //
-                                    // The label the access path guarantees is the
-                                    // one whose filter is skipped below. Which
-                                    // candidate runs is decided when the query
-                                    // runs, so candidates on different labels
-                                    // would mean skipping a filter for a label the
-                                    // chosen one does not guarantee, and returning
-                                    // entities that lack it. Keeping them to one
-                                    // label costs nothing in practice: two
-                                    // properties of the same label is the shape
-                                    // this exists for.
-                                    var seek_label: ?[]const u8 = null;
-                                    for (seek_infos[0..seek_count]) |info| {
-                                        const resolved = self.resolveFtsIndex(info) catch continue;
-                                        var search = resolved;
-                                        search.param_name = info.param_name;
-                                        search.literal_query = info.query_text;
-                                        if (seek_label) |chosen_label| {
-                                            if (!std.mem.eql(u8, chosen_label, search.scope)) continue;
-                                        }
-                                        // Only when the index covers a label this
-                                        // pattern actually asks for.
-                                        for (node_pattern.labels, 0..) |label_name, label_idx| {
-                                            if (!std.mem.eql(u8, label_name, search.scope)) continue;
-                                            const group = self.allocator.alloc(fts_ops.Search, 1) catch {
-                                                return PlannerError.OutOfMemory;
-                                            };
-                                            group[0] = search;
-                                            fts_candidates[fts_candidate_count] = group;
-                                            fts_candidate_count += 1;
-                                            if (seek_label == null) {
-                                                seek_label = search.scope;
-                                                scan_label_index = label_idx;
-                                            }
-                                            break;
-                                        }
-                                        if (fts_candidate_count == fts_candidates.len) break;
-                                    }
-                                }
-                            }
-                        }
-
-                        // An ordered index answers ranges, and reads in order.
-                        var range_choice: ?RangeChoice = null;
-                        if (indexed_property == null and fts_candidate_count == 0 and id_seek == null) {
-                            if (node_var_name) |variable_name| {
-                                range_choice = try self.chooseRangeScan(variable_name, node_pattern.labels, where_hint, op == null);
-                                if (range_choice) |choice| scan_label_index = choice.label_index;
-                            }
-                        }
-
-                        const scan_label_name = node_pattern.labels[scan_label_index];
-                        const label_id = symbol_table.lookup(scan_label_name) catch |err| switch (err) {
-                            symbols.SymbolError.NotFound => symbols.NULL_SYMBOL,
-                            else => return PlannerError.InternalError,
-                        };
-
-                        var new_op: Operator = if (id_seek) |seek| blk: {
-                            const id_scan = scan_ops.NodeIdSeek.init(self.allocator, slot, seek.value, seek.list, database) catch
-                                return PlannerError.OutOfMemory;
-                            self.last_scan_kind = .node_id_seek;
-                            break :blk id_scan.operator();
-                        } else if (fts_candidate_count > 0) blk: {
-                            const owned = self.allocator.alloc([]const fts_ops.Search, fts_candidate_count) catch {
-                                return PlannerError.OutOfMemory;
-                            };
-                            @memcpy(owned, fts_candidates[0..fts_candidate_count]);
-                            const seek = fts_ops.FtsIndexSeek.init(
-                                self.allocator,
-                                slot,
-                                owned,
-                                fts_ops.NO_RESULT_LIMIT,
-                                database,
-                            ) catch return PlannerError.OutOfMemory;
-                            self.last_scan_kind = .fts_index_seek;
-                            // With one candidate the seek always runs that
-                            // search, so it answers the predicate itself.
-                            if (fts_candidate_count == 1) {
-                                self.fts_seeks[slot] = fts_candidates[0][0];
-                                self.fts_seek_ops[slot] = seek;
-                                self.fts_seek_mask |= @as(u16, 1) << @intCast(slot);
-                            }
-                            break :blk seek.operator();
-                        } else if (indexed_property) |property| blk: {
-                            const property_scan = scan_ops.PropertyIndexScan.init(
-                                self.allocator,
-                                slot,
-                                scan_label_name,
-                                property.name,
-                                property.value,
-                                database,
-                            ) catch return PlannerError.OutOfMemory;
-                            self.last_scan_kind = .property_index_scan;
-                            break :blk property_scan.operator();
-                        } else if (range_choice) |choice| blk: {
-                            const range_scan = range_ops.IndexRangeScan.init(
-                                self.allocator,
-                                slot,
-                                scan_label_name,
-                                choice.property,
-                                choice.conditions,
-                                choice.descending,
-                                database,
-                            ) catch return PlannerError.OutOfMemory;
-                            range_scan.id_order = choice.id_order;
-                            self.last_scan_kind = if (choice.conditions.len == 0) .property_order_scan else .property_range_scan;
-                            break :blk range_scan.operator();
-                        } else blk: {
-                            const label_scan = scan_ops.LabelScan.init(self.allocator, slot, label_id, database) catch {
-                                return PlannerError.OutOfMemory;
-                            };
-                            label_scan.label_name = scan_label_name;
-                            self.last_scan_kind = .label_scan;
-                            break :blk label_scan.operator();
-                        };
-
-                        // Chain filters for additional labels (AND semantics);
-                        // a seek by id guarantees none of them.
-                        for (node_pattern.labels, 0..) |label_name, label_idx| {
-                            if (label_idx == scan_label_index and id_seek == null) continue;
-                            const extra_id = symbol_table.lookup(label_name) catch |err| switch (err) {
-                                symbols.SymbolError.NotFound => symbols.NULL_SYMBOL,
-                                else => return PlannerError.InternalError,
-                            };
-                            const extra_filter = filter_ops.LabelFilter.init(self.allocator, op: {
-                                break :op new_op;
-                            }, slot, extra_id) catch {
-                                return PlannerError.OutOfMemory;
-                            };
-                            extra_filter.label_name = label_name;
-                            new_op = extra_filter.operator();
-                        }
-
-                        // If there's an existing operator from a previous disconnected pattern, cross join
-                        if (op) |existing_op| {
-                            const cross = cross_product_ops.CrossProduct.init(self.allocator, existing_op, new_op) catch {
-                                return PlannerError.OutOfMemory;
-                            };
-                            op = cross.operator();
-                        } else {
-                            op = new_op;
-                        }
-                    } else if (id_seek) |seek| {
-                        // No labels: the seek alone, or crossed with what came before.
-                        const database = self.storage.database orelse return PlannerError.MissingStorage;
-                        const id_scan = scan_ops.NodeIdSeek.init(self.allocator, slot, seek.value, seek.list, database) catch
-                            return PlannerError.OutOfMemory;
-                        self.last_scan_kind = .node_id_seek;
-                        if (op) |existing_op| {
-                            const cross = cross_product_ops.CrossProduct.init(self.allocator, existing_op, id_scan.operator()) catch {
-                                return PlannerError.OutOfMemory;
-                            };
-                            op = cross.operator();
-                        } else {
-                            op = id_scan.operator();
-                        }
-                    } else if (op == null) {
-                        // All nodes scan (no labels, no previous operator)
-                        _ = self.storage.node_tree orelse return PlannerError.MissingStorage;
-                        const database = self.storage.database orelse return PlannerError.MissingStorage;
-                        const all_scan = scan_ops.AllNodesScan.init(self.allocator, slot, database) catch {
-                            return PlannerError.OutOfMemory;
-                        };
-                        op = all_scan.operator();
-                        starts_with_all_nodes = element_index == 0 and node_pattern.properties == null and node_pattern.label_expr == null;
-                    } else {
-                        // No labels but existing operator — cross join with all nodes scan
-                        _ = self.storage.node_tree orelse return PlannerError.MissingStorage;
-                        const database = self.storage.database orelse return PlannerError.MissingStorage;
-                        const all_scan = scan_ops.AllNodesScan.init(self.allocator, slot, database) catch {
-                            return PlannerError.OutOfMemory;
-                        };
-                        const cross = cross_product_ops.CrossProduct.init(self.allocator, op.?, all_scan.operator()) catch {
-                            return PlannerError.OutOfMemory;
-                        };
-                        op = cross.operator();
-                    }
-
-                    // Add property filters for inline properties: {key: value} → Filter(n.key = value)
-                    if (node_pattern.properties) |props| {
-                        if (node_var_name == null) {
-                            // Anonymous node with inline properties still
-                            // needs a bound slot for synthesized filters.
-                            node_var_name = try self.bindInternalVariable(slot, .node);
-                        }
-                        const var_name = node_var_name orelse return PlannerError.InvalidQuery;
-                        for (props) |prop| {
-                            // Synthesize: variable.property = value
-                            const loc = node_pattern.location;
-
-                            // Create variable reference expression
-                            const var_expr = self.allocator.create(ast.Expression) catch return PlannerError.OutOfMemory;
-                            var_expr.* = .{ .variable = .{ .name = var_name, .location = loc } };
-
-                            // Create property access expression (var.key)
-                            const prop_access = self.allocator.create(ast.PropertyAccess) catch return PlannerError.OutOfMemory;
-                            prop_access.* = .{ .object = var_expr, .property = prop.key, .location = loc };
-
-                            const prop_expr = self.allocator.create(ast.Expression) catch return PlannerError.OutOfMemory;
-                            prop_expr.* = .{ .property_access = prop_access };
-
-                            // Create binary expression (prop_access = value)
-                            const bin_expr = self.allocator.create(ast.BinaryExpr) catch return PlannerError.OutOfMemory;
-                            bin_expr.* = .{ .left = prop_expr, .operator = .eq, .right = prop.value, .location = loc };
-
-                            const predicate = self.allocator.create(ast.Expression) catch return PlannerError.OutOfMemory;
-                            predicate.* = .{ .binary = bin_expr };
-
-                            const prop_filter = filter_ops.Filter.init(self.allocator, op.?, predicate) catch return PlannerError.OutOfMemory;
-                            op = prop_filter.operator();
-                        }
-                    }
-
-                    // What a label expression asks beyond the labels every
-                    // match has, `(n:A|B)`, is checked on each node.
-                    if (node_pattern.label_expr) |labels| {
-                        const var_name = node_var_name orelse try self.bindInternalVariable(slot, .node);
-                        const subject = try self.newExpression(.{ .variable = .{ .name = var_name, .location = node_pattern.location } });
-                        const label_test = self.allocator.create(ast.LabelTest) catch return PlannerError.OutOfMemory;
-                        label_test.* = .{ .subject = subject, .labels = labels, .location = node_pattern.location };
-                        const predicate = try self.newExpression(.{ .label_test = label_test });
-                        const label_filter = filter_ops.Filter.init(self.allocator, op.?, predicate) catch return PlannerError.OutOfMemory;
-                        op = label_filter.operator();
-                    }
-
-                    prev_node_slot = slot;
-                    if (path_start == null) path_start = slot;
-                },
-                .edge => |edge_pattern| {
-                    // Need previous node to expand from
-                    const source_slot = prev_node_slot orelse return PlannerError.InvalidQuery;
-                    // When the far end is a bound node, expand into it.
-                    const next_node: ?*const ast.NodePattern = if (element_index + 1 < pattern.elements.len) switch (pattern.elements[element_index + 1]) {
-                        .node => |n| n,
-                        .edge => null,
-                    } else null;
-                    const next_variable: ?[]const u8 = if (next_node) |n| n.variable else null;
-                    const bound_target: ?u8 = if (next_variable) |name| self.boundNodeSlot(name) else null;
-                    const target_slot = bound_target orelse try self.allocateNamedSlot(next_variable);
-
-                    // Optional edge variable
-                    var edge_slot: ?u8 = null;
-                    var edge_var_name: ?[]const u8 = null;
-                    // A variable-length relationship's variable is the list
-                    // of the relationships its path went through.
-                    var rels_slot: ?u8 = null;
-                    var rels_name: ?[]const u8 = null;
-                    if (edge_pattern.quantifier != null and (edge_pattern.variable != null or edge_pattern.properties != null)) {
-                        rels_slot = try self.allocateNamedSlot(edge_pattern.variable);
-                        if (edge_pattern.variable) |name| {
-                            try self.bindVariable(name, rels_slot.?, .alias);
-                            rels_name = name;
-                        } else {
-                            rels_name = try self.bindInternalVariable(rels_slot.?, .alias);
-                        }
-                    } else if (edge_pattern.variable) |name| {
-                        edge_slot = try self.allocateNamedSlot(name);
-                        try self.bindVariable(name, edge_slot.?, .edge);
-                        edge_var_name = name;
-                        // Every type the pattern named, because `-[r:A|B]->` has
-                        // to try each in turn the way a multi-label node does.
-                        self.pattern_edge_types.put(name, edge_pattern.types) catch {
-                            return PlannerError.OutOfMemory;
-                        };
-
-                        // Store edge binding metadata for DELETE support
-                        if (edge_pattern.types.len > 0) {
-                            self.edge_bindings.put(name, .{
-                                .source_slot = source_slot,
-                                .target_slot = target_slot,
-                                .edge_type = edge_pattern.types[0],
-                            }) catch return PlannerError.OutOfMemory;
-                        }
-                    } else if (edge_pattern.properties) |props| {
-                        // Anonymous relationship with inline properties still
-                        // needs an edge slot for property filtering.
-                        if (props.len > 0) {
-                            edge_slot = try self.allocateSlot();
-                            edge_var_name = try self.bindInternalVariable(edge_slot.?, .edge);
-                        }
-                    }
-
-                    // A named path needs every relationship it goes through.
-                    if (edge_slot == null and pattern.path_variable != null and edge_pattern.quantifier == null) {
-                        edge_slot = try self.allocateSlot();
-                        _ = try self.bindInternalVariable(edge_slot.?, .edge);
-                    }
-
-                    // Relationship uniqueness within the MATCH clause.
-                    const edge_index = match_edges.planned;
-                    match_edges.planned += 1;
-                    var path_slot: ?u8 = null;
-                    if (edge_pattern.quantifier != null) {
-                        // A path's edges go in a slot of their own, never in
-                        // the relationship's variable.
-                        if (match_edges.needsSlot(edge_index)) {
-                            path_slot = try self.allocateSlot();
-                            _ = try self.bindInternalVariable(path_slot.?, .alias);
-                        }
-                        match_edges.slots[edge_index] = path_slot;
-                    } else {
-                        if (edge_slot == null and match_edges.needsSlot(edge_index)) {
-                            edge_slot = try self.allocateSlot();
-                            _ = try self.bindInternalVariable(edge_slot.?, .edge);
-                        }
-                        match_edges.slots[edge_index] = edge_slot;
-                    }
-                    const distinct_from = try match_edges.distinctFrom(self.allocator, edge_index);
-
-                    // Every type the pattern accepts, as in `-[:A|B]->`.
-                    const edge_types = try self.resolveEdgeTypes(edge_pattern.types);
-
-                    // Map direction
-                    const expand_dir: expand_ops.ExpandDirection = switch (edge_pattern.direction) {
-                        .outgoing => .outgoing,
-                        .incoming => .incoming,
-                        .both => .both,
-                    };
-
-                    // Create expand operator (variable-length or regular)
-                    _ = self.storage.edge_store orelse return PlannerError.MissingStorage;
-                    const database = self.storage.database orelse return PlannerError.MissingStorage;
-
-                    // `(a)-[r:T]->(b)` from an unlabelled, unbound `a`: walk
-                    // the edges of those types once instead of expanding
-                    // every node.
-                    const type_scan = starts_with_all_nodes and element_index == 1 and
-                        edge_pattern.quantifier == null and edge_types.len > 0 and
-                        expand_dir != .both and bound_target == null and distinct_from.len == 0;
-                    const edge_range = if (type_scan and edge_types.len == 1)
-                        try self.chooseEdgeRangeScan(edge_pattern.types[0], edge_var_name, edge_pattern.properties, where_hint)
-                    else
-                        null;
-                    if (edge_range) |choice| {
-                        op.?.deinit(self.allocator);
-                        const scan = range_ops.IndexRangeScan.init(
-                            self.allocator,
-                            source_slot,
-                            edge_pattern.types[0],
-                            choice.property,
-                            choice.conditions,
-                            false,
-                            database,
-                        ) catch return PlannerError.OutOfMemory;
-                        scan.edges = .{ .end_slot = target_slot, .edge_slot = edge_slot, .incoming = expand_dir == .incoming };
-                        op = scan.operator();
-                        self.last_scan_kind = .edge_range_scan;
-                        if (pattern.path_variable != null) {
-                            path_steps.append(self.allocator, .{ .single = .{ .edge_slot = edge_slot.?, .node_slot = target_slot } }) catch
-                                return PlannerError.OutOfMemory;
-                        }
-                    } else if (type_scan) {
-                        op.?.deinit(self.allocator);
-                        const scan = edge_type_scan_ops.EdgeTypeScan.init(
-                            self.allocator,
-                            source_slot,
-                            target_slot,
-                            edge_slot,
-                            edge_types,
-                            expand_dir == .incoming,
-                            database,
-                        ) catch return PlannerError.OutOfMemory;
-                        scan.type_names = edge_pattern.types;
-                        op = scan.operator();
-                        self.last_scan_kind = .edge_type_scan;
-                        if (pattern.path_variable != null) {
-                            path_steps.append(self.allocator, .{ .single = .{ .edge_slot = edge_slot.?, .node_slot = target_slot } }) catch
-                                return PlannerError.OutOfMemory;
-                        }
-                    } else if (edge_pattern.quantifier) |quant| {
-                        // Variable-length path: use VariableLengthExpand
-                        const var_expand = var_expand_ops.VariableLengthExpand.init(
-                            self.allocator,
-                            op.?,
-                            source_slot,
-                            target_slot,
-                            .{ .types = edge_types, .type_names = edge_pattern.types, .distinct_from = distinct_from, .target_bound = bound_target != null },
-                            expand_dir,
-                            database,
-                            quant.min_hops,
-                            quant.max_hops,
-                        ) catch {
-                            return PlannerError.OutOfMemory;
-                        };
-                        var_expand.path_slot = path_slot;
-                        var_expand.rels_slot = rels_slot;
-                        if (pattern.path_variable != null) {
-                            const walk_slot = try self.allocateSlot();
-                            _ = try self.bindInternalVariable(walk_slot, .alias);
-                            var_expand.walk_slot = walk_slot;
-                            path_steps.append(self.allocator, .{ .walk = walk_slot }) catch return PlannerError.OutOfMemory;
-                        }
-                        op = var_expand.operator();
-                    } else {
-                        // Regular single-hop expand
-                        const expand = expand_ops.Expand.init(
-                            self.allocator,
-                            op.?,
-                            source_slot,
-                            target_slot,
-                            edge_slot,
-                            .{ .types = edge_types, .type_names = edge_pattern.types, .distinct_from = distinct_from, .target_bound = bound_target != null },
-                            expand_dir,
-                            database,
-                        ) catch {
-                            return PlannerError.OutOfMemory;
-                        };
-                        if (pattern.path_variable != null) {
-                            path_steps.append(self.allocator, .{ .single = .{ .edge_slot = edge_slot.?, .node_slot = target_slot } }) catch
-                                return PlannerError.OutOfMemory;
-                        }
-                        op = expand.operator();
-                    }
-
-                    // A variable-length relationship's map holds for every
-                    // relationship of the path: all(x IN r WHERE x.k = v).
-                    if (edge_pattern.quantifier != null) {
-                        if (edge_pattern.properties) |props| {
-                            if (props.len > 0) op = try self.filterEachRelationship(op.?, rels_name.?, props, edge_pattern.location);
-                        }
-                    } else if (edge_pattern.properties) |props| {
-                        // Add relationship property filters for inline maps:
-                        // [:TYPE {k: v}] -> Filter(edge.k = v)
-                        const var_name = edge_var_name orelse return PlannerError.InvalidQuery;
-                        const loc = edge_pattern.location;
-                        for (props) |prop| {
-                            const var_expr = self.allocator.create(ast.Expression) catch return PlannerError.OutOfMemory;
-                            var_expr.* = .{ .variable = .{ .name = var_name, .location = loc } };
-
-                            const prop_access = self.allocator.create(ast.PropertyAccess) catch return PlannerError.OutOfMemory;
-                            prop_access.* = .{ .object = var_expr, .property = prop.key, .location = loc };
-
-                            const prop_expr = self.allocator.create(ast.Expression) catch return PlannerError.OutOfMemory;
-                            prop_expr.* = .{ .property_access = prop_access };
-
-                            const bin_expr = self.allocator.create(ast.BinaryExpr) catch return PlannerError.OutOfMemory;
-                            bin_expr.* = .{ .left = prop_expr, .operator = .eq, .right = prop.value, .location = loc };
-
-                            const predicate = self.allocator.create(ast.Expression) catch return PlannerError.OutOfMemory;
-                            predicate.* = .{ .binary = bin_expr };
-
-                            const prop_filter = filter_ops.Filter.init(self.allocator, op.?, predicate) catch return PlannerError.OutOfMemory;
-                            op = prop_filter.operator();
-                        }
-                    }
-
-                    // Target becomes the new "previous node" for next edge
-                    prev_node_slot = target_slot;
-                },
+            if (node_pattern.variable) |name| {
+                if (existing_slot == null) {
+                    try self.bindVariable(name, slot, .node);
+                }
+                if (existing_slot == null or node_pattern.labels.len > 0) {
+                    self.pattern_labels.put(name, node_pattern.labels) catch return PlannerError.OutOfMemory;
+                }
             }
+        }
+        for (0..num_edges) |e| {
+            if (pattern.elements[e * 2 + 1] != .edge) return PlannerError.InvalidQuery;
+        }
+
+        // Choose the most selective anchor node (ties keep leftmost node 0).
+        var anchor: usize = 0;
+        if (num_nodes > 1) {
+            var best_cost = self.estimateNodeAnchorCost(
+                pattern,
+                0,
+                num_nodes,
+                node_pre_bound[0],
+                node_pre_bound[1],
+                where_hint,
+                input == null,
+                allow_vector_pushdown,
+                match_edges,
+            );
+            for (1..num_nodes) |i| {
+                const cost = self.estimateNodeAnchorCost(
+                    pattern,
+                    i,
+                    num_nodes,
+                    node_pre_bound[i],
+                    false,
+                    where_hint,
+                    input == null,
+                    allow_vector_pushdown,
+                    match_edges,
+                );
+                if (AnchorCost.betterThan(cost, best_cost)) {
+                    best_cost = cost;
+                    anchor = i;
+                }
+            }
+        }
+        self.last_anchor_index = anchor;
+
+        var starts_with_all_nodes = false;
+        var op = try self.planAnchorNode(
+            pattern.elements[anchor * 2].node,
+            node_slots[anchor],
+            (populated_slots & slotBit(node_slots[anchor])) != 0,
+            input,
+            where_hint,
+            num_nodes > 1 and allow_vector_pushdown,
+            &starts_with_all_nodes,
+        );
+        populated_slots |= slotBit(node_slots[anchor]);
+
+        const path_steps: []path_ops.Step = if (pattern.path_variable != null)
+            self.allocator.alloc(path_ops.Step, num_edges) catch return PlannerError.OutOfMemory
+        else
+            &.{};
+        var dummy_step: path_ops.Step = undefined;
+
+        // Expand leftward from `anchor` down to node 0 with reversed traversal direction.
+        var left_idx = anchor;
+        while (left_idx > 0) : (left_idx -= 1) {
+            const edge_idx = left_idx - 1;
+            const edge_pattern = pattern.elements[edge_idx * 2 + 1].edge;
+            const source_slot = node_slots[left_idx];
+            const target_slot = node_slots[left_idx - 1];
+            const target_is_bound = (populated_slots & slotBit(target_slot)) != 0;
+
+            op = try self.planEdgeStep(
+                op,
+                pattern,
+                edge_idx,
+                edge_pattern,
+                source_slot,
+                target_slot,
+                target_slot,
+                source_slot,
+                target_is_bound,
+                true,
+                false,
+                where_hint,
+                match_edges,
+                if (pattern.path_variable != null) &path_steps[edge_idx] else &dummy_step,
+            );
+            populated_slots |= slotBit(target_slot);
+            op = try self.appendTargetNodeFilters(op, target_slot, pattern.elements[(left_idx - 1) * 2].node);
+        }
+
+        // Expand rightward from `anchor` up to `num_nodes - 1` normally.
+        for (anchor..num_edges) |edge_idx| {
+            const edge_pattern = pattern.elements[edge_idx * 2 + 1].edge;
+            const source_slot = node_slots[edge_idx];
+            const target_slot = node_slots[edge_idx + 1];
+            const target_is_bound = (populated_slots & slotBit(target_slot)) != 0;
+
+            op = try self.planEdgeStep(
+                op,
+                pattern,
+                edge_idx,
+                edge_pattern,
+                source_slot,
+                target_slot,
+                source_slot,
+                target_slot,
+                target_is_bound,
+                false,
+                anchor == 0 and starts_with_all_nodes and edge_idx == 0,
+                where_hint,
+                match_edges,
+                if (pattern.path_variable != null) &path_steps[edge_idx] else &dummy_step,
+            );
+            populated_slots |= slotBit(target_slot);
+            op = try self.appendTargetNodeFilters(op, target_slot, pattern.elements[(edge_idx + 1) * 2].node);
         }
 
         if (pattern.path_variable) |name| {
             const path_slot = try self.allocateNamedSlot(name);
             try self.bindVariable(name, path_slot, .alias);
-            const steps = path_steps.toOwnedSlice(self.allocator) catch return PlannerError.OutOfMemory;
-            const bind = path_ops.BindPath.init(self.allocator, op orelse return PlannerError.InvalidQuery, path_start.?, steps, path_slot) catch
+            const bind = path_ops.BindPath.init(self.allocator, op, node_slots[0], path_steps, path_slot) catch
                 return PlannerError.OutOfMemory;
             op = bind.operator();
         }
 
-        return op orelse PlannerError.InvalidQuery;
+        return op;
     }
 
     /// `p = shortestPath((a)-[r:T*..n]->(b))`: each end is matched as a
@@ -1860,8 +2219,8 @@ pub const QueryPlanner = struct {
 
         // The relationships of a shortest path are not kept from the
         // MATCH's other relationships.
-        match_edges.slots[match_edges.planned] = null;
-        match_edges.planned += 1;
+        match_edges.slots[match_edges.edge_base] = null;
+        match_edges.planned_flags[match_edges.edge_base] = true;
 
         const database = self.storage.database orelse return PlannerError.MissingStorage;
         const types = try self.resolveEdgeTypes(edge.types);
@@ -2542,7 +2901,10 @@ pub const QueryPlanner = struct {
     ) PlannerError!Operator {
         const input_op = input orelse return PlannerError.InvalidQuery;
         // A seek answers only the WHERE of its own MATCH, planned next.
-        defer self.fts_seek_mask = 0;
+        defer {
+            self.fts_seek_mask = 0;
+            self.pushed_vector_slot_mask = 0;
+        }
 
         const standalone_where = !(where.condition.* == .binary and where.condition.binary.operator == .and_);
 
@@ -2603,7 +2965,7 @@ pub const QueryPlanner = struct {
             var fts_conjunct_count: usize = 0;
             var vector_conjuncts: [MAX_SLOTS]ConjunctiveVector = undefined;
             var vector_conjunct_count: usize = 0;
-            var vector_slot_mask: u16 = 0;
+            var vector_slot_mask: u16 = self.pushed_vector_slot_mask;
 
             self.collectConjunctiveSearches(
                 condition,

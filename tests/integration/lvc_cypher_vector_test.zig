@@ -490,3 +490,195 @@ test "lvc: conjunctive hybrid WHERE runs HNSW and FTS together and preserves dis
         try std.testing.expect(res.rows[0].values[1].float_val > 0.0);
     }
 }
+
+fn inspectPlan(db: *Database, cypher: []const u8) !struct {
+    anchor: usize,
+    vector_pushed_downs: u32,
+    scan: lattice.query.planner.QueryPlanner.ScanKind,
+} {
+    const allocator = std.testing.allocator;
+    var p = lattice.query.parser.Parser.init(allocator, cypher);
+    defer p.deinit();
+    const parsed = p.parse();
+    const query = parsed.query orelse return error.ParseFailed;
+
+    var sem = lattice.query.semantic.SemanticAnalyzer.init(allocator);
+    defer sem.deinit();
+    const analysis = sem.analyze(query);
+    if (!analysis.success) return error.SemanticFailed;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var planner = lattice.query.planner.QueryPlanner.init(arena.allocator(), .{
+        .node_tree = &db.node_tree,
+        .label_index = &db.label_index,
+        .edge_store = &db.edge_store,
+        .symbol_table = &db.symbol_table,
+        .hnsw_index = if (db.hnsw_index) |*hnsw| hnsw else null,
+        .fts_index = if (db.fts_index) |*fts| fts else null,
+        .database = db,
+    });
+    defer planner.deinit();
+    _ = try planner.plan(query, &analysis);
+    return .{
+        .anchor = planner.last_anchor_index,
+        .vector_pushed_downs = planner.vector_pushed_downs,
+        .scan = planner.last_scan_kind,
+    };
+}
+
+test "lvc: cost-based anchor selection, bidirectional traversal, and pushed-down vector search" {
+    const path = "/tmp/lvc_cypher_anchor_pushdown.ltdb";
+    cleanup(path);
+    defer cleanup(path);
+
+    var db = try Database.open(std.testing.allocator, path, .{ .create = true, .config = .{
+        .enable_fts = true,
+        .enable_vector = true,
+        .vector_dimensions = dims,
+        .vector_metric = .cosine,
+    } });
+    defer db.close();
+
+    try db.createNodeFtsIndex("Doc", "content");
+    try db.createNodePropertyIndex("Goal", "code");
+
+    // Populate 60 Chunks, 2 Docs, 2 Authors, plus a variable-length Step -> Goal chain.
+    {
+        var txn = try db.beginTransaction(.read_write);
+        errdefer db.abortTransaction(&txn) catch {};
+
+        const ada = try db.createNode(&txn, &.{"Author"});
+        try db.setNodeProperty(&txn, ada, "name", .{ .string_val = "Ada" });
+        const d1 = try db.createNode(&txn, &.{"Doc"});
+        try db.setNodeProperty(&txn, d1, "title", .{ .string_val = "Vector Opt" });
+        try db.setNodeProperty(&txn, d1, "content", .{ .string_val = "cost based hybrid optimizer" });
+        try db.createEdge(&txn, ada, d1, "WROTE");
+
+        const bob = try db.createNode(&txn, &.{"Author"});
+        try db.setNodeProperty(&txn, bob, "name", .{ .string_val = "Bob" });
+        const d2 = try db.createNode(&txn, &.{"Doc"});
+        try db.setNodeProperty(&txn, d2, "title", .{ .string_val = "Other" });
+        try db.setNodeProperty(&txn, d2, "content", .{ .string_val = "unrelated topic" });
+        try db.createEdge(&txn, bob, d2, "WROTE");
+
+        for (0..60) |i| {
+            const labels: []const []const u8 = if (i == 7) &.{ "Chunk", "Pinned" } else &.{"Chunk"};
+            const c = try db.createNode(&txn, labels);
+            try db.setNodeProperty(&txn, c, "cid", .{ .int_val = @intCast(i) });
+            const vec = if (i == 7) [_]f32{ 1.0, 0.0 } else [_]f32{ 0.0, 1.0 };
+            try db.setNodeVectorInTxn(&txn, c, &vec);
+            try db.createEdge(&txn, c, if (i % 2 == 0) d2 else d1, "PART_OF");
+        }
+
+        const s1 = try db.createNode(&txn, &.{"Step"});
+        try db.setNodeProperty(&txn, s1, "code", .{ .string_val = "S1" });
+        const s2 = try db.createNode(&txn, &.{"Step"});
+        try db.setNodeProperty(&txn, s2, "code", .{ .string_val = "S2" });
+        const g1 = try db.createNode(&txn, &.{ "Step", "Goal" });
+        try db.setNodeProperty(&txn, g1, "code", .{ .string_val = "G1" });
+
+        const e1 = try db.createEdgeAndGetId(&txn, s1, s2, "NEXT");
+        try db.setEdgePropertyById(&txn, e1, "seq", .{ .int_val = 10 });
+        const e2 = try db.createEdgeAndGetId(&txn, s2, g1, "NEXT");
+        try db.setEdgePropertyById(&txn, e2, "seq", .{ .int_val = 20 });
+
+        try db.commitTransaction(&txn);
+    }
+
+    // 1. Thresholded vector search on `c` is pushed below Expand onto `c:Chunk`.
+    {
+        const q = "MATCH (c:Chunk)-[:PART_OF]->(d:Doc) WHERE c.embedding <=> $q < 0.2 RETURN c.cid, d.title, c.embedding <=> $q";
+        const facts = try inspectPlan(db, q);
+        try std.testing.expectEqual(@as(usize, 0), facts.anchor);
+        try std.testing.expectEqual(@as(u32, 1), facts.vector_pushed_downs);
+
+        var params = std.StringHashMap(lattice.core.types.PropertyValue).init(std.testing.allocator);
+        defer params.deinit();
+        const qvec = [_]f32{ 1.0, 0.0 };
+        try params.put("q", .{ .vector_val = &qvec });
+
+        var res = try db.queryWithParams(q, &params);
+        defer res.deinit();
+        try std.testing.expectEqual(@as(usize, 1), res.rowCount());
+        try std.testing.expectEqual(@as(i64, 7), res.rows[0].values[0].int_val);
+        try std.testing.expectEqualStrings("Vector Opt", res.rows[0].values[1].string_val);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.0), res.rows[0].values[2].float_val, 1e-5);
+    }
+
+    // 2. Inside-out 3-node named path anchored on middle node `d:Doc` (FtsIndexSeek)
+    // expands leftward to `a:Author` and rightward to `c:Chunk` while keeping
+    // `nodes(p)` and `relationships(p)` in left-to-right AST order.
+    {
+        const q =
+            "MATCH p = (a:Author)-[:WROTE]->(d:Doc)<-[:PART_OF]-(c:Chunk:Pinned) " ++
+            "WHERE d.content @@ 'optimizer' " ++
+            "RETURN a.name, d.title, c.cid, [n IN nodes(p) | labels(n)[0]], [r IN relationships(p) | type(r)], score(d)";
+        const facts = try inspectPlan(db, q);
+        try std.testing.expectEqual(@as(usize, 1), facts.anchor);
+        try std.testing.expectEqual(lattice.query.planner.QueryPlanner.ScanKind.fts_index_seek, facts.scan);
+
+        var res = try db.query(q);
+        defer res.deinit();
+        try std.testing.expectEqual(@as(usize, 1), res.rowCount());
+        try std.testing.expectEqualStrings("Ada", res.rows[0].values[0].string_val);
+        try std.testing.expectEqualStrings("Vector Opt", res.rows[0].values[1].string_val);
+        try std.testing.expectEqual(@as(i64, 7), res.rows[0].values[2].int_val);
+
+        const node_labels = res.rows[0].values[3].list_val;
+        try std.testing.expectEqual(@as(usize, 3), node_labels.len);
+        try std.testing.expectEqualStrings("Author", node_labels[0].string_val);
+        try std.testing.expectEqualStrings("Doc", node_labels[1].string_val);
+        try std.testing.expect(std.mem.eql(u8, node_labels[2].string_val, "Chunk") or std.mem.eql(u8, node_labels[2].string_val, "Pinned"));
+
+        const rel_types = res.rows[0].values[4].list_val;
+        try std.testing.expectEqual(@as(usize, 2), rel_types.len);
+        try std.testing.expectEqualStrings("WROTE", rel_types[0].string_val);
+        try std.testing.expectEqualStrings("PART_OF", rel_types[1].string_val);
+        try std.testing.expect(res.rows[0].values[5].float_val > 0.0);
+    }
+
+    // 3. Skewed label counts: 60 Chunks -> 2 Docs flips to anchor 1 (`d:Doc`).
+    {
+        const facts = try inspectPlan(db, "MATCH (c:Chunk)-[:PART_OF]->(d:Doc) RETURN count(c)");
+        try std.testing.expectEqual(@as(usize, 1), facts.anchor);
+    }
+
+    // 4. Reversed variable-length path anchored on indexed right-hand Goal
+    // preserves forward AST order in both `nodes(p)` and relationship list `r`.
+    {
+        const q =
+            "MATCH p = (a:Step {code: 'S1'})-[r:NEXT*1..3]->(b:Goal) " ++
+            "WHERE b.code = 'G1' " ++
+            "RETURN [n IN nodes(p) | n.code], [e IN r | e.seq]";
+        const facts = try inspectPlan(db, q);
+        try std.testing.expectEqual(@as(usize, 1), facts.anchor);
+        try std.testing.expectEqual(lattice.query.planner.QueryPlanner.ScanKind.property_index_scan, facts.scan);
+
+        var res = try db.query(q);
+        defer res.deinit();
+        try std.testing.expectEqual(@as(usize, 1), res.rowCount());
+        const codes = res.rows[0].values[0].list_val;
+        try std.testing.expectEqual(@as(usize, 3), codes.len);
+        try std.testing.expectEqualStrings("S1", codes[0].string_val);
+        try std.testing.expectEqualStrings("S2", codes[1].string_val);
+        try std.testing.expectEqualStrings("G1", codes[2].string_val);
+
+        const seqs = res.rows[0].values[1].list_val;
+        try std.testing.expectEqual(@as(usize, 2), seqs.len);
+        try std.testing.expectEqual(@as(i64, 10), seqs[0].int_val);
+        try std.testing.expectEqual(@as(i64, 20), seqs[1].int_val);
+    }
+
+    // 5. Pre-bound right-hand variable after WITH anchors on slot `d` directly
+    // (tier 0) without scanning `:Chunk`.
+    {
+        const q = "MATCH (d:Doc {title: 'Vector Opt'}) WITH d MATCH (c:Chunk:Pinned)-[:PART_OF]->(d) RETURN c.cid";
+        const facts = try inspectPlan(db, q);
+        try std.testing.expectEqual(@as(usize, 1), facts.anchor);
+        var res = try db.query(q);
+        defer res.deinit();
+        try std.testing.expectEqual(@as(usize, 1), res.rowCount());
+        try std.testing.expectEqual(@as(i64, 7), res.rows[0].values[0].int_val);
+    }
+}

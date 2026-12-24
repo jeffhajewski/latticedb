@@ -56,11 +56,12 @@ pub const BindPath = struct {
     /// row of its input, in order, so what bounds its rows bounds its
     /// input's.
     pub fn of(op: Operator) ?*Self {
-        if (op.vtable != &vtable) return null;
-        return @ptrCast(@alignCast(op.ptr));
+        const inner = op.unwrapped();
+        if (inner.vtable != &vtable) return null;
+        return @ptrCast(@alignCast(inner.ptr));
     }
 
-    const vtable = Operator.VTable{
+    pub const vtable = Operator.VTable{
         .open = open,
         .next = next,
         .close = close,

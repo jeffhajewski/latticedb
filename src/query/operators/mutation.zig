@@ -102,7 +102,7 @@ pub const CreateNode = struct {
         };
     }
 
-    const vtable = Operator.VTable{
+    pub const vtable = Operator.VTable{
         .open = open,
         .next = next,
         .close = close,
@@ -269,7 +269,7 @@ pub const CreateEdge = struct {
         };
     }
 
-    const vtable = Operator.VTable{
+    pub const vtable = Operator.VTable{
         .open = open,
         .next = next,
         .close = close,
@@ -408,7 +408,7 @@ pub const DeleteNode = struct {
         };
     }
 
-    const vtable = Operator.VTable{
+    pub const vtable = Operator.VTable{
         .open = open,
         .next = next,
         .close = close,
@@ -551,7 +551,7 @@ pub const DeleteEdge = struct {
         };
     }
 
-    const vtable = Operator.VTable{
+    pub const vtable = Operator.VTable{
         .open = open,
         .next = next,
         .close = close,
@@ -656,7 +656,7 @@ pub const SetProperty = struct {
         };
     }
 
-    const vtable = Operator.VTable{
+    pub const vtable = Operator.VTable{
         .open = open,
         .next = next,
         .close = close,
@@ -782,7 +782,7 @@ pub const SetLabels = struct {
         };
     }
 
-    const vtable = Operator.VTable{
+    pub const vtable = Operator.VTable{
         .open = open,
         .next = next,
         .close = close,
@@ -881,7 +881,7 @@ pub const SetPropertiesReplace = struct {
         };
     }
 
-    const vtable = Operator.VTable{
+    pub const vtable = Operator.VTable{
         .open = open,
         .next = next,
         .close = close,
@@ -1002,7 +1002,7 @@ pub const SetPropertiesMerge = struct {
         };
     }
 
-    const vtable = Operator.VTable{
+    pub const vtable = Operator.VTable{
         .open = open,
         .next = next,
         .close = close,
@@ -1109,7 +1109,7 @@ pub const RemoveProperty = struct {
         };
     }
 
-    const vtable = Operator.VTable{
+    pub const vtable = Operator.VTable{
         .open = open,
         .next = next,
         .close = close,
@@ -1212,7 +1212,7 @@ pub const RemoveLabels = struct {
         };
     }
 
-    const vtable = Operator.VTable{
+    pub const vtable = Operator.VTable{
         .open = open,
         .next = next,
         .close = close,
@@ -1633,7 +1633,7 @@ pub const MergeNode = struct {
         };
     }
 
-    const vtable = Operator.VTable{
+    pub const vtable = Operator.VTable{
         .open = open,
         .next = next,
         .close = close,
@@ -1964,7 +1964,7 @@ pub const MergeEdge = struct {
         };
     }
 
-    const vtable = Operator.VTable{
+    pub const vtable = Operator.VTable{
         .open = open,
         .next = next,
         .close = close,

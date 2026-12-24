@@ -88,7 +88,7 @@ pub const VectorSearch = struct {
         };
     }
 
-    const vtable = Operator.VTable{
+    pub const vtable = Operator.VTable{
         .open = open,
         .next = next,
         .close = close,
@@ -314,7 +314,7 @@ pub const VectorSearchWithInput = struct {
         };
     }
 
-    const vtable = Operator.VTable{
+    pub const vtable = Operator.VTable{
         .open = open,
         .next = next,
         .close = close,

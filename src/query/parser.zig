@@ -332,6 +332,23 @@ pub const Parser = struct {
         // Prime the parser with first token
         self.advance();
 
+        var mode: ast.QueryMode = .normal;
+        if (self.checkWord("explain")) {
+            const mode_loc = self.currentLocation();
+            self.advance();
+            mode = .explain;
+            if (self.check(.eof)) {
+                self.errorAt(mode_loc, "Expected a query after EXPLAIN");
+            }
+        } else if (self.checkWord("profile")) {
+            const mode_loc = self.currentLocation();
+            self.advance();
+            mode = .profile;
+            if (self.check(.eof)) {
+                self.errorAt(mode_loc, "Expected a query after PROFILE");
+            }
+        }
+
         var clauses: std.ArrayList(ast.Clause) = .empty;
         var unions = UnionParts{};
 
@@ -374,6 +391,7 @@ pub const Parser = struct {
             };
         };
         query.* = .{
+            .mode = mode,
             .clauses = clauses.toOwnedSlice(self.arena.allocator()) catch &[_]ast.Clause{},
             .allocator = self.arena.allocator(),
             .unions = unions.branches.items,
@@ -486,8 +504,8 @@ pub const Parser = struct {
         .{ .word = "load", .message = "LOAD CSV is not supported; import files with the lattice CLI or the API" },
         .{ .word = "use", .message = "USE is not supported: a query runs against the database it is sent to" },
         .{ .word = "show", .message = "SHOW is not supported; CALL db.labels(), db.relationshipTypes(), db.propertyKeys() or db.indexes() lists the catalog" },
-        .{ .word = "explain", .message = "EXPLAIN is not supported" },
-        .{ .word = "profile", .message = "PROFILE is not supported" },
+        .{ .word = "explain", .message = "EXPLAIN must appear at the start of a query" },
+        .{ .word = "profile", .message = "PROFILE must appear at the start of a query" },
         .{ .word = "drop", .message = "DROP is not supported" },
         .{ .word = "alter", .message = "ALTER is not supported" },
         .{ .word = "grant", .message = "GRANT is not supported" },

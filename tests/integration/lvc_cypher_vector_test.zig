@@ -681,4 +681,54 @@ test "lvc: cost-based anchor selection, bidirectional traversal, and pushed-down
         try std.testing.expectEqual(@as(usize, 1), res.rowCount());
         try std.testing.expectEqual(@as(i64, 7), res.rows[0].values[0].int_val);
     }
+
+    // 6. EXPLAIN shows pushed-down VectorSearch and bidirectional FtsIndexSeek
+    // plans without executing mutations, even on read-only handles.
+    {
+        var exp_vec = try db.query("EXPLAIN MATCH (c:Chunk)-[:PART_OF]->(d:Doc) WHERE c.embedding <=> $q < 0.2 RETURN c.cid, d.title");
+        defer exp_vec.deinit();
+        try std.testing.expectEqual(@as(usize, 2), exp_vec.columns.len);
+        try std.testing.expectEqualStrings("operator", exp_vec.columns[0]);
+        try std.testing.expectEqualStrings("details", exp_vec.columns[1]);
+        try std.testing.expect(exp_vec.rowCount() >= 4);
+
+        var saw_pushed_vec = false;
+        for (exp_vec.rows) |row| {
+            if (std.mem.indexOf(u8, row.values[0].string_val, "VectorSearch") != null and
+                std.mem.indexOf(u8, row.values[1].string_val, "HNSW label pushdown") != null)
+            {
+                saw_pushed_vec = true;
+            }
+        }
+        try std.testing.expect(saw_pushed_vec);
+
+        // EXPLAIN CREATE does not mutate the database.
+        const before_count = try countNodes(db, "MATCH (n:Author) RETURN count(n)");
+        var exp_create = try db.query("EXPLAIN CREATE (:Author {name: 'NeverCreated'})");
+        defer exp_create.deinit();
+        try std.testing.expect(exp_create.rowCount() >= 1);
+        try std.testing.expectEqualStrings("CreateNode", exp_create.rows[0].values[0].string_val);
+        try std.testing.expectEqual(before_count, try countNodes(db, "MATCH (n:Author) RETURN count(n)"));
+
+        // PROFILE executes the hybrid plan and reports operator row counts and timings.
+        var params = std.StringHashMap(lattice.core.types.PropertyValue).init(std.testing.allocator);
+        defer params.deinit();
+        const qvec = [_]f32{ 1.0, 0.0 };
+        try params.put("q", .{ .vector_val = &qvec });
+
+        var prof = try db.queryWithParams(
+            "PROFILE MATCH (c:Chunk)-[:PART_OF]->(d:Doc) WHERE c.embedding <=> $q < 0.2 RETURN c.cid, d.title",
+            &params,
+        );
+        defer prof.deinit();
+        try std.testing.expectEqual(@as(usize, 4), prof.columns.len);
+        try std.testing.expectEqualStrings("operator", prof.columns[0]);
+        try std.testing.expectEqualStrings("details", prof.columns[1]);
+        try std.testing.expectEqualStrings("rows", prof.columns[2]);
+        try std.testing.expectEqualStrings("elapsed_us", prof.columns[3]);
+        try std.testing.expect(prof.rowCount() >= 4);
+        // Root Project emitted exactly 1 matching row while VectorSearch emitted 1 chunk out of 60.
+        try std.testing.expectEqual(@as(i64, 1), prof.rows[0].values[2].int_val);
+        try std.testing.expect(prof.rows[0].values[3].int_val >= 0);
+    }
 }

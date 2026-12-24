@@ -918,8 +918,8 @@ test "lcy: unsupported constructs are named" {
         .{ .query = "LOAD CSV FROM 'f.csv' AS row RETURN row", .message = "LOAD CSV is not supported" },
         .{ .query = "USE other MATCH (n) RETURN n", .message = "USE is not supported" },
         .{ .query = "SHOW INDEXES", .message = "SHOW is not supported; CALL db.labels()" },
-        .{ .query = "EXPLAIN MATCH (n) RETURN n", .message = "EXPLAIN is not supported" },
-        .{ .query = "PROFILE MATCH (n) RETURN n", .message = "PROFILE is not supported" },
+        .{ .query = "MATCH (n) EXPLAIN RETURN n", .message = "EXPLAIN must appear at the start of a query" },
+        .{ .query = "MATCH (n) PROFILE RETURN n", .message = "PROFILE must appear at the start of a query" },
         .{ .query = "DROP INDEX ix", .message = "DROP is not supported" },
         .{ .query = "START n = node(1) RETURN n", .message = "START is not supported" },
         .{ .query = "MATCH (n) FILTER n.v > 1 RETURN n", .message = "FILTER is not supported" },
@@ -943,7 +943,7 @@ test "lcy: unsupported constructs are named" {
     for (cases) |c| try expectFailure(db, c.query, .parse, c.message);
 
     // The words are still names elsewhere.
-    try expectResult(db, "WITH 1 AS load, 2 AS show, 3 AS filter, 4 AS start RETURN load + show + filter + start AS s", "s\n10");
+    try expectResult(db, "WITH 1 AS load, 2 AS show, 3 AS filter, 4 AS start, 5 AS explain, 6 AS profile RETURN load + show + filter + start + explain + profile AS s", "s\n21");
     try run(db, "CREATE (:Index {use: 1})");
     try expectResult(db, "MATCH (i:Index) RETURN i.use AS u", "u\n1");
 }

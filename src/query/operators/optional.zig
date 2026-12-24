@@ -45,7 +45,7 @@ pub const Argument = struct {
         self.pending = true;
     }
 
-    const vtable = Operator.VTable{
+    pub const vtable = Operator.VTable{
         .open = open,
         .next = next,
         .close = close,
@@ -111,7 +111,7 @@ pub const Apply = struct {
         return .{ .vtable = &vtable, .ptr = self };
     }
 
-    const vtable = Operator.VTable{
+    pub const vtable = Operator.VTable{
         .open = open,
         .next = next,
         .close = close,
@@ -214,7 +214,7 @@ pub const Foreach = struct {
         return .{ .vtable = &vtable, .ptr = self };
     }
 
-    const vtable = Operator.VTable{
+    pub const vtable = Operator.VTable{
         .open = open,
         .next = next,
         .close = close,
@@ -283,7 +283,7 @@ pub const CallSubquery = struct {
         return .{ .vtable = &vtable, .ptr = self };
     }
 
-    const vtable = Operator.VTable{
+    pub const vtable = Operator.VTable{
         .open = open,
         .next = next,
         .close = close,

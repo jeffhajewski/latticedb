@@ -49,7 +49,7 @@ pub const CrossProduct = struct {
         };
     }
 
-    const vtable = Operator.VTable{
+    pub const vtable = Operator.VTable{
         .open = open,
         .next = next,
         .close = close,

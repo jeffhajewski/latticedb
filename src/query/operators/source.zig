@@ -34,7 +34,7 @@ pub const SingleRow = struct {
         };
     }
 
-    const vtable = Operator.VTable{
+    pub const vtable = Operator.VTable{
         .open = open,
         .next = next,
         .close = close,
@@ -78,4 +78,3 @@ test "SingleRow basic structure" {
     try std.testing.expect(@TypeOf(vtable.close) != void);
     try std.testing.expect(@TypeOf(vtable.deinit) != void);
 }
-

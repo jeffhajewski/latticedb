@@ -77,6 +77,7 @@ pub const query = struct {
     pub const expression = @import("query/expression.zig");
     pub const regex = @import("query/regex.zig");
     pub const planner = @import("query/planner.zig");
+    pub const explain = @import("query/explain.zig");
     pub const cache = @import("query/cache.zig");
 
     pub const operators = struct {

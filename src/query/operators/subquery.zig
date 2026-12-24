@@ -92,7 +92,7 @@ pub const SubqueryHost = struct {
         return null;
     }
 
-    const vtable = Operator.VTable{
+    pub const vtable = Operator.VTable{
         .open = open,
         .next = next,
         .close = close,

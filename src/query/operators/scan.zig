@@ -69,7 +69,7 @@ pub const AllNodesScan = struct {
         };
     }
 
-    const vtable = Operator.VTable{
+    pub const vtable = Operator.VTable{
         .open = open,
         .next = next,
         .close = close,
@@ -194,7 +194,7 @@ pub const LabelScan = struct {
         };
     }
 
-    const vtable = Operator.VTable{
+    pub const vtable = Operator.VTable{
         .open = open,
         .next = next,
         .close = close,
@@ -205,8 +205,9 @@ pub const LabelScan = struct {
     /// the node, one row per node, so an operator reading them can treat
     /// the scan as the set "nodes with this label".
     pub fn of(op: Operator) ?*Self {
-        if (op.vtable != &vtable) return null;
-        return @ptrCast(@alignCast(op.ptr));
+        const inner = op.unwrapped();
+        if (inner.vtable != &vtable) return null;
+        return @ptrCast(@alignCast(inner.ptr));
     }
 
     fn open(ptr: *anyopaque, ctx: *ExecutionContext) OperatorError!void {
@@ -424,7 +425,7 @@ pub const PropertyIndexScan = struct {
         return .{ .vtable = &vtable, .ptr = self };
     }
 
-    const vtable = Operator.VTable{
+    pub const vtable = Operator.VTable{
         .open = open,
         .next = next,
         .close = close,
@@ -523,7 +524,7 @@ pub const NodeIdSeek = struct {
         return .{ .vtable = &vtable, .ptr = self };
     }
 
-    const vtable = Operator.VTable{
+    pub const vtable = Operator.VTable{
         .open = open,
         .next = next,
         .close = close,

@@ -6,6 +6,7 @@
 //! - ExecutionContext: Runtime context for query evaluation
 
 const std = @import("std");
+const compat = @import("compat");
 const Allocator = std.mem.Allocator;
 
 const lattice = @import("lattice");
@@ -397,6 +398,76 @@ pub const Operator = struct {
     /// Free the operator
     pub fn deinit(self: Self, allocator: Allocator) void {
         self.vtable.deinit(self.ptr, allocator);
+    }
+
+    /// Return the underlying operator when wrapped by a `ProfileEntry`.
+    pub fn unwrapped(self: Self) Self {
+        var cur = self;
+        while (cur.vtable == &ProfileEntry.vtable) {
+            const entry: *ProfileEntry = @ptrCast(@alignCast(cur.ptr));
+            cur = entry.inner;
+        }
+        return cur;
+    }
+};
+
+/// Instrumentation wrapper used by `PROFILE` queries to measure per-operator
+/// output row counts and execution time without altering execution behavior.
+pub const ProfileEntry = struct {
+    inner: Operator,
+    parent: ?*ProfileEntry = null,
+    operator_label: []const u8,
+    details: []const u8,
+    rows: i64 = 0,
+    inclusive_ns: i128 = 0,
+    child_ns: i128 = 0,
+
+    const Self = @This();
+
+    pub fn operator(self: *Self) Operator {
+        return .{ .vtable = &vtable, .ptr = self };
+    }
+
+    pub const vtable = Operator.VTable{
+        .open = open,
+        .next = next,
+        .close = close,
+        .deinit = deinitOp,
+    };
+
+    fn recordElapsed(self: *Self, start_ns: i128) void {
+        const delta = @max(@as(i128, 0), compat.nanoTimestamp() - start_ns);
+        self.inclusive_ns += delta;
+        if (self.parent) |p| p.child_ns += delta;
+    }
+
+    fn open(ptr: *anyopaque, ctx: *ExecutionContext) OperatorError!void {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        const start = compat.nanoTimestamp();
+        defer self.recordElapsed(start);
+        try self.inner.open(ctx);
+    }
+
+    fn next(ptr: *anyopaque, ctx: *ExecutionContext) OperatorError!?*Row {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        const start = compat.nanoTimestamp();
+        defer self.recordElapsed(start);
+        const row = try self.inner.next(ctx);
+        if (row != null) self.rows += 1;
+        return row;
+    }
+
+    fn close(ptr: *anyopaque, ctx: *ExecutionContext) void {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        const start = compat.nanoTimestamp();
+        defer self.recordElapsed(start);
+        self.inner.close(ctx);
+    }
+
+    fn deinitOp(ptr: *anyopaque, allocator: Allocator) void {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        self.inner.deinit(allocator);
+        allocator.destroy(self);
     }
 };
 

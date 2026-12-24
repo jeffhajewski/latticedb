@@ -151,6 +151,7 @@ const VariableInfo = semantic_mod.VariableInfo;
 const planner_mod = lattice.query.planner;
 const QueryPlanner = planner_mod.QueryPlanner;
 const StorageContext = planner_mod.StorageContext;
+const explain_mod = lattice.query.explain;
 const executor_mod = lattice.query.executor;
 const ExecutionContext = executor_mod.ExecutionContext;
 const execute = executor_mod.execute;
@@ -10340,9 +10341,23 @@ pub const Database = struct {
             .errors_dropped = false,
         };
 
-        const root_op = planner.plan(ast_query, &analysis_result) catch |err| {
+        var root_op = planner.plan(ast_query, &analysis_result) catch |err| {
             return self.makePlanFailure(err, planner.planErrorDetail());
         };
+
+        if (ast_query.mode == .explain) {
+            const explained = explain_mod.explainPlan(self.allocator, query_alloc, root_op, &planner) catch {
+                return QueryError.OutOfMemory;
+            };
+            return .{ .success = explained };
+        }
+
+        var profile_entries: std.ArrayListUnmanaged(*executor_mod.ProfileEntry) = .empty;
+        if (ast_query.mode == .profile) {
+            root_op = explain_mod.instrumentPlan(query_alloc, root_op, &planner, &profile_entries) catch {
+                return QueryError.OutOfMemory;
+            };
+        }
 
         // A query that changes data and was not given a transaction gets one of
         // its own, committed when it succeeds and abandoned when it does not.
@@ -10404,7 +10419,10 @@ pub const Database = struct {
 
         // Built before the commit, because the rows are read back through the
         // transaction's own view of the data.
-        const converted = try self.convertResult(&exec_result, &planner);
+        const converted = if (ast_query.mode == .profile)
+            explain_mod.buildProfileResult(self.allocator, profile_entries.items) catch return QueryError.OutOfMemory
+        else
+            try self.convertResult(&exec_result, &planner);
 
         if (auto_txn) |*t| {
             self.commitTransaction(t) catch |err| {

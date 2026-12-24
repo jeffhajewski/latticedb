@@ -30,8 +30,17 @@ pub const SourceLocation = struct {
 // Query Structure
 // ============================================================================
 
+/// Execution mode prefix of a parsed Cypher query.
+pub const QueryMode = enum {
+    normal,
+    explain,
+    profile,
+};
+
 /// Root of the AST - a complete query
 pub const Query = struct {
+    /// Execution mode (`normal`, `explain`, or `profile`).
+    mode: QueryMode = .normal,
     /// The clauses of the query, or of its first single query when it has
     /// UNIONs.
     clauses: []Clause,
@@ -55,6 +64,7 @@ pub const Query = struct {
     /// run together, and running every query as a reader would make writes
     /// impossible. Clauses do not nest, so a scan of the top level is enough.
     pub fn writesData(self: *const Query) bool {
+        if (self.mode == .explain) return false;
         if (clausesWriteData(self.clauses)) return true;
         for (self.unions) |branch| {
             if (clausesWriteData(branch.clauses)) return true;

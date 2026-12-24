@@ -40,4 +40,8 @@ const char* lattice_go_map_entry_key(const lattice_map_entry* entry);
 size_t lattice_go_map_entry_key_len(const lattice_map_entry* entry);
 lattice_value* lattice_go_map_entry_value(lattice_map_entry* entry);
 
+size_t lattice_go_query_param_size(void);
+void lattice_go_query_param_set_name(lattice_query_param* param, const char* name);
+lattice_value* lattice_go_query_param_value(lattice_query_param* param);
+
 #endif

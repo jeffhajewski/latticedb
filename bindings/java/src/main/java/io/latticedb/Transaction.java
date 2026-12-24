@@ -459,12 +459,8 @@ public final class Transaction implements AutoCloseable {
                     }
                 }
             }
-            long result = Native.queryExecute(q, handle);
-            try {
-                return collectResult(result);
-            } finally {
-                Native.resultFree(result);
-            }
+            byte[] packed = Native.queryExecutePacked(q, handle);
+            return PackedResultDecoder.decode(packed);
         } finally {
             Native.queryFree(q);
         }
@@ -472,22 +468,5 @@ public final class Transaction implements AutoCloseable {
 
     public QueryResult query(String cypher) {
         return query(cypher, null);
-    }
-
-    private static QueryResult collectResult(long result) {
-        int columnCount = Native.resultColumnCount(result);
-        String[] columns = new String[columnCount];
-        for (int i = 0; i < columnCount; i++) {
-            columns[i] = Native.resultColumnName(result, i);
-        }
-        List<Map<String, Object>> rows = new ArrayList<>();
-        while (Native.resultNext(result)) {
-            Map<String, Object> row = new LinkedHashMap<>();
-            for (int i = 0; i < columnCount; i++) {
-                row.put(columns[i], Native.resultGet(result, i));
-            }
-            rows.add(row);
-        }
-        return new QueryResult(List.of(columns), rows);
     }
 }

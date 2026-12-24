@@ -131,3 +131,15 @@ size_t lattice_go_map_entry_key_len(const lattice_map_entry* entry) {
 lattice_value* lattice_go_map_entry_value(lattice_map_entry* entry) {
     return &entry->value;
 }
+
+size_t lattice_go_query_param_size(void) {
+    return sizeof(lattice_query_param);
+}
+
+void lattice_go_query_param_set_name(lattice_query_param* param, const char* name) {
+    param->name = name;
+}
+
+lattice_value* lattice_go_query_param_value(lattice_query_param* param) {
+    return &param->value;
+}

@@ -216,6 +216,31 @@ static void throw_query_error(JNIEnv *env, lattice_query *q, lattice_error rc) {
     if (jdiag) (*env)->DeleteLocalRef(env, jdiag);
 }
 
+static void throw_packed_query_error(JNIEnv *env, lattice_packed_result *packed,
+                                     lattice_error rc) {
+    if (packed != NULL) {
+        jint stage = (jint)lattice_packed_result_error_stage(packed);
+        const char *msg = lattice_packed_result_error_message(packed);
+        const char *diag = lattice_packed_result_error_code(packed);
+        if (stage != (jint)LATTICE_QUERY_STAGE_NONE || msg != NULL || diag != NULL) {
+            if (msg == NULL || msg[0] == '\0') msg = lattice_error_message(rc);
+            uint32_t line = 0, column = 0, length = 0;
+            jboolean has_loc = lattice_packed_result_error_has_location(
+                packed, &line, &column, &length) ? JNI_TRUE : JNI_FALSE;
+            jstring jmsg = utf8_to_jstring(env, msg ? msg : "", msg ? strlen(msg) : 0);
+            jstring jdiag = diag ? utf8_to_jstring(env, diag, strlen(diag)) : NULL;
+            jobject ex = (*env)->NewObject(env, CLS_QUERY_EXCEPTION, MID_QUERY_EXCEPTION_INIT,
+                (jint)rc, stage, jmsg, jdiag, has_loc,
+                (jint)line, (jint)column, (jint)length);
+            if (ex != NULL) (*env)->Throw(env, ex);
+            if (jmsg) (*env)->DeleteLocalRef(env, jmsg);
+            if (jdiag) (*env)->DeleteLocalRef(env, jdiag);
+            return;
+        }
+    }
+    throw_lattice(env, rc);
+}
+
 /* ------------------------------------------------------------------ */
 /* UTF-8 string helpers                                                */
 /* ------------------------------------------------------------------ */
@@ -2141,6 +2166,145 @@ Java_io_latticedb_Native_queryExecute(JNIEnv *env, jclass cls, jlong query_handl
         return 0;
     }
     return (jlong)(uintptr_t)result;
+}
+
+static jbyteArray packed_result_to_byte_array(JNIEnv *env, lattice_packed_result *packed) {
+    const uint8_t *data = NULL;
+    size_t len = 0;
+    lattice_error rc = lattice_packed_result_data(packed, &data, &len);
+    if (!check(env, rc)) return NULL;
+    if (len > INT32_MAX) {
+        throw_lattice(env, LATTICE_ERROR_VALUE_TOO_LARGE);
+        return NULL;
+    }
+    jbyteArray out = (*env)->NewByteArray(env, (jsize)len);
+    if (out == NULL) return NULL;
+    if (len > 0 && data != NULL) {
+        (*env)->SetByteArrayRegion(env, out, 0, (jsize)len, (const jbyte *)data);
+    }
+    return out;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_latticedb_Native_queryExecutePacked(JNIEnv *env, jclass cls, jlong query_handle,
+                                            jlong txn_handle) {
+    init_cache(env); (void)cls;
+    lattice_packed_result *packed = NULL;
+    lattice_error rc = lattice_query_execute_packed(
+        (lattice_query *)(uintptr_t)query_handle,
+        (lattice_txn *)(uintptr_t)txn_handle, &packed);
+    if (rc != LATTICE_OK) {
+        if (packed != NULL) lattice_packed_result_free(packed);
+        throw_query_error(env, (lattice_query *)(uintptr_t)query_handle, rc);
+        return NULL;
+    }
+    jbyteArray out = packed_result_to_byte_array(env, packed);
+    lattice_packed_result_free(packed);
+    return out;
+}
+
+static void free_query_params(lattice_query_param *params, size_t count) {
+    if (params == NULL) return;
+    for (size_t i = 0; i < count; i++) {
+        free((void *)params[i].name);
+        release_value_tree(&params[i].value);
+    }
+    free(params);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_latticedb_Native_databaseQueryPacked(JNIEnv *env, jclass cls, jlong db_handle,
+                                             jstring cypher, jobjectArray param_names,
+                                             jobjectArray param_values) {
+    init_cache(env); (void)cls;
+    size_t cypher_len = 0;
+    char *cypher_buf = jstring_to_utf8(env, cypher, &cypher_len);
+    if ((*env)->ExceptionCheck(env)) {
+        free(cypher_buf);
+        return NULL;
+    }
+
+    jsize names_len = param_names ? (*env)->GetArrayLength(env, param_names) : 0;
+    jsize values_len = param_values ? (*env)->GetArrayLength(env, param_values) : 0;
+    if (names_len != values_len || names_len < 0) {
+        free(cypher_buf);
+        throw_lattice(env, LATTICE_ERROR_INVALID_ARG);
+        return NULL;
+    }
+
+    size_t param_count = (size_t)names_len;
+    lattice_query_param *params = NULL;
+    if (param_count > 0) {
+        params = (lattice_query_param *)calloc(param_count, sizeof(lattice_query_param));
+        if (params == NULL) {
+            free(cypher_buf);
+            throw_lattice(env, LATTICE_ERROR_OUT_OF_MEMORY);
+            return NULL;
+        }
+        for (size_t i = 0; i < param_count; i++) {
+            jstring jname = (jstring)(*env)->GetObjectArrayElement(env, param_names, (jsize)i);
+            if ((*env)->ExceptionCheck(env)) {
+                if (jname) (*env)->DeleteLocalRef(env, jname);
+                free_query_params(params, i);
+                free(cypher_buf);
+                return NULL;
+            }
+            if (jname == NULL) {
+                free_query_params(params, i);
+                free(cypher_buf);
+                throw_lattice(env, LATTICE_ERROR_INVALID_ARG);
+                return NULL;
+            }
+            size_t name_len = 0;
+            char *name_buf = jstring_to_utf8(env, jname, &name_len);
+            (*env)->DeleteLocalRef(env, jname);
+            if ((*env)->ExceptionCheck(env) || name_buf == NULL) {
+                free(name_buf);
+                free_query_params(params, i);
+                free(cypher_buf);
+                return NULL;
+            }
+            params[i].name = name_buf;
+
+            jobject jval = (*env)->GetObjectArrayElement(env, param_values, (jsize)i);
+            if ((*env)->ExceptionCheck(env)) {
+                if (jval) (*env)->DeleteLocalRef(env, jval);
+                free((void *)params[i].name);
+                free_query_params(params, i);
+                free(cypher_buf);
+                return NULL;
+            }
+            int ok = fill_value(env, &params[i].value, jval);
+            if (jval) (*env)->DeleteLocalRef(env, jval);
+            if (!ok) {
+                free((void *)params[i].name);
+                release_value_tree(&params[i].value);
+                free_query_params(params, i);
+                free(cypher_buf);
+                return NULL;
+            }
+        }
+    }
+
+    lattice_packed_result *packed = NULL;
+    lattice_error rc = lattice_database_query_packed(
+        (lattice_database *)(uintptr_t)db_handle,
+        cypher_buf ? cypher_buf : "",
+        cypher_len,
+        params,
+        param_count,
+        &packed);
+    free_query_params(params, param_count);
+    free(cypher_buf);
+
+    if (rc != LATTICE_OK) {
+        throw_packed_query_error(env, packed, rc);
+        if (packed != NULL) lattice_packed_result_free(packed);
+        return NULL;
+    }
+    jbyteArray out = packed_result_to_byte_array(env, packed);
+    lattice_packed_result_free(packed);
+    return out;
 }
 
 JNIEXPORT jboolean JNICALL

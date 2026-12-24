@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
 )
 
@@ -1124,4 +1125,137 @@ func TestNilStoresNoProperty(t *testing.T) {
 
 	err = db.Update(func(tx *Tx) error { return tx.SetProperty(999999, "x", nil) })
 	wantCode(t, "SetProperty(nil) on a missing node", err, ErrorNotFound)
+}
+
+func TestPackedQueryAllValueTypesAndParallelReaders(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "packed-query.db")
+	db, err := Open(dbPath, OpenOptions{
+		Create:           true,
+		EnableVectors:    true,
+		VectorDimensions: 3,
+	})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer func() {
+		if closeErr := db.Close(); closeErr != nil {
+			t.Fatalf("close: %v", closeErr)
+		}
+	}()
+
+	var nodeID NodeID
+	err = db.Update(func(tx *Tx) error {
+		n, err := tx.CreateNode(CreateNodeOptions{
+			Labels: []string{"Item"},
+			Properties: map[string]Value{
+				"b":      true,
+				"i":      int64(-42),
+				"f":      float64(3.25),
+				"s":      "packed-go",
+				"raw":    []byte{0xde, 0xad, 0xbe, 0xef},
+				"emptyB": []byte{},
+				"arr":    []Value{int64(1), "two", []Value{false}},
+				"obj":    map[string]Value{"nested": int64(99), "empty": []Value{}},
+			},
+		})
+		if err != nil {
+			return err
+		}
+		nodeID = n.ID
+		return tx.SetVector(n.ID, "embedding", []float32{1.0, 0.0, 0.0})
+	})
+	if err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	cypher := `MATCH (n:Item) WHERE n.s = $s
+		RETURN id(n) AS nid, null AS z, n.b AS b, n.i AS i, n.f AS f,
+		       n.s AS s, n.raw AS raw, n.emptyB AS emptyB,
+		       n.embedding AS vec, n.arr AS arr, n.obj AS obj`
+
+	checkResult := func(res QueryResult) {
+		t.Helper()
+		if len(res.Rows) != 1 {
+			t.Fatalf("rows = %d, want 1", len(res.Rows))
+		}
+		row := res.Rows[0]
+		if row["nid"] != int64(nodeID) {
+			t.Fatalf("nid = %v, want %d", row["nid"], nodeID)
+		}
+		if row["z"] != nil {
+			t.Fatalf("z = %v, want nil", row["z"])
+		}
+		if row["b"] != true || row["i"] != int64(-42) || row["f"] != float64(3.25) || row["s"] != "packed-go" {
+			t.Fatalf("scalars mismatch: %#v", row)
+		}
+		if !reflect.DeepEqual(row["raw"], []byte{0xde, 0xad, 0xbe, 0xef}) {
+			t.Fatalf("raw = %#v", row["raw"])
+		}
+		if emptyB, ok := row["emptyB"].([]byte); !ok || emptyB == nil || len(emptyB) != 0 {
+			t.Fatalf("emptyB = %#v, want non-nil empty []byte", row["emptyB"])
+		}
+		if !reflect.DeepEqual(row["vec"], []float32{1.0, 0.0, 0.0}) {
+			t.Fatalf("vec = %#v", row["vec"])
+		}
+		wantList := []Value{int64(1), "two", []Value{false}}
+		if !reflect.DeepEqual(row["arr"], wantList) {
+			t.Fatalf("arr = %#v, want %#v", row["arr"], wantList)
+		}
+		wantMap := map[string]Value{"nested": int64(99), "empty": []Value{}}
+		if !reflect.DeepEqual(row["obj"], wantMap) {
+			t.Fatalf("obj = %#v, want %#v", row["obj"], wantMap)
+		}
+	}
+
+	// Verify both DB.Query (packed database FFI) and Tx.Query (packed prepared query FFI).
+	dbRes, err := db.Query(cypher, map[string]Value{"s": "packed-go"})
+	if err != nil {
+		t.Fatalf("db.Query: %v", err)
+	}
+	checkResult(dbRes)
+
+	err = db.View(func(tx *Tx) error {
+		txRes, err := tx.Query(cypher, map[string]Value{"s": "packed-go"})
+		if err != nil {
+			return err
+		}
+		checkResult(txRes)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("tx.Query: %v", err)
+	}
+
+	// Parse diagnostics still surface QueryError with location from packed path.
+	_, parseErr := db.Query("MATCH (n RETURN n", nil)
+	var queryErr *QueryError
+	if !errors.As(parseErr, &queryErr) || queryErr.Stage != QueryErrorStageParse || queryErr.Location == nil {
+		t.Fatalf("parseErr = %#v, want QueryError at parse stage with location", parseErr)
+	}
+
+	// Concurrent parallel readers across goroutines.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for iter := 0; iter < 25; iter++ {
+				res, err := db.Query(cypher, map[string]Value{"s": "packed-go"})
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if len(res.Rows) != 1 || res.Rows[0]["s"] != "packed-go" {
+					errCh <- errors.New("unexpected parallel query row")
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("parallel reader failed: %v", err)
+	}
 }

@@ -182,6 +182,11 @@ final class Native {
 
     static native long queryExecute(long query, long txn);
 
+    static native byte[] queryExecutePacked(long query, long txn);
+
+    static native byte[] databaseQueryPacked(long db, String cypher,
+                                             String[] paramNames, Object[] paramValues);
+
     static native boolean queryWrites(long db, String cypher);
 
     static native boolean resultNext(long result);

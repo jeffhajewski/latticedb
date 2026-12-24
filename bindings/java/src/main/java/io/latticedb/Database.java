@@ -181,25 +181,32 @@ public final class Database implements AutoCloseable {
     /* ------------------------------------------------------------------ */
 
     /**
-     * Executes a Cypher query with auto-managed transaction mode: write
-     * queries run in a write transaction, everything else in a read
-     * transaction (mirrors DB.Query in the Go binding).
+     * Executes a Cypher query with auto-managed transaction mode: read-only
+     * queries execute concurrently under a shared read lock, while mutating
+     * queries execute atomically in a write transaction.
      */
     public QueryResult query(String cypher, Map<String, Object> parameters) {
         if (!isOpen()) {
             throw new LatticeException(ErrorCode.ERROR, "database is not open");
         }
-        boolean writes = !options.readOnly() && Native.queryWrites(handle(), cypher);
-        if (writes) {
-            try (Transaction txn = beginWrite()) {
-                QueryResult result = txn.query(cypher, parameters);
-                txn.commit();
-                return result;
+        if (cypher == null) {
+            throw new LatticeException(ErrorCode.INVALID_ARG, "cypher must not be null");
+        }
+        String[] names = null;
+        Object[] values = null;
+        if (parameters != null && !parameters.isEmpty()) {
+            int size = parameters.size();
+            names = new String[size];
+            values = new Object[size];
+            int i = 0;
+            for (Map.Entry<String, Object> entry : parameters.entrySet()) {
+                names[i] = entry.getKey();
+                values[i] = entry.getValue();
+                i++;
             }
         }
-        try (Transaction txn = beginRead()) {
-            return txn.query(cypher, parameters);
-        }
+        byte[] packed = Native.databaseQueryPacked(handle(), cypher, names, values);
+        return PackedResultDecoder.decode(packed);
     }
 
     public QueryResult query(String cypher) {

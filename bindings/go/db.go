@@ -256,6 +256,23 @@ func (db *DB) Update(fn func(*Tx) error) error {
 }
 
 func (db *DB) Query(cypher string, params map[string]Value) (QueryResult, error) {
+	// Only one write transaction may be open at a time, so running every query
+	// through Update would serialise reads that could have run together. Ask
+	// the query which mode it actually needs.
+	if db == nil || db.raw == nil {
+		return QueryResult{}, ErrDatabaseClosed
+	}
+	if !db.raw.QueryWrites(cypher) {
+		rawResult, err := db.raw.QueryPacked(cypher, params)
+		if err != nil {
+			return QueryResult{}, wrapError(err)
+		}
+		return QueryResult{
+			Columns: rawResult.Columns,
+			Rows:    rawResult.Rows,
+		}, nil
+	}
+
 	var result QueryResult
 	run := func(tx *Tx) error {
 		queryResult, err := tx.Query(cypher, params)
@@ -265,14 +282,7 @@ func (db *DB) Query(cypher string, params map[string]Value) (QueryResult, error)
 		result = queryResult
 		return nil
 	}
-
-	// Only one write transaction may be open at a time, so running every query
-	// through Update would serialise reads that could have run together. Ask
-	// the query which mode it actually needs.
-	if db == nil || db.raw == nil {
-		return result, ErrDatabaseClosed
-	}
-	if db.options.ReadOnly || !db.raw.QueryWrites(cypher) {
+	if db.options.ReadOnly {
 		return result, db.View(run)
 	}
 	return result, db.Update(run)

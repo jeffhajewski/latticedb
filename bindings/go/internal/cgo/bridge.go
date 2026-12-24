@@ -6,7 +6,9 @@ package cgobridge
 import "C"
 
 import (
+	"encoding/binary"
 	"fmt"
+	"math"
 	"strings"
 	"unsafe"
 )
@@ -1081,13 +1083,72 @@ func (tx *Tx) Query(cypher string, params map[string]any) (QueryResult, error) {
 		}
 	}
 
-	result, err := query.execute(tx)
+	packed, err := query.executePacked(tx)
 	if err != nil {
 		return QueryResult{}, err
 	}
-	defer result.free()
+	defer C.lattice_packed_result_free(packed)
 
-	return result.materialize()
+	return decodePackedResult(packed)
+}
+
+func (db *DB) QueryPacked(cypher string, params map[string]any) (QueryResult, error) {
+	if db == nil || db.ptr == nil {
+		return QueryResult{}, &Error{Code: ErrorInvalidArg, Message: "database is not open"}
+	}
+
+	alloc := &cAlloc{}
+	defer alloc.freeAll()
+
+	cypherPtr, err := alloc.bytes([]byte(cypher))
+	if err != nil {
+		return QueryResult{}, err
+	}
+
+	var paramsPtr *C.lattice_query_param
+	if len(params) > 0 {
+		paramSize := uintptr(C.lattice_go_query_param_size())
+		rawPtr, err := alloc.malloc(uintptr(len(params)) * paramSize)
+		if err != nil {
+			return QueryResult{}, err
+		}
+		C.memset(rawPtr, 0, C.size_t(uintptr(len(params))*paramSize))
+		cParams := unsafe.Slice((*C.lattice_query_param)(rawPtr), len(params))
+		i := 0
+		for name, rawVal := range params {
+			normalized, err := normalizeValue(rawVal)
+			if err != nil {
+				return QueryResult{}, err
+			}
+			cName, err := alloc.cString(name)
+			if err != nil {
+				return QueryResult{}, err
+			}
+			C.lattice_go_query_param_set_name(&cParams[i], cName)
+			if err := fillValue(C.lattice_go_query_param_value(&cParams[i]), normalized, alloc); err != nil {
+				return QueryResult{}, err
+			}
+			i++
+		}
+		paramsPtr = (*C.lattice_query_param)(rawPtr)
+	}
+
+	var packed *C.lattice_packed_result
+	code := ErrorCode(C.lattice_database_query_packed(
+		db.ptr,
+		(*C.char)(cypherPtr),
+		C.size_t(len(cypher)),
+		paramsPtr,
+		C.size_t(len(params)),
+		&packed,
+	))
+	if packed != nil {
+		defer C.lattice_packed_result_free(packed)
+	}
+	if code != ErrorOK {
+		return QueryResult{}, capturePackedError(code, packed)
+	}
+	return decodePackedResult(packed)
 }
 
 func (db *DB) GetNodesByLabel(label string) ([]uint64, error) {
@@ -1543,6 +1604,250 @@ func (q *queryHandle) bind(name string, value any) error {
 	defer cleanup()
 
 	return errorFromCode(ErrorCode(C.lattice_query_bind(q.ptr, cName, cValue)))
+}
+
+func (q *queryHandle) executePacked(tx *Tx) (*C.lattice_packed_result, error) {
+	var packed *C.lattice_packed_result
+	code := ErrorCode(C.lattice_query_execute_packed(q.ptr, tx.ptr, &packed))
+	if code != ErrorOK {
+		if packed != nil {
+			C.lattice_packed_result_free(packed)
+		}
+		return nil, q.captureError(code)
+	}
+	return packed, nil
+}
+
+func capturePackedError(code ErrorCode, packed *C.lattice_packed_result) error {
+	if packed != nil {
+		stage := QueryErrorStage(C.lattice_packed_result_error_stage(packed))
+		msgPtr := C.lattice_packed_result_error_message(packed)
+		diagPtr := C.lattice_packed_result_error_code(packed)
+		if stage != QueryErrorStageNone || msgPtr != nil || diagPtr != nil {
+			message := ""
+			if msgPtr != nil {
+				message = C.GoString(msgPtr)
+			}
+			if message == "" {
+				message = errorMessage(code)
+			}
+			diagnosticCode := ""
+			if diagPtr != nil {
+				diagnosticCode = C.GoString(diagPtr)
+			}
+			var line, column, length C.uint32_t
+			hasLocation := bool(C.lattice_packed_result_error_has_location(
+				packed,
+				&line,
+				&column,
+				&length,
+			))
+			return &QueryExecutionError{
+				Code:           code,
+				Stage:          stage,
+				Message:        message,
+				DiagnosticCode: diagnosticCode,
+				HasLocation:    hasLocation,
+				Line:           uint32(line),
+				Column:         uint32(column),
+				Length:         uint32(length),
+			}
+		}
+	}
+	return errorFromCode(code)
+}
+
+func decodePackedResult(packed *C.lattice_packed_result) (QueryResult, error) {
+	if packed == nil {
+		return QueryResult{}, &Error{Code: ErrorCorruption, Message: "null packed query result"}
+	}
+	var dataPtr *C.uint8_t
+	var dataLen C.size_t
+	if err := errorFromCode(ErrorCode(C.lattice_packed_result_data(packed, &dataPtr, &dataLen))); err != nil {
+		return QueryResult{}, err
+	}
+	if dataPtr == nil || dataLen == 0 {
+		return QueryResult{}, &Error{Code: ErrorCorruption, Message: "empty packed query result"}
+	}
+	buf := unsafe.Slice((*byte)(unsafe.Pointer(dataPtr)), int(dataLen))
+	return decodePackedResultBytes(buf)
+}
+
+func decodePackedResultBytes(buf []byte) (QueryResult, error) {
+	if len(buf) < 16 {
+		return QueryResult{}, &Error{Code: ErrorCorruption, Message: "truncated packed query result"}
+	}
+	magic := binary.LittleEndian.Uint32(buf[0:4])
+	version := binary.LittleEndian.Uint32(buf[4:8])
+	if magic != 0x4C505231 || version != 1 {
+		return QueryResult{}, &Error{Code: ErrorCorruption, Message: "invalid packed query result header"}
+	}
+	colCount := int(binary.LittleEndian.Uint32(buf[8:12]))
+	rowCount := int(binary.LittleEndian.Uint32(buf[12:16]))
+	off := 16
+
+	columns := make([]string, 0, colCount)
+	for c := 0; c < colCount; c++ {
+		if off+4 > len(buf) {
+			return QueryResult{}, &Error{Code: ErrorCorruption, Message: "truncated packed column header"}
+		}
+		nameLen := int(binary.LittleEndian.Uint32(buf[off : off+4]))
+		off += 4
+		if nameLen < 0 || off+nameLen > len(buf) {
+			return QueryResult{}, &Error{Code: ErrorCorruption, Message: "truncated packed column name"}
+		}
+		columns = append(columns, string(buf[off:off+nameLen]))
+		off += nameLen
+	}
+
+	var readCell func() (any, error)
+	readCell = func() (any, error) {
+		if off >= len(buf) {
+			return nil, &Error{Code: ErrorCorruption, Message: "truncated packed cell tag"}
+		}
+		tag := buf[off]
+		off++
+		switch tag {
+		case 0: // LATTICE_VALUE_NULL
+			return nil, nil
+		case 1: // LATTICE_VALUE_BOOL
+			if off >= len(buf) {
+				return nil, &Error{Code: ErrorCorruption, Message: "truncated packed bool"}
+			}
+			v := buf[off] != 0
+			off++
+			return v, nil
+		case 2: // LATTICE_VALUE_INT
+			if off+8 > len(buf) {
+				return nil, &Error{Code: ErrorCorruption, Message: "truncated packed int"}
+			}
+			v := int64(binary.LittleEndian.Uint64(buf[off : off+8]))
+			off += 8
+			return v, nil
+		case 3: // LATTICE_VALUE_FLOAT
+			if off+8 > len(buf) {
+				return nil, &Error{Code: ErrorCorruption, Message: "truncated packed float"}
+			}
+			v := math.Float64frombits(binary.LittleEndian.Uint64(buf[off : off+8]))
+			off += 8
+			return v, nil
+		case 4: // LATTICE_VALUE_STRING
+			if off+4 > len(buf) {
+				return nil, &Error{Code: ErrorCorruption, Message: "truncated packed string length"}
+			}
+			n := int(binary.LittleEndian.Uint32(buf[off : off+4]))
+			off += 4
+			if n < 0 || off+n > len(buf) {
+				return nil, &Error{Code: ErrorCorruption, Message: "truncated packed string"}
+			}
+			s := string(buf[off : off+n])
+			off += n
+			return s, nil
+		case 5: // LATTICE_VALUE_BYTES
+			if off+4 > len(buf) {
+				return nil, &Error{Code: ErrorCorruption, Message: "truncated packed bytes length"}
+			}
+			n := int(binary.LittleEndian.Uint32(buf[off : off+4]))
+			off += 4
+			if n < 0 || off+n > len(buf) {
+				return nil, &Error{Code: ErrorCorruption, Message: "truncated packed bytes"}
+			}
+			if n == 0 {
+				return []byte{}, nil
+			}
+			out := make([]byte, n)
+			copy(out, buf[off:off+n])
+			off += n
+			return out, nil
+		case 6: // LATTICE_VALUE_VECTOR
+			if off+4 > len(buf) {
+				return nil, &Error{Code: ErrorCorruption, Message: "truncated packed vector length"}
+			}
+			dims := int(binary.LittleEndian.Uint32(buf[off : off+4]))
+			off += 4
+			if dims < 0 || dims > (len(buf)-off)/4 {
+				return nil, &Error{Code: ErrorCorruption, Message: "truncated packed vector"}
+			}
+			if dims == 0 {
+				return []float32{}, nil
+			}
+			out := make([]float32, dims)
+			for i := 0; i < dims; i++ {
+				out[i] = math.Float32frombits(binary.LittleEndian.Uint32(buf[off+i*4 : off+i*4+4]))
+			}
+			off += dims * 4
+			return out, nil
+		case 7: // LATTICE_VALUE_LIST
+			if off+4 > len(buf) {
+				return nil, &Error{Code: ErrorCorruption, Message: "truncated packed list length"}
+			}
+			count := int(binary.LittleEndian.Uint32(buf[off : off+4]))
+			off += 4
+			if count < 0 || count > len(buf)-off {
+				return nil, &Error{Code: ErrorCorruption, Message: "truncated packed list"}
+			}
+			out := make([]any, count)
+			for i := 0; i < count; i++ {
+				item, err := readCell()
+				if err != nil {
+					return nil, err
+				}
+				out[i] = item
+			}
+			return out, nil
+		case 8: // LATTICE_VALUE_MAP
+			if off+4 > len(buf) {
+				return nil, &Error{Code: ErrorCorruption, Message: "truncated packed map length"}
+			}
+			count := int(binary.LittleEndian.Uint32(buf[off : off+4]))
+			off += 4
+			if count < 0 || count > (len(buf)-off)/5 {
+				return nil, &Error{Code: ErrorCorruption, Message: "truncated packed map"}
+			}
+			out := make(map[string]any, count)
+			for i := 0; i < count; i++ {
+				if off+4 > len(buf) {
+					return nil, &Error{Code: ErrorCorruption, Message: "truncated packed map key length"}
+				}
+				keyLen := int(binary.LittleEndian.Uint32(buf[off : off+4]))
+				off += 4
+				if keyLen < 0 || off+keyLen > len(buf) {
+					return nil, &Error{Code: ErrorCorruption, Message: "truncated packed map key"}
+				}
+				key := string(buf[off : off+keyLen])
+				off += keyLen
+				val, err := readCell()
+				if err != nil {
+					return nil, err
+				}
+				out[key] = val
+			}
+			return out, nil
+		default:
+			return nil, &Error{
+				Code:    ErrorCorruption,
+				Message: fmt.Sprintf("invalid packed result value tag %d", tag),
+			}
+		}
+	}
+
+	rows := make([]map[string]any, 0, rowCount)
+	for r := 0; r < rowCount; r++ {
+		row := make(map[string]any, colCount)
+		for _, name := range columns {
+			val, err := readCell()
+			if err != nil {
+				return QueryResult{}, err
+			}
+			row[name] = val
+		}
+		rows = append(rows, row)
+	}
+
+	return QueryResult{
+		Columns: columns,
+		Rows:    rows,
+	}, nil
 }
 
 func (q *queryHandle) execute(tx *Tx) (*resultHandle, error) {

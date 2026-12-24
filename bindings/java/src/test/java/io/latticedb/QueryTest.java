@@ -153,4 +153,66 @@ class QueryTest {
             assertEquals(3L, ((Number) stats.rows().get(0).get("papers")).longValue());
         }
     }
+
+    @Test
+    void packedQueryDecodesAllValueTypesAndRunsParallelReaders() throws Exception {
+        try (Database db = Database.open(dir.resolve("packed.db").toString(),
+                OpenOptions.defaults().create(true).enableVectors(true).vectorDimensions(3))) {
+            long nodeId = db.write(tx -> {
+                Node n = tx.createNode(List.of("Item"), Map.of(
+                        "b", true,
+                        "i", -42L,
+                        "f", 3.25d,
+                        "s", "packed-java",
+                        "raw", new byte[]{(byte) 0xde, (byte) 0xad},
+                        "arr", List.of(1L, "two", List.of(false)),
+                        "obj", Map.of("nested", 99L)));
+                tx.setVector(n.id(), "embedding", new float[]{1.0f, 0.0f, 0.0f});
+                return n.id();
+            });
+
+            String cypher = """
+                    MATCH (n:Item) WHERE n.s = $s
+                    RETURN id(n) AS nid, null AS z, n.b AS b, n.i AS i, n.f AS f,
+                           n.s AS s, n.raw AS raw, n.embedding AS vec,
+                           n.arr AS arr, n.obj AS obj
+                    """;
+
+            for (QueryResult res : List.of(
+                    db.query(cypher, Map.of("s", "packed-java")),
+                    db.read(tx -> tx.query(cypher, Map.of("s", "packed-java"))))) {
+                assertEquals(1, res.rows().size());
+                Map<String, Object> row = res.rows().get(0);
+                assertEquals(nodeId, row.get("nid"));
+                assertNull(row.get("z"));
+                assertEquals(true, row.get("b"));
+                assertEquals(-42L, row.get("i"));
+                assertEquals(3.25d, (Double) row.get("f"), 0.0);
+                assertEquals("packed-java", row.get("s"));
+                assertArrayEquals(new byte[]{(byte) 0xde, (byte) 0xad}, (byte[]) row.get("raw"));
+                assertArrayEquals(new float[]{1.0f, 0.0f, 0.0f}, (float[]) row.get("vec"), 1e-6f);
+                assertEquals(List.of(1L, "two", List.of(false)), row.get("arr"));
+                assertEquals(Map.of("nested", 99L), row.get("obj"));
+            }
+
+            java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(6);
+            try {
+                java.util.List<java.util.concurrent.Future<?>> futures = new java.util.ArrayList<>();
+                for (int t = 0; t < 6; t++) {
+                    futures.add(pool.submit(() -> {
+                        for (int iter = 0; iter < 25; iter++) {
+                            QueryResult r = db.query(cypher, Map.of("s", "packed-java"));
+                            assertEquals(1, r.rows().size());
+                            assertEquals("packed-java", r.rows().get(0).get("s"));
+                        }
+                    }));
+                }
+                for (java.util.concurrent.Future<?> f : futures) {
+                    f.get();
+                }
+            } finally {
+                pool.shutdownNow();
+            }
+        }
+    }
 }

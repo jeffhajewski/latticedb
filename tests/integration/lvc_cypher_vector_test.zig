@@ -732,3 +732,172 @@ test "lvc: cost-based anchor selection, bidirectional traversal, and pushed-down
         try std.testing.expect(prof.rows[0].values[3].int_val >= 0);
     }
 }
+
+test "BFS DISTINCT variable-length reachability handles dense cyclic cliques and cycles exactly" {
+    const path = "/tmp/lattice_lvc_bfs_distinct_test.ltdb";
+    cleanup(path);
+    defer cleanup(path);
+
+    const db = try openDb(path, true, false);
+    defer db.close();
+
+    // Build a 10-node complete directed clique K_10 (9^6 = 531,441 6-hop walks per start node),
+    // plus an Entry node (-1) with a one-way edge into node 0, and an isolated node (99).
+    var clique_ids: [10]NodeId = undefined;
+    for (0..10) |i| {
+        const labels = [_][]const u8{"Clique"};
+        const nid = try db.createNode(null, &labels);
+        try db.setNodeProperty(null, nid, "cid", .{ .int_val = @intCast(i) });
+        clique_ids[i] = nid;
+    }
+    for (0..10) |i| {
+        for (0..10) |j| {
+            if (i == j) continue;
+            try db.createEdge(null, clique_ids[i], clique_ids[j], "LINK");
+        }
+    }
+
+    const entry_labels = [_][]const u8{"Entry"};
+    const entry_id = try db.createNode(null, &entry_labels);
+    try db.setNodeProperty(null, entry_id, "cid", .{ .int_val = -1 });
+    try db.createEdge(null, entry_id, clique_ids[0], "LINK");
+
+    const iso_labels = [_][]const u8{"Iso"};
+    const iso_id = try db.createNode(null, &iso_labels);
+    try db.setNodeProperty(null, iso_id, "cid", .{ .int_val = 99 });
+
+    // 1. EXPLAIN confirms VarLengthExpand runs in [bfs distinct] mode.
+    {
+        var exp = try db.query("EXPLAIN MATCH (a:Clique {cid: 0})-[:LINK*1..6]->(b:Clique) RETURN DISTINCT b.cid");
+        defer exp.deinit();
+        var saw_bfs = false;
+        for (exp.rows) |row| {
+            if (std.mem.indexOf(u8, row.values[0].string_val, "VarLengthExpand") != null and
+                std.mem.indexOf(u8, row.values[1].string_val, "[bfs distinct]") != null)
+            {
+                saw_bfs = true;
+            }
+        }
+        try std.testing.expect(saw_bfs);
+    }
+
+    // 2. PROFILE confirms VarLengthExpand emits exactly 10 rows (including node 0 via cycle),
+    // avoiding the ~597k DFS walk explosion.
+    {
+        var prof = try db.query("PROFILE MATCH (a:Clique {cid: 0})-[:LINK*1..6]->(b:Clique) RETURN DISTINCT b.cid ORDER BY b.cid");
+        defer prof.deinit();
+        var var_expand_rows: i64 = -1;
+        for (prof.rows) |row| {
+            if (std.mem.indexOf(u8, row.values[0].string_val, "VarLengthExpand") != null) {
+                var_expand_rows = row.values[2].int_val;
+            }
+        }
+        try std.testing.expectEqual(@as(i64, 10), var_expand_rows);
+
+        var res = try db.query("MATCH (a:Clique {cid: 0})-[:LINK*1..6]->(b:Clique) RETURN DISTINCT b.cid ORDER BY b.cid");
+        defer res.deinit();
+        try std.testing.expectEqual(@as(usize, 10), res.rowCount());
+        for (0..10) |i| {
+            try std.testing.expectEqual(@as(i64, @intCast(i)), res.rows[i].values[0].int_val);
+        }
+    }
+
+    // 3. Entry node (-1) has no incoming edges: [*1..6] returns 0..9 (not -1), while [*0..6] includes -1.
+    {
+        var res1 = try db.query("MATCH (e:Entry {cid: -1})-[:LINK*1..6]->(b) RETURN DISTINCT b.cid ORDER BY b.cid");
+        defer res1.deinit();
+        try std.testing.expectEqual(@as(usize, 10), res1.rowCount());
+        try std.testing.expectEqual(@as(i64, 0), res1.rows[0].values[0].int_val);
+
+        var res0 = try db.query("MATCH (e:Entry {cid: -1})-[:LINK*0..6]->(b) RETURN DISTINCT b.cid ORDER BY b.cid");
+        defer res0.deinit();
+        try std.testing.expectEqual(@as(usize, 11), res0.rowCount());
+        try std.testing.expectEqual(@as(i64, -1), res0.rows[0].values[0].int_val);
+
+        var iso0 = try db.query("MATCH (i:Iso {cid: 99})-[:LINK*0..4]->(b) RETURN DISTINCT b.cid");
+        defer iso0.deinit();
+        try std.testing.expectEqual(@as(usize, 1), iso0.rowCount());
+        try std.testing.expectEqual(@as(i64, 99), iso0.rows[0].values[0].int_val);
+
+        var iso1 = try db.query("MATCH (i:Iso {cid: 99})-[:LINK*1..4]->(b) RETURN DISTINCT b.cid");
+        defer iso1.deinit();
+        try std.testing.expectEqual(@as(usize, 0), iso1.rowCount());
+    }
+
+    // 4. WITH DISTINCT also enables [bfs distinct], whereas min_hops >= 2 stays on exact DFS
+    // so 1-hop shortcuts do not hide 2-hop paths.
+    {
+        var with_res = try db.query("MATCH (a:Clique {cid: 0})-[:LINK*1..5]->(b:Clique) WITH DISTINCT b ORDER BY b.cid LIMIT 3 RETURN b.cid");
+        defer with_res.deinit();
+        try std.testing.expectEqual(@as(usize, 3), with_res.rowCount());
+        try std.testing.expectEqual(@as(i64, 0), with_res.rows[0].values[0].int_val);
+        try std.testing.expectEqual(@as(i64, 1), with_res.rows[1].values[0].int_val);
+        try std.testing.expectEqual(@as(i64, 2), with_res.rows[2].values[0].int_val);
+
+        var exp_min2 = try db.query("EXPLAIN MATCH (a:Clique {cid: 0})-[:LINK*2..2]->(b:Clique) RETURN DISTINCT b.cid");
+        defer exp_min2.deinit();
+        for (exp_min2.rows) |row| {
+            try std.testing.expect(std.mem.indexOf(u8, row.values[1].string_val, "[bfs distinct]") == null);
+        }
+        var res_min2 = try db.query("MATCH (a:Clique {cid: 0})-[:LINK*2..2]->(b:Clique) RETURN DISTINCT b.cid ORDER BY b.cid");
+        defer res_min2.deinit();
+        try std.testing.expectEqual(@as(usize, 10), res_min2.rowCount());
+    }
+}
+
+test "rrf() hybrid ranking fusion and Filter scratch arena over large scans" {
+    const path = "/tmp/lattice_lvc_rrf_filter_arena_test.ltdb";
+    cleanup(path);
+    defer cleanup(path);
+
+    const db = try openDb(path, true, true);
+    defer db.close();
+
+    // Insert 220 nodes so Filter crosses multiple 64-row scratch arena resets
+    // while reading multiple properties per row via RecordCache.
+    for (0..220) |i| {
+        const labels = [_][]const u8{"Item"};
+        const nid = try db.createNode(null, &labels);
+        var name_buf: [32]u8 = undefined;
+        const title = try std.fmt.bufPrint(&name_buf, "item-{d}", .{i});
+        try db.setNodeProperty(null, nid, "title", .{ .string_val = title });
+        try db.setNodeProperty(null, nid, "tag", .{ .string_val = if (i < 4) "HYBRID" else "NOISE_PAYLOAD_STRING" });
+        try db.setNodeProperty(null, nid, "seq", .{ .int_val = @intCast(i) });
+        const vec = [_]f32{ 1.0, @as(f32, @floatFromInt(i)) * 0.01 };
+        try db.setNodeVector(nid, &vec);
+
+        if (i == 0) {
+            // Dual-modality hit: vec_rank=1, fts_rank=2 -> 1/61 + 1/62
+            try db.setNodeProperty(null, nid, "vec_rank", .{ .int_val = 1 });
+            try db.setNodeProperty(null, nid, "fts_rank", .{ .int_val = 2 });
+        } else if (i == 1) {
+            // Vector-only hit: vec_rank=1, fts_rank=null -> 1/61
+            try db.setNodeProperty(null, nid, "vec_rank", .{ .int_val = 1 });
+        } else if (i == 2) {
+            // FTS-only hit: vec_rank=null, fts_rank=3 -> 1/63
+            try db.setNodeProperty(null, nid, "fts_rank", .{ .int_val = 3 });
+        }
+        // i == 3 has both ranks null -> rrf(null, null) == 0.0 (sorts last!)
+    }
+
+    var res = try db.query(
+        "MATCH (d:Item) WHERE toLower(d.tag) = 'hybrid' AND d.seq >= 0 " ++
+            "RETURN d.title, rrf(d.vec_rank, d.fts_rank) AS fused ORDER BY fused DESC",
+    );
+    defer res.deinit();
+    try std.testing.expectEqual(@as(usize, 4), res.rowCount());
+    try std.testing.expectEqualStrings("item-0", res.rows[0].values[0].string_val);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0 / 61.0 + 1.0 / 62.0), res.rows[0].values[1].float_val, 1e-12);
+    try std.testing.expectEqualStrings("item-1", res.rows[1].values[0].string_val);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0 / 61.0), res.rows[1].values[1].float_val, 1e-12);
+    try std.testing.expectEqualStrings("item-2", res.rows[2].values[0].string_val);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0 / 63.0), res.rows[2].values[1].float_val, 1e-12);
+    try std.testing.expectEqualStrings("item-3", res.rows[3].values[0].string_val);
+    try std.testing.expectEqual(@as(f64, 0.0), res.rows[3].values[1].float_val);
+
+    // Invalid rank (< 1) fails cleanly.
+    try std.testing.expectError(
+        lattice.storage.database.QueryError.ExecutionError,
+        db.query("RETURN rrf(0)"),
+    );
+}

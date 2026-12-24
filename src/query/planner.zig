@@ -219,6 +219,9 @@ pub const QueryPlanner = struct {
     /// How many thresholded vector searches were pushed below Expand onto an
     /// anchor node scan, for tests.
     vector_pushed_downs: u32 = 0,
+    /// How many VariableLengthExpand operators were switched to O(V + E) BFS
+    /// distinct reachability mode, for tests.
+    bfs_distinct_expands: u32 = 0,
     /// Slots whose vector search was already pushed onto the MATCH's anchor scan.
     pushed_vector_slot_mask: u16 = 0,
     /// The query each slot's vector search uses; see
@@ -326,6 +329,7 @@ pub const QueryPlanner = struct {
         self.consumed_conjuncts.clearRetainingCapacity();
         self.last_anchor_index = 0;
         self.vector_pushed_downs = 0;
+        self.bfs_distinct_expands = 0;
         self.pushed_vector_slot_mask = 0;
         self.order_hint = orderHintFor(query.clauses);
         self.order_cutoff_key = null;
@@ -405,7 +409,14 @@ pub const QueryPlanner = struct {
                         }
                     else
                         null;
-                    current_op = try self.planMatchWithPushdown(m, current_op, where_hint, where_hint != null);
+                    const allow_distinct_bfs = isFollowedByDistinctProjection(clauses[clause_idx + 1 ..]);
+                    current_op = try self.planMatchWithPushdown(
+                        m,
+                        current_op,
+                        where_hint,
+                        where_hint != null,
+                        allow_distinct_bfs,
+                    );
                 },
                 .where => |w| current_op = try self.planWhere(w, current_op, vectorLimitHint(clauses[clause_idx + 1 ..])),
                 .return_ => |r| {
@@ -627,7 +638,7 @@ pub const QueryPlanner = struct {
         input: ?Operator,
         where_hint: ?*const ast.Expression,
     ) PlannerError!Operator {
-        return self.planMatchWithPushdown(match, input, where_hint, false);
+        return self.planMatchWithPushdown(match, input, where_hint, false, false);
     }
 
     fn planMatchWithPushdown(
@@ -636,6 +647,7 @@ pub const QueryPlanner = struct {
         input: ?Operator,
         where_hint: ?*const ast.Expression,
         allow_vector_pushdown: bool,
+        allow_distinct_bfs: bool,
     ) PlannerError!Operator {
         var op = input;
         self.fts_seek_mask = 0;
@@ -660,11 +672,42 @@ pub const QueryPlanner = struct {
 
         for (match.patterns) |pattern| {
             const pattern_edges = pattern.elements.len / 2;
-            op = try self.planPatternWithOptions(pattern, op, where_hint, &state, allow_vector_pushdown);
+            op = try self.planPatternWithOptions(
+                pattern,
+                op,
+                where_hint,
+                &state,
+                allow_vector_pushdown,
+                allow_distinct_bfs,
+            );
             state.edge_base += pattern_edges;
         }
 
         return op orelse PlannerError.InvalidQuery;
+    }
+
+    fn itemsContainAggregate(items: []const ast.ReturnItem) bool {
+        for (items) |item| {
+            if (aggregate_ops.containsAggregate(item.expression)) return true;
+        }
+        return false;
+    }
+
+    /// True when the clauses immediately following a MATCH are an optional
+    /// WHERE followed directly by a non-aggregating `RETURN DISTINCT` or
+    /// `WITH DISTINCT`, allowing directed `VariableLengthExpand` steps that
+    /// bind only `target_slot` to deduplicate targets per input row via BFS.
+    fn isFollowedByDistinctProjection(clauses: []const ast.Clause) bool {
+        var idx: usize = 0;
+        if (idx < clauses.len and clauses[idx] == .where) {
+            idx += 1;
+        }
+        if (idx >= clauses.len) return false;
+        return switch (clauses[idx]) {
+            .return_ => |r| r.distinct and !itemsContainAggregate(r.items),
+            .with => |w| w.distinct and !itemsContainAggregate(w.items),
+            else => false,
+        };
     }
 
     /// Plan `OPTIONAL MATCH patterns [WHERE condition]` over `input`.
@@ -1830,6 +1873,7 @@ pub const QueryPlanner = struct {
         target_is_bound: bool,
         reverse_traversal: bool,
         allow_type_scan: bool,
+        allow_distinct_bfs: bool,
         where_hint: ?*const ast.Expression,
         match_edges: *MatchEdges,
         out_path_step: *path_ops.Step,
@@ -1967,6 +2011,18 @@ pub const QueryPlanner = struct {
                 var_expand.walk_slot = walk_slot;
                 out_path_step.* = .{ .walk = walk_slot };
             }
+            if (allow_distinct_bfs and
+                expand_dir != .both and
+                quant.min_hops <= 1 and
+                path_slot == null and
+                rels_slot == null and
+                var_expand.walk_slot == null and
+                distinct_from.len == 0 and
+                (edge_pattern.properties == null or edge_pattern.properties.?.len == 0))
+            {
+                var_expand.unique_targets_per_input = true;
+                self.bfs_distinct_expands += 1;
+            }
             op = var_expand.operator();
         } else {
             const expand = expand_ops.Expand.init(
@@ -2026,7 +2082,7 @@ pub const QueryPlanner = struct {
         where_hint: ?*const ast.Expression,
         match_edges: *MatchEdges,
     ) PlannerError!Operator {
-        return self.planPatternWithOptions(pattern, input, where_hint, match_edges, false);
+        return self.planPatternWithOptions(pattern, input, where_hint, match_edges, false, false);
     }
 
     fn planPatternWithOptions(
@@ -2036,6 +2092,7 @@ pub const QueryPlanner = struct {
         where_hint: ?*const ast.Expression,
         match_edges: *MatchEdges,
         allow_vector_pushdown: bool,
+        allow_distinct_bfs: bool,
     ) PlannerError!Operator {
         if (pattern.shortest != .none) return self.planShortestPath(pattern, input, where_hint, match_edges);
         if (pattern.elements.len == 0 or pattern.elements.len % 2 == 0) return PlannerError.InvalidQuery;
@@ -2150,6 +2207,7 @@ pub const QueryPlanner = struct {
                 target_is_bound,
                 true,
                 false,
+                allow_distinct_bfs,
                 where_hint,
                 match_edges,
                 if (pattern.path_variable != null) &path_steps[edge_idx] else &dummy_step,
@@ -2177,6 +2235,7 @@ pub const QueryPlanner = struct {
                 target_is_bound,
                 false,
                 anchor == 0 and starts_with_all_nodes and edge_idx == 0,
+                allow_distinct_bfs,
                 where_hint,
                 match_edges,
                 if (pattern.path_variable != null) &path_steps[edge_idx] else &dummy_step,

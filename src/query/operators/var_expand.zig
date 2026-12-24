@@ -62,6 +62,12 @@ const PathFrame = struct {
     }
 };
 
+/// Queue entry for O(V + E) BFS distinct reachability mode.
+const BfsEntry = struct {
+    node_id: NodeId,
+    depth: u32,
+};
+
 // ============================================================================
 // Variable-Length Expand Operator
 // ============================================================================
@@ -126,6 +132,20 @@ pub const VariableLengthExpand = struct {
     /// so `rels_slot` and `walk_slot` emit relationships and nodes in the
     /// left-to-right AST orientation.
     reverse_walk_output: bool = false,
+    /// True when downstream `RETURN DISTINCT` / `WITH DISTINCT` only depends
+    /// on distinct reachable `target_slot` values per input row, enabling
+    /// O(V + E) BFS reachability instead of exponential DFS walk enumeration.
+    unique_targets_per_input: bool = false,
+    /// BFS frontier queue used when `unique_targets_per_input` is true.
+    bfs_queue: std.ArrayList(BfsEntry) = .empty,
+    /// Next entry in `bfs_queue` whose incident edges need expansion.
+    bfs_expand_head: usize = 0,
+    /// Next entry in `bfs_queue` to check for emission.
+    bfs_emit_head: usize = 0,
+    /// Source node ID of the active BFS for the current input row.
+    bfs_source_id: NodeId = 0,
+    /// Visited target nodes for the current input row in BFS mode.
+    visited_nodes: std.AutoHashMapUnmanaged(NodeId, void) = .{},
 
     const Self = @This();
 
@@ -196,6 +216,17 @@ pub const VariableLengthExpand = struct {
 
         if (!self.opened) return OperatorError.NotInitialized;
 
+        if (self.unique_targets_per_input) {
+            while (true) {
+                if (try self.nextBfsTarget(ctx)) |target_id| {
+                    return self.emitResult(ctx, target_id);
+                }
+                self.resetTraversal();
+                self.current_input = try self.input.next(ctx) orelse return null;
+                try self.startTraversal();
+            }
+        }
+
         while (true) {
             if (self.pending_result) |target_id| {
                 self.pending_result = null;
@@ -212,6 +243,61 @@ pub const VariableLengthExpand = struct {
 
             if (try self.step(ctx)) |target_id| {
                 return self.emitResult(ctx, target_id);
+            }
+        }
+    }
+
+    /// Advance O(V + E) BFS reachability until the next distinct matching
+    /// target node is ready, or return null when the current input row's
+    /// frontier is exhausted.
+    fn nextBfsTarget(self: *Self, ctx: *ExecutionContext) OperatorError!?NodeId {
+        while (true) {
+            while (self.bfs_emit_head < self.bfs_queue.items.len) {
+                const entry = self.bfs_queue.items[self.bfs_emit_head];
+                self.bfs_emit_head += 1;
+                if (entry.depth >= self.min_hops and self.reachesTarget(entry.node_id)) {
+                    if (self.bound_target != null) {
+                        self.bfs_emit_head = self.bfs_queue.items.len;
+                        self.bfs_expand_head = self.bfs_queue.items.len;
+                    }
+                    return entry.node_id;
+                }
+            }
+
+            if (self.bfs_expand_head >= self.bfs_queue.items.len) return null;
+
+            const curr = self.bfs_queue.items[self.bfs_expand_head];
+            self.bfs_expand_head += 1;
+
+            // If `bfs_source_id` was re-discovered via a directed cycle at
+            // depth >= 1 (when `min_hops == 1`), its outgoing/incoming edges
+            // were already expanded at depth 0.
+            if (curr.depth > 0 and curr.node_id == self.bfs_source_id) continue;
+
+            const can_extend = if (self.max_hops) |max| curr.depth < max else true;
+            if (!can_extend) continue;
+
+            const incoming = switch (self.direction) {
+                .outgoing => false,
+                .incoming => true,
+                .both => unreachable,
+            };
+            const edges = try fetchEdgeRefs(self.database, ctx, curr.node_id, self.constraints.types, incoming);
+            defer self.database.allocator.free(edges);
+
+            const next_depth = curr.depth + 1;
+            for (edges) |edge| {
+                if (!self.constraints.acceptsType(edge.edge_type)) continue;
+                const neighbor = if (incoming) edge.source else edge.target;
+                const gop = self.visited_nodes.getOrPut(self.allocator, neighbor) catch return OperatorError.OutOfMemory;
+                if (gop.found_existing) continue;
+                self.bfs_queue.append(self.allocator, .{
+                    .node_id = neighbor,
+                    .depth = next_depth,
+                }) catch {
+                    _ = self.visited_nodes.remove(neighbor);
+                    return OperatorError.OutOfMemory;
+                };
             }
         }
     }
@@ -387,6 +473,24 @@ pub const VariableLengthExpand = struct {
         const source_id = source_val.asNodeId() orelse return OperatorError.TypeError;
         self.bound_target = try self.constraints.boundTarget(input_row, self.target_slot);
 
+        if (self.unique_targets_per_input) {
+            self.bfs_source_id = source_id;
+            self.bfs_queue.append(self.allocator, .{
+                .node_id = source_id,
+                .depth = 0,
+            }) catch return OperatorError.OutOfMemory;
+            self.bfs_expand_head = 0;
+            if (self.min_hops == 0) {
+                self.visited_nodes.put(self.allocator, source_id, {}) catch return OperatorError.OutOfMemory;
+                self.bfs_emit_head = 0;
+            } else {
+                // Leave `source_id` unvisited at depth 0 so a directed cycle
+                // of length >= 1 can still reach and emit `source_id` once.
+                self.bfs_emit_head = 1;
+            }
+            return;
+        }
+
         // Zero-hop quantifiers include the source node itself.
         if (self.min_hops == 0 and self.reachesTarget(source_id)) {
             self.pending_result = source_id;
@@ -405,6 +509,10 @@ pub const VariableLengthExpand = struct {
         }
         self.path_stack.clearRetainingCapacity();
         self.used_edges.clearRetainingCapacity();
+        self.bfs_queue.clearRetainingCapacity();
+        self.bfs_expand_head = 0;
+        self.bfs_emit_head = 0;
+        self.visited_nodes.clearRetainingCapacity();
         self.pending_result = null;
         self.bound_target = null;
     }
@@ -428,6 +536,8 @@ pub const VariableLengthExpand = struct {
         }
         self.path_stack.deinit(self.allocator);
         self.used_edges.deinit(self.allocator);
+        self.bfs_queue.deinit(self.allocator);
+        self.visited_nodes.deinit(self.allocator);
 
         // Deinit input operator
         self.input.deinit(allocator);

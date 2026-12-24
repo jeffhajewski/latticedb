@@ -126,6 +126,7 @@ pub const builtin_functions = [_]FunctionSpec{
     .{ .name = "nodes", .min_args = 1, .max_args = 1, .signature = "(path)" },
     .{ .name = "relationships", .min_args = 1, .max_args = 1, .signature = "(path)" },
     .{ .name = "exists", .min_args = 1, .max_args = 1, .signature = "(any)" },
+    .{ .name = "rrf", .min_args = 1, .max_args = FunctionSpec.ANY_COUNT, .signature = "(rank[, ...])" },
 };
 
 /// The built-in scalar function called `name`, ignoring case.
@@ -659,6 +660,14 @@ pub const ExpressionEvaluator = struct {
         return Self{
             .allocator = allocator,
         };
+    }
+
+    /// Clear cached serialized node/edge record buffers before resetting a
+    /// scratch arena backing `self.allocator`. `key_cache` holds only AST
+    /// slice pointers and symbol IDs, so it remains valid across resets.
+    pub fn clearRecordCaches(self: *Self) void {
+        self.node_record = .{};
+        self.edge_record = .{};
     }
 
     /// Evaluate an expression against a row
@@ -1717,6 +1726,48 @@ pub const ExpressionEvaluator = struct {
             if (f.arguments.len != 1) return EvalError.InvalidArgumentCount;
             const arg = try self.evaluate(f.arguments[0], row, ctx);
             return .{ .bool_val = !arg.isNull() };
+        }
+
+        // rrf(rank1[, rank2, ...]): Reciprocal Rank Fusion over 1-based
+        // positive ranks (k = 60). A null rank contributes 0.0 so items
+        // matched by only a subset of retrieval modalities still receive
+        // partial fusion scores, and items absent everywhere score 0.0
+        // (sorting last under ORDER BY rrf(...) DESC).
+        if (std.ascii.eqlIgnoreCase(f.name, "rrf")) {
+            if (f.arguments.len < 1) return EvalError.InvalidArgumentCount;
+            const rrf_k: f64 = 60.0;
+            var sum: f64 = 0.0;
+            for (f.arguments) |arg_expr| {
+                const arg = try self.evaluate(arg_expr, row, ctx);
+                switch (arg) {
+                    .null_val => {},
+                    .int_val => |i| {
+                        if (i < 1) {
+                            return ctx.fail(
+                                EvalError.InvalidOperation,
+                                f.location,
+                                "rrf() expects 1-based positive ranks (>= 1), got {d}",
+                                .{i},
+                            );
+                        }
+                        const rank: f64 = @floatFromInt(i);
+                        sum += 1.0 / (rrf_k + rank);
+                    },
+                    .float_val => |v| {
+                        if (!std.math.isFinite(v) or v < 1.0) {
+                            return ctx.fail(
+                                EvalError.InvalidOperation,
+                                f.location,
+                                "rrf() expects finite 1-based positive ranks (>= 1), got {f}",
+                                .{Brief{ .value = arg }},
+                            );
+                        }
+                        sum += 1.0 / (rrf_k + v);
+                    },
+                    else => return EvalError.TypeError,
+                }
+            }
+            return .{ .float_val = sum };
         }
 
         return EvalError.UnknownFunction;
@@ -3062,4 +3113,55 @@ test "evaluator rejects ASTs deeper than MAX_AST_DEPTH without stack overflow" {
     defer ctx.deinit();
     var row = Row.init();
     try std.testing.expectError(EvalError.InvalidOperation, evaluator.evaluate(current, &row, &ctx));
+}
+
+test "evaluate rrf hybrid ranking function" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const loc = ast.SourceLocation{ .line = 1, .column = 1 };
+
+    var eval = ExpressionEvaluator.init(alloc);
+    var row = Row.init();
+    var ctx = ExecutionContext.init(alloc);
+    defer ctx.deinit();
+
+    var lit1 = ast.Expression{ .literal = .{ .value = .{ .integer = 1 }, .location = loc } };
+    var lit2 = ast.Expression{ .literal = .{ .value = .{ .integer = 2 }, .location = loc } };
+    var lit_null = ast.Expression{ .literal = .{ .value = .{ .null_value = {} }, .location = loc } };
+    var lit0 = ast.Expression{ .literal = .{ .value = .{ .integer = 0 }, .location = loc } };
+    var lit_str = ast.Expression{ .literal = .{ .value = .{ .string = "bad" }, .location = loc } };
+
+    // rrf(1, 2) == 1/61 + 1/62
+    var args_1_2 = [_]*ast.Expression{ &lit1, &lit2 };
+    var call_1_2 = ast.FunctionCall{ .name = "rrf", .arguments = &args_1_2, .location = loc };
+    const expr_1_2 = ast.Expression{ .function_call = &call_1_2 };
+    const res_1_2 = try eval.evaluate(&expr_1_2, &row, &ctx);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0 / 61.0 + 1.0 / 62.0), res_1_2.float_val, 1e-12);
+
+    // rrf(1, null) == 1/61
+    var args_1_null = [_]*ast.Expression{ &lit1, &lit_null };
+    var call_1_null = ast.FunctionCall{ .name = "rrf", .arguments = &args_1_null, .location = loc };
+    const expr_1_null = ast.Expression{ .function_call = &call_1_null };
+    const res_1_null = try eval.evaluate(&expr_1_null, &row, &ctx);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0 / 61.0), res_1_null.float_val, 1e-12);
+
+    // rrf(null, null) == 0.0
+    var args_nulls = [_]*ast.Expression{ &lit_null, &lit_null };
+    var call_nulls = ast.FunctionCall{ .name = "rrf", .arguments = &args_nulls, .location = loc };
+    const expr_nulls = ast.Expression{ .function_call = &call_nulls };
+    const res_nulls = try eval.evaluate(&expr_nulls, &row, &ctx);
+    try std.testing.expectEqual(@as(f64, 0.0), res_nulls.float_val);
+
+    // rrf(0) -> InvalidOperation
+    var args_0 = [_]*ast.Expression{&lit0};
+    var call_0 = ast.FunctionCall{ .name = "rrf", .arguments = &args_0, .location = loc };
+    const expr_0 = ast.Expression{ .function_call = &call_0 };
+    try std.testing.expectError(EvalError.InvalidOperation, eval.evaluate(&expr_0, &row, &ctx));
+
+    // rrf('bad') -> TypeError
+    var args_str = [_]*ast.Expression{&lit_str};
+    var call_str = ast.FunctionCall{ .name = "rrf", .arguments = &args_str, .location = loc };
+    const expr_str = ast.Expression{ .function_call = &call_str };
+    try std.testing.expectError(EvalError.TypeError, eval.evaluate(&expr_str, &row, &ctx));
 }

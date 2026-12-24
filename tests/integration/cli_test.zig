@@ -1111,3 +1111,65 @@ test "cli: replicate says why it refuses a directory made before the id key upgr
         return error.TestUnexpectedResult;
     }
 }
+
+test "cli: check validates two-tier VSQ8 hot pages and rejects tampered VSQ8 tier" {
+    const allocator = std.testing.allocator;
+    const path = "/tmp/lfmt_cli_check_vsq8.ltdb";
+    deleteDatabaseFiles(path);
+    defer deleteDatabaseFiles(path);
+
+    const dims: u16 = 1536;
+    {
+        var db = try Database.open(allocator, path, .{
+            .create = true,
+            .config = .{
+                .enable_wal = false,
+                .enable_fts = false,
+                .enable_vector = true,
+                .vector_dimensions = dims,
+            },
+        });
+        defer db.close();
+        var vec = [_]f32{0.0} ** dims;
+        for (0..3) |i| {
+            const nid = try db.createNode(null, &.{"Doc"});
+            @memset(&vec, 0.0);
+            vec[i * 32] = 1.0;
+            try db.setNodeVector(nid, &vec);
+        }
+    }
+
+    {
+        const ok_run = try runCli(allocator, &.{ "check", path });
+        defer ok_run.deinit(allocator);
+        if (!ok_run.succeeded()) {
+            std.debug.print("exit {?d}\nstdout: {s}\nstderr: {s}\n", .{ ok_run.exit_code, ok_run.stdout, ok_run.stderr });
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // Tamper with VSQ8 page record ID and re-seal page checksum via PageManager.writePage.
+    {
+        var posix = lattice.storage.vfs.PosixVfs.init(allocator);
+        var pm = try lattice.storage.page_manager.PageManager.init(allocator, posix.vfs(), path, .{});
+        defer pm.deinit();
+        const sq8_page = pm.getHeader().storedVectorSq8Page();
+        try std.testing.expect(sq8_page != lattice.core.types.NULL_PAGE);
+
+        const page_align = comptime std.mem.Alignment.fromByteUnits(@alignOf(lattice.storage.page.PageHeader));
+        const page_buf = try allocator.alignedAlloc(u8, page_align, 4096);
+        defer allocator.free(page_buf);
+
+        try pm.readPage(sq8_page, page_buf);
+        const slot0_off = @sizeOf(lattice.storage.page.PageHeader) + lattice.vector.storage.VectorPageHeader.SIZE;
+        std.mem.writeInt(u64, page_buf[slot0_off..][0..8], 0, .little);
+        try pm.writePage(sq8_page, page_buf);
+    }
+
+    const bad_run = try runCli(allocator, &.{ "check", path });
+    defer bad_run.deinit(allocator);
+    if (bad_run.succeeded() or std.mem.indexOf(u8, bad_run.stderr, "Invalid database file") == null) {
+        std.debug.print("exit {?d}\nstdout: {s}\nstderr: {s}\n", .{ bad_run.exit_code, bad_run.stdout, bad_run.stderr });
+        return error.TestUnexpectedResult;
+    }
+}

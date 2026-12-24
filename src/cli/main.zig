@@ -1723,6 +1723,8 @@ fn checkDatabaseFile(allocator: std.mem.Allocator, path: []const u8, lock: bool)
         if (blank) blank_pages += 1;
     }
 
+    try verifyDatabaseVectorTiers(allocator, &page_manager, page_buf);
+
     return .{
         .blank_pages = blank_pages,
         .journal_applied = journal_applied,
@@ -1731,6 +1733,120 @@ fn checkDatabaseFile(allocator: std.mem.Allocator, path: []const u8, lock: bool)
         .pages_checked = page_count -| 1,
         .wal_present = hasWalSibling(path),
     };
+}
+
+fn verifyDatabaseVectorTiers(
+    allocator: std.mem.Allocator,
+    page_manager: *PageManager,
+    page_buf: []u8,
+) CheckError!void {
+    const NULL_PAGE = lattice.core.types.NULL_PAGE;
+    const header = page_manager.getHeader();
+    const f32_page = header.vector_segment_page;
+    const sq8_page = header.storedVectorSq8Page();
+    const hnsw_root = header.getTreeRoot(.hnsw_node);
+
+    if (f32_page == NULL_PAGE and sq8_page == NULL_PAGE and hnsw_root == NULL_PAGE) {
+        if (header.hasExtension() and header.vector_sq8_sync_tag != 0) {
+            return CheckError.InvalidDatabase;
+        }
+        return;
+    }
+
+    if (f32_page == NULL_PAGE) {
+        return CheckError.InvalidDatabase;
+    }
+    if (sq8_page != NULL_PAGE and header.vector_sq8_sync_tag == 0) {
+        return CheckError.InvalidDatabase;
+    }
+
+    const vc: FileHeader.VectorConfig = if (header.storedVectorConfig()) |stored|
+        stored
+    else blk: {
+        if (header.hasExtension() and header.vector_dimensions != 0) {
+            return CheckError.InvalidDatabase;
+        }
+        if (sq8_page != NULL_PAGE) {
+            return CheckError.InvalidDatabase;
+        }
+        if (!page_manager.isValidPage(f32_page)) return CheckError.InvalidDatabase;
+        page_manager.readPage(f32_page, page_buf) catch |err| return mapPageManagerCheckError(err);
+        if (page_buf[0] != @intFromEnum(lattice.storage.page.PageType.vector_data)) {
+            return CheckError.InvalidDatabase;
+        }
+        const dims = lattice.vector.storage.VectorPageHeader.read(page_buf).dimensions;
+        break :blk FileHeader.VectorConfig.legacy(dims);
+    };
+
+    if (!lattice.core.types.isValidVectorDimensions(vc.dimensions) or
+        vc.m < 2 or vc.m > 32 or
+        vc.m_max0 < 2 or vc.m_max0 > 64)
+    {
+        return CheckError.InvalidDatabase;
+    }
+
+    const pool_bytes: usize = @max(@as(usize, 8 * 1024 * 1024), @as(usize, page_manager.getPageSize()) * 64);
+    var bp = lattice.storage.buffer_pool.BufferPool.init(allocator, page_manager, pool_bytes) catch |err| return switch (err) {
+        error.OutOfMemory => CheckError.OutOfMemory,
+        else => CheckError.IoError,
+    };
+    defer bp.deinit();
+
+    const sq8_metric: lattice.vector.distance.Sq8Metric = switch (vc.metric) {
+        .cosine => .cosine,
+        .euclidean => .euclidean,
+        .dot_product => .inner_product,
+        _ => return CheckError.InvalidDatabase,
+    };
+    const sq8_sync_valid = header.isSq8SyncTagValid();
+
+    var verified = lattice.vector.storage.VectorStorage.verifyTwoTierIntegrity(
+        allocator,
+        &bp,
+        f32_page,
+        sq8_page,
+        sq8_sync_valid,
+        vc.dimensions,
+        sq8_metric,
+    ) catch |err| return switch (err) {
+        error.OutOfMemory => CheckError.OutOfMemory,
+        error.IoError, error.BufferPoolError => CheckError.IoError,
+        else => CheckError.InvalidDatabase,
+    };
+    defer verified.storage.deinit();
+
+    if (hnsw_root != NULL_PAGE) {
+        if (!page_manager.isValidPage(hnsw_root)) return CheckError.InvalidDatabase;
+        var hnsw_tree = lattice.storage.btree.BTree.open(allocator, &bp, hnsw_root);
+        var hnsw = lattice.vector.hnsw.HnswIndex.init(
+            allocator,
+            &bp,
+            &verified.storage,
+            .{
+                .dimensions = vc.dimensions,
+                .m = vc.m,
+                .m_max0 = vc.m_max0,
+                .ef_construction = if (vc.ef_construction == 0) 200 else vc.ef_construction,
+                .metric = switch (vc.metric) {
+                    .euclidean => .euclidean,
+                    .dot_product => .inner_product,
+                    else => .cosine,
+                },
+            },
+        );
+        defer hnsw.deinit();
+
+        const loaded = hnsw.loadFromTree(&hnsw_tree, header.idKeyOrder()) catch |err| return switch (err) {
+            error.OutOfMemory => CheckError.OutOfMemory,
+            error.BufferPoolError => CheckError.IoError,
+            else => CheckError.InvalidDatabase,
+        };
+        if (!loaded or hnsw.nodes.count() != verified.stats.live_f32_count) {
+            return CheckError.InvalidDatabase;
+        }
+    } else if (sq8_page != NULL_PAGE and sq8_sync_valid and verified.stats.live_f32_count > 0) {
+        return CheckError.InvalidDatabase;
+    }
 }
 
 fn mapPageManagerCheckError(err: PageManagerError) CheckError {
@@ -2787,6 +2903,127 @@ test "checkDatabaseFile detects checksum mismatches" {
     try file.pwriteAll(&[_]u8{0xFF}, 4096 + 16);
 
     try std.testing.expectError(CheckError.ChecksumMismatch, checkDatabaseFile(allocator, path, true));
+}
+
+test "checkDatabaseFile verifies two-tier VSQ8, VOF1 overflow f32, and HNSW vector integrity" {
+    const allocator = std.testing.allocator;
+    const path = "/tmp/lattice_cli_check_vsq8.ltdb";
+    cleanupTestDatabaseFiles(path);
+    defer cleanupTestDatabaseFiles(path);
+
+    const dims: u16 = 1536;
+    {
+        var db = try Database.open(allocator, path, .{
+            .create = true,
+            .config = .{
+                .enable_wal = false,
+                .enable_fts = false,
+                .enable_vector = true,
+                .vector_dimensions = dims,
+            },
+        });
+        var vec = [_]f32{0.0} ** dims;
+        for (0..4) |i| {
+            const nid = try db.createNode(null, &[_][]const u8{"Chunk"});
+            @memset(&vec, 0.0);
+            vec[i * 64] = 1.0;
+            vec[i * 64 + 1] = 0.5;
+            try db.setNodeVector(nid, &vec);
+        }
+        db.close();
+    }
+
+    const ok_stats = try checkDatabaseFile(allocator, path, true);
+    try std.testing.expect(ok_stats.pages_checked > 4);
+
+    // Save clean baseline bytes so we can test each structural corruption independently
+    // with properly sealed page CRC32C checksums.
+    var posix_vfs = PosixVfs.init(allocator);
+    const baseline = blk: {
+        const f = try posix_vfs.vfs().open(path, .{ .read = true });
+        defer f.close();
+        const sz: usize = @intCast(try f.size());
+        const buf = try allocator.alloc(u8, sz);
+        const n = try f.read(0, buf);
+        try std.testing.expectEqual(sz, n);
+        break :blk buf;
+    };
+    defer allocator.free(baseline);
+
+    const restoreBaseline = struct {
+        fn run(vfs_impl: lattice.storage.vfs.Vfs, p: []const u8, bytes: []const u8) !void {
+            const f = try vfs_impl.open(p, .{ .read = true, .write = true });
+            defer f.close();
+            try f.write(0, bytes);
+        }
+    }.run;
+
+    const page_align = comptime std.mem.Alignment.fromByteUnits(@alignOf(PageHeader));
+    const page_buf = try allocator.alignedAlloc(u8, page_align, 4096);
+    defer allocator.free(page_buf);
+
+    // 1. Corrupt VSQ8 page layout magic while recomputing valid page CRC32C.
+    {
+        try restoreBaseline(posix_vfs.vfs(), path, baseline);
+        var pm = try PageManager.init(allocator, posix_vfs.vfs(), path, .{});
+        const sq8_page = pm.getHeader().storedVectorSq8Page();
+        try std.testing.expect(sq8_page != lattice.core.types.NULL_PAGE);
+        try pm.readPage(sq8_page, page_buf);
+        var vph = lattice.vector.storage.VectorPageHeader.read(page_buf);
+        vph._reserved = 0x5653_5130; // Bad magic
+        vph.write(page_buf);
+        try pm.writePage(sq8_page, page_buf);
+        pm.deinit();
+
+        try std.testing.expectError(CheckError.InvalidDatabase, checkDatabaseFile(allocator, path, true));
+    }
+
+    // 2. Duplicate live vector_id on VSQ8 page (slot 1 copies slot 0's vector_id).
+    {
+        try restoreBaseline(posix_vfs.vfs(), path, baseline);
+        var pm = try PageManager.init(allocator, posix_vfs.vfs(), path, .{});
+        const sq8_page = pm.getHeader().storedVectorSq8Page();
+        try pm.readPage(sq8_page, page_buf);
+        const vph = lattice.vector.storage.VectorPageHeader.read(page_buf);
+        try std.testing.expect(vph.vector_count >= 2);
+        const slot0_off = @sizeOf(PageHeader) + lattice.vector.storage.VectorPageHeader.SIZE;
+        const slot1_off = slot0_off + vph.bytes_per_vector;
+        @memcpy(page_buf[slot1_off..][0..8], page_buf[slot0_off..][0..8]);
+        try pm.writePage(sq8_page, page_buf);
+        pm.deinit();
+
+        try std.testing.expectError(CheckError.InvalidDatabase, checkDatabaseFile(allocator, path, true));
+    }
+
+    // 3. Delete one live vector from VSQ8 only (breaking f32 <-> VSQ8 live-ID parity).
+    {
+        try restoreBaseline(posix_vfs.vfs(), path, baseline);
+        var pm = try PageManager.init(allocator, posix_vfs.vfs(), path, .{});
+        const sq8_page = pm.getHeader().storedVectorSq8Page();
+        try pm.readPage(sq8_page, page_buf);
+        const slot0_off = @sizeOf(PageHeader) + lattice.vector.storage.VectorPageHeader.SIZE;
+        std.mem.writeInt(u64, page_buf[slot0_off..][0..8], 0, .little);
+        try pm.writePage(sq8_page, page_buf);
+        pm.deinit();
+
+        try std.testing.expectError(CheckError.InvalidDatabase, checkDatabaseFile(allocator, path, true));
+    }
+
+    // 4. Corrupt Sq8Meta scale to negative float with valid CRC32C.
+    {
+        try restoreBaseline(posix_vfs.vfs(), path, baseline);
+        var pm = try PageManager.init(allocator, posix_vfs.vfs(), path, .{});
+        const sq8_page = pm.getHeader().storedVectorSq8Page();
+        try pm.readPage(sq8_page, page_buf);
+        const meta_off = @sizeOf(PageHeader) + lattice.vector.storage.VectorPageHeader.SIZE + 8;
+        var bad_meta = lattice.vector.distance.Sq8Meta.read(page_buf[meta_off..][0..16]);
+        bad_meta.scale = -1.0;
+        bad_meta.write(page_buf[meta_off..][0..16]);
+        try pm.writePage(sq8_page, page_buf);
+        pm.deinit();
+
+        try std.testing.expectError(CheckError.InvalidDatabase, checkDatabaseFile(allocator, path, true));
+    }
 }
 
 test "parse and run version" {

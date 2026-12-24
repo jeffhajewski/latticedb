@@ -735,6 +735,166 @@ pub const VectorStorage = struct {
         return storage;
     }
 
+    pub const TwoTierVerifyStats = struct {
+        live_f32_count: usize,
+        live_sq8_count: usize,
+    };
+
+    /// Structurally verify the persisted exact `f32` vector page chain (inline
+    /// or `VOF1` overflow chains), the hot inline `VSQ8` page chain (when
+    /// `sq8_first_page != NULL_PAGE`), and live-ID set parity between the two
+    /// tiers (when `sq8_sync_valid` is true).
+    pub fn verifyTwoTierIntegrity(
+        allocator: Allocator,
+        bp: *BufferPool,
+        first_page: PageId,
+        sq8_first_page: PageId,
+        sq8_sync_valid: bool,
+        dimensions: u16,
+        metric: simd_distance.Sq8Metric,
+    ) VectorStorageError!struct { storage: Self, stats: TwoTierVerifyStats } {
+        var storage = try Self.open(allocator, bp, first_page, dimensions);
+        errdefer storage.deinit();
+
+        var visited_pages: std.AutoHashMapUnmanaged(PageId, void) = .{};
+        defer visited_pages.deinit(allocator);
+
+        var live_f32_ids: std.AutoHashMapUnmanaged(u64, void) = .{};
+        defer live_f32_ids.deinit(allocator);
+
+        var current_page = storage.first_page;
+        while (current_page != NULL_PAGE) {
+            const page_gop = visited_pages.getOrPut(allocator, current_page) catch return VectorStorageError.OutOfMemory;
+            if (page_gop.found_existing) return VectorStorageError.Corruption;
+
+            const frame = bp.fetchPage(current_page, .shared) catch return VectorStorageError.BufferPoolError;
+            defer bp.unpinPage(frame, false);
+
+            const vph = try storage.readVectorPageHeader(frame);
+            var slot: u16 = 0;
+            while (slot < vph.vector_count) : (slot += 1) {
+                const offset = VECTOR_DATA_OFFSET + @as(usize, slot) * storage.bytes_per_vector;
+                const vid = std.mem.readInt(u64, frame.data[offset..][0..8], .little);
+
+                if (storage.layout == .overflow) {
+                    const first_overflow = std.mem.readInt(u32, frame.data[offset + 8 ..][0..4], .little);
+                    const reserved_tail = std.mem.readInt(u32, frame.data[offset + 12 ..][0..4], .little);
+                    if (first_overflow == NULL_PAGE or reserved_tail != 0) {
+                        return VectorStorageError.Corruption;
+                    }
+                    var ov_page = first_overflow;
+                    var floats_seen: usize = 0;
+                    while (ov_page != NULL_PAGE) {
+                        if (!bp.pm.isValidPage(ov_page) or floats_seen >= storage.dimensions) {
+                            return VectorStorageError.Corruption;
+                        }
+                        const ov_gop = visited_pages.getOrPut(allocator, ov_page) catch return VectorStorageError.OutOfMemory;
+                        if (ov_gop.found_existing) return VectorStorageError.Corruption;
+
+                        const ov_frame = bp.fetchPageCold(ov_page, .shared) catch return VectorStorageError.BufferPoolError;
+                        if (ov_frame.data[0] != @intFromEnum(PageType.overflow)) {
+                            bp.unpinPage(ov_frame, false);
+                            return VectorStorageError.Corruption;
+                        }
+                        const oph = VectorOverflowPageHeader.read(ov_frame.data);
+                        const expected_floats = @min(OVERFLOW_FLOATS_PER_PAGE, @as(usize, storage.dimensions) - floats_seen);
+                        const expected_bytes = @as(u32, @intCast(expected_floats)) * @as(u32, @sizeOf(f32));
+                        if (oph.bytes_used != expected_bytes or
+                            (oph.next_page != NULL_PAGE and !bp.pm.isValidPage(oph.next_page)))
+                        {
+                            bp.unpinPage(ov_frame, false);
+                            return VectorStorageError.Corruption;
+                        }
+                        floats_seen += expected_floats;
+                        ov_page = oph.next_page;
+                        bp.unpinPage(ov_frame, false);
+                    }
+                    if (floats_seen != storage.dimensions) return VectorStorageError.Corruption;
+                }
+
+                if (vid != DELETED_VECTOR_ID) {
+                    const id_gop = live_f32_ids.getOrPut(allocator, vid) catch return VectorStorageError.OutOfMemory;
+                    if (id_gop.found_existing) return VectorStorageError.Corruption;
+                }
+            }
+            current_page = vph.next_page;
+        }
+
+        var live_sq8_count: usize = 0;
+        if (sq8_first_page != NULL_PAGE) {
+            if (!Sq8Tier.supportsInline(dimensions)) return VectorStorageError.Corruption;
+            if (!bp.pm.isValidPage(sq8_first_page)) return VectorStorageError.Corruption;
+
+            const sq8_bpv = Sq8Tier.bytesPerRecord(dimensions);
+            const sq8_vpp: u16 = @intCast((PAGE_SIZE - VECTOR_DATA_OFFSET) / sq8_bpv);
+
+            var live_sq8_ids: std.AutoHashMapUnmanaged(u64, void) = .{};
+            defer live_sq8_ids.deinit(allocator);
+
+            var sq8_page = sq8_first_page;
+            while (sq8_page != NULL_PAGE) {
+                const page_gop = visited_pages.getOrPut(allocator, sq8_page) catch return VectorStorageError.OutOfMemory;
+                if (page_gop.found_existing) return VectorStorageError.Corruption;
+
+                const frame = bp.fetchPage(sq8_page, .shared) catch return VectorStorageError.BufferPoolError;
+                defer bp.unpinPage(frame, false);
+
+                if (frame.data[0] != @intFromEnum(PageType.vector_data)) return VectorStorageError.Corruption;
+                const vph = VectorPageHeader.read(frame.data);
+                if (vph._reserved != SQ8_LAYOUT_MAGIC or
+                    vph.dimensions != dimensions or
+                    vph.bytes_per_vector != sq8_bpv or
+                    vph.vector_count > sq8_vpp or
+                    (vph.next_page != NULL_PAGE and !bp.pm.isValidPage(vph.next_page)))
+                {
+                    return VectorStorageError.Corruption;
+                }
+
+                var slot: u16 = 0;
+                while (slot < vph.vector_count) : (slot += 1) {
+                    const offset = VECTOR_DATA_OFFSET + @as(usize, slot) * sq8_bpv;
+                    const vid = std.mem.readInt(u64, frame.data[offset..][0..8], .little);
+                    if (vid != DELETED_VECTOR_ID) {
+                        const id_gop = live_sq8_ids.getOrPut(allocator, vid) catch return VectorStorageError.OutOfMemory;
+                        if (id_gop.found_existing) return VectorStorageError.Corruption;
+
+                        const meta = simd_distance.Sq8Meta.read(
+                            frame.data[offset + INLINE_VECTOR_ID_SIZE ..][0..simd_distance.Sq8Meta.SIZE],
+                        );
+                        if (!std.math.isFinite(meta.offset) or
+                            !std.math.isFinite(meta.scale) or
+                            meta.scale < 0.0 or
+                            std.math.isNan(meta.l2_err) or
+                            meta.l2_err < 0.0 or
+                            (meta.flags & ~@as(u32, simd_distance.Sq8Meta.FLAG_ZERO_VECTOR)) != 0)
+                        {
+                            return VectorStorageError.Corruption;
+                        }
+                    }
+                }
+                sq8_page = vph.next_page;
+            }
+
+            live_sq8_count = live_sq8_ids.count();
+            if (sq8_sync_valid) {
+                if (live_sq8_count != live_f32_ids.count()) return VectorStorageError.Corruption;
+                var f32_it = live_f32_ids.keyIterator();
+                while (f32_it.next()) |vid| {
+                    if (!live_sq8_ids.contains(vid.*)) return VectorStorageError.Corruption;
+                }
+                storage.sq8 = try Sq8Tier.open(allocator, bp, sq8_first_page, dimensions, metric);
+            }
+        }
+
+        return .{
+            .storage = storage,
+            .stats = .{
+                .live_f32_count = live_f32_ids.count(),
+                .live_sq8_count = live_sq8_count,
+            },
+        };
+    }
+
     pub fn hasSq8(self: *const Self) bool {
         return self.sq8 != null;
     }

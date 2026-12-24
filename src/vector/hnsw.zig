@@ -58,8 +58,8 @@ pub const HnswConfig = struct {
     ef_search: u16 = 64,
     /// Distance metric
     metric: DistanceMetric = .cosine,
-    /// Normalization factor for level generation
-    ml: f32 = 1.0 / @log(2.0),
+    /// Normalization factor for level generation (0 derives 1 / ln(M))
+    ml: f32 = 0.0,
 };
 
 /// HNSW node entry (per layer)
@@ -361,6 +361,10 @@ const ConnectionPool = struct {
     m_max0: u16,
     /// Level -> head page of the pool chain for that level
     pool_heads: std.AutoHashMap(u8, PageId),
+    /// Known freed slots available for reuse per level
+    free_slots: std.AutoHashMapUnmanaged(u8, std.ArrayListUnmanaged(ConnectionLocation)) = .empty,
+    /// Whether `free_slots` holds every free slot in a level's page chain
+    level_scanned: [256]bool = [_]bool{true} ** 256,
     /// Total pages allocated across all pools
     total_pages: u64,
 
@@ -379,8 +383,26 @@ const ConnectionPool = struct {
         };
     }
 
+    fn clearFreeSlots(self: *Self) void {
+        var it = self.free_slots.valueIterator();
+        while (it.next()) |list| {
+            list.deinit(self.allocator);
+        }
+        self.free_slots.clearRetainingCapacity();
+    }
+
     fn deinit(self: *Self) void {
+        self.clearFreeSlots();
+        self.free_slots.deinit(self.allocator);
         self.pool_heads.deinit();
+    }
+
+    fn recordFreeSlot(self: *Self, level: u8, loc: ConnectionLocation) Allocator.Error!void {
+        const gop = try self.free_slots.getOrPut(self.allocator, level);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = .empty;
+        }
+        try gop.value_ptr.append(self.allocator, loc);
     }
 
     /// Compute the slot size for a given max_layer.
@@ -429,7 +451,7 @@ const ConnectionPool = struct {
         return hdr;
     }
 
-    fn validatePoolChain(self: *const Self, level: u8, head_page: PageId) HnswError!void {
+    fn validatePoolChain(self: *const Self, level: u8, head_page: PageId) HnswError!u64 {
         var page_id = head_page;
         var visited: u32 = 0;
         while (page_id != NULL_PAGE) {
@@ -445,16 +467,45 @@ const ConnectionPool = struct {
             page_id = hdr.next_page;
             self.bp.unpinPage(frame, false);
         }
+        return visited;
     }
 
-    fn validateLocation(self: *const Self, level: u8, loc: ConnectionLocation) HnswError!void {
+    fn validateSlotAndNeighbors(
+        self: *const Self,
+        level: u8,
+        loc: ConnectionLocation,
+        nodes: *const std.AutoHashMap(u64, HnswNodeEntry),
+    ) HnswError!void {
         if (!self.bp.pm.isValidPage(loc.page_id)) return HnswError.StorageError;
         const frame = self.bp.fetchPage(loc.page_id, .shared) catch return HnswError.BufferPoolError;
         defer self.bp.unpinPage(frame, false);
         const hdr = try self.readPageHeader(frame, level);
         if (loc.slot_index >= hdr.slot_count) return HnswError.StorageError;
         const slot_offset = POOL_DATA_OFFSET + @as(usize, loc.slot_index) * @as(usize, hdr.slot_size);
-        if (frame.data[slot_offset] == FREE_CONNECTION_SLOT) return HnswError.StorageError;
+        const layer_count = frame.data[slot_offset];
+        if (layer_count == FREE_CONNECTION_SLOT) return HnswError.StorageError;
+        if (layer_count == 0) return;
+
+        var offset = slot_offset + 1;
+        const slot_end = slot_offset + @as(usize, hdr.slot_size);
+        var i: u8 = 0;
+        while (i < layer_count and offset < slot_end) : (i += 1) {
+            if (offset + 3 > slot_end) return HnswError.StorageError;
+            const layer_num = frame.data[offset];
+            const count = std.mem.readInt(u16, frame.data[offset + 1 ..][0..2], .little);
+            offset += 3;
+            const max_neighbors = if (layer_num == 0) self.m_max0 else self.m;
+            const neighbors_end = offset + @as(usize, count) * @sizeOf(u64);
+            if (layer_num > hdr.pool_level or count > max_neighbors or neighbors_end > slot_end) {
+                return HnswError.StorageError;
+            }
+            for (0..count) |j| {
+                const neighbor = std.mem.readInt(u64, frame.data[offset + j * 8 ..][0..8], .little);
+                if (!nodes.contains(neighbor)) return HnswError.StorageError;
+            }
+            offset = neighbors_end;
+        }
+        if (i != layer_count) return HnswError.StorageError;
     }
 
     /// Free every page of every pool and forget the pools.
@@ -483,7 +534,85 @@ const ConnectionPool = struct {
             }
         }
         self.pool_heads.clearRetainingCapacity();
+        self.clearFreeSlots();
+        self.level_scanned = [_]bool{true} ** 256;
         self.total_pages = 0;
+    }
+
+    fn claimFreeSlot(self: *Self, max_layer: u8, loc: ConnectionLocation) HnswError!?ConnectionLocation {
+        if (!self.bp.pm.isValidPage(loc.page_id)) return HnswError.StorageError;
+        const frame = self.bp.fetchPage(loc.page_id, .exclusive) catch return HnswError.BufferPoolError;
+        const hdr = self.readPageHeader(frame, max_layer) catch |err| {
+            self.bp.unpinPage(frame, false);
+            return err;
+        };
+        if (loc.slot_index < hdr.slot_count) {
+            const slot_offset = POOL_DATA_OFFSET + @as(usize, loc.slot_index) * @as(usize, hdr.slot_size);
+            if (frame.data[slot_offset] == FREE_CONNECTION_SLOT) {
+                @memset(frame.data[slot_offset..][0..hdr.slot_size], 0);
+                self.bp.unpinPage(frame, true);
+                return loc;
+            }
+        }
+        self.bp.unpinPage(frame, false);
+        return null;
+    }
+
+    /// Scan `max_layer`'s chain once (after loadFromTree or an OOM during
+    /// freeSlot) to claim one available slot and index any remaining free slots.
+    fn scanChainForSlot(self: *Self, max_layer: u8, head_page_id: PageId) HnswError!?ConnectionLocation {
+        if (self.free_slots.getPtr(max_layer)) |list| {
+            list.clearRetainingCapacity();
+        }
+        var claimed: ?ConnectionLocation = null;
+        var all_recorded = true;
+        var page_id = head_page_id;
+        var visited: u32 = 0;
+        while (page_id != NULL_PAGE) {
+            if (visited >= self.bp.pm.pageCount() or !self.bp.pm.isValidPage(page_id)) {
+                return HnswError.StorageError;
+            }
+            visited += 1;
+            const frame = self.bp.fetchPage(page_id, .exclusive) catch return HnswError.BufferPoolError;
+            var hdr = self.readPageHeader(frame, max_layer) catch |err| {
+                self.bp.unpinPage(frame, false);
+                return err;
+            };
+            var dirty = false;
+
+            var slot_index: u16 = 0;
+            while (slot_index < hdr.slot_count) : (slot_index += 1) {
+                const slot_offset = POOL_DATA_OFFSET + @as(usize, slot_index) * @as(usize, hdr.slot_size);
+                if (frame.data[slot_offset] == FREE_CONNECTION_SLOT) {
+                    if (claimed == null) {
+                        @memset(frame.data[slot_offset..][0..hdr.slot_size], 0);
+                        claimed = .{ .page_id = page_id, .slot_index = slot_index };
+                        dirty = true;
+                    } else if (all_recorded) {
+                        self.recordFreeSlot(max_layer, .{ .page_id = page_id, .slot_index = slot_index }) catch {
+                            all_recorded = false;
+                        };
+                    }
+                }
+            }
+
+            if (claimed == null and hdr.slot_count < hdr.max_slots) {
+                slot_index = hdr.slot_count;
+                hdr.slot_count += 1;
+                hdr.write(frame.data);
+                const slot_offset = POOL_DATA_OFFSET + @as(usize, slot_index) * @as(usize, hdr.slot_size);
+                @memset(frame.data[slot_offset..][0..hdr.slot_size], 0);
+                claimed = .{ .page_id = page_id, .slot_index = slot_index };
+                dirty = true;
+            }
+
+            const next_page = hdr.next_page;
+            self.bp.unpinPage(frame, dirty);
+            page_id = next_page;
+            if (claimed != null and !all_recorded) break;
+        }
+        self.level_scanned[max_layer] = all_recorded;
+        return claimed;
     }
 
     /// Allocate a slot for a node with the given max_layer.
@@ -492,43 +621,39 @@ const ConnectionPool = struct {
         const usable = PAGE_SIZE - POOL_DATA_OFFSET;
         const max_slots: u16 = @intCast(usable / slot_size);
 
-        // Reuse a released slot or append to any non-full page in this level's pool.
+        // 1. O(1) reuse of a known released slot.
+        if (self.free_slots.getPtr(max_layer)) |list| {
+            while (list.pop()) |loc| {
+                if (try self.claimFreeSlot(max_layer, loc)) |claimed| {
+                    return claimed;
+                }
+            }
+        }
+
+        // 2. O(1) append to the head page if it still has capacity; only scan
+        // older pages once if free slots from a loaded file have not been indexed yet.
         if (self.pool_heads.get(max_layer)) |head_page_id| {
-            var page_id = head_page_id;
-            var visited: u32 = 0;
-            while (page_id != NULL_PAGE) {
-                if (visited >= self.bp.pm.pageCount() or !self.bp.pm.isValidPage(page_id)) {
-                    return HnswError.StorageError;
-                }
-                visited += 1;
-                const frame = self.bp.fetchPage(page_id, .exclusive) catch return HnswError.BufferPoolError;
-                var hdr = self.readPageHeader(frame, max_layer) catch |err| {
-                    self.bp.unpinPage(frame, false);
-                    return err;
-                };
-
-                var slot_index: u16 = 0;
-                while (slot_index < hdr.slot_count) : (slot_index += 1) {
-                    const slot_offset = POOL_DATA_OFFSET + @as(usize, slot_index) * @as(usize, hdr.slot_size);
-                    if (frame.data[slot_offset] == FREE_CONNECTION_SLOT) {
-                        @memset(frame.data[slot_offset..][0..hdr.slot_size], 0);
-                        self.bp.unpinPage(frame, true);
-                        return .{ .page_id = page_id, .slot_index = slot_index };
-                    }
-                }
-
-                if (hdr.slot_count < hdr.max_slots) {
-                    slot_index = hdr.slot_count;
-                    hdr.slot_count += 1;
-                    hdr.write(frame.data);
-                    const slot_offset = POOL_DATA_OFFSET + @as(usize, slot_index) * @as(usize, hdr.slot_size);
-                    @memset(frame.data[slot_offset..][0..hdr.slot_size], 0);
-                    self.bp.unpinPage(frame, true);
-                    return .{ .page_id = page_id, .slot_index = slot_index };
-                }
-
-                page_id = hdr.next_page;
+            if (!self.bp.pm.isValidPage(head_page_id)) return HnswError.StorageError;
+            const frame = self.bp.fetchPage(head_page_id, .exclusive) catch return HnswError.BufferPoolError;
+            var hdr = self.readPageHeader(frame, max_layer) catch |err| {
                 self.bp.unpinPage(frame, false);
+                return err;
+            };
+            if (hdr.slot_count < hdr.max_slots) {
+                const slot_index = hdr.slot_count;
+                hdr.slot_count += 1;
+                hdr.write(frame.data);
+                const slot_offset = POOL_DATA_OFFSET + @as(usize, slot_index) * @as(usize, hdr.slot_size);
+                @memset(frame.data[slot_offset..][0..hdr.slot_size], 0);
+                self.bp.unpinPage(frame, true);
+                return .{ .page_id = head_page_id, .slot_index = slot_index };
+            }
+            self.bp.unpinPage(frame, false);
+
+            if (!self.level_scanned[max_layer]) {
+                if (try self.scanChainForSlot(max_layer, head_page_id)) |claimed| {
+                    return claimed;
+                }
             }
         }
 
@@ -600,6 +725,11 @@ const ConnectionPool = struct {
         @memset(frame.data[slot_offset..][0..hdr.slot_size], 0);
         frame.data[slot_offset] = FREE_CONNECTION_SLOT;
         self.bp.unpinPage(frame, true);
+        if (self.level_scanned[hdr.pool_level]) {
+            self.recordFreeSlot(hdr.pool_level, loc) catch {
+                self.level_scanned[hdr.pool_level] = false;
+            };
+        }
     }
 
     /// Read connections for a node at a specific layer from its slot
@@ -876,6 +1006,10 @@ pub const HnswIndex = struct {
         var bounded = config;
         bounded.m = @min(config.m, MAX_NEIGHBORS);
         bounded.m_max0 = @min(config.m_max0, MAX_NEIGHBORS);
+        if (bounded.ml <= 0.0 or !std.math.isFinite(bounded.ml)) {
+            const effective_m: f32 = @floatFromInt(@max(bounded.m, 2));
+            bounded.ml = 1.0 / @log(effective_m);
+        }
         return Self{
             .allocator = allocator,
             .bp = bp,
@@ -1090,41 +1224,45 @@ pub const HnswIndex = struct {
         }
     }
 
-    /// Select neighbors using the heuristic from HNSW paper (Algorithm 4).
-    /// Picks diverse neighbors that cover different angular regions around the target.
-    /// candidates must be sorted by distance ascending.
-    /// Returns allocated []u64 that caller must free.
-    fn selectNeighborsHeuristic(
+    /// Select neighbors using the heuristic from HNSW paper (Algorithm 4)
+    /// into a caller-provided stack buffer (`out_buf`).
+    fn selectNeighborsHeuristicInto(
         self: *Self,
         target_id: u64,
         candidates: []const SearchResult,
         max_neighbors: u16,
+        out_buf: []u64,
     ) HnswError![]u64 {
-        if (candidates.len == 0) {
-            return self.allocator.alloc(u64, 0) catch return HnswError.OutOfMemory;
+        const limit = @min(@as(usize, max_neighbors), out_buf.len);
+        if (candidates.len == 0 or limit == 0) {
+            return out_buf[0..0];
         }
 
         const BorrowedVector = VectorStorage.BorrowedVector;
 
-        var selected = std.array_list.Managed(u64).init(self.allocator);
-        defer selected.deinit();
+        var selected_len: usize = 0;
 
-        // Cache borrowed vectors for selected nodes to avoid re-fetching in inner loop
-        var selected_vecs = std.array_list.Managed(BorrowedVector).init(self.allocator);
+        // Cache borrowed vectors for selected nodes on the stack to avoid heap churn
+        var selected_vecs_buf: [MAX_NEIGHBORS]BorrowedVector = undefined;
+        var selected_vecs_len: usize = 0;
         defer {
-            for (selected_vecs.items) |v| v.release();
-            selected_vecs.deinit();
+            for (selected_vecs_buf[0..selected_vecs_len]) |v| v.release();
         }
 
-        // Track which candidates have been used
-        var used = self.allocator.alloc(bool, candidates.len) catch return HnswError.OutOfMemory;
-        defer self.allocator.free(used);
+        // Track which candidates have been used (stack fast-path for <= 256 candidates)
+        var stack_used: [256]bool = undefined;
+        const heap_used: ?[]bool = if (candidates.len <= stack_used.len)
+            null
+        else
+            (self.allocator.alloc(bool, candidates.len) catch return HnswError.OutOfMemory);
+        defer if (heap_used) |hu| self.allocator.free(hu);
+        const used = if (heap_used) |hu| hu else stack_used[0..candidates.len];
         @memset(used, false);
 
         // Phase 1 (diversity): select candidate only if closer to target than
         // to any already-selected neighbor.
         for (candidates, 0..) |candidate, idx| {
-            if (selected.items.len >= max_neighbors) break;
+            if (selected_len >= limit) break;
             if (candidate.node_id == target_id) {
                 used[idx] = true;
                 continue;
@@ -1142,7 +1280,7 @@ pub const HnswIndex = struct {
             };
 
             var is_diverse = true;
-            for (selected_vecs.items) |sel_vec| {
+            for (selected_vecs_buf[0..selected_vecs_len]) |sel_vec| {
                 const dist_to_selected = self.distance_fn(cand_vec.data, sel_vec.data);
                 if (dist_to_selected <= candidate.distance) {
                     is_diverse = false;
@@ -1151,14 +1289,10 @@ pub const HnswIndex = struct {
             }
 
             if (is_diverse) {
-                selected.append(candidate.node_id) catch {
-                    cand_vec.release();
-                    return HnswError.OutOfMemory;
-                };
-                selected_vecs.append(cand_vec) catch {
-                    cand_vec.release();
-                    return HnswError.OutOfMemory;
-                };
+                out_buf[selected_len] = candidate.node_id;
+                selected_len += 1;
+                selected_vecs_buf[selected_vecs_len] = cand_vec;
+                selected_vecs_len += 1;
                 used[idx] = true;
             } else {
                 cand_vec.release();
@@ -1166,18 +1300,19 @@ pub const HnswIndex = struct {
         }
 
         // Phase 2 (backfill): fill remaining slots with closest unused candidates
-        if (selected.items.len < max_neighbors) {
+        if (selected_len < limit) {
             for (candidates, 0..) |candidate, idx| {
-                if (selected.items.len >= max_neighbors) break;
+                if (selected_len >= limit) break;
                 if (used[idx]) continue;
                 if (candidate.node_id == target_id) continue;
                 // A link to an id no longer in the index is no neighbour.
                 if (!self.nodes.contains(candidate.node_id)) continue;
-                selected.append(candidate.node_id) catch return HnswError.OutOfMemory;
+                out_buf[selected_len] = candidate.node_id;
+                selected_len += 1;
             }
         }
 
-        return selected.toOwnedSlice() catch return HnswError.OutOfMemory;
+        return out_buf[0..selected_len];
     }
 
     // ========================================================================
@@ -1223,51 +1358,53 @@ pub const HnswIndex = struct {
             if (n == neighbor) return;
         }
 
-        if (neighbors.len < max_connections) {
-            // Room available — just append
-            var new_neighbors = self.allocator.alloc(u64, neighbors.len + 1) catch return HnswError.OutOfMemory;
-            defer self.allocator.free(new_neighbors);
+        const capped_max: u16 = @intCast(@min(@as(usize, max_connections), MAX_NEIGHBORS));
+        if (neighbors.len < capped_max) {
+            // Room available — append using a stack buffer
+            var new_neighbors_buf: [MAX_NEIGHBORS]u64 = undefined;
+            @memcpy(new_neighbors_buf[0..neighbors.len], neighbors);
+            new_neighbors_buf[neighbors.len] = neighbor;
 
-            @memcpy(new_neighbors[0..neighbors.len], neighbors);
-            new_neighbors[neighbors.len] = neighbor;
-
-            try self.writeList(loc, layer, neighbors, new_neighbors);
+            try self.writeList(loc, layer, neighbors, new_neighbors_buf[0 .. neighbors.len + 1]);
         } else {
-            // At capacity — use heuristic pruning to select diverse neighbors
+            // At capacity — use batch SIMD distances + stack heuristic pruning
+            if (self.getNode(neighbor) == null) return;
             const node_entry = self.getNode(node_id) orelse return;
-            const node_vec = self.vector_storage.borrowByLocation(node_entry.vector_loc) catch return HnswError.StorageError;
+            const node_vec = self.vector_storage.borrowByLocation(node_entry.vector_loc) catch |err| return switch (err) {
+                error.OutOfMemory => HnswError.OutOfMemory,
+                error.BufferPoolError => HnswError.BufferPoolError,
+                else => HnswError.StorageError,
+            };
             defer node_vec.release();
 
-            // Build candidate list: existing neighbors + new neighbor
-            var candidates = self.allocator.alloc(SearchResult, neighbors.len + 1) catch return HnswError.OutOfMemory;
-            defer self.allocator.free(candidates);
+            var all_ids_buf: [MAX_NEIGHBORS + 1]u64 = undefined;
+            @memcpy(all_ids_buf[0..neighbors.len], neighbors);
+            all_ids_buf[neighbors.len] = neighbor;
+            const all_ids = all_ids_buf[0 .. neighbors.len + 1];
 
-            for (neighbors, 0..) |n, i| {
-                const n_entry = self.getNode(n) orelse {
-                    candidates[i] = .{ .node_id = n, .distance = std.math.inf(f32) };
-                    continue;
-                };
-                candidates[i] = .{
-                    .node_id = n,
-                    .distance = try self.distanceTo(node_vec.data, n_entry.vector_loc),
+            var batch_buf: [MAX_NEIGHBORS + 1]BatchEntry = undefined;
+            var dist_buf: [MAX_NEIGHBORS + 1]f32 = undefined;
+            const batch_count = try self.borrowNeighborVectors(all_ids, &batch_buf);
+            self.batchComputeDistances(node_vec.data, batch_buf[0..batch_count], dist_buf[0..batch_count]);
+            releaseBatch(batch_buf[0..batch_count]);
+
+            var candidates_buf: [MAX_NEIGHBORS + 1]SearchResult = undefined;
+            for (batch_buf[0..batch_count], dist_buf[0..batch_count], 0..) |be, dist, idx| {
+                candidates_buf[idx] = .{
+                    .node_id = be.neighbor_id,
+                    .distance = dist,
                 };
             }
-            // Add the new neighbor candidate
-            const nb_entry = self.getNode(neighbor) orelse return;
-            candidates[neighbors.len] = .{
-                .node_id = neighbor,
-                .distance = try self.distanceTo(node_vec.data, nb_entry.vector_loc),
-            };
+            const candidates = candidates_buf[0..batch_count];
 
-            // Sort by distance ascending
             std.mem.sort(SearchResult, candidates, {}, struct {
                 fn lessThan(_: void, a: SearchResult, b: SearchResult) bool {
                     return a.distance < b.distance;
                 }
             }.lessThan);
 
-            const selected = try self.selectNeighborsHeuristic(node_id, candidates, max_connections);
-            defer self.allocator.free(selected);
+            var selected_buf: [MAX_NEIGHBORS]u64 = undefined;
+            const selected = try self.selectNeighborsHeuristicInto(node_id, candidates, capped_max, &selected_buf);
 
             try self.writeList(loc, layer, neighbors, selected);
         }
@@ -1770,8 +1907,8 @@ pub const HnswIndex = struct {
             const max_conn: u16 = if (layer_u8 == 0) self.config.m_max0 else self.config.m;
 
             // Set forward connections (from new node to neighbors)
-            const neighbors = try self.selectNeighborsHeuristic(vector_id, candidates, max_conn);
-            defer self.allocator.free(neighbors);
+            var neighbors_buf: [MAX_NEIGHBORS]u64 = undefined;
+            const neighbors = try self.selectNeighborsHeuristicInto(vector_id, candidates, max_conn, &neighbors_buf);
 
             try self.setConnections(connections_loc, vector_id, layer_u8, neighbors);
 
@@ -2072,6 +2209,7 @@ pub const HnswIndex = struct {
         if (data.len != expected_len) return HnswError.StorageError;
 
         var seen_levels = [_]bool{false} ** 256;
+        var total_pool_pages: u64 = 0;
         var offset: usize = 18;
         var i: u8 = 0;
         while (i < pool_count) : (i += 1) {
@@ -2081,7 +2219,7 @@ pub const HnswIndex = struct {
                 return HnswError.StorageError;
             }
             seen_levels[level] = true;
-            try self.connection_pool.validatePoolChain(level, page_id);
+            total_pool_pages += try self.connection_pool.validatePoolChain(level, page_id);
             offset += 5;
         }
 
@@ -2090,6 +2228,11 @@ pub const HnswIndex = struct {
         self.max_layer = data[8];
         self.vector_count = std.mem.readInt(u64, data[9..17], .little);
         if (self.max_layer > self.connection_pool.maxSupportedLevel()) return HnswError.StorageError;
+
+        self.connection_pool.pool_heads.clearRetainingCapacity();
+        self.connection_pool.clearFreeSlots();
+        self.connection_pool.level_scanned = [_]bool{false} ** 256;
+        self.connection_pool.total_pages = total_pool_pages;
 
         offset = 18;
         i = 0;
@@ -2114,6 +2257,9 @@ pub const HnswIndex = struct {
         self.nodes.clearRetainingCapacity();
         if (self.bp.pm.read_only) {
             self.connection_pool.pool_heads.clearRetainingCapacity();
+            self.connection_pool.clearFreeSlots();
+            self.connection_pool.level_scanned = [_]bool{true} ** 256;
+            self.connection_pool.total_pages = 0;
         } else {
             self.connection_pool.releaseAllPages();
         }
@@ -2239,7 +2385,12 @@ pub const HnswIndex = struct {
         @memcpy(meta_copy[0..meta_len], meta_val.?);
         try self.deserializeMetadata(meta_copy[0..meta_len]);
 
-        // 2. Range scan all entries
+        self.nodes.clearRetainingCapacity();
+        if (self.vector_count > 0 and self.vector_count <= 1_000_000) {
+            self.nodes.ensureTotalCapacity(@intCast(self.vector_count)) catch {};
+        }
+
+        // 2. Range scan all entries into the in-memory node map first
         var range_iter = tree.range(null, null) catch return HnswError.StorageError;
         defer range_iter.deinit();
 
@@ -2266,10 +2417,9 @@ pub const HnswIndex = struct {
             {
                 return HnswError.StorageError;
             }
-            const stored_id = self.vector_storage.getVectorId(node_entry.vector_loc) catch return HnswError.StorageError;
-            if (stored_id != vector_id) return HnswError.StorageError;
-            try self.connection_pool.validateLocation(node_entry.max_layer, node_entry.connections_loc);
-            self.nodes.put(vector_id, node_entry) catch return HnswError.OutOfMemory;
+            const gop = self.nodes.getOrPut(vector_id) catch return HnswError.OutOfMemory;
+            if (gop.found_existing) return HnswError.StorageError;
+            gop.value_ptr.* = node_entry;
         }
 
         if (self.vector_count != self.nodes.count()) return HnswError.StorageError;
@@ -2282,15 +2432,16 @@ pub const HnswIndex = struct {
             var actual_max_layer: u8 = 0;
             var node_iter = self.nodes.iterator();
             while (node_iter.next()) |node| {
-                actual_max_layer = @max(actual_max_layer, node.value_ptr.max_layer);
-                var layer: u16 = 0;
-                while (layer <= node.value_ptr.max_layer) : (layer += 1) {
-                    const neighbors = try self.getConnections(node.value_ptr.connections_loc, @intCast(layer));
-                    defer self.allocator.free(neighbors);
-                    for (neighbors) |neighbor| {
-                        if (!self.nodes.contains(neighbor)) return HnswError.StorageError;
-                    }
-                }
+                const vector_id = node.key_ptr.*;
+                const node_entry = node.value_ptr.*;
+                actual_max_layer = @max(actual_max_layer, node_entry.max_layer);
+                const stored_id = self.vector_storage.getVectorId(node_entry.vector_loc) catch return HnswError.StorageError;
+                if (stored_id != vector_id) return HnswError.StorageError;
+                try self.connection_pool.validateSlotAndNeighbors(
+                    node_entry.max_layer,
+                    node_entry.connections_loc,
+                    &self.nodes,
+                );
             }
             if (actual_max_layer != self.max_layer) return HnswError.StorageError;
         }
@@ -2922,5 +3073,109 @@ test "hnsw insert reports a candidate vector it could not read" {
                 try std.testing.expect(index.getNode(id) == null);
             }
         }
+    }
+}
+
+test "hnsw derives ml from m and honors explicit ml overrides" {
+    const allocator = std.testing.allocator;
+    const vfs = lattice.storage.vfs;
+    const page_manager = lattice.storage.page_manager;
+
+    var posix_vfs = vfs.PosixVfs.init(allocator);
+    const vfs_impl = posix_vfs.vfs();
+    const db_path = "/tmp/lattice_hnsw_ml_scaling_test.db";
+    vfs_impl.delete(db_path) catch {};
+    var pm = try page_manager.PageManager.init(allocator, vfs_impl, db_path, .{ .create = true });
+    defer {
+        pm.deinit();
+        vfs_impl.delete(db_path) catch {};
+    }
+    var bp = try buffer_pool.BufferPool.init(allocator, &pm, 32 * 4096);
+    defer bp.deinit();
+    var vs = try VectorStorage.init(allocator, &bp, 4);
+
+    var idx16 = HnswIndex.init(allocator, &bp, &vs, .{ .dimensions = 4, .m = 16 });
+    defer idx16.deinit();
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0 / @log(16.0)), idx16.config.ml, 1e-6);
+
+    var idx4 = HnswIndex.init(allocator, &bp, &vs, .{ .dimensions = 4, .m = 4 });
+    defer idx4.deinit();
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0 / @log(4.0)), idx4.config.ml, 1e-6);
+
+    var custom = HnswIndex.init(allocator, &bp, &vs, .{ .dimensions = 4, .m = 16, .ml = 0.5 });
+    defer custom.deinit();
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), custom.config.ml, 1e-6);
+}
+
+test "hnsw loadFromTree restores pool page count and reuses freed slots across reopen" {
+    const allocator = std.testing.allocator;
+    const vfs = lattice.storage.vfs;
+    const page_manager = lattice.storage.page_manager;
+
+    var posix_vfs = vfs.PosixVfs.init(allocator);
+    const vfs_impl = posix_vfs.vfs();
+    const db_path = "/tmp/lattice_hnsw_reopen_slot_reuse_test.db";
+    vfs_impl.delete(db_path) catch {};
+    var pm = try page_manager.PageManager.init(allocator, vfs_impl, db_path, .{ .create = true });
+    defer {
+        pm.deinit();
+        vfs_impl.delete(db_path) catch {};
+    }
+    var bp = try buffer_pool.BufferPool.init(allocator, &pm, 256 * 4096);
+    defer bp.deinit();
+    var vs = try VectorStorage.init(allocator, &bp, 4);
+    defer vs.deinit();
+
+    var tree = try BTree.init(allocator, &bp);
+
+    // Pin ml tiny so every vector lands on layer 0 across multiple pool pages.
+    const cfg = HnswConfig{
+        .dimensions = 4,
+        .m = 16,
+        .m_max0 = 32,
+        .ef_construction = 32,
+        .ml = 1e-6,
+    };
+
+    var prng = std.Random.DefaultPrng.init(19);
+    const random = prng.random();
+    var saved_pool_pages: u64 = 0;
+
+    {
+        var index = HnswIndex.init(allocator, &bp, &vs, cfg);
+        defer index.deinit();
+
+        for (1..91) |id| {
+            var v: [4]f32 = undefined;
+            for (&v) |*x| x.* = random.float(f32);
+            try index.insert(id, &v);
+        }
+        saved_pool_pages = index.connection_pool.total_pages;
+        try std.testing.expect(saved_pool_pages >= 5);
+
+        // Free slots scattered across older pages in the chain.
+        var id: u64 = 2;
+        while (id <= 80) : (id += 3) {
+            try index.remove(id);
+        }
+        try index.saveToTree(&tree, .big);
+    }
+
+    {
+        var loaded = HnswIndex.init(allocator, &bp, &vs, cfg);
+        defer loaded.deinit();
+
+        try std.testing.expect(try loaded.loadFromTree(&tree, .big));
+        try std.testing.expectEqual(saved_pool_pages, loaded.connection_pool.total_pages);
+
+        // Re-inserting as many vectors as we removed must reuse the freed
+        // slots across the loaded chain without allocating new pool pages.
+        var id: u64 = 200;
+        while (id < 227) : (id += 1) {
+            var v: [4]f32 = undefined;
+            for (&v) |*x| x.* = random.float(f32);
+            try loaded.insert(id, &v);
+        }
+        try std.testing.expectEqual(saved_pool_pages, loaded.connection_pool.total_pages);
     }
 }

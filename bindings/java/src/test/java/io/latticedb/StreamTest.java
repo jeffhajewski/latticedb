@@ -84,4 +84,69 @@ class StreamTest {
             assertEquals(ErrorCode.INVALID_ARG, ex.getErrorCode());
         }
     }
+
+    @Test
+    void changefeedWorkerDurableResumeLoopPreventionAndRollback() {
+        try (Database db = Database.open(dir.resolve("worker.db").toString(),
+                OpenOptions.defaults().create(true).enableVectors(true).vectorDimensions(3))) {
+            long a1 = db.write(tx -> {
+                Node n = tx.createNode(List.of("Article"), Map.of("body", "Java reactive worker"));
+                tx.createNode(List.of("User"), Map.of("body", "Ignored label"));
+                return n.id();
+            });
+
+            java.util.List<Long> processed = new java.util.ArrayList<>();
+            ChangefeedWorker worker1 = ChangefeedWorker.builder(db, "java-enricher", (events, tx) -> {
+                for (StreamRecord ev : events) {
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> payload = (Map<String, Object>) ev.payload();
+                    long nid = ((Number) payload.get("node_id")).longValue();
+                    processed.add(nid);
+                    tx.setProperty(nid, "summary", "enriched-" + nid);
+                    tx.setVector(nid, "embedding", new float[]{1f, 0f, 0f});
+                }
+            })
+                    .labels(List.of("Article"))
+                    .properties(List.of("body"))
+                    .ignoreProperties(List.of("summary"))
+                    .build();
+
+            assertEquals(1, worker1.step());
+            assertEquals(List.of(a1), processed);
+            long firstOffset = worker1.currentOffset();
+            assertTrue(firstOffset > 0L);
+
+            // Next step skips the `summary` mutation written by handler and advances offset.
+            assertEquals(0, worker1.step());
+            assertTrue(worker1.currentOffset() > firstOffset);
+
+            // Rollback atomicity when a separate worker's handler throws.
+            ChangefeedWorker failing = ChangefeedWorker.builder(db, "java-rollback", (events, tx) -> {
+                tx.setProperty(a1, "badWrite", true);
+                throw new IllegalStateException("handler boom");
+            }).build();
+            assertThrows(IllegalStateException.class, failing::step);
+            assertTrue(db.getStreamOffset("__lattice_changes", "java-rollback").isEmpty());
+            assertTrue(db.read(tx -> tx.getProperty(a1, "badWrite")).isEmpty());
+
+            // Durable resume on a second worker instance with the same consumer.
+            long a2 = db.write(tx ->
+                    tx.createNode(List.of("Article"), Map.of("body", "Second article")).id());
+            ChangefeedWorker worker2 = ChangefeedWorker.builder(db, "java-enricher", (events, tx) -> {
+                for (StreamRecord ev : events) {
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> payload = (Map<String, Object>) ev.payload();
+                    long nid = ((Number) payload.get("node_id")).longValue();
+                    processed.add(nid);
+                    tx.setProperty(nid, "summary", "enriched-" + nid);
+                }
+            })
+                    .labels(List.of("Article"))
+                    .properties(List.of("body"))
+                    .ignoreProperties(List.of("summary"))
+                    .build();
+            assertEquals(1, worker2.drain());
+            assertEquals(List.of(a1, a2), processed);
+        }
+    }
 }

@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 
 from latticedb.database import Database, deserialize
 from latticedb.transaction import Transaction
+from latticedb.worker import ChangefeedWorker
 from latticedb.types import (
     Node,
     Edge,
@@ -102,6 +103,7 @@ __all__ = [
     # Core classes
     "Database",
     "Transaction",
+    "ChangefeedWorker",
     "Node",
     "Edge",
     "QueryResult",

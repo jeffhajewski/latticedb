@@ -32,6 +32,12 @@
 export { Database, DatabaseOptions, deserialize } from './database';
 export { Transaction } from './transaction';
 export {
+  ChangefeedWorker,
+  ChangefeedWorkerOptions,
+  ChangefeedHandler,
+  OnTrimmedPolicy,
+} from './worker';
+export {
   Node,
   Edge,
   Value,

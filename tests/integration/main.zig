@@ -41,6 +41,7 @@ const lnp_null_property_test = @import("lnp_null_property_test.zig");
 const lbl_bulk_apply_test = @import("lbl_bulk_apply_test.zig");
 const lvi_scoped_vector_test = @import("lvi_scoped_vector_test.zig");
 const mcp_test = @import("mcp_test.zig");
+const context_retrieval_test = @import("context_retrieval_test.zig");
 
 // Re-export tests from all modules
 test {
@@ -103,6 +104,7 @@ test {
     // Scoped per-(Label, property) vector indexes
     _ = lvi_scoped_vector_test;
     _ = mcp_test;
+    _ = context_retrieval_test;
 }
 
 test "integration test runner initialized" {

@@ -453,6 +453,54 @@ func (tx *Tx) ensureActive() error {
 	return nil
 }
 
+func (tx *Tx) PersonalizedPageRank(seeds []NodeID, opts PPROptions) ([]PPRNode, error) {
+	weighted := make([]PPRSeed, len(seeds))
+	for i, id := range seeds {
+		weighted[i] = PPRSeed{NodeID: id, Weight: 1.0}
+	}
+	return tx.PersonalizedPageRankWeighted(weighted, opts)
+}
+
+func (tx *Tx) PersonalizedPageRankWeighted(seeds []PPRSeed, opts PPROptions) ([]PPRNode, error) {
+	if err := tx.ensureActive(); err != nil {
+		return nil, err
+	}
+	ids := make([]uint64, len(seeds))
+	weights := make([]float64, len(seeds))
+	for i, s := range seeds {
+		ids[i] = uint64(s.NodeID)
+		if s.Weight == 0 {
+			weights[i] = 1.0
+		} else {
+			weights[i] = s.Weight
+		}
+	}
+	rawNodes, err := tx.raw.PersonalizedPageRank(
+		ids,
+		weights,
+		opts.Damping,
+		opts.Epsilon,
+		opts.MaxHops,
+		opts.MaxResults,
+		opts.PenalizeHubs,
+	)
+	if err != nil {
+		return nil, wrapError(err)
+	}
+	return convertPPRNodes(rawNodes), nil
+}
+
+func (tx *Tx) RetrieveContext(opts ContextOptions) (ContextResult, error) {
+	if err := tx.ensureActive(); err != nil {
+		return ContextResult{}, err
+	}
+	rawRes, err := tx.raw.RetrieveContext(toCGOContextOptions(opts))
+	if err != nil {
+		return ContextResult{}, wrapError(err)
+	}
+	return convertContextResult(rawRes), nil
+}
+
 func (tx *Tx) ensureWritable() error {
 	if err := tx.ensureActive(); err != nil {
 		return err

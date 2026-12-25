@@ -53,6 +53,40 @@ const LatticePackedResult = defineNamedType(
   'lattice_packed_result',
   () => koffi.opaque('lattice_packed_result')
 );
+const LatticePprResult = defineNamedType(
+  'lattice_ppr_result',
+  () => koffi.opaque('lattice_ppr_result')
+);
+const LatticeContextResult = defineNamedType(
+  'lattice_context_result',
+  () => koffi.opaque('lattice_context_result')
+);
+
+const LatticeContextOptions = defineNamedType(
+  'lattice_context_options',
+  () => koffi.struct('lattice_context_options', {
+    query_text: 'const uint8_t*',
+    query_text_len: 'uintptr_t',
+    fts_label: 'const char*',
+    fts_property: 'const char*',
+    query_vector: 'const float*',
+    query_vector_dims: 'uint32',
+    vector_label: 'const char*',
+    vector_property: 'const char*',
+    seed_node_ids: 'const uint64_t*',
+    seed_count: 'uintptr_t',
+    damping: 'double',
+    epsilon: 'double',
+    max_hops: 'uint16',
+    max_nodes: 'uint32',
+    max_tokens: 'uint32',
+    penalize_hubs: 'bool',
+    use_hash_embed: 'bool',
+    active_only: 'bool',
+    has_as_of_ms: 'bool',
+    as_of_ms: 'int64',
+  })
+);
 
 // Define struct for embedding config
 const LatticeEmbeddingConfig = defineNamedType('lattice_embedding_config', () => koffi.struct('lattice_embedding_config', {
@@ -818,6 +852,77 @@ export interface LatticeBindings {
   ) => boolean;
   lattice_packed_result_free?: (result: unknown) => void;
 
+  // GraphRAG context retrieval & Personalized PageRank
+  lattice_graph_ppr?: (
+    db: unknown,
+    seed_ids: Buffer | null,
+    seed_weights: Float64Array | null,
+    seed_count: number,
+    damping: number,
+    epsilon: number,
+    max_hops: number,
+    max_results: number,
+    penalize_hubs: boolean,
+    result_out: unknown[]
+  ) => number;
+  lattice_graph_ppr_txn?: (
+    txn: unknown,
+    seed_ids: Buffer | null,
+    seed_weights: Float64Array | null,
+    seed_count: number,
+    damping: number,
+    epsilon: number,
+    max_hops: number,
+    max_results: number,
+    penalize_hubs: boolean,
+    result_out: unknown[]
+  ) => number;
+  lattice_ppr_result_count?: (result: unknown) => number;
+  lattice_ppr_result_get?: (
+    result: unknown,
+    index: number,
+    node_id_out: Buffer,
+    score_out: Buffer,
+    hop_out: Buffer,
+    is_seed_out: Buffer
+  ) => number;
+  lattice_ppr_result_free?: (result: unknown) => void;
+  lattice_retrieve_context?: (
+    db: unknown,
+    options: unknown,
+    result_out: unknown[]
+  ) => number;
+  lattice_retrieve_context_txn?: (
+    txn: unknown,
+    options: unknown,
+    result_out: unknown[]
+  ) => number;
+  lattice_context_result_node_count?: (result: unknown) => number;
+  lattice_context_result_get_node?: (
+    result: unknown,
+    index: number,
+    node_id_out: Buffer,
+    score_out: Buffer,
+    hop_out: Buffer,
+    is_seed_out: Buffer
+  ) => number;
+  lattice_context_result_edge_count?: (result: unknown) => number;
+  lattice_context_result_get_edge?: (
+    result: unknown,
+    index: number,
+    edge_id_out: Buffer,
+    source_out: Buffer,
+    target_out: Buffer,
+    edge_type_out: unknown[],
+    edge_type_len_out: Buffer
+  ) => number;
+  lattice_context_result_json?: (
+    result: unknown,
+    json_out: unknown[],
+    len_out: Buffer
+  ) => number;
+  lattice_context_result_free?: (result: unknown) => void;
+
   // Embedding operations
   lattice_hash_embed: (
     text: string,
@@ -908,6 +1013,11 @@ function createBindings(): LatticeBindings {
   const NodeWithVectorPtr = koffi.pointer(LatticeNodeWithVector);
   const PackedResultPtr = koffi.pointer(LatticePackedResult);
   const PackedResultPtrPtr = koffi.pointer(PackedResultPtr);
+  const PprResultPtr = koffi.pointer(LatticePprResult);
+  const PprResultPtrPtr = koffi.pointer(PprResultPtr);
+  const ContextResultPtr = koffi.pointer(LatticeContextResult);
+  const ContextResultPtrPtr = koffi.pointer(ContextResultPtr);
+  const ContextOptionsPtr = koffi.pointer(LatticeContextOptions);
 
   return {
     // Database operations
@@ -1570,6 +1680,103 @@ function createBindings(): LatticeBindings {
     ),
     lattice_packed_result_free: tryOptionalFunc(lib, 'lattice_packed_result_free', 'void', [
       PackedResultPtr,
+    ]),
+
+    // GraphRAG context retrieval & Personalized PageRank
+    lattice_graph_ppr: tryOptionalFunc(lib, 'lattice_graph_ppr', 'int', [
+      DatabasePtr,
+      'const uint64_t*',
+      'const double*',
+      'size_t',
+      'double',
+      'double',
+      'uint16',
+      'uint32',
+      'bool',
+      koffi.out(PprResultPtrPtr),
+    ]),
+    lattice_graph_ppr_txn: tryOptionalFunc(lib, 'lattice_graph_ppr_txn', 'int', [
+      TxnPtr,
+      'const uint64_t*',
+      'const double*',
+      'size_t',
+      'double',
+      'double',
+      'uint16',
+      'uint32',
+      'bool',
+      koffi.out(PprResultPtrPtr),
+    ]),
+    lattice_ppr_result_count: tryOptionalFunc(lib, 'lattice_ppr_result_count', 'uint32', [
+      PprResultPtr,
+    ]),
+    lattice_ppr_result_get: tryOptionalFunc(lib, 'lattice_ppr_result_get', 'int', [
+      PprResultPtr,
+      'uint32',
+      koffi.out(koffi.pointer('uint64')),
+      koffi.out(koffi.pointer('double')),
+      koffi.out(koffi.pointer('uint16')),
+      koffi.out(koffi.pointer('bool')),
+    ]),
+    lattice_ppr_result_free: tryOptionalFunc(lib, 'lattice_ppr_result_free', 'void', [
+      PprResultPtr,
+    ]),
+    lattice_retrieve_context: tryOptionalFunc(lib, 'lattice_retrieve_context', 'int', [
+      DatabasePtr,
+      ContextOptionsPtr,
+      koffi.out(ContextResultPtrPtr),
+    ]),
+    lattice_retrieve_context_txn: tryOptionalFunc(lib, 'lattice_retrieve_context_txn', 'int', [
+      TxnPtr,
+      ContextOptionsPtr,
+      koffi.out(ContextResultPtrPtr),
+    ]),
+    lattice_context_result_node_count: tryOptionalFunc(
+      lib,
+      'lattice_context_result_node_count',
+      'uint32',
+      [ContextResultPtr]
+    ),
+    lattice_context_result_get_node: tryOptionalFunc(
+      lib,
+      'lattice_context_result_get_node',
+      'int',
+      [
+        ContextResultPtr,
+        'uint32',
+        koffi.out(koffi.pointer('uint64')),
+        koffi.out(koffi.pointer('double')),
+        koffi.out(koffi.pointer('uint16')),
+        koffi.out(koffi.pointer('bool')),
+      ]
+    ),
+    lattice_context_result_edge_count: tryOptionalFunc(
+      lib,
+      'lattice_context_result_edge_count',
+      'uint32',
+      [ContextResultPtr]
+    ),
+    lattice_context_result_get_edge: tryOptionalFunc(
+      lib,
+      'lattice_context_result_get_edge',
+      'int',
+      [
+        ContextResultPtr,
+        'uint32',
+        koffi.out(koffi.pointer('uint64')),
+        koffi.out(koffi.pointer('uint64')),
+        koffi.out(koffi.pointer('uint64')),
+        koffi.out(koffi.pointer('void*')),
+        koffi.out(koffi.pointer('uint32')),
+      ]
+    ),
+    lattice_context_result_json: tryOptionalFunc(lib, 'lattice_context_result_json', 'int', [
+      ContextResultPtr,
+      koffi.out(koffi.pointer('void*')),
+      koffi.out(koffi.pointer('size_t')),
+    ]),
+    lattice_context_result_free: tryOptionalFunc(lib, 'lattice_context_result_free', 'void', [
+      ContextResultPtr,
     ]),
 
     // Embedding operations (optional - may not be in all builds)

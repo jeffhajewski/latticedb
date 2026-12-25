@@ -53,6 +53,13 @@ export {
   VectorIndexOptions,
   VectorSearchOptions,
   FtsSearchOptions,
+  PprSeed,
+  PprOptions,
+  PprNode,
+  ContextOptions,
+  ContextNode,
+  ContextEdge,
+  ContextResult,
 } from './types';
 import {
   hashEmbed as embeddingHashEmbed,

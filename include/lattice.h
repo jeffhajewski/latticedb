@@ -34,6 +34,8 @@ typedef struct lattice_vector_result lattice_vector_result;
 typedef struct lattice_fts_result lattice_fts_result;
 typedef struct lattice_edge_result lattice_edge_result;
 typedef struct lattice_stream_batch lattice_stream_batch;
+typedef struct lattice_ppr_result lattice_ppr_result;
+typedef struct lattice_context_result lattice_context_result;
 
 /* ID types */
 typedef uint64_t lattice_node_id;
@@ -1661,6 +1663,129 @@ bool lattice_packed_result_error_has_location(
 
 /* Free a packed query result handle. */
 void lattice_packed_result_free(lattice_packed_result* result);
+
+/*
+ * GraphRAG context retrieval and Personalized PageRank operations
+ */
+
+typedef struct {
+    const char* query_text;
+    size_t query_text_len;
+    const char* fts_label;
+    const char* fts_property;
+    const float* query_vector;
+    uint32_t query_vector_dims;
+    const char* vector_label;
+    const char* vector_property;
+    const lattice_node_id* seed_node_ids;
+    size_t seed_count;
+    double damping;
+    double epsilon;
+    uint16_t max_hops;
+    uint32_t max_nodes;
+    uint32_t max_tokens;
+    bool penalize_hubs;
+    bool use_hash_embed;
+    bool active_only;
+    bool has_as_of_ms;
+    int64_t as_of_ms;
+} lattice_context_options;
+
+/* Forward-Push Local Personalized PageRank (Andersen-Chung-Lang) */
+lattice_error lattice_graph_ppr(
+    lattice_database* db,
+    const lattice_node_id* seed_ids,
+    const double* seed_weights,
+    size_t seed_count,
+    double damping,
+    double epsilon,
+    uint16_t max_hops,
+    uint32_t max_results,
+    bool penalize_hubs,
+    lattice_ppr_result** result_out
+);
+
+lattice_error lattice_graph_ppr_txn(
+    lattice_txn* txn,
+    const lattice_node_id* seed_ids,
+    const double* seed_weights,
+    size_t seed_count,
+    double damping,
+    double epsilon,
+    uint16_t max_hops,
+    uint32_t max_results,
+    bool penalize_hubs,
+    lattice_ppr_result** result_out
+);
+
+uint32_t lattice_ppr_result_count(lattice_ppr_result* result);
+
+lattice_error lattice_ppr_result_get(
+    lattice_ppr_result* result,
+    uint32_t index,
+    lattice_node_id* node_id_out,
+    double* score_out,
+    uint16_t* hop_out,
+    bool* is_seed_out
+);
+
+void lattice_ppr_result_free(lattice_ppr_result* result);
+
+/* One-call hybrid BM25 + HNSW Vector + RRF + Local PPR budgeted GraphRAG context retrieval */
+lattice_error lattice_retrieve_context(
+    lattice_database* db,
+    const lattice_context_options* options,
+    lattice_context_result** result_out
+);
+
+lattice_error lattice_retrieve_context_txn(
+    lattice_txn* txn,
+    const lattice_context_options* options,
+    lattice_context_result** result_out
+);
+
+uint32_t lattice_context_result_node_count(lattice_context_result* result);
+
+lattice_error lattice_context_result_get_node(
+    lattice_context_result* result,
+    uint32_t index,
+    lattice_node_id* node_id_out,
+    double* score_out,
+    uint16_t* hop_out,
+    bool* is_seed_out
+);
+
+uint32_t lattice_context_result_edge_count(lattice_context_result* result);
+
+lattice_error lattice_context_result_get_edge(
+    lattice_context_result* result,
+    uint32_t index,
+    lattice_edge_id* edge_id_out,
+    lattice_node_id* source_out,
+    lattice_node_id* target_out,
+    const char** edge_type_out,
+    uint32_t* edge_type_len_out
+);
+
+lattice_error lattice_context_result_text(
+    lattice_context_result* result,
+    const char** text_out,
+    size_t* len_out
+);
+
+lattice_error lattice_context_result_json(
+    lattice_context_result* result,
+    const char** json_out,
+    size_t* len_out
+);
+
+lattice_error lattice_context_result_stats(
+    lattice_context_result* result,
+    uint32_t* estimated_tokens_out,
+    bool* truncated_out
+);
+
+void lattice_context_result_free(lattice_context_result* result);
 
 /*
  * Query cache operations

@@ -239,4 +239,29 @@ final class Native {
     static native float[] embeddingClientEmbed(long client, String text);
 
     static native void embeddingClientFree(long client);
+
+    /* Personalized PageRank & GraphRAG Context Retrieval */
+    /** Returns Object[4]: long[] nodeIds, double[] scores, int[] hops, boolean[] isSeeds. */
+    static native Object[] graphPpr(long db, long[] seedIds, double[] seedWeights,
+                                    double damping, double epsilon, int maxHops,
+                                    int maxResults, boolean penalizeHubs);
+
+    static native Object[] graphPprTxn(long txn, long[] seedIds, double[] seedWeights,
+                                       double damping, double epsilon, int maxHops,
+                                       int maxResults, boolean penalizeHubs);
+
+    /** Returns Object[12] decoded by ContextResult.fromNative(...). */
+    static native Object[] retrieveContext(
+            long db, String query, float[] queryVector, long[] seeds,
+            String ftsLabel, String ftsProperty, String vectorLabel, String vectorProperty,
+            boolean useHashEmbed, double damping, double epsilon,
+            int maxHops, int maxNodes, int maxTokens, boolean penalizeHubs,
+            boolean activeOnly, boolean hasAsOfMs, long asOfMs);
+
+    static native Object[] retrieveContextTxn(
+            long txn, String query, float[] queryVector, long[] seeds,
+            String ftsLabel, String ftsProperty, String vectorLabel, String vectorProperty,
+            boolean useHashEmbed, double damping, double epsilon,
+            int maxHops, int maxNodes, int maxTokens, boolean penalizeHubs,
+            boolean activeOnly, boolean hasAsOfMs, long asOfMs);
 }

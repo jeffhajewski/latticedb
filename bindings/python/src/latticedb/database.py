@@ -6,7 +6,7 @@ import ctypes
 import warnings
 from ctypes import POINTER, byref, c_size_t, c_ubyte, c_void_p
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 if TYPE_CHECKING:
     import numpy as np
@@ -53,11 +53,14 @@ from latticedb._bindings import (
     python_to_value,
     value_to_python,
 )
+from latticedb._context import exec_personalized_pagerank, exec_retrieve_context
 from latticedb.transaction import Transaction
 from latticedb.types import (
     BackupStats,
     ChangefeedStatus,
     CheckpointStats,
+    ContextResult,
+    PprNode,
     QueryResult,
     VectorSearchResult,
     FtsSearchResult,
@@ -1438,6 +1441,74 @@ class Database:
     def is_open(self) -> bool:
         """Return True if the database is open."""
         return self._handle is not None and not self._closed
+
+    def personalized_pagerank(
+        self,
+        seeds: Union[Sequence[int], Mapping[int, float]],
+        *,
+        damping: float = 0.85,
+        epsilon: float = 1e-4,
+        max_hops: int = 3,
+        max_results: int = 50,
+        penalize_hubs: bool = False,
+    ) -> List[PprNode]:
+        """Run Forward-Push Local Personalized PageRank over the live graph."""
+        if self._handle is None:
+            raise RuntimeError("Database is not open")
+        return exec_personalized_pagerank(
+            self._handle,
+            is_txn=False,
+            seeds=seeds,
+            damping=damping,
+            epsilon=epsilon,
+            max_hops=max_hops,
+            max_results=max_results,
+            penalize_hubs=penalize_hubs,
+        )
+
+    def retrieve_context(
+        self,
+        query: Optional[str] = None,
+        *,
+        query_vector: Optional[Union["NDArray[np.float32]", Sequence[float]]] = None,
+        seeds: Optional[Sequence[int]] = None,
+        fts_label: Optional[str] = None,
+        fts_property: Optional[str] = None,
+        vector_label: Optional[str] = None,
+        vector_property: Optional[str] = None,
+        use_hash_embed: bool = False,
+        damping: float = 0.85,
+        epsilon: float = 1e-4,
+        max_hops: int = 2,
+        max_nodes: int = 25,
+        max_tokens: int = 2000,
+        penalize_hubs: bool = True,
+        active_only: bool = False,
+        as_of_ms: Optional[int] = None,
+    ) -> ContextResult:
+        """Retrieve token-budgeted GraphRAG context fusing BM25, HNSW vector search, and PPR."""
+        if self._handle is None:
+            raise RuntimeError("Database is not open")
+        return exec_retrieve_context(
+            self._handle,
+            is_txn=False,
+            query=query,
+            query_vector=query_vector,
+            seeds=seeds,
+            fts_label=fts_label,
+            fts_property=fts_property,
+            vector_label=vector_label,
+            vector_property=vector_property,
+            use_hash_embed=use_hash_embed,
+            damping=damping,
+            epsilon=epsilon,
+            max_hops=max_hops,
+            max_nodes=max_nodes,
+            max_tokens=max_tokens,
+            penalize_hubs=penalize_hubs,
+            active_only=active_only,
+            as_of_ms=as_of_ms,
+        )
 
 
 def deserialize(

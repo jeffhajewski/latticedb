@@ -574,8 +574,35 @@ LatticeEdgeResult = c_void_p
 LatticeStreamBatch = c_void_p
 LatticeEmbeddingClient = c_void_p
 LatticePackedResult = c_void_p
+LatticePprResult = c_void_p
+LatticeContextResult = c_void_p
 LatticeNodeId = c_uint64
 LatticeEdgeId = c_uint64
+
+
+class LatticeContextOptions(Structure):
+    _fields_ = [
+        ("query_text", c_char_p),
+        ("query_text_len", c_size_t),
+        ("fts_label", c_char_p),
+        ("fts_property", c_char_p),
+        ("query_vector", POINTER(ctypes.c_float)),
+        ("query_vector_dims", c_uint32),
+        ("vector_label", c_char_p),
+        ("vector_property", c_char_p),
+        ("seed_node_ids", POINTER(LatticeNodeId)),
+        ("seed_count", c_size_t),
+        ("damping", c_double),
+        ("epsilon", c_double),
+        ("max_hops", c_uint16),
+        ("max_nodes", c_uint32),
+        ("max_tokens", c_uint32),
+        ("penalize_hubs", c_bool),
+        ("use_hash_embed", c_bool),
+        ("active_only", c_bool),
+        ("has_as_of_ms", c_bool),
+        ("as_of_ms", c_int64),
+    ]
 
 LATTICE_PACKED_RESULT_MAGIC = 0x4C505231
 LATTICE_PACKED_RESULT_VERSION = 1
@@ -628,6 +655,7 @@ class LatticeLib:
         self._has_packed_query = hasattr(self._lib, "lattice_query_execute_packed")
         self._has_scoped_vector_index = hasattr(self._lib, "lattice_node_vector_index_create")
         self._has_backup = hasattr(self._lib, "lattice_database_backup")
+        self._has_context_retrieval = hasattr(self._lib, "lattice_retrieve_context")
         self._setup_functions()
 
     def _setup_functions(self) -> None:
@@ -1577,6 +1605,75 @@ class LatticeLib:
         # lattice_embedding_client_free
         self._lib.lattice_embedding_client_free.argtypes = [LatticeEmbeddingClient]
         self._lib.lattice_embedding_client_free.restype = None
+
+        if self._has_context_retrieval:
+            self._lib.lattice_graph_ppr.argtypes = [
+                LatticeDatabase,
+                POINTER(LatticeNodeId),
+                POINTER(c_double),
+                c_size_t,
+                c_double,
+                c_double,
+                c_uint16,
+                c_uint32,
+                c_bool,
+                POINTER(LatticePprResult),
+            ]
+            self._lib.lattice_graph_ppr.restype = c_int
+
+            self._lib.lattice_graph_ppr_txn.argtypes = [
+                LatticeTxn,
+                POINTER(LatticeNodeId),
+                POINTER(c_double),
+                c_size_t,
+                c_double,
+                c_double,
+                c_uint16,
+                c_uint32,
+                c_bool,
+                POINTER(LatticePprResult),
+            ]
+            self._lib.lattice_graph_ppr_txn.restype = c_int
+
+            self._lib.lattice_ppr_result_count.argtypes = [LatticePprResult]
+            self._lib.lattice_ppr_result_count.restype = c_uint32
+
+            self._lib.lattice_ppr_result_get.argtypes = [
+                LatticePprResult,
+                c_uint32,
+                POINTER(LatticeNodeId),
+                POINTER(c_double),
+                POINTER(c_uint16),
+                POINTER(c_bool),
+            ]
+            self._lib.lattice_ppr_result_get.restype = c_int
+
+            self._lib.lattice_ppr_result_free.argtypes = [LatticePprResult]
+            self._lib.lattice_ppr_result_free.restype = None
+
+            self._lib.lattice_retrieve_context.argtypes = [
+                LatticeDatabase,
+                POINTER(LatticeContextOptions),
+                POINTER(LatticeContextResult),
+            ]
+            self._lib.lattice_retrieve_context.restype = c_int
+
+            self._lib.lattice_retrieve_context_txn.argtypes = [
+                LatticeTxn,
+                POINTER(LatticeContextOptions),
+                POINTER(LatticeContextResult),
+            ]
+            self._lib.lattice_retrieve_context_txn.restype = c_int
+
+            self._lib.lattice_context_result_json.argtypes = [
+                LatticeContextResult,
+                POINTER(c_void_p),
+                POINTER(c_size_t),
+            ]
+            self._lib.lattice_context_result_json.restype = c_int
+
+            self._lib.lattice_context_result_free.argtypes = [LatticeContextResult]
+            self._lib.lattice_context_result_free.restype = None
 
 
 # Global library instance (lazy loaded)

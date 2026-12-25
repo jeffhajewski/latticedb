@@ -1,0 +1,883 @@
+//! Local GraphRAG Context Retrieval & Forward-Push Personalized PageRank (PPR).
+//!
+//! Implements sub-millisecond Andersen-Chung-Lang Forward-Push Personalized
+//! PageRank over the live property graph (touching only the local neighborhood
+//! of the seed set rather than scanning the entire database) and one-call
+//! token-budgeted subgraph context assembly combining:
+//!   - Explicit seed node IDs
+//!   - BM25 + fuzzy full-text search across declared node FTS indexes
+//!   - Two-tier HNSW vector similarity search (scoped `(Label, property)` or global)
+//!   - Reciprocal Rank Fusion (RRF) seed weighting
+//!   - Hub-penalized Forward-Push Local PPR expansion
+//!   - Temporal validity filtering (`active_only` / point-in-time `as_of_ms`)
+//!   - Induced connecting edge extraction and LLM-ready prompt rendering.
+
+const std = @import("std");
+const lattice = @import("lattice");
+const Allocator = std.mem.Allocator;
+const types = lattice.core.types;
+const NodeId = types.NodeId;
+const EdgeId = types.EdgeId;
+const PropertyValue = types.PropertyValue;
+const database_mod = lattice.storage.database;
+const Database = database_mod.Database;
+const DatabaseError = database_mod.DatabaseError;
+const Transaction = lattice.transaction.manager.Transaction;
+const fts_catalog_mod = lattice.fts.catalog;
+const hash_embed_mod = lattice.vector.hash_embed;
+
+pub const PprSeed = struct {
+    node_id: NodeId,
+    weight: f64 = 1.0,
+};
+
+pub const PprOptions = struct {
+    /// Random-walk continuation factor in (0.0, 1.0). Teleport alpha = 1.0 - damping.
+    damping: f64 = 0.85,
+    /// Residual push threshold; smaller explores further at the cost of more pushes.
+    epsilon: f64 = 1e-4,
+    /// Maximum hop distance from any seed node (0 = unbounded by hop count).
+    max_hops: u16 = 3,
+    /// Maximum ranked nodes returned.
+    max_results: u32 = 50,
+    /// Hard cap on local push operations for deterministic latency on dense graphs.
+    max_pushes: u32 = 50_000,
+    /// Down-weight high-degree generic hub nodes by 1 / ln(e + degree(v)).
+    penalize_hubs: bool = false,
+    /// Exclude nodes where `valid_to` is set (non-null).
+    active_only: bool = false,
+    /// Point-in-time temporal filter: require `valid_from <= as_of_ms < valid_to`.
+    as_of_ms: ?i64 = null,
+};
+
+pub const PprNode = struct {
+    node_id: NodeId,
+    score: f64,
+    hop: u16,
+    is_seed: bool,
+};
+
+pub const ContextOptions = struct {
+    query_text: ?[]const u8 = null,
+    fts_label: ?[]const u8 = null,
+    fts_property: ?[]const u8 = null,
+    query_vector: ?[]const f32 = null,
+    vector_label: ?[]const u8 = null,
+    vector_property: ?[]const u8 = null,
+    use_hash_embed: bool = false,
+    seed_node_ids: []const NodeId = &.{},
+    damping: f64 = 0.85,
+    epsilon: f64 = 1e-4,
+    max_hops: u16 = 2,
+    max_nodes: u32 = 25,
+    max_tokens: u32 = 2000,
+    penalize_hubs: bool = true,
+    active_only: bool = false,
+    as_of_ms: ?i64 = null,
+};
+
+pub const ContextResult = struct {
+    allocator: Allocator,
+    nodes: []PprNode,
+    edges: []Database.EdgeInfo,
+    rendered_text: []u8,
+    json: []u8,
+    estimated_tokens: u32,
+    truncated: bool,
+
+    pub fn deinit(self: *ContextResult) void {
+        self.allocator.free(self.nodes);
+        for (self.edges) |e| {
+            self.allocator.free(e.edge_type);
+        }
+        self.allocator.free(self.edges);
+        self.allocator.free(self.rendered_text);
+        self.allocator.free(self.json);
+        self.* = undefined;
+    }
+};
+
+const JsonBuf = struct {
+    list: std.ArrayList(u8) = .empty,
+    allocator: Allocator,
+
+    fn init(allocator: Allocator) JsonBuf {
+        return .{ .allocator = allocator };
+    }
+
+    fn deinit(self: *JsonBuf) void {
+        self.list.deinit(self.allocator);
+    }
+
+    fn writeByte(self: *JsonBuf, b: u8) !void {
+        try self.list.append(self.allocator, b);
+    }
+
+    fn writeAll(self: *JsonBuf, bytes: []const u8) !void {
+        try self.list.appendSlice(self.allocator, bytes);
+    }
+
+    fn print(self: *JsonBuf, comptime fmt: []const u8, args: anytype) !void {
+        var stack_buf: [256]u8 = undefined;
+        if (std.fmt.bufPrint(&stack_buf, fmt, args)) |s| {
+            try self.list.appendSlice(self.allocator, s);
+        } else |_| {
+            const s = try std.fmt.allocPrint(self.allocator, fmt, args);
+            defer self.allocator.free(s);
+            try self.list.appendSlice(self.allocator, s);
+        }
+    }
+
+    fn toOwnedSlice(self: *JsonBuf) ![]u8 {
+        return self.list.toOwnedSlice(self.allocator);
+    }
+};
+
+fn writeJsonString(w: *JsonBuf, s: []const u8) !void {
+    try w.writeByte('"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\x08' => try w.writeAll("\\b"),
+            '\x0c' => try w.writeAll("\\f"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            else => {
+                if (c < 0x20) {
+                    try w.print("\\u00{x:0>2}", .{c});
+                } else {
+                    try w.writeByte(c);
+                }
+            },
+        }
+    }
+    try w.writeByte('"');
+}
+
+fn writePropertyValueJson(w: *JsonBuf, val: PropertyValue) !void {
+    switch (val) {
+        .null_val => try w.writeAll("null"),
+        .bool_val => |b| try w.writeAll(if (b) "true" else "false"),
+        .int_val => |i| try w.print("{d}", .{i}),
+        .float_val => |f| {
+            if (std.math.isFinite(f)) {
+                try w.print("{d}", .{f});
+            } else {
+                try w.writeAll("null");
+            }
+        },
+        .string_val => |s| try writeJsonString(w, s),
+        .bytes_val => |b| try w.print("{{\"_type\":\"bytes\",\"length\":{d}}}", .{b.len}),
+        .vector_val => |v| try w.print("{{\"_type\":\"vector\",\"dimensions\":{d}}}", .{v.len}),
+        .list_val => |items| {
+            try w.writeByte('[');
+            for (items, 0..) |item, i| {
+                if (i > 0) try w.writeByte(',');
+                try writePropertyValueJson(w, item);
+            }
+            try w.writeByte(']');
+        },
+        .map_val => |entries| {
+            try w.writeByte('{');
+            for (entries, 0..) |entry, i| {
+                if (i > 0) try w.writeByte(',');
+                try writeJsonString(w, entry.key);
+                try w.writeByte(':');
+                try writePropertyValueJson(w, entry.value);
+            }
+            try w.writeByte('}');
+        },
+    }
+}
+
+fn writePropertyPromptSummary(w: *JsonBuf, val: PropertyValue) !void {
+    switch (val) {
+        .null_val => try w.writeAll("null"),
+        .bool_val => |b| try w.writeAll(if (b) "true" else "false"),
+        .int_val => |i| try w.print("{d}", .{i}),
+        .float_val => |f| try w.print("{d:.4}", .{f}),
+        .string_val => |s| try w.writeAll(s),
+        .bytes_val => |b| try w.print("<{d} bytes>", .{b.len}),
+        .vector_val => |v| try w.print("<{d}d vector>", .{v.len}),
+        .list_val => |items| {
+            try w.writeByte('[');
+            for (items, 0..) |item, i| {
+                if (i > 0) try w.writeAll(", ");
+                try writePropertyPromptSummary(w, item);
+            }
+            try w.writeByte(']');
+        },
+        .map_val => |entries| {
+            try w.writeByte('{');
+            for (entries, 0..) |entry, i| {
+                if (i > 0) try w.writeAll(", ");
+                try w.writeAll(entry.key);
+                try w.writeAll(": ");
+                try writePropertyPromptSummary(w, entry.value);
+            }
+            try w.writeByte('}');
+        },
+    }
+}
+
+pub fn nodePassesTemporalFilterInTxn(
+    db: *Database,
+    txn: ?*Transaction,
+    node_id: NodeId,
+    active_only: bool,
+    as_of_opt: ?i64,
+) bool {
+    if (as_of_opt) |as_of_ms| {
+        const vf_opt = db.getNodePropertyInTxn(txn, node_id, "valid_from") catch null;
+        defer if (vf_opt) |v| {
+            var owned = v;
+            owned.deinit(db.allocator);
+        };
+        if (vf_opt) |vf| {
+            if (vf == .int_val and vf.int_val > as_of_ms) return false;
+        }
+        const vt_opt = db.getNodePropertyInTxn(txn, node_id, "valid_to") catch null;
+        defer if (vt_opt) |v| {
+            var owned = v;
+            owned.deinit(db.allocator);
+        };
+        if (vt_opt) |vt| {
+            if (vt == .int_val and vt.int_val <= as_of_ms) return false;
+        }
+        return true;
+    }
+
+    if (active_only) {
+        const vt_opt = db.getNodePropertyInTxn(txn, node_id, "valid_to") catch null;
+        defer if (vt_opt) |v| {
+            var owned = v;
+            owned.deinit(db.allocator);
+        };
+        if (vt_opt) |vt| {
+            if (vt != .null_val) return false;
+        }
+    }
+    return true;
+}
+
+/// Forward-Push Local Personalized PageRank (Andersen-Chung-Lang).
+pub fn personalizedPageRankInTxn(
+    allocator: Allocator,
+    db: *Database,
+    txn: ?*Transaction,
+    seeds: []const PprSeed,
+    options: PprOptions,
+) DatabaseError![]PprNode {
+    if (!std.math.isFinite(options.damping) or options.damping <= 0.0 or options.damping >= 1.0) {
+        return DatabaseError.InvalidArgument;
+    }
+    if (!std.math.isFinite(options.epsilon) or options.epsilon <= 0.0) {
+        return DatabaseError.InvalidArgument;
+    }
+    if (options.max_results == 0 or seeds.len == 0) {
+        return allocator.alloc(PprNode, 0) catch return DatabaseError.OutOfMemory;
+    }
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var seed_set = std.AutoHashMap(NodeId, f64).init(a);
+    var total_weight: f64 = 0.0;
+    for (seeds) |s| {
+        if (!std.math.isFinite(s.weight) or s.weight <= 0.0) continue;
+        if (!(try db.nodeVisibleInTxn(txn, s.node_id))) continue;
+        if (!nodePassesTemporalFilterInTxn(db, txn, s.node_id, options.active_only, options.as_of_ms)) continue;
+        const gop = seed_set.getOrPut(s.node_id) catch return DatabaseError.OutOfMemory;
+        if (gop.found_existing) {
+            gop.value_ptr.* += s.weight;
+        } else {
+            gop.value_ptr.* = s.weight;
+        }
+        total_weight += s.weight;
+    }
+
+    if (seed_set.count() == 0 or total_weight <= 0.0) {
+        return allocator.alloc(PprNode, 0) catch return DatabaseError.OutOfMemory;
+    }
+
+    const alpha: f64 = 1.0 - options.damping;
+    const max_pushes: usize = if (options.max_pushes == 0) 50_000 else options.max_pushes;
+
+    var estimate = std.AutoHashMap(NodeId, f64).init(a);
+    var residual = std.AutoHashMap(NodeId, f64).init(a);
+    var hop_map = std.AutoHashMap(NodeId, u16).init(a);
+    var in_queue = std.AutoHashMap(NodeId, bool).init(a);
+    var adj_cache = std.AutoHashMap(NodeId, []NodeId).init(a);
+
+    var queue: std.ArrayList(NodeId) = .empty;
+    var q_head: usize = 0;
+
+    var sit = seed_set.iterator();
+    while (sit.next()) |kv| {
+        const nid = kv.key_ptr.*;
+        const norm_w = kv.value_ptr.* / total_weight;
+        residual.put(nid, norm_w) catch return DatabaseError.OutOfMemory;
+        hop_map.put(nid, 0) catch return DatabaseError.OutOfMemory;
+        in_queue.put(nid, true) catch return DatabaseError.OutOfMemory;
+        queue.append(a, nid) catch return DatabaseError.OutOfMemory;
+    }
+
+    const getNeighbors = struct {
+        fn load(
+            arena_alloc: Allocator,
+            database: *Database,
+            tx: ?*Transaction,
+            cache: *std.AutoHashMap(NodeId, []NodeId),
+            nid: NodeId,
+            active_filter: bool,
+            as_of: ?i64,
+        ) DatabaseError![]NodeId {
+            if (cache.get(nid)) |cached| return cached;
+
+            const out_refs = try database.getOutgoingEdgeRefsInTxn(tx, nid);
+            defer database.allocator.free(out_refs);
+            const in_refs = try database.getIncomingEdgeRefsInTxn(tx, nid);
+            defer database.allocator.free(in_refs);
+
+            var uniq = std.AutoHashMap(NodeId, void).init(arena_alloc);
+            for (out_refs) |r| {
+                if (r.target == nid) continue;
+                if ((active_filter or as_of != null) and
+                    !nodePassesTemporalFilterInTxn(database, tx, r.target, active_filter, as_of))
+                {
+                    continue;
+                }
+                uniq.put(r.target, {}) catch return DatabaseError.OutOfMemory;
+            }
+            for (in_refs) |r| {
+                if (r.source == nid) continue;
+                if ((active_filter or as_of != null) and
+                    !nodePassesTemporalFilterInTxn(database, tx, r.source, active_filter, as_of))
+                {
+                    continue;
+                }
+                uniq.put(r.source, {}) catch return DatabaseError.OutOfMemory;
+            }
+
+            const slice = arena_alloc.alloc(NodeId, uniq.count()) catch return DatabaseError.OutOfMemory;
+            var uit = uniq.keyIterator();
+            var idx: usize = 0;
+            while (uit.next()) |k| : (idx += 1) {
+                slice[idx] = k.*;
+            }
+            cache.put(nid, slice) catch return DatabaseError.OutOfMemory;
+            return slice;
+        }
+    }.load;
+
+    var pushes: usize = 0;
+    while (q_head < queue.items.len and pushes < max_pushes) {
+        const u = queue.items[q_head];
+        q_head += 1;
+        in_queue.put(u, false) catch return DatabaseError.OutOfMemory;
+
+        const r_u = residual.get(u) orelse 0.0;
+        if (r_u <= 0.0) continue;
+        residual.put(u, 0.0) catch return DatabaseError.OutOfMemory;
+
+        const est_gop = estimate.getOrPut(u) catch return DatabaseError.OutOfMemory;
+        if (est_gop.found_existing) {
+            est_gop.value_ptr.* += alpha * r_u;
+        } else {
+            est_gop.value_ptr.* = alpha * r_u;
+        }
+
+        const u_hop = hop_map.get(u) orelse 0;
+        if (options.max_hops > 0 and u_hop >= options.max_hops) {
+            // Stop random-walk expansion beyond the hop horizon without inflating frontier nodes.
+            continue;
+        }
+
+        const neighbors = try getNeighbors(a, db, txn, &adj_cache, u, options.active_only, options.as_of_ms);
+        pushes += 1;
+        if (neighbors.len == 0) {
+            // Dangling node absorbs remaining walk mass.
+            est_gop.value_ptr.* += (1.0 - alpha) * r_u;
+            continue;
+        }
+
+        // Lazy random walk step: half of remaining mass stays, half moves uniformly to neighbors.
+        const mass = (1.0 - alpha) * r_u;
+        const stay_mass = 0.25 * mass;
+        const move_each = (0.75 * mass) / @as(f64, @floatFromInt(neighbors.len));
+
+        const self_r = (residual.get(u) orelse 0.0) + stay_mass;
+        residual.put(u, self_r) catch return DatabaseError.OutOfMemory;
+        const u_thresh = options.epsilon * @max(1.0, @sqrt(@as(f64, @floatFromInt(neighbors.len))));
+        if (self_r >= u_thresh) {
+            in_queue.put(u, true) catch return DatabaseError.OutOfMemory;
+            queue.append(a, u) catch return DatabaseError.OutOfMemory;
+        }
+
+        const next_hop: u16 = u_hop +| 1;
+        for (neighbors) |v| {
+            if (!hop_map.contains(v)) {
+                hop_map.put(v, next_hop) catch return DatabaseError.OutOfMemory;
+            } else if (next_hop < hop_map.get(v).?) {
+                hop_map.put(v, next_hop) catch return DatabaseError.OutOfMemory;
+            }
+
+            const new_rv = (residual.get(v) orelse 0.0) + move_each;
+            residual.put(v, new_rv) catch return DatabaseError.OutOfMemory;
+
+            if (!(in_queue.get(v) orelse false)) {
+                // Use cached neighbor count if known, else 1.0 until popped.
+                const deg_est: f64 = if (adj_cache.get(v)) |vn| @floatFromInt(@max(@as(usize, 1), vn.len)) else 1.0;
+                if (new_rv >= options.epsilon * @sqrt(deg_est)) {
+                    in_queue.put(v, true) catch return DatabaseError.OutOfMemory;
+                    queue.append(a, v) catch return DatabaseError.OutOfMemory;
+                }
+            }
+        }
+    }
+
+    // Fold any unpushed residual mass into final estimates.
+    var rit = residual.iterator();
+    while (rit.next()) |kv| {
+        const rem = kv.value_ptr.*;
+        if (rem <= 0.0) continue;
+        const egop = estimate.getOrPut(kv.key_ptr.*) catch return DatabaseError.OutOfMemory;
+        if (egop.found_existing) {
+            egop.value_ptr.* += alpha * rem;
+        } else {
+            egop.value_ptr.* = alpha * rem;
+        }
+    }
+
+    var candidates: std.ArrayList(PprNode) = .empty;
+    var eit = estimate.iterator();
+    while (eit.next()) |kv| {
+        const nid = kv.key_ptr.*;
+        var score = kv.value_ptr.*;
+        if (score <= 0.0) continue;
+        const is_seed = seed_set.contains(nid);
+        if (options.penalize_hubs and !is_seed) {
+            const neighbors = try getNeighbors(a, db, txn, &adj_cache, nid, options.active_only, options.as_of_ms);
+            const deg_f: f64 = @floatFromInt(neighbors.len);
+            score = score / @log(std.math.e + deg_f);
+        }
+        candidates.append(a, .{
+            .node_id = nid,
+            .score = score,
+            .hop = hop_map.get(nid) orelse 0,
+            .is_seed = is_seed,
+        }) catch return DatabaseError.OutOfMemory;
+    }
+
+    std.mem.sort(PprNode, candidates.items, {}, struct {
+        fn desc(_: void, lhs: PprNode, rhs: PprNode) bool {
+            if (lhs.score != rhs.score) return lhs.score > rhs.score;
+            if (lhs.hop != rhs.hop) return lhs.hop < rhs.hop;
+            return lhs.node_id < rhs.node_id;
+        }
+    }.desc);
+
+    const take = @min(candidates.items.len, @as(usize, options.max_results));
+    const out = allocator.alloc(PprNode, take) catch return DatabaseError.OutOfMemory;
+    @memcpy(out, candidates.items[0..take]);
+    return out;
+}
+
+/// One-call hybrid GraphRAG context retrieval:
+/// Seeds from explicit IDs + BM25/fuzzy FTS + HNSW vector search (fused via RRF),
+/// expands via Forward-Push Local PPR, extracts induced connecting edges, and
+/// packs both structured JSON and an LLM-ready context block within `max_tokens`.
+pub fn retrieveContextInTxn(
+    allocator: Allocator,
+    db: *Database,
+    txn: ?*Transaction,
+    options: ContextOptions,
+) DatabaseError!ContextResult {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const max_nodes: u32 = if (options.max_nodes == 0) 25 else options.max_nodes;
+    const max_tokens: u32 = if (options.max_tokens == 0) 2000 else options.max_tokens;
+    const max_chars: usize = @as(usize, max_tokens) * 4;
+
+    var seed_weights = std.AutoHashMap(NodeId, f64).init(a);
+    const addSeedWeight = struct {
+        fn add(map: *std.AutoHashMap(NodeId, f64), nid: NodeId, w: f64) DatabaseError!void {
+            const gop = map.getOrPut(nid) catch return DatabaseError.OutOfMemory;
+            if (gop.found_existing) {
+                gop.value_ptr.* += w;
+            } else {
+                gop.value_ptr.* = w;
+            }
+        }
+    }.add;
+
+    // 1. Explicit seed node IDs (highest prior)
+    for (options.seed_node_ids, 0..) |nid, idx| {
+        if (!(try db.nodeVisibleInTxn(txn, nid))) continue;
+        if (!nodePassesTemporalFilterInTxn(db, txn, nid, options.active_only, options.as_of_ms)) continue;
+        const rrf = 2.0 / @as(f64, @floatFromInt(10 + idx + 1));
+        try addSeedWeight(&seed_weights, nid, rrf);
+    }
+
+    // 2. BM25 + Fuzzy FTS seeds
+    if (options.query_text) |q_text| {
+        if (q_text.len > 0) {
+            const fts_k: u32 = @max(@as(u32, 16), max_nodes * 2);
+            if (options.fts_label != null and options.fts_property != null) {
+                if (db.ftsSearchIndexInTxn(txn, .node, options.fts_label.?, options.fts_property.?, q_text, fts_k)) |hits| {
+                    defer db.freeFtsSearchResults(hits);
+                    for (hits, 0..) |hit, rank| {
+                        if (!nodePassesTemporalFilterInTxn(db, txn, hit.doc_id, options.active_only, options.as_of_ms)) continue;
+                        try addSeedWeight(&seed_weights, hit.doc_id, 1.0 / @as(f64, @floatFromInt(60 + rank + 1)));
+                    }
+                } else |_| {}
+
+                if (seed_weights.count() < max_nodes / 2) {
+                    if (db.ftsSearchIndexFuzzy(txn, .node, options.fts_label.?, options.fts_property.?, q_text, fts_k, 0, 0)) |fhits| {
+                        defer db.freeFtsSearchResults(fhits);
+                        for (fhits, 0..) |hit, rank| {
+                            if (!nodePassesTemporalFilterInTxn(db, txn, hit.doc_id, options.active_only, options.as_of_ms)) continue;
+                            try addSeedWeight(&seed_weights, hit.doc_id, 0.7 / @as(f64, @floatFromInt(60 + rank + 1)));
+                        }
+                    } else |_| {}
+                }
+            } else if (db.property_index_catalog_tree) |*cat_tree| {
+                var catalog = fts_catalog_mod.FtsCatalog.init(cat_tree);
+                var iter: fts_catalog_mod.FtsCatalog.DefinitionIterator = undefined;
+                if (catalog.iterate(.node, &iter)) |_| {
+                    defer iter.deinit();
+                    while (iter.next() catch null) |def| {
+                        const scope_name = db.symbol_table.resolve(def.scope_id) catch continue;
+                        defer db.symbol_table.freeString(scope_name);
+                        if (options.fts_label) |wanted_lbl| {
+                            if (!std.mem.eql(u8, scope_name, wanted_lbl)) continue;
+                        }
+                        const prop_name = db.symbol_table.resolve(def.property_id) catch continue;
+                        defer db.symbol_table.freeString(prop_name);
+
+                        if (db.ftsSearchIndexInTxn(txn, .node, scope_name, prop_name, q_text, fts_k)) |hits| {
+                            defer db.freeFtsSearchResults(hits);
+                            for (hits, 0..) |hit, rank| {
+                                if (!nodePassesTemporalFilterInTxn(db, txn, hit.doc_id, options.active_only, options.as_of_ms)) continue;
+                                try addSeedWeight(&seed_weights, hit.doc_id, 1.0 / @as(f64, @floatFromInt(60 + rank + 1)));
+                            }
+                        } else |_| {}
+
+                        if (seed_weights.count() == 0) {
+                            if (db.ftsSearchIndexFuzzy(txn, .node, scope_name, prop_name, q_text, fts_k, 0, 0)) |fhits| {
+                                defer db.freeFtsSearchResults(fhits);
+                                for (fhits, 0..) |hit, rank| {
+                                    if (!nodePassesTemporalFilterInTxn(db, txn, hit.doc_id, options.active_only, options.as_of_ms)) continue;
+                                    try addSeedWeight(&seed_weights, hit.doc_id, 0.7 / @as(f64, @floatFromInt(60 + rank + 1)));
+                                }
+                            } else |_| {}
+                        }
+                    }
+                } else |_| {}
+            }
+        }
+    }
+
+    // 3. HNSW Vector similarity seeds (scoped or global, with optional hashEmbed fallback)
+    const vec_k: u32 = @max(@as(u32, 16), max_nodes * 2);
+    if (options.vector_label != null and options.vector_property != null) {
+        var effective_vec: ?[]const f32 = options.query_vector;
+        if (effective_vec == null and options.use_hash_embed) {
+            if (options.query_text) |qt| {
+                if (qt.len > 0) {
+                    if (db.findScopedVectorIndex(options.vector_label.?, options.vector_property.?)) |inst| {
+                        if (hash_embed_mod.hashEmbed(a, qt, .{ .dimensions = inst.definition.dimensions })) |hv| {
+                            effective_vec = hv;
+                        } else |_| {}
+                    }
+                }
+            }
+        }
+        if (effective_vec) |vec| {
+            if (db.scopedVectorSearchInTxn(txn, options.vector_label.?, options.vector_property.?, vec, vec_k, null)) |vhits| {
+                defer db.freeVectorSearchResults(vhits);
+                for (vhits, 0..) |hit, rank| {
+                    if (!nodePassesTemporalFilterInTxn(db, txn, hit.node_id, options.active_only, options.as_of_ms)) continue;
+                    try addSeedWeight(&seed_weights, hit.node_id, 1.0 / @as(f64, @floatFromInt(60 + rank + 1)));
+                }
+            } else |_| {}
+        }
+    } else {
+        for (db.scoped_vector_indexes.items) |sv| {
+            const scope_name = db.symbol_table.resolve(sv.definition.scope_id) catch continue;
+            defer db.symbol_table.freeString(scope_name);
+            if (options.vector_label) |wanted_lbl| {
+                if (!std.mem.eql(u8, scope_name, wanted_lbl)) continue;
+            }
+            const prop_name = db.symbol_table.resolve(sv.definition.property_id) catch continue;
+            defer db.symbol_table.freeString(prop_name);
+
+            var sv_vec: ?[]const f32 = null;
+            if (options.query_vector) |qv| {
+                if (qv.len == sv.definition.dimensions) sv_vec = qv;
+            } else if (options.use_hash_embed) {
+                if (options.query_text) |qt| {
+                    if (qt.len > 0) {
+                        if (hash_embed_mod.hashEmbed(a, qt, .{ .dimensions = sv.definition.dimensions })) |hv| {
+                            sv_vec = hv;
+                        } else |_| {}
+                    }
+                }
+            }
+
+            if (sv_vec) |vec| {
+                if (db.scopedVectorSearchInTxn(txn, scope_name, prop_name, vec, vec_k, null)) |vhits| {
+                    defer db.freeVectorSearchResults(vhits);
+                    for (vhits, 0..) |hit, rank| {
+                        if (!nodePassesTemporalFilterInTxn(db, txn, hit.node_id, options.active_only, options.as_of_ms)) continue;
+                        try addSeedWeight(&seed_weights, hit.node_id, 1.0 / @as(f64, @floatFromInt(60 + rank + 1)));
+                    }
+                } else |_| {}
+            }
+        }
+
+        if (db.hasPersistedVectorIndex() or db.hnsw_index != null) {
+            var global_vec: ?[]const f32 = options.query_vector;
+            if (global_vec == null and options.use_hash_embed) {
+                if (options.query_text) |qt| {
+                    if (qt.len > 0) {
+                        if (db.vectorConfig()) |cfg| {
+                            if (hash_embed_mod.hashEmbed(a, qt, .{ .dimensions = cfg.dimensions })) |hv| {
+                                global_vec = hv;
+                            } else |_| {}
+                        }
+                    }
+                }
+            }
+            if (global_vec) |vec| {
+                if (db.vectorSearchInTxn(txn, vec, vec_k, null)) |vhits| {
+                    defer db.freeVectorSearchResults(vhits);
+                    for (vhits, 0..) |hit, rank| {
+                        if (!nodePassesTemporalFilterInTxn(db, txn, hit.node_id, options.active_only, options.as_of_ms)) continue;
+                        try addSeedWeight(&seed_weights, hit.node_id, 1.0 / @as(f64, @floatFromInt(60 + rank + 1)));
+                    }
+                } else |_| {}
+            }
+        }
+    }
+
+    // 4. Run Forward-Push Local PPR from fused seeds
+    var seeds_list: std.ArrayList(PprSeed) = .empty;
+    var sw_it = seed_weights.iterator();
+    while (sw_it.next()) |kv| {
+        seeds_list.append(a, .{ .node_id = kv.key_ptr.*, .weight = kv.value_ptr.* }) catch return DatabaseError.OutOfMemory;
+    }
+
+    const ppr_ranked = try personalizedPageRankInTxn(a, db, txn, seeds_list.items, .{
+        .damping = options.damping,
+        .epsilon = options.epsilon,
+        .max_hops = options.max_hops,
+        .max_results = max_nodes * 2,
+        .penalize_hubs = options.penalize_hubs,
+        .active_only = options.active_only,
+        .as_of_ms = options.as_of_ms,
+    });
+
+    // 5. Pack top-ranked nodes within max_nodes and max_tokens, hydrating labels & properties
+    var selected_nodes: std.ArrayList(PprNode) = .empty;
+    var selected_set = std.AutoHashMap(NodeId, void).init(a);
+
+    var prompt_nodes = JsonBuf.init(a);
+    var json_nodes = JsonBuf.init(a);
+    var truncated = false;
+
+    for (ppr_ranked) |cand| {
+        if (selected_nodes.items.len >= max_nodes) {
+            truncated = true;
+            break;
+        }
+
+        const labels = try db.getNodeLabelsInTxn(txn, cand.node_id);
+        defer {
+            for (labels) |lbl| db.allocator.free(lbl);
+            db.allocator.free(labels);
+        }
+        const props = try db.getNodePropertiesInTxn(txn, cand.node_id);
+        defer db.freePropertyEntries(props);
+
+        var node_prompt = JsonBuf.init(a);
+        node_prompt.print("- [Node {d}", .{cand.node_id}) catch return DatabaseError.OutOfMemory;
+        for (labels) |lbl| {
+            node_prompt.print(" :{s}", .{lbl}) catch return DatabaseError.OutOfMemory;
+        }
+        node_prompt.print("] (score={d:.4}, hop={d}", .{ cand.score, cand.hop }) catch return DatabaseError.OutOfMemory;
+        if (cand.is_seed) {
+            node_prompt.writeAll(", seed") catch return DatabaseError.OutOfMemory;
+        }
+        node_prompt.writeAll(")") catch return DatabaseError.OutOfMemory;
+
+        var wrote_prop = false;
+        for (props) |p| {
+            if (p.value == .vector_val) continue;
+            if (!wrote_prop) {
+                node_prompt.writeAll(": ") catch return DatabaseError.OutOfMemory;
+                wrote_prop = true;
+            } else {
+                node_prompt.writeAll("; ") catch return DatabaseError.OutOfMemory;
+            }
+            node_prompt.print("{s}=", .{p.key}) catch return DatabaseError.OutOfMemory;
+            writePropertyPromptSummary(&node_prompt, p.value) catch return DatabaseError.OutOfMemory;
+        }
+        node_prompt.writeByte('\n') catch return DatabaseError.OutOfMemory;
+
+        if (selected_nodes.items.len > 0 and (96 + prompt_nodes.list.items.len + node_prompt.list.items.len) > max_chars) {
+            truncated = true;
+            break;
+        }
+
+        prompt_nodes.writeAll(node_prompt.list.items) catch return DatabaseError.OutOfMemory;
+
+        if (selected_nodes.items.len > 0) json_nodes.writeByte(',') catch return DatabaseError.OutOfMemory;
+        json_nodes.print(
+            "{{\"id\":{d},\"score\":{d:.6},\"hop\":{d},\"is_seed\":{},\"labels\":[",
+            .{ cand.node_id, cand.score, cand.hop, cand.is_seed },
+        ) catch return DatabaseError.OutOfMemory;
+        for (labels, 0..) |lbl, i| {
+            if (i > 0) json_nodes.writeByte(',') catch return DatabaseError.OutOfMemory;
+            writeJsonString(&json_nodes, lbl) catch return DatabaseError.OutOfMemory;
+        }
+        json_nodes.writeAll("],\"properties\":{") catch return DatabaseError.OutOfMemory;
+        for (props, 0..) |p, i| {
+            if (i > 0) json_nodes.writeByte(',') catch return DatabaseError.OutOfMemory;
+            writeJsonString(&json_nodes, p.key) catch return DatabaseError.OutOfMemory;
+            json_nodes.writeByte(':') catch return DatabaseError.OutOfMemory;
+            writePropertyValueJson(&json_nodes, p.value) catch return DatabaseError.OutOfMemory;
+        }
+        json_nodes.writeAll("}}") catch return DatabaseError.OutOfMemory;
+
+        selected_nodes.append(a, cand) catch return DatabaseError.OutOfMemory;
+        selected_set.put(cand.node_id, {}) catch return DatabaseError.OutOfMemory;
+    }
+
+    if (ppr_ranked.len > selected_nodes.items.len) {
+        truncated = true;
+    }
+
+    // 6. Extract induced connecting edges among selected nodes
+    var owned_edges: std.ArrayList(Database.EdgeInfo) = .empty;
+    errdefer {
+        for (owned_edges.items) |e| allocator.free(e.edge_type);
+        owned_edges.deinit(allocator);
+    }
+
+    var seen_edges = std.AutoHashMap(EdgeId, void).init(a);
+    var prompt_edges = JsonBuf.init(a);
+    var json_edges = JsonBuf.init(a);
+
+    for (selected_nodes.items) |sn| {
+        const out_edges = try db.getOutgoingEdgesInTxn(txn, sn.node_id, 256);
+        defer db.freeEdgeInfos(out_edges);
+
+        for (out_edges) |e| {
+            if (!selected_set.contains(e.target)) continue;
+            if (seen_edges.contains(e.id)) continue;
+            seen_edges.put(e.id, {}) catch return DatabaseError.OutOfMemory;
+
+            const eprops = try db.getEdgePropertiesInTxn(txn, e.id);
+            defer db.freePropertyEntries(eprops);
+
+            var edge_line = JsonBuf.init(a);
+            edge_line.print("- ({d})-[:{s}]->({d})", .{ e.source, e.edge_type, e.target }) catch return DatabaseError.OutOfMemory;
+            if (eprops.len > 0) {
+                edge_line.writeAll(" {") catch return DatabaseError.OutOfMemory;
+                for (eprops, 0..) |ep, idx| {
+                    if (idx > 0) edge_line.writeAll(", ") catch return DatabaseError.OutOfMemory;
+                    edge_line.print("{s}=", .{ep.key}) catch return DatabaseError.OutOfMemory;
+                    writePropertyPromptSummary(&edge_line, ep.value) catch return DatabaseError.OutOfMemory;
+                }
+                edge_line.writeByte('}') catch return DatabaseError.OutOfMemory;
+            }
+            edge_line.writeByte('\n') catch return DatabaseError.OutOfMemory;
+
+            if ((96 + prompt_nodes.list.items.len + prompt_edges.list.items.len + edge_line.list.items.len) > max_chars) {
+                truncated = true;
+                break;
+            }
+
+            const type_copy = allocator.dupe(u8, e.edge_type) catch return DatabaseError.OutOfMemory;
+            owned_edges.append(allocator, .{
+                .id = e.id,
+                .source = e.source,
+                .target = e.target,
+                .edge_type = type_copy,
+            }) catch {
+                allocator.free(type_copy);
+                return DatabaseError.OutOfMemory;
+            };
+            prompt_edges.writeAll(edge_line.list.items) catch return DatabaseError.OutOfMemory;
+
+            if (owned_edges.items.len > 1) json_edges.writeByte(',') catch return DatabaseError.OutOfMemory;
+            json_edges.print(
+                "{{\"id\":{d},\"source\":{d},\"target\":{d},\"type\":",
+                .{ e.id, e.source, e.target },
+            ) catch return DatabaseError.OutOfMemory;
+            writeJsonString(&json_edges, e.edge_type) catch return DatabaseError.OutOfMemory;
+            json_edges.writeAll(",\"properties\":{") catch return DatabaseError.OutOfMemory;
+            for (eprops, 0..) |ep, idx| {
+                if (idx > 0) json_edges.writeByte(',') catch return DatabaseError.OutOfMemory;
+                writeJsonString(&json_edges, ep.key) catch return DatabaseError.OutOfMemory;
+                json_edges.writeByte(':') catch return DatabaseError.OutOfMemory;
+                writePropertyValueJson(&json_edges, ep.value) catch return DatabaseError.OutOfMemory;
+            }
+            json_edges.writeAll("}}") catch return DatabaseError.OutOfMemory;
+        }
+    }
+
+    // 7. Assemble final prompt text and full JSON payload
+    var full_text = JsonBuf.init(allocator);
+    errdefer full_text.deinit();
+    full_text.print(
+        "## Knowledge Graph Context ({d} entities, {d} relationships)\n",
+        .{ selected_nodes.items.len, owned_edges.items.len },
+    ) catch return DatabaseError.OutOfMemory;
+    if (selected_nodes.items.len > 0) {
+        full_text.writeAll("### Entities\n") catch return DatabaseError.OutOfMemory;
+        full_text.writeAll(prompt_nodes.list.items) catch return DatabaseError.OutOfMemory;
+    }
+    if (owned_edges.items.len > 0) {
+        full_text.writeAll("### Relationships\n") catch return DatabaseError.OutOfMemory;
+        full_text.writeAll(prompt_edges.list.items) catch return DatabaseError.OutOfMemory;
+    }
+
+    const est_tokens: u32 = @intCast((full_text.list.items.len + 3) / 4);
+
+    var full_json = JsonBuf.init(allocator);
+    errdefer full_json.deinit();
+    full_json.writeAll("{\"nodes\":[") catch return DatabaseError.OutOfMemory;
+    full_json.writeAll(json_nodes.list.items) catch return DatabaseError.OutOfMemory;
+    full_json.writeAll("],\"edges\":[") catch return DatabaseError.OutOfMemory;
+    full_json.writeAll(json_edges.list.items) catch return DatabaseError.OutOfMemory;
+    full_json.writeAll("],\"text\":") catch return DatabaseError.OutOfMemory;
+    writeJsonString(&full_json, full_text.list.items) catch return DatabaseError.OutOfMemory;
+    full_json.print(",\"estimated_tokens\":{d},\"truncated\":{}}}", .{ est_tokens, truncated }) catch return DatabaseError.OutOfMemory;
+
+    const owned_nodes = allocator.alloc(PprNode, selected_nodes.items.len) catch return DatabaseError.OutOfMemory;
+    errdefer allocator.free(owned_nodes);
+    @memcpy(owned_nodes, selected_nodes.items);
+
+    const rendered_slice = full_text.toOwnedSlice() catch return DatabaseError.OutOfMemory;
+    errdefer allocator.free(rendered_slice);
+    const json_slice = full_json.toOwnedSlice() catch return DatabaseError.OutOfMemory;
+    errdefer allocator.free(json_slice);
+    const edges_slice = owned_edges.toOwnedSlice(allocator) catch return DatabaseError.OutOfMemory;
+
+    return .{
+        .allocator = allocator,
+        .nodes = owned_nodes,
+        .edges = edges_slice,
+        .rendered_text = rendered_slice,
+        .json = json_slice,
+        .estimated_tokens = est_tokens,
+        .truncated = truncated,
+    };
+}

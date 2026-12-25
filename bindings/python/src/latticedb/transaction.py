@@ -5,7 +5,7 @@ Transaction class for Lattice Python bindings.
 import ctypes
 import warnings
 from ctypes import byref, c_uint64, c_void_p
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
+from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Union, cast
 
 from latticedb._bindings import (
     LATTICE_ERROR_NOT_FOUND,
@@ -26,7 +26,17 @@ from latticedb._bindings import (
     python_to_value,
     value_to_python,
 )
-from latticedb.types import Edge, FtsSearchResult, Node, PropertyValue, QueryResult, VectorSearchResult
+from latticedb._context import exec_personalized_pagerank, exec_retrieve_context
+from latticedb.types import (
+    ContextResult,
+    Edge,
+    FtsSearchResult,
+    Node,
+    PprNode,
+    PropertyValue,
+    QueryResult,
+    VectorSearchResult,
+)
 
 if TYPE_CHECKING:
     import numpy as np
@@ -1383,6 +1393,74 @@ class Transaction:
         code = lib._lib.lattice_node_exists(self._handle, node_id, ctypes.byref(exists))
         check_error(code)
         return exists.value
+
+    def personalized_pagerank(
+        self,
+        seeds: Union[Sequence[int], Mapping[int, float]],
+        *,
+        damping: float = 0.85,
+        epsilon: float = 1e-4,
+        max_hops: int = 3,
+        max_results: int = 50,
+        penalize_hubs: bool = False,
+    ) -> List[PprNode]:
+        """Run Forward-Push Local Personalized PageRank inside this transaction snapshot."""
+        if self._handle is None:
+            raise RuntimeError("Transaction not started")
+        return exec_personalized_pagerank(
+            self._handle,
+            is_txn=True,
+            seeds=seeds,
+            damping=damping,
+            epsilon=epsilon,
+            max_hops=max_hops,
+            max_results=max_results,
+            penalize_hubs=penalize_hubs,
+        )
+
+    def retrieve_context(
+        self,
+        query: Optional[str] = None,
+        *,
+        query_vector: Optional[Union["NDArray[np.float32]", Sequence[float]]] = None,
+        seeds: Optional[Sequence[int]] = None,
+        fts_label: Optional[str] = None,
+        fts_property: Optional[str] = None,
+        vector_label: Optional[str] = None,
+        vector_property: Optional[str] = None,
+        use_hash_embed: bool = False,
+        damping: float = 0.85,
+        epsilon: float = 1e-4,
+        max_hops: int = 2,
+        max_nodes: int = 25,
+        max_tokens: int = 2000,
+        penalize_hubs: bool = True,
+        active_only: bool = False,
+        as_of_ms: Optional[int] = None,
+    ) -> ContextResult:
+        """Retrieve token-budgeted GraphRAG context inside this transaction snapshot."""
+        if self._handle is None:
+            raise RuntimeError("Transaction not started")
+        return exec_retrieve_context(
+            self._handle,
+            is_txn=True,
+            query=query,
+            query_vector=query_vector,
+            seeds=seeds,
+            fts_label=fts_label,
+            fts_property=fts_property,
+            vector_label=vector_label,
+            vector_property=vector_property,
+            use_hash_embed=use_hash_embed,
+            damping=damping,
+            epsilon=epsilon,
+            max_hops=max_hops,
+            max_nodes=max_nodes,
+            max_tokens=max_tokens,
+            penalize_hubs=penalize_hubs,
+            active_only=active_only,
+            as_of_ms=as_of_ms,
+        )
 
     @property
     def is_read_only(self) -> bool:

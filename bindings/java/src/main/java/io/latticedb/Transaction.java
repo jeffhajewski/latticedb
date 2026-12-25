@@ -477,4 +477,49 @@ public final class Transaction implements AutoCloseable {
     public QueryResult query(String cypher) {
         return query(cypher, null);
     }
+
+    /* ------------------------------------------------------------------ */
+    /* Personalized PageRank & GraphRAG Context Retrieval                  */
+    /* ------------------------------------------------------------------ */
+
+    public List<PprNode> personalizedPageRank(long[] seeds, PprOptions options) {
+        return personalizedPageRank(seeds, null, options);
+    }
+
+    public List<PprNode> personalizedPageRank(long[] seeds, double[] weights, PprOptions options) {
+        ensureActive();
+        PprOptions opts = options != null ? options : new PprOptions();
+        long[] ids = seeds != null ? seeds : new long[0];
+        Object[] raw = Native.graphPprTxn(
+                handle, ids, weights,
+                opts.damping(), opts.epsilon(), opts.maxHops(),
+                opts.maxResults(), opts.penalizeHubs());
+        return Database.zipPprResults(raw);
+    }
+
+    public ContextResult retrieveContext(ContextOptions options) {
+        ensureActive();
+        ContextOptions opts = options != null ? options : new ContextOptions();
+        Long asOf = opts.asOfMs();
+        Object[] raw = Native.retrieveContextTxn(
+                handle,
+                opts.query(),
+                opts.queryVector(),
+                opts.seeds(),
+                opts.ftsLabel(),
+                opts.ftsProperty(),
+                opts.vectorLabel(),
+                opts.vectorProperty(),
+                opts.useHashEmbed(),
+                opts.damping(),
+                opts.epsilon(),
+                opts.maxHops(),
+                opts.maxNodes(),
+                opts.maxTokens(),
+                opts.penalizeHubs(),
+                opts.activeOnly(),
+                asOf != null,
+                asOf != null ? asOf : 0L);
+        return ContextResult.fromNative(raw);
+    }
 }

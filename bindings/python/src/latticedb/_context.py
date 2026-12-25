@@ -1,0 +1,245 @@
+"""Internal FFI marshaling helpers for Personalized PageRank and GraphRAG context retrieval."""
+
+from __future__ import annotations
+
+import ctypes
+import json
+from ctypes import POINTER, byref, c_bool, c_double, c_size_t, c_uint16, c_void_p
+from typing import TYPE_CHECKING, Any, List, Mapping, Optional, Sequence, Union
+
+from latticedb._bindings import (
+    LATTICE_ERROR_UNSUPPORTED,
+    LatticeContextOptions,
+    LatticeNodeId,
+    LatticeUnsupportedError,
+    check_error,
+    get_lib,
+)
+from latticedb.types import ContextEdge, ContextNode, ContextResult, PprNode
+
+if TYPE_CHECKING:
+    import numpy as np
+    from numpy.typing import NDArray
+
+
+def exec_personalized_pagerank(
+    handle: c_void_p,
+    *,
+    is_txn: bool,
+    seeds: Union[Sequence[int], Mapping[int, float]],
+    damping: float = 0.85,
+    epsilon: float = 1e-4,
+    max_hops: int = 3,
+    max_results: int = 50,
+    penalize_hubs: bool = False,
+) -> List[PprNode]:
+    lib = get_lib()
+    if not getattr(lib, "_has_context_retrieval", False):
+        raise LatticeUnsupportedError(
+            "the native library does not support personalized_pagerank",
+            LATTICE_ERROR_UNSUPPORTED,
+        )
+
+    if isinstance(seeds, Mapping):
+        seed_ids_list = [int(k) for k in seeds.keys()]
+        seed_weights_list: Optional[List[float]] = [float(v) for v in seeds.values()]
+    else:
+        seed_ids_list = [int(n) for n in seeds]
+        seed_weights_list = None
+
+    seed_count = len(seed_ids_list)
+    if seed_count > 0:
+        ids_arr = (LatticeNodeId * seed_count)(*seed_ids_list)
+        ids_ptr = ctypes.cast(ids_arr, POINTER(LatticeNodeId))
+    else:
+        ids_arr = None
+        ids_ptr = POINTER(LatticeNodeId)()
+
+    if seed_weights_list is not None and seed_count > 0:
+        weights_arr = (c_double * seed_count)(*seed_weights_list)
+        weights_ptr = ctypes.cast(weights_arr, POINTER(c_double))
+    else:
+        weights_arr = None
+        weights_ptr = POINTER(c_double)()
+
+    result_ptr = c_void_p()
+    fn = lib._lib.lattice_graph_ppr_txn if is_txn else lib._lib.lattice_graph_ppr
+    code = fn(
+        handle,
+        ids_ptr,
+        weights_ptr,
+        seed_count,
+        float(damping),
+        float(epsilon),
+        int(max_hops),
+        int(max_results),
+        bool(penalize_hubs),
+        byref(result_ptr),
+    )
+    del ids_arr, weights_arr
+    check_error(code)
+
+    try:
+        count = int(lib._lib.lattice_ppr_result_count(result_ptr))
+        out: List[PprNode] = []
+        for idx in range(count):
+            nid = LatticeNodeId()
+            score = c_double()
+            hop = c_uint16()
+            is_seed = c_bool()
+            code = lib._lib.lattice_ppr_result_get(
+                result_ptr,
+                idx,
+                byref(nid),
+                byref(score),
+                byref(hop),
+                byref(is_seed),
+            )
+            check_error(code)
+            out.append(
+                PprNode(
+                    node_id=int(nid.value),
+                    score=float(score.value),
+                    hop=int(hop.value),
+                    is_seed=bool(is_seed.value),
+                )
+            )
+        return out
+    finally:
+        if result_ptr.value:
+            lib._lib.lattice_ppr_result_free(result_ptr)
+
+
+def exec_retrieve_context(
+    handle: c_void_p,
+    *,
+    is_txn: bool,
+    query: Optional[str] = None,
+    query_vector: Optional[Union["NDArray[np.float32]", Sequence[float]]] = None,
+    seeds: Optional[Sequence[int]] = None,
+    fts_label: Optional[str] = None,
+    fts_property: Optional[str] = None,
+    vector_label: Optional[str] = None,
+    vector_property: Optional[str] = None,
+    use_hash_embed: bool = False,
+    damping: float = 0.85,
+    epsilon: float = 1e-4,
+    max_hops: int = 2,
+    max_nodes: int = 25,
+    max_tokens: int = 2000,
+    penalize_hubs: bool = True,
+    active_only: bool = False,
+    as_of_ms: Optional[int] = None,
+) -> ContextResult:
+    lib = get_lib()
+    if not getattr(lib, "_has_context_retrieval", False):
+        raise LatticeUnsupportedError(
+            "the native library does not support retrieve_context",
+            LATTICE_ERROR_UNSUPPORTED,
+        )
+
+    keepalive: List[Any] = []
+    opts = LatticeContextOptions()
+
+    if query is not None:
+        q_bytes = query.encode("utf-8")
+        keepalive.append(q_bytes)
+        opts.query_text = q_bytes
+        opts.query_text_len = len(q_bytes)
+
+    if fts_label is not None:
+        fl_bytes = fts_label.encode("utf-8")
+        keepalive.append(fl_bytes)
+        opts.fts_label = fl_bytes
+
+    if fts_property is not None:
+        fp_bytes = fts_property.encode("utf-8")
+        keepalive.append(fp_bytes)
+        opts.fts_property = fp_bytes
+
+    if vector_label is not None:
+        vl_bytes = vector_label.encode("utf-8")
+        keepalive.append(vl_bytes)
+        opts.vector_label = vl_bytes
+
+    if vector_property is not None:
+        vp_bytes = vector_property.encode("utf-8")
+        keepalive.append(vp_bytes)
+        opts.vector_property = vp_bytes
+
+    if query_vector is not None:
+        import numpy as np
+
+        vec_np = np.ascontiguousarray(query_vector, dtype=np.float32)
+        keepalive.append(vec_np)
+        opts.query_vector = vec_np.ctypes.data_as(POINTER(ctypes.c_float))
+        opts.query_vector_dims = int(len(vec_np))
+
+    if seeds:
+        seed_list = [int(n) for n in seeds]
+        seed_arr = (LatticeNodeId * len(seed_list))(*seed_list)
+        keepalive.append(seed_arr)
+        opts.seed_node_ids = ctypes.cast(seed_arr, POINTER(LatticeNodeId))
+        opts.seed_count = len(seed_list)
+
+    opts.damping = float(damping)
+    opts.epsilon = float(epsilon)
+    opts.max_hops = int(max_hops)
+    opts.max_nodes = int(max_nodes)
+    opts.max_tokens = int(max_tokens)
+    opts.penalize_hubs = bool(penalize_hubs)
+    opts.use_hash_embed = bool(use_hash_embed)
+    opts.active_only = bool(active_only)
+    opts.has_as_of_ms = as_of_ms is not None
+    opts.as_of_ms = int(as_of_ms) if as_of_ms is not None else 0
+
+    result_ptr = c_void_p()
+    fn = lib._lib.lattice_retrieve_context_txn if is_txn else lib._lib.lattice_retrieve_context
+    code = fn(handle, byref(opts), byref(result_ptr))
+    del keepalive
+    check_error(code)
+
+    try:
+        json_ptr = c_void_p()
+        json_len = c_size_t()
+        code = lib._lib.lattice_context_result_json(
+            result_ptr, byref(json_ptr), byref(json_len)
+        )
+        check_error(code)
+        raw_json = (
+            ctypes.string_at(json_ptr.value, json_len.value).decode("utf-8")
+            if json_ptr.value and json_len.value
+            else "{}"
+        )
+        payload: Any = json.loads(raw_json)
+        nodes = [
+            ContextNode(
+                id=int(n["id"]),
+                score=float(n["score"]),
+                hop=int(n["hop"]),
+                is_seed=bool(n["is_seed"]),
+                labels=list(n.get("labels", [])),
+                properties=dict(n.get("properties", {})),
+            )
+            for n in payload.get("nodes", [])
+        ]
+        edges = [
+            ContextEdge(
+                id=int(e["id"]),
+                source_id=int(e["source"]),
+                target_id=int(e["target"]),
+                edge_type=str(e["type"]),
+                properties=dict(e.get("properties", {})),
+            )
+            for e in payload.get("edges", [])
+        ]
+        return ContextResult(
+            nodes=nodes,
+            edges=edges,
+            text=str(payload.get("text", "")),
+            estimated_tokens=int(payload.get("estimated_tokens", 0)),
+            truncated=bool(payload.get("truncated", False)),
+        )
+    finally:
+        if result_ptr.value:
+            lib._lib.lattice_context_result_free(result_ptr)

@@ -203,6 +203,112 @@ export interface FtsSearchOptions {
 }
 
 /**
+ * Seed specification for Personalized PageRank.
+ */
+export interface PprSeed {
+  nodeId: bigint;
+  weight?: number;
+}
+
+/**
+ * Options for Forward-Push Local Personalized PageRank.
+ */
+export interface PprOptions {
+  /** Random-walk continuation factor in (0, 1). Default: 0.85 */
+  damping?: number;
+  /** Residual push threshold. Default: 1e-4 */
+  epsilon?: number;
+  /** Maximum hop distance from any seed node. Default: 3 */
+  maxHops?: number;
+  /** Maximum ranked nodes returned. Default: 50 */
+  maxResults?: number;
+  /** Down-weight generic high-degree hub nodes. Default: false */
+  penalizeHubs?: boolean;
+}
+
+/**
+ * A node ranked by Personalized PageRank.
+ */
+export interface PprNode {
+  nodeId: bigint;
+  score: number;
+  hop: number;
+  isSeed: boolean;
+}
+
+/**
+ * Options for one-call hybrid GraphRAG context retrieval.
+ */
+export interface ContextOptions {
+  /** Full-text search query */
+  query?: string;
+  /** Optional vector query */
+  queryVector?: Float32Array | number[];
+  /** Explicit personalization seed node IDs */
+  seeds?: bigint[];
+  /** Restrict FTS seeding to a specific node label */
+  ftsLabel?: string;
+  /** Restrict FTS seeding to a specific property */
+  ftsProperty?: string;
+  /** Restrict vector seeding to a specific node label */
+  vectorLabel?: string;
+  /** Restrict vector seeding to a specific property */
+  vectorProperty?: string;
+  /** Generate a built-in hash embedding from `query` when `queryVector` is omitted */
+  useHashEmbed?: boolean;
+  /** PPR random-walk continuation factor in (0, 1). Default: 0.85 */
+  damping?: number;
+  /** PPR residual push threshold. Default: 1e-4 */
+  epsilon?: number;
+  /** Maximum graph hops explored by PPR. Default: 2 */
+  maxHops?: number;
+  /** Maximum entities packed into the context result. Default: 25 */
+  maxNodes?: number;
+  /** Token budget for the rendered prompt block. Default: 2000 */
+  maxTokens?: number;
+  /** Down-weight generic high-degree hub nodes during PPR. Default: true */
+  penalizeHubs?: boolean;
+  /** Exclude entities whose `valid_to` property is set */
+  activeOnly?: boolean;
+  /** Point-in-time temporal filter in epoch milliseconds */
+  asOfMs?: number | bigint;
+}
+
+/**
+ * Hydrated entity in a retrieved GraphRAG context subgraph.
+ */
+export interface ContextNode {
+  id: bigint;
+  score: number;
+  hop: number;
+  isSeed: boolean;
+  labels: string[];
+  properties: Record<string, unknown>;
+}
+
+/**
+ * Induced connecting relationship in a retrieved GraphRAG context subgraph.
+ */
+export interface ContextEdge {
+  id: bigint;
+  sourceId: bigint;
+  targetId: bigint;
+  type: string;
+  properties: Record<string, unknown>;
+}
+
+/**
+ * Budgeted GraphRAG context combining hybrid seeds, Local PPR, and induced edges.
+ */
+export interface ContextResult {
+  nodes: ContextNode[];
+  edges: ContextEdge[];
+  text: string;
+  estimatedTokens: number;
+  truncated: boolean;
+}
+
+/**
  * API format for HTTP embedding services.
  */
 export enum EmbeddingApiFormat {

@@ -13,6 +13,11 @@ import {
   StreamRecord,
   CheckpointStats,
   BackupStats,
+  PprSeed,
+  PprOptions,
+  PprNode,
+  ContextOptions,
+  ContextResult,
 } from './types';
 import {
   getFFI,
@@ -699,6 +704,25 @@ export class Database {
       throw new LatticeError('destPath must not be empty', LatticeErrorCode.InvalidArg);
     }
     return this.ffi!.backupAsync(this.dbHandle!, destPath);
+  }
+
+  /**
+   * Run Forward-Push Local Personalized PageRank over the live graph.
+   */
+  async personalizedPageRank(
+    seeds: Array<bigint | PprSeed>,
+    options: PprOptions = {}
+  ): Promise<PprNode[]> {
+    this.ensureOpen();
+    return this.ffi!.personalizedPageRank(this.dbHandle!, false, seeds, options);
+  }
+
+  /**
+   * Retrieve token-budgeted GraphRAG context fusing BM25, HNSW vector search, and Local PPR.
+   */
+  async retrieveContext(options: ContextOptions = {}): Promise<ContextResult> {
+    this.ensureOpen();
+    return this.ffi!.retrieveContext(this.dbHandle!, false, options);
   }
 
   /**

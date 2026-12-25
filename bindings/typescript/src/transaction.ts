@@ -13,6 +13,11 @@ import {
   VectorSearchOptions,
   VectorSearchResult,
   FtsSearchOptions,
+  PprSeed,
+  PprOptions,
+  PprNode,
+  ContextOptions,
+  ContextResult,
 } from './types';
 import {
   LatticeFFI,
@@ -702,6 +707,25 @@ export class Transaction {
     } finally {
       this.ffi.ftsResultFree(resultHandle);
     }
+  }
+
+  /**
+   * Run Forward-Push Local Personalized PageRank inside this transaction snapshot.
+   */
+  async personalizedPageRank(
+    seeds: Array<bigint | PprSeed>,
+    options: PprOptions = {}
+  ): Promise<PprNode[]> {
+    this.ensureActive();
+    return this.ffi.personalizedPageRank(this.txnHandle!, true, seeds, options);
+  }
+
+  /**
+   * Retrieve token-budgeted GraphRAG context inside this transaction snapshot.
+   */
+  async retrieveContext(options: ContextOptions = {}): Promise<ContextResult> {
+    this.ensureActive();
+    return this.ffi.retrieveContext(this.txnHandle!, true, options);
   }
 
   /**

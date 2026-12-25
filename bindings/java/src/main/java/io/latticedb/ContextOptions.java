@@ -1,0 +1,73 @@
+package io.latticedb;
+
+/**
+ * Options for one-call hybrid GraphRAG context retrieval.
+ */
+public final class ContextOptions {
+    private String query;
+    private float[] queryVector;
+    private long[] seeds;
+    private String ftsLabel;
+    private String ftsProperty;
+    private String vectorLabel;
+    private String vectorProperty;
+    private boolean useHashEmbed = false;
+    private double damping = 0.85;
+    private double epsilon = 1e-4;
+    private int maxHops = 2;
+    private int maxNodes = 25;
+    private int maxTokens = 2000;
+    private boolean penalizeHubs = true;
+    private boolean activeOnly = false;
+    private Long asOfMs;
+
+    public ContextOptions() {}
+
+    public String query() { return query; }
+    public ContextOptions query(String query) { this.query = query; return this; }
+
+    public float[] queryVector() { return queryVector; }
+    public ContextOptions queryVector(float[] queryVector) { this.queryVector = queryVector; return this; }
+
+    public long[] seeds() { return seeds; }
+    public ContextOptions seeds(long... seeds) { this.seeds = seeds; return this; }
+
+    public String ftsLabel() { return ftsLabel; }
+    public ContextOptions ftsLabel(String ftsLabel) { this.ftsLabel = ftsLabel; return this; }
+
+    public String ftsProperty() { return ftsProperty; }
+    public ContextOptions ftsProperty(String ftsProperty) { this.ftsProperty = ftsProperty; return this; }
+
+    public String vectorLabel() { return vectorLabel; }
+    public ContextOptions vectorLabel(String vectorLabel) { this.vectorLabel = vectorLabel; return this; }
+
+    public String vectorProperty() { return vectorProperty; }
+    public ContextOptions vectorProperty(String vectorProperty) { this.vectorProperty = vectorProperty; return this; }
+
+    public boolean useHashEmbed() { return useHashEmbed; }
+    public ContextOptions useHashEmbed(boolean useHashEmbed) { this.useHashEmbed = useHashEmbed; return this; }
+
+    public double damping() { return damping; }
+    public ContextOptions damping(double damping) { this.damping = damping; return this; }
+
+    public double epsilon() { return epsilon; }
+    public ContextOptions epsilon(double epsilon) { this.epsilon = epsilon; return this; }
+
+    public int maxHops() { return maxHops; }
+    public ContextOptions maxHops(int maxHops) { this.maxHops = maxHops; return this; }
+
+    public int maxNodes() { return maxNodes; }
+    public ContextOptions maxNodes(int maxNodes) { this.maxNodes = maxNodes; return this; }
+
+    public int maxTokens() { return maxTokens; }
+    public ContextOptions maxTokens(int maxTokens) { this.maxTokens = maxTokens; return this; }
+
+    public boolean penalizeHubs() { return penalizeHubs; }
+    public ContextOptions penalizeHubs(boolean penalizeHubs) { this.penalizeHubs = penalizeHubs; return this; }
+
+    public boolean activeOnly() { return activeOnly; }
+    public ContextOptions activeOnly(boolean activeOnly) { this.activeOnly = activeOnly; return this; }
+
+    public Long asOfMs() { return asOfMs; }
+    public ContextOptions asOfMs(Long asOfMs) { this.asOfMs = asOfMs; return this; }
+}

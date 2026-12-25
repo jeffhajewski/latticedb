@@ -735,6 +735,133 @@ func (db *DB) TrimChangefeed() (uint64, error) {
 	return removed, nil
 }
 
+func (db *DB) PersonalizedPageRank(seeds []NodeID, opts PPROptions) ([]PPRNode, error) {
+	weighted := make([]PPRSeed, len(seeds))
+	for i, id := range seeds {
+		weighted[i] = PPRSeed{NodeID: id, Weight: 1.0}
+	}
+	return db.PersonalizedPageRankWeighted(weighted, opts)
+}
+
+func (db *DB) PersonalizedPageRankWeighted(seeds []PPRSeed, opts PPROptions) ([]PPRNode, error) {
+	if db == nil || db.raw == nil {
+		return nil, ErrDatabaseClosed
+	}
+	ids := make([]uint64, len(seeds))
+	weights := make([]float64, len(seeds))
+	for i, s := range seeds {
+		ids[i] = uint64(s.NodeID)
+		if s.Weight == 0 {
+			weights[i] = 1.0
+		} else {
+			weights[i] = s.Weight
+		}
+	}
+	rawNodes, err := db.raw.PersonalizedPageRank(
+		ids,
+		weights,
+		opts.Damping,
+		opts.Epsilon,
+		opts.MaxHops,
+		opts.MaxResults,
+		opts.PenalizeHubs,
+	)
+	if err != nil {
+		return nil, wrapError(err)
+	}
+	return convertPPRNodes(rawNodes), nil
+}
+
+func (db *DB) RetrieveContext(opts ContextOptions) (ContextResult, error) {
+	if db == nil || db.raw == nil {
+		return ContextResult{}, ErrDatabaseClosed
+	}
+	rawRes, err := db.raw.RetrieveContext(toCGOContextOptions(opts))
+	if err != nil {
+		return ContextResult{}, wrapError(err)
+	}
+	return convertContextResult(rawRes), nil
+}
+
+func toCGOContextOptions(opts ContextOptions) cgobridge.ContextOptions {
+	seeds := make([]uint64, len(opts.Seeds))
+	for i, id := range opts.Seeds {
+		seeds[i] = uint64(id)
+	}
+	penalize := true
+	if opts.DisableHubPenalty {
+		penalize = false
+	}
+	hasAsOf := opts.AsOfMS != nil
+	var asOf int64
+	if hasAsOf {
+		asOf = *opts.AsOfMS
+	}
+	return cgobridge.ContextOptions{
+		Query:          opts.Query,
+		QueryVector:    opts.QueryVector,
+		Seeds:          seeds,
+		FTSLabel:       opts.FTSLabel,
+		FTSProperty:    opts.FTSProperty,
+		VectorLabel:    opts.VectorLabel,
+		VectorProperty: opts.VectorProperty,
+		UseHashEmbed:   opts.UseHashEmbed,
+		Damping:        opts.Damping,
+		Epsilon:        opts.Epsilon,
+		MaxHops:        opts.MaxHops,
+		MaxNodes:       opts.MaxNodes,
+		MaxTokens:      opts.MaxTokens,
+		PenalizeHubs:   penalize,
+		ActiveOnly:     opts.ActiveOnly,
+		HasAsOfMS:      hasAsOf,
+		AsOfMS:         asOf,
+	}
+}
+
+func convertPPRNodes(raw []cgobridge.PPRNode) []PPRNode {
+	out := make([]PPRNode, 0, len(raw))
+	for _, r := range raw {
+		out = append(out, PPRNode{
+			NodeID: NodeID(r.NodeID),
+			Score:  r.Score,
+			Hop:    r.Hop,
+			IsSeed: r.IsSeed,
+		})
+	}
+	return out
+}
+
+func convertContextResult(raw cgobridge.ContextResult) ContextResult {
+	nodes := make([]ContextNode, 0, len(raw.Nodes))
+	for _, n := range raw.Nodes {
+		nodes = append(nodes, ContextNode{
+			ID:         NodeID(n.ID),
+			Score:      n.Score,
+			Hop:        n.Hop,
+			IsSeed:     n.IsSeed,
+			Labels:     n.Labels,
+			Properties: n.Properties,
+		})
+	}
+	edges := make([]ContextEdge, 0, len(raw.Edges))
+	for _, e := range raw.Edges {
+		edges = append(edges, ContextEdge{
+			ID:         EdgeID(e.ID),
+			SourceID:   NodeID(e.SourceID),
+			TargetID:   NodeID(e.TargetID),
+			Type:       e.Type,
+			Properties: e.Properties,
+		})
+	}
+	return ContextResult{
+		Nodes:           nodes,
+		Edges:           edges,
+		Text:            raw.Text,
+		EstimatedTokens: raw.EstimatedTokens,
+		Truncated:       raw.Truncated,
+	}
+}
+
 func convertFTSResults(results []cgobridge.FTSSearchResult) []FTSSearchResult {
 	out := make([]FTSSearchResult, 0, len(results))
 	for _, result := range results {

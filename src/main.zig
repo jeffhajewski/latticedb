@@ -114,6 +114,7 @@ pub const graph = struct {
     pub const label_index = @import("graph/label_index.zig");
     pub const property_index = @import("graph/property_index.zig");
     pub const adjacency_cache = @import("graph/adjacency_cache.zig");
+    pub const context = @import("graph/context.zig");
 };
 
 // C API - explicitly export all C API functions for shared library
@@ -188,6 +189,22 @@ comptime {
     _ = &c_api.lattice_changefeed_trim;
     _ = &c_api.lattice_stream_set_offset;
     _ = &c_api.lattice_stream_trim;
+    _ = &c_api.lattice_database_backup;
+    _ = &c_api.lattice_graph_ppr;
+    _ = &c_api.lattice_graph_ppr_txn;
+    _ = &c_api.lattice_ppr_result_count;
+    _ = &c_api.lattice_ppr_result_get;
+    _ = &c_api.lattice_ppr_result_free;
+    _ = &c_api.lattice_retrieve_context;
+    _ = &c_api.lattice_retrieve_context_txn;
+    _ = &c_api.lattice_context_result_node_count;
+    _ = &c_api.lattice_context_result_get_node;
+    _ = &c_api.lattice_context_result_edge_count;
+    _ = &c_api.lattice_context_result_get_edge;
+    _ = &c_api.lattice_context_result_text;
+    _ = &c_api.lattice_context_result_json;
+    _ = &c_api.lattice_context_result_stats;
+    _ = &c_api.lattice_context_result_free;
 }
 
 // Re-export common types at top level

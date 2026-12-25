@@ -4828,3 +4828,131 @@ test "c_api: online hot backup runs concurrently with multi-threaded readers and
     defer c_api.lattice_vector_result_free(vres);
     try std.testing.expectEqual(@as(u32, 5), c_api.lattice_vector_result_count(vres));
 }
+
+test "c_api: personalized pagerank and hybrid budgeted context retrieval" {
+    var db: ?*lattice_database = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_open(":memory:", null, &db));
+    defer _ = c_api.lattice_close(db);
+
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_fts_index_create(db, "Note", "body"));
+    try std.testing.expectEqual(
+        lattice_error.ok,
+        c_api.lattice_node_vector_index_create(db, "Note", "vec", 4, @intFromEnum(c_api.lattice_vector_metric.cosine), 8, 32),
+    );
+
+    var txn: ?*lattice_txn = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_begin(db, .read_write, &txn));
+
+    var n1: lattice_node_id = 0;
+    var n2: lattice_node_id = 0;
+    var n3: lattice_node_id = 0;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_create(txn, "Note", &n1));
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_create(txn, "Note", &n2));
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_create(txn, "Topic", &n3));
+
+    var b1 = stringVal("forward push personalized pagerank in zig");
+    var b2 = stringVal("sub-millisecond local graph context assembly");
+    var t3 = stringVal("GraphRAG Architecture");
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_set_property(txn, n1, "body", &b1));
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_set_property(txn, n2, "body", &b2));
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_set_property(txn, n3, "name", &t3));
+
+    const v1 = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
+    const v2 = [_]f32{ 0.9, 0.1, 0.0, 0.0 };
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_set_vector(txn, n1, "vec", &v1, 4));
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_set_vector(txn, n2, "vec", &v2, 4));
+
+    var e1: lattice_edge_id = 0;
+    var e2: lattice_edge_id = 0;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_edge_create(txn, n1, n3, "COVERS", &e1));
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_edge_create(txn, n2, n3, "COVERS", &e2));
+
+    // Uncommitted snapshot PPR inside active transaction works cleanly!
+    const seeds = [_]lattice_node_id{n1};
+    const weights = [_]f64{1.0};
+    var txn_ppr: ?*c_api.lattice_ppr_result = null;
+    try std.testing.expectEqual(
+        lattice_error.ok,
+        c_api.lattice_graph_ppr_txn(txn, &seeds, &weights, 1, 0.85, 1e-4, 2, 10, true, &txn_ppr),
+    );
+    try std.testing.expectEqual(@as(u32, 3), c_api.lattice_ppr_result_count(txn_ppr));
+    c_api.lattice_ppr_result_free(txn_ppr);
+
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_commit(txn));
+
+    // Invalid damping is rejected.
+    var bad_ppr: ?*c_api.lattice_ppr_result = null;
+    try std.testing.expectEqual(
+        lattice_error.err_invalid_arg,
+        c_api.lattice_graph_ppr(db, &seeds, null, 1, 1.2, 1e-4, 2, 10, true, &bad_ppr),
+    );
+
+    // Database-level PPR
+    var ppr_res: ?*c_api.lattice_ppr_result = null;
+    try std.testing.expectEqual(
+        lattice_error.ok,
+        c_api.lattice_graph_ppr(db, &seeds, null, 1, 0.85, 1e-4, 2, 10, true, &ppr_res),
+    );
+    defer c_api.lattice_ppr_result_free(ppr_res);
+    try std.testing.expectEqual(@as(u32, 3), c_api.lattice_ppr_result_count(ppr_res));
+
+    var top_id: lattice_node_id = 0;
+    var top_score: f64 = 0.0;
+    var top_hop: u16 = 99;
+    var top_seed = false;
+    try std.testing.expectEqual(
+        lattice_error.ok,
+        c_api.lattice_ppr_result_get(ppr_res, 0, &top_id, &top_score, &top_hop, &top_seed),
+    );
+    try std.testing.expectEqual(n1, top_id);
+    try std.testing.expect(top_seed);
+    try std.testing.expectEqual(@as(u16, 0), top_hop);
+    try std.testing.expect(top_score > 0.0);
+
+    // Hybrid retrieve_context
+    const qtext = "personalized pagerank";
+    const qvec = [_]f32{ 0.95, 0.05, 0.0, 0.0 };
+    var ctx_opts = c_api.lattice_context_options{
+        .query_text = qtext.ptr,
+        .query_text_len = qtext.len,
+        .query_vector = &qvec,
+        .query_vector_dims = 4,
+        .max_hops = 2,
+        .max_nodes = 10,
+        .max_tokens = 400,
+        .penalize_hubs = true,
+    };
+    var ctx_res: ?*c_api.lattice_context_result = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_retrieve_context(db, &ctx_opts, &ctx_res));
+    defer c_api.lattice_context_result_free(ctx_res);
+
+    try std.testing.expectEqual(@as(u32, 3), c_api.lattice_context_result_node_count(ctx_res));
+    try std.testing.expectEqual(@as(u32, 2), c_api.lattice_context_result_edge_count(ctx_res));
+
+    var eid: lattice_edge_id = 0;
+    var esrc: lattice_node_id = 0;
+    var etgt: lattice_node_id = 0;
+    var etype_ptr: [*c]const u8 = null;
+    var etype_len: u32 = 0;
+    try std.testing.expectEqual(
+        lattice_error.ok,
+        c_api.lattice_context_result_get_edge(ctx_res, 0, &eid, &esrc, &etgt, &etype_ptr, &etype_len),
+    );
+    try std.testing.expectEqualStrings("COVERS", etype_ptr[0..etype_len]);
+
+    var text_ptr: [*c]const u8 = null;
+    var text_len: usize = 0;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_context_result_text(ctx_res, &text_ptr, &text_len));
+    try std.testing.expect(std.mem.indexOf(u8, text_ptr[0..text_len], "GraphRAG Architecture") != null);
+
+    var json_ptr: [*c]const u8 = null;
+    var json_len: usize = 0;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_context_result_json(ctx_res, &json_ptr, &json_len));
+    try std.testing.expect(std.mem.indexOf(u8, json_ptr[0..json_len], "\"COVERS\"") != null);
+
+    var est_tokens: u32 = 0;
+    var is_trunc = true;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_context_result_stats(ctx_res, &est_tokens, &is_trunc));
+    try std.testing.expect(est_tokens > 0);
+    try std.testing.expect(!is_trunc);
+}

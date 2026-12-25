@@ -65,6 +65,7 @@ const EdgeStore = edge_mod.EdgeStore;
 pub const EdgeRef = edge_mod.EdgeRef;
 pub const EdgeRefIterator = edge_mod.EdgeStore.EdgeRefIterator;
 pub const CompactStats = page_manager.TruncateStats;
+const context_mod = lattice.graph.context;
 
 /// What a backup did.
 pub const BackupStats = struct {
@@ -11247,6 +11248,46 @@ pub const Database = struct {
             return cache.getStats();
         }
         return .{ .entries = 0, .hits = 0, .misses = 0 };
+    }
+
+    /// Run Forward-Push Local Personalized PageRank over the live graph.
+    pub fn personalizedPageRank(
+        self: *Self,
+        allocator: Allocator,
+        seeds: []const context_mod.PprSeed,
+        options: context_mod.PprOptions,
+    ) DatabaseError![]context_mod.PprNode {
+        return context_mod.personalizedPageRankInTxn(allocator, self, null, seeds, options);
+    }
+
+    /// Run Forward-Push Local Personalized PageRank within a transaction snapshot.
+    pub fn personalizedPageRankInTxn(
+        self: *Self,
+        allocator: Allocator,
+        txn: ?*Transaction,
+        seeds: []const context_mod.PprSeed,
+        options: context_mod.PprOptions,
+    ) DatabaseError![]context_mod.PprNode {
+        return context_mod.personalizedPageRankInTxn(allocator, self, txn, seeds, options);
+    }
+
+    /// Retrieve token-budgeted GraphRAG context combining FTS, HNSW vector search, RRF, and Local PPR.
+    pub fn retrieveContext(
+        self: *Self,
+        allocator: Allocator,
+        options: context_mod.ContextOptions,
+    ) DatabaseError!context_mod.ContextResult {
+        return context_mod.retrieveContextInTxn(allocator, self, null, options);
+    }
+
+    /// Retrieve token-budgeted GraphRAG context within a transaction snapshot.
+    pub fn retrieveContextInTxn(
+        self: *Self,
+        allocator: Allocator,
+        txn: ?*Transaction,
+        options: context_mod.ContextOptions,
+    ) DatabaseError!context_mod.ContextResult {
+        return context_mod.retrieveContextInTxn(allocator, self, txn, options);
     }
 
     /// A query parsed and analysed once, held for repeated execution.

@@ -17,7 +17,20 @@ import {
   LatticeChangefeedRetention,
   LatticeCheckpointMode,
 } from './types';
-import type { BackupStats, CheckpointStats, Edge, PropertyValue, StreamRecord } from '../types';
+import type {
+  BackupStats,
+  CheckpointStats,
+  ContextEdge,
+  ContextNode,
+  ContextOptions,
+  ContextResult,
+  Edge,
+  PprNode,
+  PprOptions,
+  PprSeed,
+  PropertyValue,
+  StreamRecord,
+} from '../types';
 
 export {
   isLibraryAvailable,
@@ -2775,6 +2788,258 @@ export class LatticeFFI {
    */
   embeddingClientFree(client: EmbeddingClientHandle): void {
     this.bindings.lattice_embedding_client_free(client);
+  }
+
+  // ============================================================
+  // Personalized PageRank & GraphRAG Context Retrieval
+  // ============================================================
+
+  personalizedPageRank(
+    handle: DatabaseHandle | TransactionHandle,
+    isTxn: boolean,
+    seeds: Array<bigint | PprSeed>,
+    options: PprOptions = {}
+  ): PprNode[] {
+    const fn = isTxn ? this.bindings.lattice_graph_ppr_txn : this.bindings.lattice_graph_ppr;
+    if (
+      !fn ||
+      !this.bindings.lattice_ppr_result_count ||
+      !this.bindings.lattice_ppr_result_get ||
+      !this.bindings.lattice_ppr_result_free
+    ) {
+      throw new LatticeError(
+        'the native library does not support personalizedPageRank',
+        LatticeErrorCode.Unsupported
+      );
+    }
+
+    const seedCount = seeds.length;
+    let seedIdsBuf: Buffer | null = null;
+    let seedWeightsArr: Float64Array | null = null;
+    let hasCustomWeight = false;
+
+    if (seedCount > 0) {
+      seedIdsBuf = Buffer.alloc(seedCount * 8);
+      seedWeightsArr = new Float64Array(seedCount);
+      for (let i = 0; i < seedCount; i++) {
+        const s = seeds[i]!;
+        if (typeof s === 'bigint') {
+          seedIdsBuf.writeBigUInt64LE(s, i * 8);
+          seedWeightsArr[i] = 1.0;
+        } else {
+          seedIdsBuf.writeBigUInt64LE(s.nodeId, i * 8);
+          const w = s.weight ?? 1.0;
+          seedWeightsArr[i] = w;
+          if (s.weight !== undefined) {
+            hasCustomWeight = true;
+          }
+        }
+      }
+    }
+
+    const resultOut: unknown[] = [null];
+    const err = fn(
+      handle,
+      seedIdsBuf,
+      hasCustomWeight ? seedWeightsArr : null,
+      seedCount,
+      options.damping ?? 0.85,
+      options.epsilon ?? 1e-4,
+      options.maxHops ?? 3,
+      options.maxResults ?? 50,
+      options.penalizeHubs ?? false,
+      resultOut
+    );
+    this.checkError(err);
+
+    const resHandle = resultOut[0];
+    try {
+      const count = this.bindings.lattice_ppr_result_count(resHandle);
+      const out: PprNode[] = [];
+      const idBuf = Buffer.alloc(8);
+      const scoreBuf = Buffer.alloc(8);
+      const hopBuf = Buffer.alloc(2);
+      const isSeedBuf = Buffer.alloc(1);
+
+      for (let i = 0; i < count; i++) {
+        this.checkError(
+          this.bindings.lattice_ppr_result_get(resHandle, i, idBuf, scoreBuf, hopBuf, isSeedBuf)
+        );
+        out.push({
+          nodeId: idBuf.readBigUInt64LE(0),
+          score: scoreBuf.readDoubleLE(0),
+          hop: hopBuf.readUInt16LE(0),
+          isSeed: isSeedBuf.readUInt8(0) !== 0,
+        });
+      }
+      return out;
+    } finally {
+      if (resHandle) {
+        this.bindings.lattice_ppr_result_free(resHandle);
+      }
+    }
+  }
+
+  retrieveContext(
+    handle: DatabaseHandle | TransactionHandle,
+    isTxn: boolean,
+    options: ContextOptions = {}
+  ): ContextResult {
+    const fn = isTxn
+      ? this.bindings.lattice_retrieve_context_txn
+      : this.bindings.lattice_retrieve_context;
+    if (
+      !fn ||
+      !this.bindings.lattice_context_result_node_count ||
+      !this.bindings.lattice_context_result_get_node ||
+      !this.bindings.lattice_context_result_edge_count ||
+      !this.bindings.lattice_context_result_get_edge ||
+      !this.bindings.lattice_context_result_json ||
+      !this.bindings.lattice_context_result_free
+    ) {
+      throw new LatticeError(
+        'the native library does not support retrieveContext',
+        LatticeErrorCode.Unsupported
+      );
+    }
+
+    const queryBuf = options.query !== undefined ? Buffer.from(options.query, 'utf8') : null;
+    const vecArr =
+      options.queryVector !== undefined
+        ? options.queryVector instanceof Float32Array
+          ? options.queryVector
+          : new Float32Array(options.queryVector)
+        : null;
+
+    let seedsBuf: Buffer | null = null;
+    const seedCount = options.seeds?.length ?? 0;
+    if (seedCount > 0 && options.seeds) {
+      seedsBuf = Buffer.alloc(seedCount * 8);
+      for (let i = 0; i < seedCount; i++) {
+        seedsBuf.writeBigUInt64LE(options.seeds[i]!, i * 8);
+      }
+    }
+
+    const hasAsOf = options.asOfMs !== undefined;
+    const asOfVal = hasAsOf ? BigInt(options.asOfMs!) : 0n;
+
+    const cOpts = {
+      query_text: queryBuf,
+      query_text_len: queryBuf ? queryBuf.length : 0,
+      fts_label: options.ftsLabel ?? null,
+      fts_property: options.ftsProperty ?? null,
+      query_vector: vecArr,
+      query_vector_dims: vecArr ? vecArr.length : 0,
+      vector_label: options.vectorLabel ?? null,
+      vector_property: options.vectorProperty ?? null,
+      seed_node_ids: seedsBuf,
+      seed_count: seedCount,
+      damping: options.damping ?? 0.85,
+      epsilon: options.epsilon ?? 1e-4,
+      max_hops: options.maxHops ?? 2,
+      max_nodes: options.maxNodes ?? 25,
+      max_tokens: options.maxTokens ?? 2000,
+      penalize_hubs: options.penalizeHubs ?? true,
+      use_hash_embed: options.useHashEmbed ?? false,
+      active_only: options.activeOnly ?? false,
+      has_as_of_ms: hasAsOf,
+      as_of_ms: asOfVal,
+    };
+
+    const resultOut: unknown[] = [null];
+    this.checkError(fn(handle, cOpts, resultOut));
+
+    const resHandle = resultOut[0];
+    try {
+      const jsonOut: unknown[] = [null];
+      const lenOut = Buffer.alloc(8);
+      this.checkError(this.bindings.lattice_context_result_json(resHandle, jsonOut, lenOut));
+      const jsonLen = Number(
+        lenOut.byteLength >= 8 ? lenOut.readBigUInt64LE(0) : lenOut.readUInt32LE(0)
+      );
+      const rawBytes =
+        jsonOut[0] && jsonLen > 0
+          ? Buffer.from(koffi.decode(jsonOut[0], koffi.array('uint8_t', jsonLen)) as Uint8Array)
+          : Buffer.from('{}', 'utf8');
+      const parsed = JSON.parse(rawBytes.toString('utf8')) as {
+        nodes?: Array<{ labels?: string[]; properties?: Record<string, unknown> }>;
+        edges?: Array<{ type?: string; properties?: Record<string, unknown> }>;
+        text?: string;
+        estimated_tokens?: number;
+        truncated?: boolean;
+      };
+
+      const nodeCount = this.bindings.lattice_context_result_node_count(resHandle);
+      const nodes: ContextNode[] = [];
+      const nidBuf = Buffer.alloc(8);
+      const scoreBuf = Buffer.alloc(8);
+      const hopBuf = Buffer.alloc(2);
+      const seedFlagBuf = Buffer.alloc(1);
+
+      for (let i = 0; i < nodeCount; i++) {
+        this.checkError(
+          this.bindings.lattice_context_result_get_node(
+            resHandle,
+            i,
+            nidBuf,
+            scoreBuf,
+            hopBuf,
+            seedFlagBuf
+          )
+        );
+        const jn = parsed.nodes?.[i];
+        nodes.push({
+          id: nidBuf.readBigUInt64LE(0),
+          score: scoreBuf.readDoubleLE(0),
+          hop: hopBuf.readUInt16LE(0),
+          isSeed: seedFlagBuf.readUInt8(0) !== 0,
+          labels: jn?.labels ?? [],
+          properties: jn?.properties ?? {},
+        });
+      }
+
+      const edgeCount = this.bindings.lattice_context_result_edge_count(resHandle);
+      const edges: ContextEdge[] = [];
+      const eidBuf = Buffer.alloc(8);
+      const srcBuf = Buffer.alloc(8);
+      const tgtBuf = Buffer.alloc(8);
+      const typePtrOut: unknown[] = [null];
+      const typeLenBuf = Buffer.alloc(4);
+
+      for (let i = 0; i < edgeCount; i++) {
+        this.checkError(
+          this.bindings.lattice_context_result_get_edge(
+            resHandle,
+            i,
+            eidBuf,
+            srcBuf,
+            tgtBuf,
+            typePtrOut,
+            typeLenBuf
+          )
+        );
+        const je = parsed.edges?.[i];
+        edges.push({
+          id: eidBuf.readBigUInt64LE(0),
+          sourceId: srcBuf.readBigUInt64LE(0),
+          targetId: tgtBuf.readBigUInt64LE(0),
+          type: je?.type ?? '',
+          properties: je?.properties ?? {},
+        });
+      }
+
+      return {
+        nodes,
+        edges,
+        text: parsed.text ?? '',
+        estimatedTokens: parsed.estimated_tokens ?? 0,
+        truncated: parsed.truncated ?? false,
+      };
+    } finally {
+      if (resHandle) {
+        this.bindings.lattice_context_result_free(resHandle);
+      }
+    }
   }
 }
 

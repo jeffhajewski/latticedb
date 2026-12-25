@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Union
 
 if TYPE_CHECKING:
     import numpy as np
@@ -235,3 +235,51 @@ class BackupStats:
     """Dirty/WAL pages flushed before copying."""
     duration_ns: int
     """How long the backup took, in nanoseconds."""
+
+
+@dataclass(frozen=True)
+class PprNode:
+    """A node ranked by Forward-Push Local Personalized PageRank."""
+
+    node_id: int
+    """Node ID."""
+    score: float
+    """Personalized PageRank score."""
+    hop: int
+    """Minimum hop distance from the seed set (0 for seed nodes)."""
+    is_seed: bool
+    """Whether this node was part of the personalization seed set."""
+
+
+@dataclass(frozen=True)
+class ContextNode:
+    """A hydrated entity selected during GraphRAG context retrieval."""
+
+    id: int
+    score: float
+    hop: int
+    is_seed: bool
+    labels: List[str]
+    properties: Dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ContextEdge:
+    """An induced relationship connecting entities in a retrieved context subgraph."""
+
+    id: int
+    source_id: int
+    target_id: int
+    edge_type: str
+    properties: Dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ContextResult:
+    """Budgeted GraphRAG context combining hybrid seeds, Local PPR, and induced edges."""
+
+    nodes: List[ContextNode]
+    edges: List[ContextEdge]
+    text: str
+    estimated_tokens: int
+    truncated: bool

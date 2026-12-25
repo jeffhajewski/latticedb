@@ -32,6 +32,7 @@ const StreamBatch = database.StreamBatch;
 const hash_embed_mod = lattice.vector.hash_embed;
 const embedding_mod = lattice.vector.embedding;
 const node_mod = lattice.graph.node;
+const context_mod = lattice.graph.context;
 const changefeed_mod = lattice.stream.changefeed;
 const txn_mod = lattice.transaction.manager;
 const Transaction = txn_mod.Transaction;
@@ -74,6 +75,8 @@ const HandleKind = enum {
     stream_batch,
     embedding_client,
     packed_result,
+    ppr_result,
+    context_result,
 };
 
 const HandleState = enum {
@@ -392,6 +395,31 @@ const PackedResultHandle = struct {
     }
 };
 
+const PprResultHandle = struct {
+    header: HandleHeader,
+    nodes: []context_mod.PprNode,
+
+    fn deinit(self: *PprResultHandle) void {
+        global_allocator.free(self.nodes);
+    }
+};
+
+const ContextResultHandle = struct {
+    header: HandleHeader,
+    result: context_mod.ContextResult,
+    edge_types_z: [][:0]u8,
+    text_z: [:0]u8,
+    json_z: [:0]u8,
+
+    fn deinit(self: *ContextResultHandle) void {
+        for (self.edge_types_z) |et| global_allocator.free(et);
+        global_allocator.free(self.edge_types_z);
+        global_allocator.free(self.text_z);
+        global_allocator.free(self.json_z);
+        self.result.deinit();
+    }
+};
+
 // ============================================================================
 // C-Exposed Opaque Types
 // ============================================================================
@@ -410,6 +438,36 @@ pub const lattice_result = opaque {};
 
 /// Opaque packed batch result handle for C API
 pub const lattice_packed_result = opaque {};
+
+/// Opaque Personalized PageRank result handle for C API
+pub const lattice_ppr_result = opaque {};
+
+/// Opaque GraphRAG context retrieval result handle for C API
+pub const lattice_context_result = opaque {};
+
+/// Options for lattice_retrieve_context
+pub const lattice_context_options = extern struct {
+    query_text: [*c]const u8 = null,
+    query_text_len: usize = 0,
+    fts_label: [*c]const u8 = null,
+    fts_property: [*c]const u8 = null,
+    query_vector: [*c]const f32 = null,
+    query_vector_dims: u32 = 0,
+    vector_label: [*c]const u8 = null,
+    vector_property: [*c]const u8 = null,
+    seed_node_ids: [*c]const lattice_node_id = null,
+    seed_count: usize = 0,
+    damping: f64 = 0.85,
+    epsilon: f64 = 1e-4,
+    max_hops: u16 = 2,
+    max_nodes: u32 = 25,
+    max_tokens: u32 = 2000,
+    penalize_hubs: bool = true,
+    use_hash_embed: bool = false,
+    active_only: bool = false,
+    has_as_of_ms: bool = false,
+    as_of_ms: i64 = 0,
+};
 
 /// Named query parameter for one-shot packed query execution
 pub const lattice_query_param = extern struct {
@@ -1240,6 +1298,8 @@ fn kindForHandle(comptime T: type) HandleKind {
     if (T == StreamBatchHandle) return .stream_batch;
     if (T == EmbeddingClientHandle) return .embedding_client;
     if (T == PackedResultHandle) return .packed_result;
+    if (T == PprResultHandle) return .ppr_result;
+    if (T == ContextResultHandle) return .context_result;
     @compileError("unknown C API handle type");
 }
 
@@ -5421,6 +5481,391 @@ pub export fn lattice_packed_result_error_has_location(
 
 pub export fn lattice_packed_result_free(result: ?*lattice_packed_result) void {
     const handle = takeHandle(PackedResultHandle, result) orelse return;
+    handle.deinit();
+    global_allocator.destroy(handle);
+}
+
+// ============================================================================
+// GraphRAG Context Retrieval & Personalized PageRank Operations
+// ============================================================================
+
+fn runPprLocked(
+    db: *Database,
+    txn: ?*Transaction,
+    seed_ids: [*c]const lattice_node_id,
+    seed_weights: [*c]const f64,
+    seed_count: usize,
+    damping: f64,
+    epsilon: f64,
+    max_hops: u16,
+    max_results: u32,
+    penalize_hubs: bool,
+    result_out: *?*lattice_ppr_result,
+) lattice_error {
+    if (seed_count > 0 and seed_ids == null) return .err_invalid_arg;
+
+    var seeds = global_allocator.alloc(context_mod.PprSeed, seed_count) catch return .err_out_of_memory;
+    defer global_allocator.free(seeds);
+    for (0..seed_count) |i| {
+        const w: f64 = if (seed_weights != null) seed_weights[i] else 1.0;
+        seeds[i] = .{ .node_id = seed_ids[i], .weight = w };
+    }
+
+    const eff_damping: f64 = if (damping == 0.0) 0.85 else damping;
+    const eff_epsilon: f64 = if (epsilon == 0.0) 1e-4 else epsilon;
+    const eff_max_results: u32 = if (max_results == 0) 50 else max_results;
+
+    const nodes = context_mod.personalizedPageRankInTxn(global_allocator, db, txn, seeds, .{
+        .damping = eff_damping,
+        .epsilon = eff_epsilon,
+        .max_hops = max_hops,
+        .max_results = eff_max_results,
+        .penalize_hubs = penalize_hubs,
+    }) catch |err| return mapDatabaseError(err);
+
+    const handle = global_allocator.create(PprResultHandle) catch {
+        global_allocator.free(nodes);
+        return .err_out_of_memory;
+    };
+    handle.* = .{
+        .header = HandleHeader.init(.ppr_result),
+        .nodes = nodes,
+    };
+    const reg = registerHandle(PprResultHandle, handle);
+    if (reg != .ok) {
+        handle.deinit();
+        global_allocator.destroy(handle);
+        return reg;
+    }
+    result_out.* = toOpaque(lattice_ppr_result, handle);
+    return .ok;
+}
+
+pub export fn lattice_graph_ppr(
+    db: ?*lattice_database,
+    seed_ids: [*c]const lattice_node_id,
+    seed_weights: [*c]const f64,
+    seed_count: usize,
+    damping: f64,
+    epsilon: f64,
+    max_hops: u16,
+    max_results: u32,
+    penalize_hubs: bool,
+    result_out: ?*?*lattice_ppr_result,
+) lattice_error {
+    const out = result_out orelse return .err_invalid_arg;
+    out.* = null;
+    const db_handle = acquireDb(db) orelse return .err_invalid_arg;
+    defer releaseDb(db_handle);
+
+    db_handle.rwlock.lockShared();
+    defer db_handle.rwlock.unlockShared();
+    const active = ensureActiveDbLocked(db_handle);
+    if (active != .ok) return active;
+
+    return runPprLocked(
+        db_handle.db,
+        null,
+        seed_ids,
+        seed_weights,
+        seed_count,
+        damping,
+        epsilon,
+        max_hops,
+        max_results,
+        penalize_hubs,
+        out,
+    );
+}
+
+pub export fn lattice_graph_ppr_txn(
+    txn: ?*lattice_txn,
+    seed_ids: [*c]const lattice_node_id,
+    seed_weights: [*c]const f64,
+    seed_count: usize,
+    damping: f64,
+    epsilon: f64,
+    max_hops: u16,
+    max_results: u32,
+    penalize_hubs: bool,
+    result_out: ?*?*lattice_ppr_result,
+) lattice_error {
+    const out = result_out orelse return .err_invalid_arg;
+    out.* = null;
+    const txn_handle = acquireTxn(txn) orelse return .err_invalid_arg;
+    defer releaseTxn(txn_handle);
+
+    var lock_mode: DbLockMode = undefined;
+    const active = lockActiveTxnDbRead(txn_handle, &lock_mode);
+    if (active != .ok) return active;
+    defer unlockDb(txn_handle.db_handle, lock_mode);
+
+    const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
+    return runPprLocked(
+        txn_handle.db_handle.db,
+        txn_ptr,
+        seed_ids,
+        seed_weights,
+        seed_count,
+        damping,
+        epsilon,
+        max_hops,
+        max_results,
+        penalize_hubs,
+        out,
+    );
+}
+
+pub export fn lattice_ppr_result_count(result: ?*lattice_ppr_result) u32 {
+    const handle = toHandle(PprResultHandle, result) orelse return 0;
+    return @intCast(handle.nodes.len);
+}
+
+pub export fn lattice_ppr_result_get(
+    result: ?*lattice_ppr_result,
+    index: u32,
+    node_id_out: ?*lattice_node_id,
+    score_out: ?*f64,
+    hop_out: ?*u16,
+    is_seed_out: ?*bool,
+) lattice_error {
+    const handle = toHandle(PprResultHandle, result) orelse return .err_invalid_arg;
+    if (index >= handle.nodes.len) return .err_invalid_arg;
+    const item = handle.nodes[index];
+    if (node_id_out) |p| p.* = item.node_id;
+    if (score_out) |p| p.* = item.score;
+    if (hop_out) |p| p.* = item.hop;
+    if (is_seed_out) |p| p.* = item.is_seed;
+    return .ok;
+}
+
+pub export fn lattice_ppr_result_free(result: ?*lattice_ppr_result) void {
+    const handle = takeHandle(PprResultHandle, result) orelse return;
+    handle.deinit();
+    global_allocator.destroy(handle);
+}
+
+fn runRetrieveContextLocked(
+    db: *Database,
+    txn: ?*Transaction,
+    opts_c: *const lattice_context_options,
+    result_out: *?*lattice_context_result,
+) lattice_error {
+    if (opts_c.query_text_len > 0 and opts_c.query_text == null) return .err_invalid_arg;
+    if (opts_c.query_vector_dims > 0 and opts_c.query_vector == null) return .err_invalid_arg;
+    if (opts_c.seed_count > 0 and opts_c.seed_node_ids == null) return .err_invalid_arg;
+
+    const query_text: ?[]const u8 = if (opts_c.query_text != null and opts_c.query_text_len > 0)
+        opts_c.query_text[0..opts_c.query_text_len]
+    else if (opts_c.query_text != null)
+        cStrToSlice(opts_c.query_text)
+    else
+        null;
+
+    const fts_label = if (opts_c.fts_label != null) blk: {
+        const s = cStrToSlice(opts_c.fts_label);
+        break :blk if (s != null and s.?.len > 0) s else null;
+    } else null;
+    const fts_prop = if (opts_c.fts_property != null) blk: {
+        const s = cStrToSlice(opts_c.fts_property);
+        break :blk if (s != null and s.?.len > 0) s else null;
+    } else null;
+
+    const vec_label = if (opts_c.vector_label != null) blk: {
+        const s = cStrToSlice(opts_c.vector_label);
+        break :blk if (s != null and s.?.len > 0) s else null;
+    } else null;
+    const vec_prop = if (opts_c.vector_property != null) blk: {
+        const s = cStrToSlice(opts_c.vector_property);
+        break :blk if (s != null and s.?.len > 0) s else null;
+    } else null;
+
+    const query_vec: ?[]const f32 = if (opts_c.query_vector != null and opts_c.query_vector_dims > 0)
+        opts_c.query_vector[0..opts_c.query_vector_dims]
+    else
+        null;
+
+    const seeds_slice: []const lattice_node_id = if (opts_c.seed_node_ids != null and opts_c.seed_count > 0)
+        opts_c.seed_node_ids[0..opts_c.seed_count]
+    else
+        &.{};
+
+    var ctx_res = context_mod.retrieveContextInTxn(global_allocator, db, txn, .{
+        .query_text = query_text,
+        .fts_label = fts_label,
+        .fts_property = fts_prop,
+        .query_vector = query_vec,
+        .vector_label = vec_label,
+        .vector_property = vec_prop,
+        .use_hash_embed = opts_c.use_hash_embed,
+        .seed_node_ids = seeds_slice,
+        .damping = if (opts_c.damping == 0.0) 0.85 else opts_c.damping,
+        .epsilon = if (opts_c.epsilon == 0.0) 1e-4 else opts_c.epsilon,
+        .max_hops = if (opts_c.max_hops == 0) 2 else opts_c.max_hops,
+        .max_nodes = if (opts_c.max_nodes == 0) 25 else opts_c.max_nodes,
+        .max_tokens = if (opts_c.max_tokens == 0) 2000 else opts_c.max_tokens,
+        .penalize_hubs = opts_c.penalize_hubs,
+        .active_only = opts_c.active_only,
+        .as_of_ms = if (opts_c.has_as_of_ms) opts_c.as_of_ms else null,
+    }) catch |err| return mapDatabaseError(err);
+    errdefer ctx_res.deinit();
+
+    const text_z = global_allocator.dupeZ(u8, ctx_res.rendered_text) catch return .err_out_of_memory;
+    errdefer global_allocator.free(text_z);
+    const json_z = global_allocator.dupeZ(u8, ctx_res.json) catch return .err_out_of_memory;
+    errdefer global_allocator.free(json_z);
+
+    var edge_types_z = global_allocator.alloc([:0]u8, ctx_res.edges.len) catch return .err_out_of_memory;
+    var initialized: usize = 0;
+    errdefer {
+        for (edge_types_z[0..initialized]) |et| global_allocator.free(et);
+        global_allocator.free(edge_types_z);
+    }
+    for (ctx_res.edges, 0..) |e, idx| {
+        edge_types_z[idx] = global_allocator.dupeZ(u8, e.edge_type) catch return .err_out_of_memory;
+        initialized += 1;
+    }
+
+    const handle = global_allocator.create(ContextResultHandle) catch return .err_out_of_memory;
+    handle.* = .{
+        .header = HandleHeader.init(.context_result),
+        .result = ctx_res,
+        .edge_types_z = edge_types_z,
+        .text_z = text_z,
+        .json_z = json_z,
+    };
+    const reg = registerHandle(ContextResultHandle, handle);
+    if (reg != .ok) {
+        global_allocator.destroy(handle);
+        return reg;
+    }
+    result_out.* = toOpaque(lattice_context_result, handle);
+    return .ok;
+}
+
+pub export fn lattice_retrieve_context(
+    db: ?*lattice_database,
+    options: ?*const lattice_context_options,
+    result_out: ?*?*lattice_context_result,
+) lattice_error {
+    const out = result_out orelse return .err_invalid_arg;
+    out.* = null;
+    const opts = options orelse return .err_invalid_arg;
+    const db_handle = acquireDb(db) orelse return .err_invalid_arg;
+    defer releaseDb(db_handle);
+
+    db_handle.rwlock.lockShared();
+    defer db_handle.rwlock.unlockShared();
+    const active = ensureActiveDbLocked(db_handle);
+    if (active != .ok) return active;
+
+    return runRetrieveContextLocked(db_handle.db, null, opts, out);
+}
+
+pub export fn lattice_retrieve_context_txn(
+    txn: ?*lattice_txn,
+    options: ?*const lattice_context_options,
+    result_out: ?*?*lattice_context_result,
+) lattice_error {
+    const out = result_out orelse return .err_invalid_arg;
+    out.* = null;
+    const opts = options orelse return .err_invalid_arg;
+    const txn_handle = acquireTxn(txn) orelse return .err_invalid_arg;
+    defer releaseTxn(txn_handle);
+
+    var lock_mode: DbLockMode = undefined;
+    const active = lockActiveTxnDbRead(txn_handle, &lock_mode);
+    if (active != .ok) return active;
+    defer unlockDb(txn_handle.db_handle, lock_mode);
+
+    const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
+    return runRetrieveContextLocked(txn_handle.db_handle.db, txn_ptr, opts, out);
+}
+
+pub export fn lattice_context_result_node_count(result: ?*lattice_context_result) u32 {
+    const handle = toHandle(ContextResultHandle, result) orelse return 0;
+    return @intCast(handle.result.nodes.len);
+}
+
+pub export fn lattice_context_result_get_node(
+    result: ?*lattice_context_result,
+    index: u32,
+    node_id_out: ?*lattice_node_id,
+    score_out: ?*f64,
+    hop_out: ?*u16,
+    is_seed_out: ?*bool,
+) lattice_error {
+    const handle = toHandle(ContextResultHandle, result) orelse return .err_invalid_arg;
+    if (index >= handle.result.nodes.len) return .err_invalid_arg;
+    const item = handle.result.nodes[index];
+    if (node_id_out) |p| p.* = item.node_id;
+    if (score_out) |p| p.* = item.score;
+    if (hop_out) |p| p.* = item.hop;
+    if (is_seed_out) |p| p.* = item.is_seed;
+    return .ok;
+}
+
+pub export fn lattice_context_result_edge_count(result: ?*lattice_context_result) u32 {
+    const handle = toHandle(ContextResultHandle, result) orelse return 0;
+    return @intCast(handle.result.edges.len);
+}
+
+pub export fn lattice_context_result_get_edge(
+    result: ?*lattice_context_result,
+    index: u32,
+    edge_id_out: ?*lattice_edge_id,
+    source_out: ?*lattice_node_id,
+    target_out: ?*lattice_node_id,
+    edge_type_out: ?*[*c]const u8,
+    edge_type_len_out: ?*u32,
+) lattice_error {
+    const handle = toHandle(ContextResultHandle, result) orelse return .err_invalid_arg;
+    if (index >= handle.result.edges.len) return .err_invalid_arg;
+    const item = handle.result.edges[index];
+    const et_z = handle.edge_types_z[index];
+    if (edge_id_out) |p| p.* = item.id;
+    if (source_out) |p| p.* = item.source;
+    if (target_out) |p| p.* = item.target;
+    if (edge_type_out) |p| p.* = et_z.ptr;
+    if (edge_type_len_out) |p| p.* = @intCast(et_z.len);
+    return .ok;
+}
+
+pub export fn lattice_context_result_text(
+    result: ?*lattice_context_result,
+    text_out: ?*[*c]const u8,
+    len_out: ?*usize,
+) lattice_error {
+    const handle = toHandle(ContextResultHandle, result) orelse return .err_invalid_arg;
+    if (text_out) |p| p.* = handle.text_z.ptr;
+    if (len_out) |p| p.* = handle.text_z.len;
+    return .ok;
+}
+
+pub export fn lattice_context_result_json(
+    result: ?*lattice_context_result,
+    json_out: ?*[*c]const u8,
+    len_out: ?*usize,
+) lattice_error {
+    const handle = toHandle(ContextResultHandle, result) orelse return .err_invalid_arg;
+    if (json_out) |p| p.* = handle.json_z.ptr;
+    if (len_out) |p| p.* = handle.json_z.len;
+    return .ok;
+}
+
+pub export fn lattice_context_result_stats(
+    result: ?*lattice_context_result,
+    estimated_tokens_out: ?*u32,
+    truncated_out: ?*bool,
+) lattice_error {
+    const handle = toHandle(ContextResultHandle, result) orelse return .err_invalid_arg;
+    if (estimated_tokens_out) |p| p.* = handle.result.estimated_tokens;
+    if (truncated_out) |p| p.* = handle.result.truncated;
+    return .ok;
+}
+
+pub export fn lattice_context_result_free(result: ?*lattice_context_result) void {
+    const handle = takeHandle(ContextResultHandle, result) orelse return;
     handle.deinit();
     global_allocator.destroy(handle);
 }

@@ -7,6 +7,7 @@ import "C"
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"math"
 	"strings"
@@ -2145,4 +2146,352 @@ func copyCBytes(ptr unsafe.Pointer, length uint64) []byte {
 	out := make([]byte, length)
 	copy(out, unsafe.Slice((*byte)(ptr), length))
 	return out
+}
+
+type PPRNode struct {
+	NodeID uint64
+	Score  float64
+	Hop    uint16
+	IsSeed bool
+}
+
+type ContextOptions struct {
+	Query          string
+	QueryVector    []float32
+	Seeds          []uint64
+	FTSLabel       string
+	FTSProperty    string
+	VectorLabel    string
+	VectorProperty string
+	UseHashEmbed   bool
+	Damping        float64
+	Epsilon        float64
+	MaxHops        uint16
+	MaxNodes       uint32
+	MaxTokens      uint32
+	PenalizeHubs   bool
+	ActiveOnly     bool
+	HasAsOfMS      bool
+	AsOfMS         int64
+}
+
+type ContextNode struct {
+	ID         uint64
+	Score      float64
+	Hop        uint16
+	IsSeed     bool
+	Labels     []string
+	Properties map[string]any
+}
+
+type ContextEdge struct {
+	ID         uint64
+	SourceID   uint64
+	TargetID   uint64
+	Type       string
+	Properties map[string]any
+}
+
+type ContextResult struct {
+	Nodes           []ContextNode
+	Edges           []ContextEdge
+	Text            string
+	EstimatedTokens uint32
+	Truncated       bool
+}
+
+func decodePPRResult(res *C.lattice_ppr_result) ([]PPRNode, error) {
+	count := int(C.lattice_ppr_result_count(res))
+	out := make([]PPRNode, 0, count)
+	for i := 0; i < count; i++ {
+		var nid C.lattice_node_id
+		var score C.double
+		var hop C.uint16_t
+		var isSeed C.bool
+		if err := errorFromCode(ErrorCode(C.lattice_ppr_result_get(
+			res,
+			C.uint32_t(i),
+			&nid,
+			&score,
+			&hop,
+			&isSeed,
+		))); err != nil {
+			return nil, err
+		}
+		out = append(out, PPRNode{
+			NodeID: uint64(nid),
+			Score:  float64(score),
+			Hop:    uint16(hop),
+			IsSeed: bool(isSeed),
+		})
+	}
+	return out, nil
+}
+
+func (db *DB) PersonalizedPageRank(
+	seedIDs []uint64,
+	seedWeights []float64,
+	damping float64,
+	epsilon float64,
+	maxHops uint16,
+	maxResults uint32,
+	penalizeHubs bool,
+) ([]PPRNode, error) {
+	if db == nil || db.ptr == nil {
+		return nil, &Error{Code: ErrorInvalidArg, Message: "database is closed"}
+	}
+	var idsPtr *C.lattice_node_id
+	if len(seedIDs) > 0 {
+		idsPtr = (*C.lattice_node_id)(unsafe.Pointer(&seedIDs[0]))
+	}
+	var weightsPtr *C.double
+	if len(seedWeights) > 0 {
+		weightsPtr = (*C.double)(unsafe.Pointer(&seedWeights[0]))
+	}
+	var res *C.lattice_ppr_result
+	rc := C.lattice_graph_ppr(
+		db.ptr,
+		idsPtr,
+		weightsPtr,
+		C.size_t(len(seedIDs)),
+		C.double(damping),
+		C.double(epsilon),
+		C.uint16_t(maxHops),
+		C.uint32_t(maxResults),
+		C.bool(penalizeHubs),
+		&res,
+	)
+	if err := errorFromCode(ErrorCode(rc)); err != nil {
+		return nil, err
+	}
+	defer C.lattice_ppr_result_free(res)
+	return decodePPRResult(res)
+}
+
+func (tx *Tx) PersonalizedPageRank(
+	seedIDs []uint64,
+	seedWeights []float64,
+	damping float64,
+	epsilon float64,
+	maxHops uint16,
+	maxResults uint32,
+	penalizeHubs bool,
+) ([]PPRNode, error) {
+	if tx == nil || tx.ptr == nil {
+		return nil, &Error{Code: ErrorInvalidArg, Message: "transaction is closed"}
+	}
+	var idsPtr *C.lattice_node_id
+	if len(seedIDs) > 0 {
+		idsPtr = (*C.lattice_node_id)(unsafe.Pointer(&seedIDs[0]))
+	}
+	var weightsPtr *C.double
+	if len(seedWeights) > 0 {
+		weightsPtr = (*C.double)(unsafe.Pointer(&seedWeights[0]))
+	}
+	var res *C.lattice_ppr_result
+	rc := C.lattice_graph_ppr_txn(
+		tx.ptr,
+		idsPtr,
+		weightsPtr,
+		C.size_t(len(seedIDs)),
+		C.double(damping),
+		C.double(epsilon),
+		C.uint16_t(maxHops),
+		C.uint32_t(maxResults),
+		C.bool(penalizeHubs),
+		&res,
+	)
+	if err := errorFromCode(ErrorCode(rc)); err != nil {
+		return nil, err
+	}
+	defer C.lattice_ppr_result_free(res)
+	return decodePPRResult(res)
+}
+
+type rawContextJSON struct {
+	Nodes []struct {
+		ID         uint64         `json:"id"`
+		Score      float64        `json:"score"`
+		Hop        uint16         `json:"hop"`
+		IsSeed     bool           `json:"is_seed"`
+		Labels     []string       `json:"labels"`
+		Properties map[string]any `json:"properties"`
+	} `json:"nodes"`
+	Edges []struct {
+		ID         uint64         `json:"id"`
+		Source     uint64         `json:"source"`
+		Target     uint64         `json:"target"`
+		Type       string         `json:"type"`
+		Properties map[string]any `json:"properties"`
+	} `json:"edges"`
+	Text            string `json:"text"`
+	EstimatedTokens uint32 `json:"estimated_tokens"`
+	Truncated       bool   `json:"truncated"`
+}
+
+func decodeContextResult(res *C.lattice_context_result) (ContextResult, error) {
+	var jsonPtr *C.char
+	var jsonLen C.size_t
+	if err := errorFromCode(ErrorCode(C.lattice_context_result_json(res, &jsonPtr, &jsonLen))); err != nil {
+		return ContextResult{}, err
+	}
+	raw := copyCBytes(unsafe.Pointer(jsonPtr), uint64(jsonLen))
+	var parsed rawContextJSON
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			return ContextResult{}, &Error{Code: ErrorGeneric, Message: err.Error()}
+		}
+	}
+	nodes := make([]ContextNode, 0, len(parsed.Nodes))
+	for _, n := range parsed.Nodes {
+		props := n.Properties
+		if props == nil {
+			props = map[string]any{}
+		}
+		nodes = append(nodes, ContextNode{
+			ID:         n.ID,
+			Score:      n.Score,
+			Hop:        n.Hop,
+			IsSeed:     n.IsSeed,
+			Labels:     n.Labels,
+			Properties: props,
+		})
+	}
+	edges := make([]ContextEdge, 0, len(parsed.Edges))
+	for _, e := range parsed.Edges {
+		props := e.Properties
+		if props == nil {
+			props = map[string]any{}
+		}
+		edges = append(edges, ContextEdge{
+			ID:         e.ID,
+			SourceID:   e.Source,
+			TargetID:   e.Target,
+			Type:       e.Type,
+			Properties: props,
+		})
+	}
+	return ContextResult{
+		Nodes:           nodes,
+		Edges:           edges,
+		Text:            parsed.Text,
+		EstimatedTokens: parsed.EstimatedTokens,
+		Truncated:       parsed.Truncated,
+	}, nil
+}
+
+func buildCContextOptions(opts ContextOptions, alloc *cAlloc) (C.lattice_context_options, error) {
+	var cOpts C.lattice_context_options
+	if len(opts.Query) > 0 {
+		ptr := C.CBytes([]byte(opts.Query))
+		alloc.ptrs = append(alloc.ptrs, ptr)
+		cOpts.query_text = (*C.char)(ptr)
+		cOpts.query_text_len = C.size_t(len(opts.Query))
+	}
+	if opts.FTSLabel != "" {
+		ptr, err := alloc.cString(opts.FTSLabel)
+		if err != nil {
+			return cOpts, err
+		}
+		cOpts.fts_label = ptr
+	}
+	if opts.FTSProperty != "" {
+		ptr, err := alloc.cString(opts.FTSProperty)
+		if err != nil {
+			return cOpts, err
+		}
+		cOpts.fts_property = ptr
+	}
+	if opts.VectorLabel != "" {
+		ptr, err := alloc.cString(opts.VectorLabel)
+		if err != nil {
+			return cOpts, err
+		}
+		cOpts.vector_label = ptr
+	}
+	if opts.VectorProperty != "" {
+		ptr, err := alloc.cString(opts.VectorProperty)
+		if err != nil {
+			return cOpts, err
+		}
+		cOpts.vector_property = ptr
+	}
+	if len(opts.QueryVector) > 0 {
+		byteLen := len(opts.QueryVector) * 4
+		ptr := C.malloc(C.size_t(byteLen))
+		if ptr == nil {
+			return cOpts, &Error{Code: ErrorOutOfMemory, Message: errorMessage(ErrorOutOfMemory)}
+		}
+		alloc.ptrs = append(alloc.ptrs, ptr)
+		copy(unsafe.Slice((*float32)(ptr), len(opts.QueryVector)), opts.QueryVector)
+		cOpts.query_vector = (*C.float)(ptr)
+		cOpts.query_vector_dims = C.uint32_t(len(opts.QueryVector))
+	}
+	if len(opts.Seeds) > 0 {
+		byteLen := len(opts.Seeds) * 8
+		ptr := C.malloc(C.size_t(byteLen))
+		if ptr == nil {
+			return cOpts, &Error{Code: ErrorOutOfMemory, Message: errorMessage(ErrorOutOfMemory)}
+		}
+		alloc.ptrs = append(alloc.ptrs, ptr)
+		dst := unsafe.Slice((*C.lattice_node_id)(ptr), len(opts.Seeds))
+		for i, id := range opts.Seeds {
+			dst[i] = C.lattice_node_id(id)
+		}
+		cOpts.seed_node_ids = (*C.lattice_node_id)(ptr)
+		cOpts.seed_count = C.size_t(len(opts.Seeds))
+	}
+	cOpts.damping = C.double(opts.Damping)
+	cOpts.epsilon = C.double(opts.Epsilon)
+	cOpts.max_hops = C.uint16_t(opts.MaxHops)
+	cOpts.max_nodes = C.uint32_t(opts.MaxNodes)
+	cOpts.max_tokens = C.uint32_t(opts.MaxTokens)
+	cOpts.penalize_hubs = C.bool(opts.PenalizeHubs)
+	cOpts.use_hash_embed = C.bool(opts.UseHashEmbed)
+	cOpts.active_only = C.bool(opts.ActiveOnly)
+	cOpts.has_as_of_ms = C.bool(opts.HasAsOfMS)
+	cOpts.as_of_ms = C.int64_t(opts.AsOfMS)
+	return cOpts, nil
+}
+
+func (db *DB) RetrieveContext(opts ContextOptions) (ContextResult, error) {
+	if db == nil || db.ptr == nil {
+		return ContextResult{}, &Error{Code: ErrorInvalidArg, Message: "database is closed"}
+	}
+	alloc := &cAlloc{}
+	defer alloc.freeAll()
+
+	cOpts, err := buildCContextOptions(opts, alloc)
+	if err != nil {
+		return ContextResult{}, err
+	}
+
+	var res *C.lattice_context_result
+	rc := C.lattice_retrieve_context(db.ptr, &cOpts, &res)
+	if err := errorFromCode(ErrorCode(rc)); err != nil {
+		return ContextResult{}, err
+	}
+	defer C.lattice_context_result_free(res)
+	return decodeContextResult(res)
+}
+
+func (tx *Tx) RetrieveContext(opts ContextOptions) (ContextResult, error) {
+	if tx == nil || tx.ptr == nil {
+		return ContextResult{}, &Error{Code: ErrorInvalidArg, Message: "transaction is closed"}
+	}
+	alloc := &cAlloc{}
+	defer alloc.freeAll()
+
+	cOpts, err := buildCContextOptions(opts, alloc)
+	if err != nil {
+		return ContextResult{}, err
+	}
+
+	var res *C.lattice_context_result
+	rc := C.lattice_retrieve_context_txn(tx.ptr, &cOpts, &res)
+	if err := errorFromCode(ErrorCode(rc)); err != nil {
+		return ContextResult{}, err
+	}
+	defer C.lattice_context_result_free(res)
+	return decodeContextResult(res)
 }

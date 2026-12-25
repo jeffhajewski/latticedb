@@ -576,6 +576,61 @@ public final class Database implements AutoCloseable {
         return backup(destPath.toString());
     }
 
+    /* ------------------------------------------------------------------ */
+    /* Personalized PageRank & GraphRAG Context Retrieval                  */
+    /* ------------------------------------------------------------------ */
+
+    public List<PprNode> personalizedPageRank(long[] seeds, PprOptions options) {
+        return personalizedPageRank(seeds, null, options);
+    }
+
+    public List<PprNode> personalizedPageRank(long[] seeds, double[] weights, PprOptions options) {
+        PprOptions opts = options != null ? options : new PprOptions();
+        long[] ids = seeds != null ? seeds : new long[0];
+        Object[] raw = Native.graphPpr(
+                handle(), ids, weights,
+                opts.damping(), opts.epsilon(), opts.maxHops(),
+                opts.maxResults(), opts.penalizeHubs());
+        return zipPprResults(raw);
+    }
+
+    public ContextResult retrieveContext(ContextOptions options) {
+        ContextOptions opts = options != null ? options : new ContextOptions();
+        Long asOf = opts.asOfMs();
+        Object[] raw = Native.retrieveContext(
+                handle(),
+                opts.query(),
+                opts.queryVector(),
+                opts.seeds(),
+                opts.ftsLabel(),
+                opts.ftsProperty(),
+                opts.vectorLabel(),
+                opts.vectorProperty(),
+                opts.useHashEmbed(),
+                opts.damping(),
+                opts.epsilon(),
+                opts.maxHops(),
+                opts.maxNodes(),
+                opts.maxTokens(),
+                opts.penalizeHubs(),
+                opts.activeOnly(),
+                asOf != null,
+                asOf != null ? asOf : 0L);
+        return ContextResult.fromNative(raw);
+    }
+
+    static List<PprNode> zipPprResults(Object[] raw) {
+        long[] ids = (long[]) raw[0];
+        double[] scores = (double[]) raw[1];
+        int[] hops = (int[]) raw[2];
+        boolean[] isSeeds = (boolean[]) raw[3];
+        List<PprNode> out = new ArrayList<>(ids.length);
+        for (int i = 0; i < ids.length; i++) {
+            out.add(new PprNode(ids[i], scores[i], hops[i], isSeeds[i]));
+        }
+        return out;
+    }
+
     @Override
     public String toString() {
         return "Database[path=" + path + ", open=" + isOpen() + "]";

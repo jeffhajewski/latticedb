@@ -291,3 +291,68 @@ func (o FTSSearchOptions) withDefaults() FTSSearchOptions {
 	}
 	return o
 }
+
+type PPRSeed struct {
+	NodeID NodeID
+	Weight float64
+}
+
+type PPROptions struct {
+	Damping      float64
+	Epsilon      float64
+	MaxHops      uint16
+	MaxResults   uint32
+	PenalizeHubs bool
+}
+
+type PPRNode struct {
+	NodeID NodeID
+	Score  float64
+	Hop    uint16
+	IsSeed bool
+}
+
+type ContextOptions struct {
+	Query             string
+	QueryVector       []float32
+	Seeds             []NodeID
+	FTSLabel          string
+	FTSProperty       string
+	VectorLabel       string
+	VectorProperty    string
+	UseHashEmbed      bool
+	Damping           float64
+	Epsilon           float64
+	MaxHops           uint16
+	MaxNodes          uint32
+	MaxTokens         uint32
+	PenalizeHubs      bool
+	DisableHubPenalty bool
+	ActiveOnly        bool
+	AsOfMS            *int64
+}
+
+type ContextNode struct {
+	ID         NodeID
+	Score      float64
+	Hop        uint16
+	IsSeed     bool
+	Labels     []string
+	Properties map[string]Value
+}
+
+type ContextEdge struct {
+	ID         EdgeID
+	SourceID   NodeID
+	TargetID   NodeID
+	Type       string
+	Properties map[string]Value
+}
+
+type ContextResult struct {
+	Nodes           []ContextNode
+	Edges           []ContextEdge
+	Text            string
+	EstimatedTokens uint32
+	Truncated       bool
+}

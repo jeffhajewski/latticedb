@@ -2704,3 +2704,357 @@ Java_io_latticedb_Native_embeddingClientFree(JNIEnv *env, jclass cls,
     if (client_handle == 0) return;
     lattice_embedding_client_free((lattice_embedding_client *)(uintptr_t)client_handle);
 }
+
+/* ------------------------------------------------------------------ */
+/* Personalized PageRank & GraphRAG Context Retrieval                  */
+/* ------------------------------------------------------------------ */
+
+static jobjectArray run_graph_ppr(JNIEnv *env, jlong handle, int is_txn,
+                                  jlongArray seed_ids, jdoubleArray seed_weights,
+                                  jdouble damping, jdouble epsilon,
+                                  jint max_hops, jint max_results,
+                                  jboolean penalize_hubs) {
+    if (max_hops < 0 || max_hops > 65535 || max_results < 0) {
+        throw_lattice(env, LATTICE_ERROR_INVALID_ARG);
+        return NULL;
+    }
+    jsize count = seed_ids ? (*env)->GetArrayLength(env, seed_ids) : 0;
+    if (seed_weights != NULL && (*env)->GetArrayLength(env, seed_weights) != count) {
+        throw_lattice(env, LATTICE_ERROR_INVALID_ARG);
+        return NULL;
+    }
+
+    lattice_node_id *ids_c = NULL;
+    double *weights_c = NULL;
+    if (count > 0) {
+        ids_c = (lattice_node_id *)malloc(sizeof(lattice_node_id) * (size_t)count);
+        if (ids_c == NULL) { throw_lattice(env, LATTICE_ERROR_OUT_OF_MEMORY); return NULL; }
+        jlong *tmp = (jlong *)malloc(sizeof(jlong) * (size_t)count);
+        if (tmp == NULL) {
+            free(ids_c);
+            throw_lattice(env, LATTICE_ERROR_OUT_OF_MEMORY);
+            return NULL;
+        }
+        (*env)->GetLongArrayRegion(env, seed_ids, 0, count, tmp);
+        for (jsize i = 0; i < count; i++) ids_c[i] = (lattice_node_id)tmp[i];
+        free(tmp);
+
+        if (seed_weights != NULL) {
+            weights_c = (double *)malloc(sizeof(double) * (size_t)count);
+            if (weights_c == NULL) {
+                free(ids_c);
+                throw_lattice(env, LATTICE_ERROR_OUT_OF_MEMORY);
+                return NULL;
+            }
+            (*env)->GetDoubleArrayRegion(env, seed_weights, 0, count, weights_c);
+        }
+    }
+
+    lattice_ppr_result *res = NULL;
+    lattice_error rc;
+    if (is_txn) {
+        rc = lattice_graph_ppr_txn((lattice_txn *)(uintptr_t)handle,
+            ids_c, weights_c, (size_t)count, (double)damping, (double)epsilon,
+            (uint16_t)max_hops, (uint32_t)max_results, penalize_hubs ? true : false, &res);
+    } else {
+        rc = lattice_graph_ppr((lattice_database *)(uintptr_t)handle,
+            ids_c, weights_c, (size_t)count, (double)damping, (double)epsilon,
+            (uint16_t)max_hops, (uint32_t)max_results, penalize_hubs ? true : false, &res);
+    }
+    free(ids_c);
+    free(weights_c);
+    if (!check(env, rc)) return NULL;
+
+    uint32_t n = res ? lattice_ppr_result_count(res) : 0;
+    size_t alloc_n = n > 0 ? (size_t)n : 1;
+    jlong *out_ids = (jlong *)malloc(sizeof(jlong) * alloc_n);
+    jdouble *out_scores = (jdouble *)malloc(sizeof(jdouble) * alloc_n);
+    jint *out_hops = (jint *)malloc(sizeof(jint) * alloc_n);
+    jboolean *out_seeds = (jboolean *)malloc(sizeof(jboolean) * alloc_n);
+    if (!out_ids || !out_scores || !out_hops || !out_seeds) {
+        free(out_ids); free(out_scores); free(out_hops); free(out_seeds);
+        lattice_ppr_result_free(res);
+        throw_lattice(env, LATTICE_ERROR_OUT_OF_MEMORY);
+        return NULL;
+    }
+
+    for (uint32_t i = 0; i < n; i++) {
+        lattice_node_id nid = 0;
+        double score = 0.0;
+        uint16_t hop = 0;
+        bool is_seed = false;
+        lattice_ppr_result_get(res, i, &nid, &score, &hop, &is_seed);
+        out_ids[i] = (jlong)nid;
+        out_scores[i] = (jdouble)score;
+        out_hops[i] = (jint)hop;
+        out_seeds[i] = is_seed ? JNI_TRUE : JNI_FALSE;
+    }
+    lattice_ppr_result_free(res);
+
+    jlongArray j_ids = (*env)->NewLongArray(env, (jsize)n);
+    jdoubleArray j_scores = (*env)->NewDoubleArray(env, (jsize)n);
+    jintArray j_hops = (*env)->NewIntArray(env, (jsize)n);
+    jbooleanArray j_seeds = (*env)->NewBooleanArray(env, (jsize)n);
+    if (!j_ids || !j_scores || !j_hops || !j_seeds) {
+        free(out_ids); free(out_scores); free(out_hops); free(out_seeds);
+        return NULL;
+    }
+    if (n > 0) {
+        (*env)->SetLongArrayRegion(env, j_ids, 0, (jsize)n, out_ids);
+        (*env)->SetDoubleArrayRegion(env, j_scores, 0, (jsize)n, out_scores);
+        (*env)->SetIntArrayRegion(env, j_hops, 0, (jsize)n, out_hops);
+        (*env)->SetBooleanArrayRegion(env, j_seeds, 0, (jsize)n, out_seeds);
+    }
+    free(out_ids); free(out_scores); free(out_hops); free(out_seeds);
+
+    jobjectArray out = (*env)->NewObjectArray(env, 4, CLS_OBJECT, NULL);
+    if (out == NULL) return NULL;
+    (*env)->SetObjectArrayElement(env, out, 0, j_ids);
+    (*env)->SetObjectArrayElement(env, out, 1, j_scores);
+    (*env)->SetObjectArrayElement(env, out, 2, j_hops);
+    (*env)->SetObjectArrayElement(env, out, 3, j_seeds);
+    return out;
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_io_latticedb_Native_graphPpr(JNIEnv *env, jclass cls, jlong db_handle,
+                                  jlongArray seed_ids, jdoubleArray seed_weights,
+                                  jdouble damping, jdouble epsilon,
+                                  jint max_hops, jint max_results,
+                                  jboolean penalize_hubs) {
+    init_cache(env); (void)cls;
+    return run_graph_ppr(env, db_handle, 0, seed_ids, seed_weights,
+                         damping, epsilon, max_hops, max_results, penalize_hubs);
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_io_latticedb_Native_graphPprTxn(JNIEnv *env, jclass cls, jlong txn_handle,
+                                     jlongArray seed_ids, jdoubleArray seed_weights,
+                                     jdouble damping, jdouble epsilon,
+                                     jint max_hops, jint max_results,
+                                     jboolean penalize_hubs) {
+    init_cache(env); (void)cls;
+    return run_graph_ppr(env, txn_handle, 1, seed_ids, seed_weights,
+                         damping, epsilon, max_hops, max_results, penalize_hubs);
+}
+
+static jobjectArray run_retrieve_context(
+        JNIEnv *env, jlong handle, int is_txn,
+        jstring query, jfloatArray query_vec, jlongArray seeds,
+        jstring fts_label, jstring fts_prop, jstring vec_label, jstring vec_prop,
+        jboolean use_hash_embed, jdouble damping, jdouble epsilon,
+        jint max_hops, jint max_nodes, jint max_tokens,
+        jboolean penalize_hubs, jboolean active_only,
+        jboolean has_as_of_ms, jlong as_of_ms) {
+    size_t q_len = 0, dummy = 0;
+    char *q_c = query ? jstring_to_utf8(env, query, &q_len) : NULL;
+    if ((*env)->ExceptionCheck(env)) { free(q_c); return NULL; }
+    char *fl_c = fts_label ? jstring_to_utf8(env, fts_label, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) { free(q_c); free(fl_c); return NULL; }
+    char *fp_c = fts_prop ? jstring_to_utf8(env, fts_prop, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) { free(q_c); free(fl_c); free(fp_c); return NULL; }
+    char *vl_c = vec_label ? jstring_to_utf8(env, vec_label, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) { free(q_c); free(fl_c); free(fp_c); free(vl_c); return NULL; }
+    char *vp_c = vec_prop ? jstring_to_utf8(env, vec_prop, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) {
+        free(q_c); free(fl_c); free(fp_c); free(vl_c); free(vp_c);
+        return NULL;
+    }
+
+    jsize v_dims = query_vec ? (*env)->GetArrayLength(env, query_vec) : 0;
+    float *vec_c = NULL;
+    if (v_dims > 0) {
+        vec_c = (float *)malloc(sizeof(float) * (size_t)v_dims);
+        if (vec_c == NULL) {
+            free(q_c); free(fl_c); free(fp_c); free(vl_c); free(vp_c);
+            throw_lattice(env, LATTICE_ERROR_OUT_OF_MEMORY);
+            return NULL;
+        }
+        (*env)->GetFloatArrayRegion(env, query_vec, 0, v_dims, vec_c);
+    }
+
+    jsize s_count = seeds ? (*env)->GetArrayLength(env, seeds) : 0;
+    lattice_node_id *seeds_c = NULL;
+    if (s_count > 0) {
+        seeds_c = (lattice_node_id *)malloc(sizeof(lattice_node_id) * (size_t)s_count);
+        jlong *tmp = (jlong *)malloc(sizeof(jlong) * (size_t)s_count);
+        if (!seeds_c || !tmp) {
+            free(seeds_c); free(tmp); free(vec_c);
+            free(q_c); free(fl_c); free(fp_c); free(vl_c); free(vp_c);
+            throw_lattice(env, LATTICE_ERROR_OUT_OF_MEMORY);
+            return NULL;
+        }
+        (*env)->GetLongArrayRegion(env, seeds, 0, s_count, tmp);
+        for (jsize i = 0; i < s_count; i++) seeds_c[i] = (lattice_node_id)tmp[i];
+        free(tmp);
+    }
+
+    lattice_context_options opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.query_text = q_c;
+    opts.query_text_len = q_len;
+    opts.fts_label = fl_c;
+    opts.fts_property = fp_c;
+    opts.query_vector = vec_c;
+    opts.query_vector_dims = (uint32_t)v_dims;
+    opts.vector_label = vl_c;
+    opts.vector_property = vp_c;
+    opts.seed_node_ids = seeds_c;
+    opts.seed_count = (size_t)s_count;
+    opts.damping = (double)damping;
+    opts.epsilon = (double)epsilon;
+    opts.max_hops = (uint16_t)(max_hops < 0 ? 0 : max_hops);
+    opts.max_nodes = (uint32_t)(max_nodes < 0 ? 0 : max_nodes);
+    opts.max_tokens = (uint32_t)(max_tokens < 0 ? 0 : max_tokens);
+    opts.penalize_hubs = penalize_hubs ? true : false;
+    opts.use_hash_embed = use_hash_embed ? true : false;
+    opts.active_only = active_only ? true : false;
+    opts.has_as_of_ms = has_as_of_ms ? true : false;
+    opts.as_of_ms = (int64_t)as_of_ms;
+
+    lattice_context_result *res = NULL;
+    lattice_error rc;
+    if (is_txn) {
+        rc = lattice_retrieve_context_txn((lattice_txn *)(uintptr_t)handle, &opts, &res);
+    } else {
+        rc = lattice_retrieve_context((lattice_database *)(uintptr_t)handle, &opts, &res);
+    }
+
+    free(seeds_c); free(vec_c);
+    free(q_c); free(fl_c); free(fp_c); free(vl_c); free(vp_c);
+    if (!check(env, rc)) return NULL;
+
+    uint32_t n_nodes = lattice_context_result_node_count(res);
+    size_t an = n_nodes > 0 ? (size_t)n_nodes : 1;
+    jlong *n_ids = (jlong *)malloc(sizeof(jlong) * an);
+    jdouble *n_scores = (jdouble *)malloc(sizeof(jdouble) * an);
+    jint *n_hops = (jint *)malloc(sizeof(jint) * an);
+    jboolean *n_seeds = (jboolean *)malloc(sizeof(jboolean) * an);
+
+    uint32_t n_edges = lattice_context_result_edge_count(res);
+    size_t ae = n_edges > 0 ? (size_t)n_edges : 1;
+    jlong *e_ids = (jlong *)malloc(sizeof(jlong) * ae);
+    jlong *e_srcs = (jlong *)malloc(sizeof(jlong) * ae);
+    jlong *e_tgts = (jlong *)malloc(sizeof(jlong) * ae);
+
+    if (!n_ids || !n_scores || !n_hops || !n_seeds || !e_ids || !e_srcs || !e_tgts) {
+        free(n_ids); free(n_scores); free(n_hops); free(n_seeds);
+        free(e_ids); free(e_srcs); free(e_tgts);
+        lattice_context_result_free(res);
+        throw_lattice(env, LATTICE_ERROR_OUT_OF_MEMORY);
+        return NULL;
+    }
+
+    for (uint32_t i = 0; i < n_nodes; i++) {
+        lattice_node_id nid = 0;
+        double score = 0.0;
+        uint16_t hop = 0;
+        bool is_seed = false;
+        lattice_context_result_get_node(res, i, &nid, &score, &hop, &is_seed);
+        n_ids[i] = (jlong)nid;
+        n_scores[i] = (jdouble)score;
+        n_hops[i] = (jint)hop;
+        n_seeds[i] = is_seed ? JNI_TRUE : JNI_FALSE;
+    }
+
+    jobjectArray j_etypes = (*env)->NewObjectArray(env, (jsize)n_edges, CLS_STRING, NULL);
+    for (uint32_t i = 0; i < n_edges; i++) {
+        lattice_edge_id eid = 0;
+        lattice_node_id src = 0, tgt = 0;
+        const char *et = NULL;
+        uint32_t et_len = 0;
+        lattice_context_result_get_edge(res, i, &eid, &src, &tgt, &et, &et_len);
+        e_ids[i] = (jlong)eid;
+        e_srcs[i] = (jlong)src;
+        e_tgts[i] = (jlong)tgt;
+        if (j_etypes != NULL) {
+            jstring js = utf8_to_jstring(env, et ? et : "", (size_t)et_len);
+            (*env)->SetObjectArrayElement(env, j_etypes, (jsize)i, js);
+            if (js) (*env)->DeleteLocalRef(env, js);
+        }
+    }
+
+    const char *text_ptr = NULL, *json_ptr = NULL;
+    size_t text_len = 0, json_len = 0;
+    uint32_t est_tokens = 0;
+    bool is_trunc = false;
+    lattice_context_result_text(res, &text_ptr, &text_len);
+    lattice_context_result_json(res, &json_ptr, &json_len);
+    lattice_context_result_stats(res, &est_tokens, &is_trunc);
+
+    jstring j_text = utf8_to_jstring(env, text_ptr ? text_ptr : "", text_len);
+    jstring j_json = utf8_to_jstring(env, json_ptr ? json_ptr : "{}", json_len);
+    lattice_context_result_free(res);
+
+    jlongArray j_nids = (*env)->NewLongArray(env, (jsize)n_nodes);
+    jdoubleArray j_nscores = (*env)->NewDoubleArray(env, (jsize)n_nodes);
+    jintArray j_nhops = (*env)->NewIntArray(env, (jsize)n_nodes);
+    jbooleanArray j_nseeds = (*env)->NewBooleanArray(env, (jsize)n_nodes);
+    if (n_nodes > 0 && j_nids && j_nscores && j_nhops && j_nseeds) {
+        (*env)->SetLongArrayRegion(env, j_nids, 0, (jsize)n_nodes, n_ids);
+        (*env)->SetDoubleArrayRegion(env, j_nscores, 0, (jsize)n_nodes, n_scores);
+        (*env)->SetIntArrayRegion(env, j_nhops, 0, (jsize)n_nodes, n_hops);
+        (*env)->SetBooleanArrayRegion(env, j_nseeds, 0, (jsize)n_nodes, n_seeds);
+    }
+
+    jlongArray j_eids = (*env)->NewLongArray(env, (jsize)n_edges);
+    jlongArray j_esrcs = (*env)->NewLongArray(env, (jsize)n_edges);
+    jlongArray j_etgts = (*env)->NewLongArray(env, (jsize)n_edges);
+    if (n_edges > 0 && j_eids && j_esrcs && j_etgts) {
+        (*env)->SetLongArrayRegion(env, j_eids, 0, (jsize)n_edges, e_ids);
+        (*env)->SetLongArrayRegion(env, j_esrcs, 0, (jsize)n_edges, e_srcs);
+        (*env)->SetLongArrayRegion(env, j_etgts, 0, (jsize)n_edges, e_tgts);
+    }
+
+    free(n_ids); free(n_scores); free(n_hops); free(n_seeds);
+    free(e_ids); free(e_srcs); free(e_tgts);
+
+    jobject j_tokens = (*env)->NewObject(env, CLS_INTEGER, MID_INT_INIT, (jint)est_tokens);
+    jobject j_trunc = (*env)->NewObject(env, CLS_BOOL, MID_BOOL_INIT, is_trunc ? JNI_TRUE : JNI_FALSE);
+
+    jobjectArray out = (*env)->NewObjectArray(env, 12, CLS_OBJECT, NULL);
+    if (out == NULL) return NULL;
+    (*env)->SetObjectArrayElement(env, out, 0, j_nids);
+    (*env)->SetObjectArrayElement(env, out, 1, j_nscores);
+    (*env)->SetObjectArrayElement(env, out, 2, j_nhops);
+    (*env)->SetObjectArrayElement(env, out, 3, j_nseeds);
+    (*env)->SetObjectArrayElement(env, out, 4, j_eids);
+    (*env)->SetObjectArrayElement(env, out, 5, j_esrcs);
+    (*env)->SetObjectArrayElement(env, out, 6, j_etgts);
+    (*env)->SetObjectArrayElement(env, out, 7, j_etypes);
+    (*env)->SetObjectArrayElement(env, out, 8, j_text);
+    (*env)->SetObjectArrayElement(env, out, 9, j_json);
+    (*env)->SetObjectArrayElement(env, out, 10, j_tokens);
+    (*env)->SetObjectArrayElement(env, out, 11, j_trunc);
+    return out;
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_io_latticedb_Native_retrieveContext(
+        JNIEnv *env, jclass cls, jlong db_handle,
+        jstring query, jfloatArray query_vec, jlongArray seeds,
+        jstring fts_label, jstring fts_prop, jstring vec_label, jstring vec_prop,
+        jboolean use_hash_embed, jdouble damping, jdouble epsilon,
+        jint max_hops, jint max_nodes, jint max_tokens,
+        jboolean penalize_hubs, jboolean active_only,
+        jboolean has_as_of_ms, jlong as_of_ms) {
+    init_cache(env); (void)cls;
+    return run_retrieve_context(env, db_handle, 0, query, query_vec, seeds,
+        fts_label, fts_prop, vec_label, vec_prop, use_hash_embed, damping, epsilon,
+        max_hops, max_nodes, max_tokens, penalize_hubs, active_only, has_as_of_ms, as_of_ms);
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_io_latticedb_Native_retrieveContextTxn(
+        JNIEnv *env, jclass cls, jlong txn_handle,
+        jstring query, jfloatArray query_vec, jlongArray seeds,
+        jstring fts_label, jstring fts_prop, jstring vec_label, jstring vec_prop,
+        jboolean use_hash_embed, jdouble damping, jdouble epsilon,
+        jint max_hops, jint max_nodes, jint max_tokens,
+        jboolean penalize_hubs, jboolean active_only,
+        jboolean has_as_of_ms, jlong as_of_ms) {
+    init_cache(env); (void)cls;
+    return run_retrieve_context(env, txn_handle, 1, query, query_vec, seeds,
+        fts_label, fts_prop, vec_label, vec_prop, use_hash_embed, damping, epsilon,
+        max_hops, max_nodes, max_tokens, penalize_hubs, active_only, has_as_of_ms, as_of_ms);
+}

@@ -27,6 +27,10 @@ from latticedb.types import (
     ChangefeedStatus,
     CheckpointStats,
     BackupStats,
+    PprNode,
+    ContextNode,
+    ContextEdge,
+    ContextResult,
 )
 from latticedb.embedding import (
     hash_embed as _hash_embed,
@@ -115,6 +119,10 @@ __all__ = [
     "ChangefeedStatus",
     "CheckpointStats",
     "BackupStats",
+    "PprNode",
+    "ContextNode",
+    "ContextEdge",
+    "ContextResult",
     # Exceptions
     "LatticeError",
     "LatticeIOError",

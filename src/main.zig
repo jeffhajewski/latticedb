@@ -190,6 +190,7 @@ comptime {
     _ = &c_api.lattice_stream_set_offset;
     _ = &c_api.lattice_stream_trim;
     _ = &c_api.lattice_database_backup;
+    _ = &c_api.lattice_database_fork;
     _ = &c_api.lattice_graph_ppr;
     _ = &c_api.lattice_graph_ppr_txn;
     _ = &c_api.lattice_ppr_result_count;

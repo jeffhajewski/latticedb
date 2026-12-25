@@ -2045,6 +2045,28 @@ pub export fn lattice_database_backup(
     return .ok;
 }
 
+/// Create an instant Copy-on-Write writable in-memory fork of `db`.
+pub export fn lattice_database_fork(
+    db: ?*lattice_database,
+    fork_out: ?*?*lattice_database,
+) lattice_error {
+    const out = fork_out orelse return .err_invalid_arg;
+    out.* = null;
+
+    const handle = acquireDb(db) orelse return .err_invalid_arg;
+    defer releaseDb(handle);
+
+    const forked_db = blk: {
+        handle.rwlock.lock();
+        defer handle.rwlock.unlock();
+        const active = ensureActiveDbLocked(handle);
+        if (active != .ok) return active;
+        break :blk handle.db.fork(global_allocator) catch |err| return mapDatabaseError(err);
+    };
+
+    return adoptDatabase(forked_db, out);
+}
+
 /// Wake every `lattice_stream_read` waiting on this database and wait for them
 /// to leave, so the database is not freed under them. Called by close with
 /// `mutex` held and the handle already marked closed, which is what the

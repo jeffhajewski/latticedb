@@ -230,6 +230,8 @@ final class Native {
     /** Returns long[4]: bytesCopied, pagesCopied, pagesFlushed, durationNs. */
     static native long[] backup(long db, String destPath);
 
+    static native long fork(long db);
+
     /* Embedding helpers */
     static native float[] hashEmbed(String text, int dimensions);
 

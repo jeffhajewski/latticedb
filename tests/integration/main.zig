@@ -42,6 +42,7 @@ const lbl_bulk_apply_test = @import("lbl_bulk_apply_test.zig");
 const lvi_scoped_vector_test = @import("lvi_scoped_vector_test.zig");
 const mcp_test = @import("mcp_test.zig");
 const context_retrieval_test = @import("context_retrieval_test.zig");
+const fork_test = @import("fork_test.zig");
 
 // Re-export tests from all modules
 test {
@@ -105,6 +106,7 @@ test {
     _ = lvi_scoped_vector_test;
     _ = mcp_test;
     _ = context_retrieval_test;
+    _ = fork_test;
 }
 
 test "integration test runner initialized" {

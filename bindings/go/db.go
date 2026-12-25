@@ -783,6 +783,25 @@ func (db *DB) RetrieveContext(opts ContextOptions) (ContextResult, error) {
 	return convertContextResult(rawRes), nil
 }
 
+// Fork creates an instant Copy-on-Write writable in-memory fork of db.
+func (db *DB) Fork() (*DB, error) {
+	if db == nil || db.raw == nil {
+		return nil, ErrDatabaseClosed
+	}
+	rawFork, err := db.raw.Fork()
+	if err != nil {
+		return nil, wrapError(err)
+	}
+	forkOpts := db.options
+	forkOpts.Create = false
+	forkOpts.ReadOnly = false
+	return &DB{
+		path:    ":memory:",
+		options: forkOpts,
+		raw:     rawFork,
+	}, nil
+}
+
 func toCGOContextOptions(opts ContextOptions) cgobridge.ContextOptions {
 	seeds := make([]uint64, len(opts.Seeds))
 	for i, id := range opts.Seeds {

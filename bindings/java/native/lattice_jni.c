@@ -2705,6 +2705,16 @@ Java_io_latticedb_Native_embeddingClientFree(JNIEnv *env, jclass cls,
     lattice_embedding_client_free((lattice_embedding_client *)(uintptr_t)client_handle);
 }
 
+JNIEXPORT jlong JNICALL
+Java_io_latticedb_Native_fork(JNIEnv *env, jclass cls, jlong db_handle) {
+    init_cache(env); (void)cls;
+    lattice_database *forked = NULL;
+    lattice_error rc = lattice_database_fork(
+        (lattice_database *)(uintptr_t)db_handle, &forked);
+    if (!check(env, rc)) return 0;
+    return (jlong)(uintptr_t)forked;
+}
+
 /* ------------------------------------------------------------------ */
 /* Personalized PageRank & GraphRAG Context Retrieval                  */
 /* ------------------------------------------------------------------ */

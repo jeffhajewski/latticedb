@@ -491,6 +491,22 @@ lattice_error lattice_database_backup(
     lattice_backup_stats* stats_out
 );
 
+/* Create an instant Copy-on-Write writable in-memory fork of `db`.
+ *
+ * Works across `:memory:`, deserialized, read-only, and file-backed databases
+ * (as well as forks of forks). Unmodified 4 KB pages are shared via atomic
+ * reference counting or faulted lazily from the parent's file; mutations on
+ * either side copy only the modified 4 KB pages and never write back to the
+ * parent or its disk file. Both handles have independent lifetimes and may be
+ * closed in any order.
+ *
+ * Active read-only transactions on `db` do not conflict; an open read-write
+ * transaction returns LATTICE_ERROR_LOCK_TIMEOUT. */
+lattice_error lattice_database_fork(
+    lattice_database* db,
+    lattice_database** fork_out
+);
+
 /*
  * Transaction operations
  */

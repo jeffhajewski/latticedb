@@ -2495,3 +2495,14 @@ func (tx *Tx) RetrieveContext(opts ContextOptions) (ContextResult, error) {
 	defer C.lattice_context_result_free(res)
 	return decodeContextResult(res)
 }
+
+func (db *DB) Fork() (*DB, error) {
+	if db == nil || db.ptr == nil {
+		return nil, &Error{Code: ErrorInvalidArg, Message: "database is closed"}
+	}
+	var forkPtr *C.lattice_database
+	if err := errorFromCode(ErrorCode(C.lattice_database_fork(db.ptr, &forkPtr))); err != nil {
+		return nil, err
+	}
+	return &DB{ptr: forkPtr}, nil
+}

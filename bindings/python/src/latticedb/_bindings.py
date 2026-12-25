@@ -655,6 +655,7 @@ class LatticeLib:
         self._has_packed_query = hasattr(self._lib, "lattice_query_execute_packed")
         self._has_scoped_vector_index = hasattr(self._lib, "lattice_node_vector_index_create")
         self._has_backup = hasattr(self._lib, "lattice_database_backup")
+        self._has_fork = hasattr(self._lib, "lattice_database_fork")
         self._has_context_retrieval = hasattr(self._lib, "lattice_retrieve_context")
         self._setup_functions()
 
@@ -783,6 +784,13 @@ class LatticeLib:
                 POINTER(LatticeBackupStats),
             ]
             self._lib.lattice_database_backup.restype = c_int
+
+        if self._has_fork:
+            self._lib.lattice_database_fork.argtypes = [
+                LatticeDatabase,
+                POINTER(LatticeDatabase),
+            ]
+            self._lib.lattice_database_fork.restype = c_int
 
         # lattice_begin
         self._lib.lattice_begin.argtypes = [

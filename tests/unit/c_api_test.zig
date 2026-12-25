@@ -4956,3 +4956,102 @@ test "c_api: personalized pagerank and hybrid budgeted context retrieval" {
     try std.testing.expect(est_tokens > 0);
     try std.testing.expect(!is_trunc);
 }
+
+test "c_api: lattice_database_fork parallel speculative branches over disk database" {
+    const path = "/tmp/lattice_capi_fork_parallel.db";
+    @import("compat").fs.cwd().deleteFile(path) catch {};
+    @import("compat").fs.cwd().deleteFile(path ++ "-wal") catch {};
+    defer {
+        @import("compat").fs.cwd().deleteFile(path) catch {};
+        @import("compat").fs.cwd().deleteFile(path ++ "-wal") catch {};
+    }
+
+    var opts = c_api.lattice_open_options_v2{ .create = true };
+    var db: ?*lattice_database = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_open_v2(path, &opts, &db));
+    var db_open = true;
+    defer if (db_open) {
+        _ = c_api.lattice_close(db);
+    };
+
+    {
+        var txn: ?*lattice_txn = null;
+        try std.testing.expectEqual(lattice_error.ok, c_api.lattice_begin(db, .read_write, &txn));
+        for (0..25) |i| {
+            var nid: lattice_node_id = 0;
+            try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_create(txn, "Item", &nid));
+            var v = intVal(@intCast(i));
+            try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_set_property(txn, nid, "idx", &v));
+        }
+        // Active write transaction blocks fork with err_lock_timeout.
+        var blocked: ?*lattice_database = null;
+        try std.testing.expectEqual(lattice_error.err_lock_timeout, c_api.lattice_database_fork(db, &blocked));
+        try std.testing.expectEqual(lattice_error.ok, c_api.lattice_commit(txn));
+    }
+
+    // Spawn 4 speculative forks and run concurrent write workloads on 4 OS threads while parent also mutates & closes!
+    var forks: [4]?*lattice_database = .{ null, null, null, null };
+    for (0..4) |i| {
+        try std.testing.expectEqual(lattice_error.ok, c_api.lattice_database_fork(db, &forks[i]));
+    }
+    defer for (forks) |f| {
+        if (f != null) _ = c_api.lattice_close(f);
+    };
+
+    const BranchWorker = struct {
+        fork_db: ?*lattice_database,
+        branch_id: i64,
+        ok: bool = false,
+
+        fn run(self: *@This()) void {
+            var txn: ?*lattice_txn = null;
+            if (c_api.lattice_begin(self.fork_db, .read_write, &txn) != .ok) return;
+            for (0..10) |_| {
+                var nid: lattice_node_id = 0;
+                if (c_api.lattice_node_create(txn, "Item", &nid) != .ok) return;
+                var b = intVal(self.branch_id);
+                if (c_api.lattice_node_set_property(txn, nid, "branch", &b) != .ok) return;
+            }
+            if (c_api.lattice_commit(txn) != .ok) return;
+
+            var q: ?*lattice_query = null;
+            if (c_api.lattice_query_prepare(self.fork_db, "MATCH (n:Item) RETURN count(n)", &q) != .ok) return;
+            defer c_api.lattice_query_free(q);
+
+            var rtxn: ?*lattice_txn = null;
+            if (c_api.lattice_begin(self.fork_db, .read_only, &rtxn) != .ok) return;
+            defer _ = c_api.lattice_rollback(rtxn);
+
+            var res: ?*lattice_result = null;
+            if (c_api.lattice_query_execute(q, rtxn, &res) != .ok) return;
+            defer c_api.lattice_result_free(res);
+
+            if (!c_api.lattice_result_next(res)) return;
+            var cell: lattice_value = undefined;
+            if (c_api.lattice_result_get(res, 0, &cell) != .ok) return;
+            self.ok = (cell.value_type == .int and cell.data.int_val == 35);
+        }
+    };
+
+    var workers: [4]BranchWorker = undefined;
+    var threads: [4]std.Thread = undefined;
+    for (0..4) |i| {
+        workers[i] = .{ .fork_db = forks[i], .branch_id = @intCast(i + 1) };
+        threads[i] = try std.Thread.spawn(.{}, BranchWorker.run, .{&workers[i]});
+    }
+
+    // Concurrently mutate & checkpoint the parent disk database, then close it!
+    {
+        var ptxn: ?*lattice_txn = null;
+        try std.testing.expectEqual(lattice_error.ok, c_api.lattice_begin(db, .read_write, &ptxn));
+        var extra: lattice_node_id = 0;
+        try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_create(ptxn, "ParentOnly", &extra));
+        try std.testing.expectEqual(lattice_error.ok, c_api.lattice_commit(ptxn));
+        try std.testing.expectEqual(lattice_error.ok, c_api.lattice_checkpoint(db, .truncate, null));
+        try std.testing.expectEqual(lattice_error.ok, c_api.lattice_close(db));
+        db_open = false;
+    }
+
+    for (threads) |th| th.join();
+    for (workers) |w| try std.testing.expect(w.ok);
+}

@@ -707,6 +707,30 @@ export class Database {
   }
 
   /**
+   * Create an instant Copy-on-Write writable in-memory fork of this database.
+   *
+   * Works across `:memory:`, deserialized, read-only, and file-backed databases
+   * (as well as forks of forks). Unmodified 4 KB pages are shared via atomic
+   * reference counting or faulted lazily from disk; mutations on either side copy
+   * only the modified pages and never affect the other handle or disk.
+   */
+  async fork(): Promise<Database> {
+    this.ensureOpen();
+    const forkHandle = this.ffi!.fork(this.dbHandle!);
+    const forked = Object.create(Database.prototype) as Database;
+    const maybeBorrowed = (this as unknown as { borrowed?: Uint8Array | null }).borrowed ?? null;
+    Object.assign(forked, {
+      path: ':memory:',
+      options: { ...this.options, create: false, readOnly: false },
+      ffi: this.ffi,
+      dbHandle: forkHandle,
+      closed: false,
+      borrowed: maybeBorrowed,
+    });
+    return forked;
+  }
+
+  /**
    * Run Forward-Push Local Personalized PageRank over the live graph.
    */
   async personalizedPageRank(

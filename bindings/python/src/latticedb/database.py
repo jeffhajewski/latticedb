@@ -1442,6 +1442,48 @@ class Database:
         """Return True if the database is open."""
         return self._handle is not None and not self._closed
 
+    def fork(self) -> "Database":
+        """Create an instant Copy-on-Write writable in-memory fork of this database.
+
+        Works across ``:memory:``, deserialized, read-only, and file-backed databases
+        (as well as forks of forks). Unmodified 4 KB pages are shared via atomic
+        reference counting or faulted lazily from disk; mutations on either side copy
+        only the modified pages and never affect the other handle or disk.
+        """
+        if self._handle is None or self._closed:
+            raise RuntimeError("Database is not open")
+        lib = get_lib()
+        if not getattr(lib, "_has_fork", False):
+            raise LatticeUnsupportedError(
+                "the native library does not support fork",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+
+        fork_ptr = c_void_p()
+        code = lib._lib.lattice_database_fork(self._handle, byref(fork_ptr))
+        check_error(code)
+
+        forked = Database.__new__(Database)
+        forked._path = Path(":memory:")
+        forked._create = False
+        forked._read_only = False
+        forked._cache_size_mb = self._cache_size_mb
+        forked._enable_wal = self._enable_wal
+        forked._enable_adjacency_cache = self._enable_adjacency_cache
+        forked._enable_vectors = self._enable_vectors
+        forked._vector_dimensions = self._vector_dimensions
+        forked._lock = False
+        forked._sync_mode = self._sync_mode
+        forked._full_fsync = self._full_fsync
+        forked._vector_metric = self._vector_metric
+        forked._vector_m = self._vector_m
+        forked._vector_ef_construction = self._vector_ef_construction
+        forked._changefeed_retention = self._changefeed_retention
+        forked._handle = fork_ptr
+        forked._closed = False
+        forked._borrowed = getattr(self, "_borrowed", None)
+        return forked
+
     def personalized_pagerank(
         self,
         seeds: Union[Sequence[int], Mapping[int, float]],

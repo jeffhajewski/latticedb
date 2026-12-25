@@ -334,6 +334,7 @@ export interface LatticeBindings {
       callback: (err: unknown, result: number) => void
     ) => void;
   };
+  lattice_database_fork?: (db: unknown, fork_out: unknown[]) => number;
 
   // Transaction operations
   lattice_begin: (
@@ -1105,6 +1106,10 @@ function createBindings(): LatticeBindings {
       DatabasePtr,
       'str',
       BackupStatsPtr,
+    ]),
+    lattice_database_fork: tryOptionalFunc(lib, 'lattice_database_fork', 'int', [
+      DatabasePtr,
+      koffi.out(DatabasePtrPtr),
     ]),
 
     // Transaction operations

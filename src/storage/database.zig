@@ -2317,6 +2317,67 @@ pub const Database = struct {
         return self.copyPreparedBackupToPath(dest_path, prepared);
     }
 
+    /// Create an instant zero-page-copy writable Copy-on-Write fork of this database.
+    ///
+    /// Works across `:memory:`, deserialized, read-only, and disk-backed databases
+    /// (as well as forks of forks). Unmodified 4 KB pages are shared with the parent
+    /// in memory or faulted lazily from the parent's file; mutations on either side
+    /// copy only the touched 4 KB pages and never affect the other handle or disk.
+    ///
+    /// Active read-only transactions on `self` do not conflict; an open write
+    /// transaction returns `DatabaseError.TransactionConflict`.
+    pub fn fork(self: *Self, allocator: Allocator) DatabaseError!*Self {
+        if (self.failed) return DatabaseError.IoError;
+        if (self.active_writer_txn_id != null) return DatabaseError.TransactionConflict;
+
+        _ = try self.quiesceForCopy();
+
+        var child_backend: memory_vfs_mod.MemoryVfs = switch (self.vfs) {
+            .memory => |*m| memory_vfs_mod.MemoryVfs.cloneCowFromMemory(
+                allocator,
+                m,
+                self.path,
+                MEMORY_PATH,
+            ) catch return DatabaseError.OutOfMemory,
+            .posix, .external, .overlay => blk: {
+                const cow = memory_vfs_mod.SharedCowFile.wrapParentFile(
+                    self.allocator,
+                    &self.page_manager.file,
+                ) catch return DatabaseError.OutOfMemory;
+                const total_len = self.page_manager.file.size() catch return DatabaseError.IoError;
+                break :blk memory_vfs_mod.MemoryVfs.initCowFromSharedFile(
+                    allocator,
+                    cow,
+                    total_len,
+                    MEMORY_PATH,
+                ) catch return DatabaseError.OutOfMemory;
+            },
+        };
+        var handed_over = false;
+        errdefer if (!handed_over) child_backend.deinit();
+
+        var fork_config = self.config;
+        fork_config.enable_wal = self.wal != null;
+        fork_config.changefeed_retention = null;
+        fork_config.vector_metric = null;
+        fork_config.vector_m = null;
+        fork_config.vector_ef_construction = null;
+
+        handed_over = true;
+        return Self.openWithBackend(
+            allocator,
+            MEMORY_PATH,
+            .{
+                .create = false,
+                .read_only = false,
+                .page_size = self.page_manager.page_size,
+                .lock = false,
+                .config = fork_config,
+            },
+            Backend{ .memory = child_backend },
+        );
+    }
+
     /// Hand back the whole database as a block of bytes.
     ///
     /// The bytes are a complete database file. Write them anywhere and they
@@ -2718,7 +2779,14 @@ pub const Database = struct {
         // 2. Page manager. A PosixVfs file is its own allocation and stays
         //    valid after the backend below goes.
         var kept: ?vfs_mod.File = null;
-        if (keep_lock) kept = self.page_manager.deinitKeepingFile() else self.page_manager.deinit();
+        if (keep_lock) {
+            if (memory_vfs_mod.SharedCowFile.isWrapped(self.page_manager.file)) |cow| {
+                self.page_manager.file = cow.unwrapKeepingUnderlying();
+            }
+            kept = self.page_manager.deinitKeepingFile();
+        } else {
+            self.page_manager.deinit();
+        }
 
         // 1. Storage backend. A memory backend holds every byte of the database,
         //    so this is where an in-memory database actually goes away.

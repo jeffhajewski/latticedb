@@ -576,6 +576,20 @@ public final class Database implements AutoCloseable {
         return backup(destPath.toString());
     }
 
+    /**
+     * Creates an instant Copy-on-Write writable in-memory fork of this database.
+     *
+     * <p>Works across {@code :memory:}, deserialized, read-only, and file-backed
+     * databases (as well as forks of forks). Unmodified 4 KB pages are shared
+     * via atomic reference counting or faulted lazily from disk; mutations on
+     * either side copy only the modified pages and never affect the other handle
+     * or disk.</p>
+     */
+    public Database fork() {
+        long forkHandle = Native.fork(handle());
+        return new Database(":memory:", OpenOptions.defaults(), forkHandle);
+    }
+
     /* ------------------------------------------------------------------ */
     /* Personalized PageRank & GraphRAG Context Retrieval                  */
     /* ------------------------------------------------------------------ */

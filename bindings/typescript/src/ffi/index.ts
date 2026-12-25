@@ -1019,6 +1019,21 @@ export class LatticeFFI {
     });
   }
 
+  /**
+   * Create an instant Copy-on-Write writable in-memory fork of an open database.
+   */
+  fork(db: DatabaseHandle): DatabaseHandle {
+    if (!this.bindings.lattice_database_fork) {
+      throw new LatticeError(
+        'the native library does not support fork',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    const forkOut: unknown[] = [null];
+    this.checkError(this.bindings.lattice_database_fork(db, forkOut));
+    return forkOut[0];
+  }
+
   // ============================================================
   // Transaction operations
   // ============================================================

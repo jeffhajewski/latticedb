@@ -904,6 +904,9 @@ const TxnOverlay = struct {
     stream_last_sequences: std.StringHashMapUnmanaged(u64) = .empty,
     /// The changefeed events of this transaction, staged at commit.
     changefeed: changefeed_mod.Batch = .{},
+    /// The complete-transaction anchor logged with those events, when the
+    /// store has anchor tracking enrolled. Fixed size; no deinit needed.
+    changefeed_anchor: ?changefeed_mod.Anchor = null,
     /// The ids of `node_states` and `edge_states` in ascending order, sorted
     /// once at commit when the stored states are read, and used again to
     /// stage the changefeed and to apply.
@@ -973,6 +976,7 @@ const TxnOverlay = struct {
 
         self.stream_last_sequences.deinit(allocator);
         self.changefeed.deinit(allocator);
+        self.changefeed_anchor = null;
         self.clearSortedIds(allocator);
         for (self.stream_appends.items) |*append| {
             append.deinit(allocator);
@@ -3025,7 +3029,7 @@ pub const Database = struct {
     fn logTxnOverlayForCommit(
         self: *Self,
         txn: *Transaction,
-        overlay: *const TxnOverlay,
+        overlay: *TxnOverlay,
     ) DatabaseError!void {
         var scratch: WalCommitScratch = .{};
         defer scratch.deinit(self.allocator);
@@ -3084,7 +3088,7 @@ pub const Database = struct {
         for (overlay.stream_appends.items) |append| {
             try self.logWalStreamAppend(txn, append);
         }
-        try self.logChangefeed(txn, &overlay.changefeed);
+        try self.logChangefeed(txn, overlay);
         for (overlay.stream_offsets.items) |offset| {
             try self.logWalStreamOffset(txn, offset);
         }
@@ -3529,7 +3533,7 @@ pub const Database = struct {
             overlay.stream_trims.items.len > 0)
         {
             const trees = try self.streamTreesForWrite();
-            changefeed_mod.applyBatch(trees, &overlay.changefeed) catch |err| return mapChangefeedError(err);
+            changefeed_mod.applyBatch(self.allocator, trees, &overlay.changefeed, overlay.changefeed_anchor) catch |err| return mapChangefeedError(err);
             self.changefeed_appended_since_trim +|= overlay.changefeed.count();
             for (overlay.stream_appends.items) |append| {
                 const sequence = append.sequence orelse return DatabaseError.IoError;
@@ -6077,6 +6081,10 @@ pub const Database = struct {
             changefeed_mod.Error.ValueTooLarge => DatabaseError.ValueTooLarge,
             changefeed_mod.Error.InvalidRecord => DatabaseError.InvalidDatabase,
             changefeed_mod.Error.IoError => DatabaseError.IoError,
+            changefeed_mod.Error.TrackingUnavailable,
+            changefeed_mod.Error.HistoryGap,
+            changefeed_mod.Error.AnchorMismatch,
+            => DatabaseError.InvalidDatabase,
         };
     }
 
@@ -6124,7 +6132,8 @@ pub const Database = struct {
     /// Each record carries the names of the symbols its events use, because
     /// the symbol table is not logged: after a crash, replay interns the
     /// names again and may give them other ids.
-    fn logChangefeed(self: *Self, txn: *Transaction, batch: *const changefeed_mod.Batch) DatabaseError!void {
+    fn logChangefeed(self: *Self, txn: *Transaction, overlay: *TxnOverlay) DatabaseError!void {
+        const batch = &overlay.changefeed;
         const count = batch.count();
         if (count == 0) return;
         const tm = &(self.txn_manager orelse return DatabaseError.TransactionsNotEnabled);
@@ -6141,6 +6150,14 @@ pub const Database = struct {
             defer self.allocator.free(payload);
             _ = tm.logOperation(txn, .insert, payload) catch |err| return mapTxnError(err);
             from = to;
+        }
+        const trees = try self.streamTreesForWrite();
+        if (changefeed_mod.anchorsEnabled(trees) catch |err| return mapChangefeedError(err)) {
+            const anchor = changefeed_mod.makeAnchor(trees, self.allocator, batch) catch |err| return mapChangefeedError(err);
+            overlay.changefeed_anchor = anchor;
+            const payload = changefeed_mod.encodeAnchorLogRecord(self.allocator, anchor) catch |err| return mapChangefeedError(err);
+            defer self.allocator.free(payload);
+            _ = tm.logOperation(txn, .insert, payload) catch |err| return mapTxnError(err);
         }
     }
 
@@ -6192,6 +6209,81 @@ pub const Database = struct {
         const result = try self.applyChangefeedRetention(std.math.maxInt(u64));
         if (result.removed > 0) try self.sync();
         return result.removed;
+    }
+
+    /// Persist opt-in boundary tracking on this database. Legacy records can still
+    /// be read with readChanges. Only a writable, quiescent handle may enroll.
+    pub fn enableChangeTransactions(self: *Self) DatabaseError!void {
+        if (self.read_only) return DatabaseError.ReadOnly;
+        if (self.failed) return DatabaseError.IoError;
+        if (self.active_writer_txn_id != null) return DatabaseError.TransactionConflict;
+        const trees = try self.streamTreesForWrite();
+        changefeed_mod.enableTransactionReads(trees) catch |err| return mapChangefeedError(err);
+        try self.sync();
+        self.page_manager.sync() catch return DatabaseError.IoError;
+    }
+
+    /// Enroll durable complete-transaction anchors. This is additive to
+    /// `enableChangeTransactions`: the existing transaction reader keeps its
+    /// semantics, while anchored history gains a per-transaction digest and a
+    /// predecessor link. Each retained anchor's digest is self-contained — it
+    /// canonicalizes symbol ids, so a WAL replay that re-interns names under
+    /// different ids does not change it, and it does not depend on the
+    /// predecessor — so retention can truncate the chain at the floor without
+    /// breaking verification of what remains. Only an empty feed, or one
+    /// whose retained history is entirely gone, may enroll; otherwise the
+    /// caller must reconcile from a trusted snapshot. Stream-level
+    /// conditions are returned as `changefeed.Error` directly (`HistoryGap`,
+    /// `TrackingUnavailable`), not mapped to `DatabaseError`.
+    pub fn enableChangefeedAnchors(self: *Self) (DatabaseError || changefeed_mod.Error)!void {
+        if (self.read_only) return DatabaseError.ReadOnly;
+        if (self.failed) return DatabaseError.IoError;
+        if (self.active_writer_txn_id != null) return DatabaseError.TransactionConflict;
+        const trees = try self.streamTreesForWrite();
+        changefeed_mod.enableAnchors(trees) catch |err| return err;
+        try self.sync();
+        self.page_manager.sync() catch return DatabaseError.IoError;
+    }
+
+    /// The greatest retained anchor at or before `at_or_before` (or the
+    /// latest anchor when null). A position inside a transaction returns the
+    /// preceding complete boundary; the transaction reader's own position
+    /// validation still decides whether that transaction is readable.
+    /// Returns `changefeed.Error.TrackingUnavailable` when anchors are not
+    /// enrolled; like the other anchor methods it does not map stream errors
+    /// to `DatabaseError`.
+    pub fn readChangefeedAnchor(self: *Self, at_or_before: ?u64) (DatabaseError || changefeed_mod.Error)!?changefeed_mod.Anchor {
+        if (self.failed) return DatabaseError.IoError;
+        const trees = self.streamTrees() orelse return changefeed_mod.Error.TrackingUnavailable;
+        if (!(changefeed_mod.anchorsEnabled(trees) catch |err| return err)) {
+            return changefeed_mod.Error.TrackingUnavailable;
+        }
+        const position = at_or_before orelse (changefeed_mod.lastSequence(trees) catch |err| return err);
+        return changefeed_mod.anchorAtOrBefore(trees, position);
+    }
+
+    /// Audit the retained anchor chain, including predecessor links and the
+    /// gap between the last anchor and the current last sequence.
+    /// Stream-level conditions surface as `changefeed.Error` directly.
+    pub fn changefeedAnchorStatus(self: *Self) (DatabaseError || changefeed_mod.Error)!changefeed_mod.AnchorStatus {
+        if (self.failed) return DatabaseError.IoError;
+        const trees = self.streamTrees() orelse return changefeed_mod.Error.TrackingUnavailable;
+        return changefeed_mod.anchorState(trees, self.allocator);
+    }
+
+    /// Read at most one graph transaction. Its position on the current history
+    /// is the last event's sequence. On any error the cursor remains with the caller.
+    /// Changefeed conditions (`HistoryGap`, `InvalidPosition`, …) are returned
+    /// as `changefeed.TransactionReadError`, not mapped to `DatabaseError`.
+    pub fn readChangeTransaction(
+        self: *Self,
+        after: ?u64,
+        max_events: usize,
+    ) (DatabaseError || changefeed_mod.TransactionReadError)!?StreamBatch {
+        if (self.failed) return DatabaseError.IoError;
+        if (self.changefeed_retention == .off) return DatabaseError.ChangefeedOff;
+        const trees = self.streamTrees() orelse return error.TrackingUnavailable;
+        return changefeed_mod.readTransaction(trees, self.allocator, after, max_events, self.changefeedResolver());
     }
 
     pub const ChangefeedStatus = struct {

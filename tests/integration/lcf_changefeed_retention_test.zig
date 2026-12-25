@@ -78,6 +78,122 @@ fn trees(db: *Database) lattice.stream.store.TreeSet {
     };
 }
 
+fn commitUnlabelled(db: *Database, count: usize) !void {
+    var txn = try db.beginTransaction(.read_write);
+    for (0..count) |_| _ = try db.createNode(&txn, &.{});
+    try db.commitTransaction(&txn);
+}
+
+test "lcf retained transaction and partial transaction give different whole-batch results" {
+    for ([_]bool{ true, false }) |whole| {
+        const path = if (whole) "lcfz_batch_whole.ltdb" else "lcfz_batch_cut.ltdb";
+        cleanup(path);
+        defer cleanup(path);
+        {
+            var db = try open(path, .{ .keep_last = 2 });
+            defer db.close();
+            try db.enableChangeTransactions();
+            if (whole) {
+                try commitUnlabelled(db, 3);
+                try commitUnlabelled(db, 2);
+            } else {
+                try commitUnlabelled(db, 5);
+            }
+            _ = try db.trimChangefeed();
+        }
+        var db = try open(path, null);
+        defer db.close();
+        const raw = try sequences(db, 0);
+        defer std.testing.allocator.free(raw);
+        try std.testing.expectEqualSlices(u64, &.{ 4, 5 }, raw);
+        try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(0, 5));
+        if (whole) {
+            try std.testing.expectError(error.BatchTooLarge, db.readChangeTransaction(null, 1));
+            var batch = (try db.readChangeTransaction(null, 5)).?;
+            defer batch.deinit();
+            try std.testing.expectEqual(@as(usize, 2), batch.records.len);
+            try std.testing.expectEqual(@as(u64, 4), batch.records[0].sequence);
+            try std.testing.expectEqual(@as(u64, 5), batch.records[1].sequence);
+        } else {
+            try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(null, 5));
+        }
+    }
+}
+
+test "lcf whole-batch cursors across every partition of up to eight events" {
+    for (1..9) |n| {
+        const partitions = @as(usize, 1) << @intCast(n - 1);
+        for (0..partitions) |mask| {
+            var db = try open(":memory:", .keep_all);
+            defer db.close();
+            try db.enableChangeTransactions();
+            var starts = [_]bool{false} ** 9;
+            var first: usize = 1;
+            for (1..n + 1) |seq| {
+                if (seq == n or mask & (@as(usize, 1) << @intCast(seq - 1)) != 0) {
+                    starts[first] = true;
+                    try commitUnlabelled(db, seq - first + 1);
+                    first = seq + 1;
+                }
+            }
+            for (1..n + 2) |low| {
+                _ = try changefeed.trimBelow(trees(db), std.testing.allocator, low, std.math.maxInt(u64));
+                for (0..n + 2) |cursor| {
+                    if (cursor > n) {
+                        try std.testing.expectError(error.InvalidPosition, db.readChangeTransaction(cursor, n));
+                    } else if (cursor == n) {
+                        try std.testing.expect((try db.readChangeTransaction(cursor, n)) == null);
+                    } else if (cursor + 1 < low or (cursor + 1 == low and !starts[low])) {
+                        try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(cursor, n));
+                    } else if (!starts[cursor + 1]) {
+                        try std.testing.expectError(error.InvalidPosition, db.readChangeTransaction(cursor, n));
+                    } else {
+                        var batch = (try db.readChangeTransaction(cursor, n)).?;
+                        defer batch.deinit();
+                        var end = cursor + 1;
+                        while (end < n and !starts[end + 1]) end += 1;
+                        try std.testing.expectEqual(end - cursor, batch.records.len);
+                        for (batch.records, cursor + 1..) |record, seq| {
+                            try std.testing.expectEqual(@as(u64, seq), record.sequence);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "lcf whole-batch enrollment and a disabled interval" {
+    const path = "lcfz_batch_enroll.ltdb";
+    cleanup(path);
+    defer cleanup(path);
+    {
+        var db = try open(path, .{ .keep_last = 2 });
+        defer db.close();
+        try commitUnlabelled(db, 3);
+        _ = try db.trimChangefeed();
+        try std.testing.expectError(error.TrackingUnavailable, db.readChangeTransaction(null, 3));
+        try db.enableChangeTransactions();
+        try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(null, 3));
+    }
+    {
+        var db = try open(path, .off);
+        defer db.close();
+        try commitUnlabelled(db, 2);
+        try std.testing.expectError(DatabaseError.ChangefeedOff, db.readChangeTransaction(3, 3));
+    }
+    {
+        var db = try open(path, .keep_all);
+        defer db.close();
+        try commitUnlabelled(db, 1);
+        try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(3, 3));
+        var batch = (try db.readChangeTransaction(null, 3)).?;
+        defer batch.deinit();
+        try std.testing.expectEqual(@as(usize, 1), batch.records.len);
+        try std.testing.expectEqual(@as(u64, 5), batch.records[0].sequence);
+    }
+}
+
 test "lcf keep_last keeps the newest events and tells a reader that fell behind" {
     const path = "/tmp/lcfz_retention_last.ltdb";
     cleanup(path);
@@ -347,4 +463,37 @@ test "lcf checkpoints apply the policy as the feed grows" {
     // At most the policy plus what was committed since the last checkpoint.
     try std.testing.expect(size.events >= 100 and size.events < 200);
     try std.testing.expectEqual(@as(u64, 0), size.legacy_events);
+}
+
+test "lcf complete batches expose committed changes to independent cursors" {
+    var db = try open(":memory:", .keep_all);
+    defer db.close();
+    try db.enableChangeTransactions();
+    try std.testing.expect((try db.readChangeTransaction(0, 10)) == null);
+    var writer = try db.beginTransaction(.read_write);
+    for (0..5) |_| _ = try db.createNode(&writer, &.{});
+    try std.testing.expect((try db.readChangeTransaction(0, 10)) == null);
+    try std.testing.expectError(error.TransactionConflict, db.enableChangeTransactions());
+    try db.commitTransaction(&writer);
+    var a = (try db.readChangeTransaction(0, 5)).?;
+    defer a.deinit();
+    try std.testing.expectEqual(@as(usize, 5), a.records.len);
+    try std.testing.expectError(error.BatchTooLarge, db.readChangeTransaction(0, 4));
+    var b = (try db.readChangeTransaction(0, 5)).?;
+    defer b.deinit();
+    for (a.records, b.records) |left, right| try std.testing.expectEqual(left.sequence, right.sequence);
+    var aborted = try db.beginTransaction(.read_write);
+    _ = try db.createNode(&aborted, &.{});
+    try std.testing.expect((try db.readChangeTransaction(5, 5)) == null);
+    try db.abortTransaction(&aborted);
+    try std.testing.expect((try db.readChangeTransaction(5, 5)) == null);
+    try commitUnlabelled(db, 2);
+    var next = (try db.readChangeTransaction(5, 5)).?;
+    defer next.deinit();
+    try std.testing.expectEqual(@as(usize, 2), next.records.len);
+    try std.testing.expectEqual(@as(u64, 6), next.records[0].sequence);
+    try std.testing.expectEqual(@as(u64, 7), next.records[1].sequence);
+    try std.testing.expectError(error.InvalidPosition, db.readChangeTransaction(6, 5));
+    try std.testing.expectError(error.InvalidPosition, db.readChangeTransaction(8, 5));
+    try std.testing.expectError(error.InvalidPosition, db.readChangeTransaction(7, 0));
 }

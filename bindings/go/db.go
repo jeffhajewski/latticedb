@@ -361,6 +361,40 @@ func (db *DB) SetAutoCheckpoint(maxWALFrames uint64, minInterval time.Duration) 
 	return wrapError(db.raw.SetAutoCheckpoint(maxWALFrames, checkpointIntervalMS(minInterval)))
 }
 
+// Backup writes a consistent, standalone copy of the database (with no -wal
+// sidecar) to destPath while concurrent read queries and read-only
+// transactions continue running without blocking.
+//
+// It returns an error with code ErrorLockTimeout if an active read-write
+// transaction is open, ErrorInvalidArg if destPath is empty or resolves to the
+// open database file, and ErrorIO if writing the backup failed.
+func (db *DB) Backup(destPath string) (BackupStats, error) {
+	if db == nil || db.raw == nil {
+		return BackupStats{}, ErrDatabaseClosed
+	}
+	if destPath == "" {
+		return BackupStats{}, &Error{
+			Code:    ErrorInvalidArg,
+			Message: "latticedb: backup destination path must not be empty",
+		}
+	}
+
+	stats, err := db.raw.Backup(destPath)
+	if err != nil {
+		return BackupStats{}, wrapError(err)
+	}
+	duration := time.Duration(math.MaxInt64)
+	if stats.DurationNS <= math.MaxInt64 {
+		duration = time.Duration(stats.DurationNS)
+	}
+	return BackupStats{
+		BytesCopied:  stats.BytesCopied,
+		PagesCopied:  stats.PagesCopied,
+		PagesFlushed: stats.PagesFlushed,
+		Duration:     duration,
+	}, nil
+}
+
 // checkpointIntervalMS converts a non-negative interval to whole milliseconds,
 // rounding up so the interval is never shorter than asked.
 func checkpointIntervalMS(d time.Duration) uint64 {

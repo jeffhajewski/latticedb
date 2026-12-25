@@ -465,6 +465,30 @@ lattice_error lattice_set_auto_checkpoint(
     uint64_t min_interval_ms
 );
 
+typedef struct {
+    uint64_t bytes_copied;  /* Total bytes written to the destination file */
+    uint32_t pages_copied;  /* Number of database pages copied */
+    uint32_t pages_flushed; /* Dirty/WAL pages flushed before copying */
+    uint64_t duration_ns;   /* Total backup duration in nanoseconds */
+} lattice_backup_stats;
+
+/* Create an online hot backup of `db` at `dest_path` without closing `db`.
+ *
+ * Committed WAL frames and in-memory HNSW trees are quiesced into the main file
+ * under a brief exclusive lock, after which the file copy streams to
+ * `<dest_path>.partial`, fsyncs, and atomically renames into `dest_path` under
+ * a shared read lock while concurrent read-only queries, vector/FTS searches,
+ * and stream reads continue running without blocking.
+ *
+ * Active read-only transactions do not block or fail `lattice_database_backup`.
+ * An active write transaction returns LATTICE_ERROR_LOCK_TIMEOUT. `stats_out`
+ * may be NULL. */
+lattice_error lattice_database_backup(
+    lattice_database* db,
+    const char* dest_path,
+    lattice_backup_stats* stats_out
+);
+
 /*
  * Transaction operations
  */

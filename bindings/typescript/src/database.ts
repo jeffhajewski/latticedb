@@ -12,6 +12,7 @@ import {
   FtsSearchOptions,
   StreamRecord,
   CheckpointStats,
+  BackupStats,
 } from './types';
 import {
   getFFI,
@@ -679,6 +680,25 @@ export class Database {
   async setAutoCheckpoint(maxWalFrames: number, minIntervalMs = 0): Promise<void> {
     this.ensureOpen();
     this.ffi!.setAutoCheckpoint(this.dbHandle!, maxWalFrames, minIntervalMs);
+  }
+
+  /**
+   * Create an online hot backup of this database at `destPath` without closing
+   * it or blocking concurrent readers.
+   *
+   * Executes asynchronously on a Koffi worker thread so Node's event loop and
+   * concurrent read-only queries continue running while the backup streams to
+   * `<destPath>.partial`, syncs, and atomically renames into `destPath`.
+   */
+  async backup(destPath: string): Promise<BackupStats> {
+    this.ensureOpen();
+    if (typeof destPath !== 'string') {
+      throw new TypeError('destPath must be a string');
+    }
+    if (destPath.length === 0) {
+      throw new LatticeError('destPath must not be empty', LatticeErrorCode.InvalidArg);
+    }
+    return this.ffi!.backupAsync(this.dbHandle!, destPath);
   }
 
   /**

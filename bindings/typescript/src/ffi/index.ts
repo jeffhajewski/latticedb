@@ -17,7 +17,7 @@ import {
   LatticeChangefeedRetention,
   LatticeCheckpointMode,
 } from './types';
-import type { CheckpointStats, Edge, PropertyValue, StreamRecord } from '../types';
+import type { BackupStats, CheckpointStats, Edge, PropertyValue, StreamRecord } from '../types';
 
 export {
   isLibraryAvailable,
@@ -968,6 +968,42 @@ export class LatticeFFI {
       );
     }
     this.checkError(this.bindings.lattice_set_auto_checkpoint(db, frames, interval));
+  }
+
+  /**
+   * Run an online hot backup on a Koffi worker thread so streaming the database
+   * file to disk never blocks Node's event loop or concurrent reader queries.
+   */
+  backupAsync(db: DatabaseHandle, destPath: string): Promise<BackupStats> {
+    if (!this.bindings.lattice_database_backup) {
+      return Promise.reject(
+        new LatticeError(
+          'the native library is too old to support online backup',
+          LatticeErrorCode.Unsupported
+        )
+      );
+    }
+    const fn = this.bindings.lattice_database_backup;
+    const statsOut = Buffer.alloc(24);
+    return new Promise((resolve, reject) => {
+      fn.async(db, destPath, statsOut, (callErr: unknown, err: number) => {
+        if (callErr) {
+          reject(callErr);
+          return;
+        }
+        try {
+          this.checkError(err);
+          resolve({
+            bytesCopied: statsOut.readBigUInt64LE(0),
+            pagesCopied: statsOut.readUInt32LE(8),
+            pagesFlushed: statsOut.readUInt32LE(12),
+            durationNs: statsOut.readBigUInt64LE(16),
+          });
+        } catch (decodeErr) {
+          reject(decodeErr);
+        }
+      });
+    });
   }
 
   // ============================================================

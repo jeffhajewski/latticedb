@@ -98,6 +98,14 @@ pub const Condition = struct {
         }
     }
 
+    pub fn wait(self: *Condition, mutex: *Mutex) void {
+        if (has_thread_condition) {
+            self.state.wait(&mutex.state);
+            return;
+        }
+        self.timedWait(mutex, 2 * std.time.ns_per_ms) catch {};
+    }
+
     pub fn timedWait(self: *Condition, mutex: *Mutex, ns: u64) !void {
         if (has_thread_condition) {
             return self.state.timedWait(&mutex.state, ns);

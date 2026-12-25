@@ -26,6 +26,7 @@ from latticedb.types import (
     StreamRecord,
     ChangefeedStatus,
     CheckpointStats,
+    BackupStats,
 )
 from latticedb.embedding import (
     hash_embed as _hash_embed,
@@ -113,6 +114,7 @@ __all__ = [
     "StreamRecord",
     "ChangefeedStatus",
     "CheckpointStats",
+    "BackupStats",
     # Exceptions
     "LatticeError",
     "LatticeIOError",

@@ -116,6 +116,13 @@ type CheckpointStats struct {
 	WALTruncated  bool
 }
 
+type BackupStats struct {
+	BytesCopied  uint64
+	PagesCopied  uint32
+	PagesFlushed uint32
+	DurationNS   uint64
+}
+
 type VectorSearchResult struct {
 	NodeID   uint64
 	Distance float32
@@ -336,6 +343,35 @@ func (db *DB) SetAutoCheckpoint(maxWALFrames, minIntervalMS uint64) error {
 		C.uint64_t(maxWALFrames),
 		C.uint64_t(minIntervalMS),
 	)))
+}
+
+// Backup runs lattice_database_backup to write a standalone snapshot to destPath.
+func (db *DB) Backup(destPath string) (BackupStats, error) {
+	if db == nil || db.ptr == nil {
+		return BackupStats{}, &Error{Code: ErrorInvalidArg, Message: "database is not open"}
+	}
+	if destPath == "" {
+		return BackupStats{}, &Error{Code: ErrorInvalidArg, Message: "destination path must not be empty"}
+	}
+
+	cDest := C.CString(destPath)
+	defer C.free(unsafe.Pointer(cDest))
+
+	var stats C.lattice_backup_stats
+	if err := errorFromCode(ErrorCode(C.lattice_database_backup(
+		db.ptr,
+		cDest,
+		&stats,
+	))); err != nil {
+		return BackupStats{}, err
+	}
+
+	return BackupStats{
+		BytesCopied:  uint64(stats.bytes_copied),
+		PagesCopied:  uint32(stats.pages_copied),
+		PagesFlushed: uint32(stats.pages_flushed),
+		DurationNS:   uint64(stats.duration_ns),
+	}, nil
 }
 
 func (db *DB) CacheClear() error {

@@ -44,6 +44,7 @@ export {
   QueryResult,
   StreamRecord,
   CheckpointStats,
+  BackupStats,
   VectorSearchResult,
   PropertyValue,
   CreateNodeOptions,

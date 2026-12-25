@@ -113,6 +113,20 @@ export interface CheckpointStats {
 }
 
 /**
+ * What an online backup did (see `Database.backup`).
+ */
+export interface BackupStats {
+  /** Total bytes written to the destination backup file */
+  bytesCopied: bigint;
+  /** Number of database pages copied */
+  pagesCopied: number;
+  /** Dirty/WAL pages flushed before copying */
+  pagesFlushed: number;
+  /** How long the backup took, in nanoseconds */
+  durationNs: bigint;
+}
+
+/**
  * Result of a vector similarity search.
  */
 export interface VectorSearchResult {

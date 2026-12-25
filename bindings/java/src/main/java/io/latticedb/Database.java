@@ -1,5 +1,6 @@
 package io.latticedb;
 
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -544,6 +545,35 @@ public final class Database implements AutoCloseable {
                     "minIntervalMs must not be negative: " + minIntervalMs);
         }
         Native.setAutoCheckpoint(handle(), maxWalFrames, minIntervalMs);
+    }
+
+    /**
+     * Writes a consistent, standalone copy of the database (with no {@code -wal}
+     * sidecar) to {@code destPath} while concurrent read queries and read-only
+     * transactions continue executing without blocking.
+     *
+     * <p>Throws {@link ErrorCode#LOCK_TIMEOUT} if an active read-write
+     * transaction is open, {@link ErrorCode#INVALID_ARG} if {@code destPath}
+     * is empty or resolves to the live database path, and {@link ErrorCode#IO}
+     * if writing the destination file failed.</p>
+     */
+    public BackupStats backup(String destPath) {
+        if (destPath == null || destPath.isEmpty()) {
+            throw new LatticeException(ErrorCode.INVALID_ARG,
+                    "destPath must not be null or empty");
+        }
+        long[] out = Native.backup(handle(), destPath);
+        return new BackupStats(out[0], (int) out[1], (int) out[2], out[3]);
+    }
+
+    /**
+     * Writes a consistent, standalone copy of the database to {@code destPath}.
+     *
+     * @see #backup(String)
+     */
+    public BackupStats backup(Path destPath) {
+        Objects.requireNonNull(destPath, "destPath");
+        return backup(destPath.toString());
     }
 
     @Override

@@ -109,14 +109,74 @@ const HandleHeader = struct {
 
 var handle_registry_mutex: Mutex = .{};
 
+/// Reader-writer lock with a non-blocking backup downgrade mode: during the
+/// streaming file-copy phase of `lattice_database_backup`, concurrent shared
+/// readers (`lockShared`) execute freely in parallel while exclusive callers
+/// (`lock`) wait cleanly on `backup_cond` without any lock-order inversion.
+const DbRwLock = struct {
+    inner: RwLock = .{},
+    backup_mutex: Mutex = .{},
+    backup_cond: compat.Condition = .{},
+    active_backups: u32 = 0,
+
+    pub fn lock(self: *DbRwLock) void {
+        while (true) {
+            self.backup_mutex.lock();
+            while (self.active_backups > 0) {
+                self.backup_cond.wait(&self.backup_mutex);
+            }
+            self.backup_mutex.unlock();
+
+            self.inner.lock();
+
+            self.backup_mutex.lock();
+            const racing_backup = self.active_backups > 0;
+            self.backup_mutex.unlock();
+            if (!racing_backup) return;
+
+            self.inner.unlock();
+        }
+    }
+
+    pub fn unlock(self: *DbRwLock) void {
+        self.inner.unlock();
+    }
+
+    pub fn lockShared(self: *DbRwLock) void {
+        self.inner.lockShared();
+    }
+
+    pub fn unlockShared(self: *DbRwLock) void {
+        self.inner.unlockShared();
+    }
+
+    pub fn downgradeToBackupShared(self: *DbRwLock) void {
+        self.backup_mutex.lock();
+        self.active_backups += 1;
+        self.backup_mutex.unlock();
+        self.inner.unlock();
+        self.inner.lockShared();
+    }
+
+    pub fn unlockBackupShared(self: *DbRwLock) void {
+        self.inner.unlockShared();
+        self.backup_mutex.lock();
+        self.active_backups -= 1;
+        if (self.active_backups == 0) {
+            self.backup_cond.broadcast();
+        }
+        self.backup_mutex.unlock();
+    }
+};
+
 /// Internal database handle wrapping the Zig Database
 const DatabaseHandle = struct {
     header: HandleHeader,
     db: *Database,
-    /// Writer-preferring RwLock: parallel read-only calls run concurrently
-    /// under `lockShared`; mutations, DDL, and transaction begin/end take
-    /// exclusive access under `lock`.
-    rwlock: RwLock,
+    /// Writer-preferring RwLock with online backup downgrade support: parallel
+    /// read-only calls run concurrently under `lockShared`; mutations, DDL,
+    /// and transaction begin/end take exclusive access under `lock`.
+    rwlock: DbRwLock,
     active_children: std.atomic.Value(usize),
     /// Calls inside `lattice_stream_read`, which wait without holding `rwlock`.
     /// Close wakes them and waits for them to leave.
@@ -682,6 +742,17 @@ pub const lattice_checkpoint_stats = extern struct {
     checkpoint_lsn: u64,
     wal_truncated: bool,
 };
+
+pub const lattice_backup_stats = extern struct {
+    bytes_copied: u64,
+    pages_copied: u32,
+    pages_flushed: u32,
+    duration_ns: u64,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(lattice_backup_stats) == 24);
+}
 
 /// Values of lattice_open_options_v5.vector_metric.
 pub const lattice_vector_metric = enum(u8) {
@@ -1867,6 +1938,50 @@ pub export fn lattice_set_auto_checkpoint(
         .max_wal_frames = max_wal_frames,
         .min_interval_ns = std.math.mul(u64, min_interval_ms, std.time.ns_per_ms) catch std.math.maxInt(u64),
     });
+    return .ok;
+}
+
+/// Online hot backup of `db` to `dest_path`: quiesces under exclusive lock,
+/// then streams the immutable file snapshot to `<dest_path>.partial` + fsync +
+/// atomic rename under a shared read lock so concurrent readers never block.
+pub export fn lattice_database_backup(
+    db: ?*lattice_database,
+    dest_path: [*c]const u8,
+    stats_out: ?*lattice_backup_stats,
+) lattice_error {
+    const handle = acquireDb(db) orelse return .err_invalid_arg;
+    defer releaseDb(handle);
+    const dest_slice = cStrToSlice(dest_path) orelse return .err_invalid_arg;
+    if (dest_slice.len == 0) return .err_invalid_arg;
+    if (stats_out) |out| {
+        out.* = .{ .bytes_copied = 0, .pages_copied = 0, .pages_flushed = 0, .duration_ns = 0 };
+    }
+
+    handle.rwlock.lock();
+    const active = ensureActiveDbLocked(handle);
+    if (active != .ok) {
+        handle.rwlock.unlock();
+        return active;
+    }
+    const prepared = handle.db.prepareBackupForCopy(dest_slice) catch |err| {
+        handle.rwlock.unlock();
+        return mapDatabaseError(err);
+    };
+
+    handle.rwlock.downgradeToBackupShared();
+    defer handle.rwlock.unlockBackupShared();
+
+    const stats = handle.db.copyPreparedBackupToPath(dest_slice, prepared) catch |err| {
+        return mapDatabaseError(err);
+    };
+    if (stats_out) |out| {
+        out.* = .{
+            .bytes_copied = stats.bytes_copied,
+            .pages_copied = stats.pages_copied,
+            .pages_flushed = stats.pages_flushed,
+            .duration_ns = stats.duration_ns,
+        };
+    }
     return .ok;
 }
 

@@ -161,6 +161,18 @@ type CheckpointStats struct {
 	WALTruncated bool
 }
 
+// BackupStats reports what an online hot backup did.
+type BackupStats struct {
+	// BytesCopied is the total size in bytes of the standalone destination file.
+	BytesCopied uint64
+	// PagesCopied is the number of pages written to the destination file.
+	PagesCopied uint32
+	// PagesFlushed is the number of pages flushed while quiescing the source database.
+	PagesFlushed uint32
+	// Duration is how long the backup took.
+	Duration time.Duration
+}
+
 type CreateNodeOptions struct {
 	Labels     []string
 	Properties map[string]Value

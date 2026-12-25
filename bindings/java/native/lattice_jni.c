@@ -2581,6 +2581,40 @@ Java_io_latticedb_Native_setAutoCheckpoint(JNIEnv *env, jclass cls,
         (uint64_t)max_wal_frames, (uint64_t)min_interval_ms));
 }
 
+/* Returns long[4] = { bytes_copied, pages_copied, pages_flushed, duration_ns }. */
+JNIEXPORT jlongArray JNICALL
+Java_io_latticedb_Native_backup(JNIEnv *env, jclass cls, jlong db_handle,
+                                jstring dest_path) {
+    init_cache(env); (void)cls;
+    if (dest_path == NULL) {
+        throw_lattice(env, LATTICE_ERROR_INVALID_ARG);
+        return NULL;
+    }
+    size_t len = 0;
+    char *dest = jstring_to_utf8(env, dest_path, &len);
+    if ((*env)->ExceptionCheck(env)) { free(dest); return NULL; }
+    if (dest == NULL || len == 0) {
+        free(dest);
+        throw_lattice(env, LATTICE_ERROR_INVALID_ARG);
+        return NULL;
+    }
+    lattice_backup_stats stats;
+    memset(&stats, 0, sizeof(stats));
+    lattice_error rc = lattice_database_backup(
+        (lattice_database *)(uintptr_t)db_handle, dest, &stats);
+    free(dest);
+    if (!check(env, rc)) return NULL;
+    jlong values[4];
+    values[0] = (jlong)stats.bytes_copied;
+    values[1] = (jlong)stats.pages_copied;
+    values[2] = (jlong)stats.pages_flushed;
+    values[3] = (jlong)stats.duration_ns;
+    jlongArray out = (*env)->NewLongArray(env, 4);
+    if (out == NULL) return NULL;
+    (*env)->SetLongArrayRegion(env, out, 0, 4, values);
+    return out;
+}
+
 /* ------------------------------------------------------------------ */
 /* Embedding helpers                                                   */
 /* ------------------------------------------------------------------ */

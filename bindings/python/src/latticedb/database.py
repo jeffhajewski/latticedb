@@ -37,6 +37,7 @@ from latticedb._bindings import (
     LATTICE_CHECKPOINT_FULL,
     LATTICE_CHECKPOINT_PASSIVE,
     LATTICE_CHECKPOINT_TRUNCATE,
+    LatticeBackupStats,
     LatticeCheckpointStats,
     LATTICE_OK,
     LATTICE_ERROR_IO,
@@ -54,6 +55,7 @@ from latticedb._bindings import (
 )
 from latticedb.transaction import Transaction
 from latticedb.types import (
+    BackupStats,
     ChangefeedStatus,
     CheckpointStats,
     QueryResult,
@@ -1304,6 +1306,44 @@ class Database:
             duration_ns=int(stats.duration_ns),
             checkpoint_lsn=int(stats.checkpoint_lsn),
             wal_truncated=bool(stats.wal_truncated),
+        )
+
+    def backup(self, dest_path: Union[str, Path]) -> BackupStats:
+        """Create an online hot backup of this database at ``dest_path``.
+
+        Committed WAL frames and HNSW vector indexes are quiesced into the main
+        file, then streamed to ``<dest_path>.partial``, synced, and atomically
+        renamed into ``dest_path`` while concurrent read-only transactions and
+        multi-threaded readers continue running without blocking.
+
+        Raises:
+            LatticeLockTimeoutError: While a write transaction is active.
+            LatticeInvalidArgError: If ``dest_path`` is empty or equals the
+                source database path.
+        """
+        if self._handle is None:
+            raise RuntimeError("Database is not open")
+        dest_str = str(dest_path)
+
+        lib = get_lib()
+        if not getattr(lib, "_has_backup", False):
+            raise LatticeUnsupportedError(
+                "the native library is too old to support online backup",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+
+        stats = LatticeBackupStats()
+        code = lib._lib.lattice_database_backup(
+            self._handle,
+            dest_str.encode("utf-8"),
+            byref(stats),
+        )
+        check_error(code)
+        return BackupStats(
+            bytes_copied=int(stats.bytes_copied),
+            pages_copied=int(stats.pages_copied),
+            pages_flushed=int(stats.pages_flushed),
+            duration_ns=int(stats.duration_ns),
         )
 
     def set_auto_checkpoint(self, max_wal_frames: int, min_interval_ms: int = 0) -> None:

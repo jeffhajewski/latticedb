@@ -221,3 +221,17 @@ class CheckpointStats:
     """The log position the database file now holds."""
     wal_truncated: bool
     """Whether the log (the ``-wal`` file) was emptied."""
+
+
+@dataclass(frozen=True)
+class BackupStats:
+    """What an online backup did (see :meth:`Database.backup`)."""
+
+    bytes_copied: int
+    """Total bytes written to the destination backup file."""
+    pages_copied: int
+    """Number of database pages copied."""
+    pages_flushed: int
+    """Dirty/WAL pages flushed before copying."""
+    duration_ns: int
+    """How long the backup took, in nanoseconds."""

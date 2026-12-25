@@ -2198,25 +2198,45 @@ pub const Database = struct {
         return self.buffer_pool.flushAll() catch DatabaseError.IoError;
     }
 
-    /// Copy this database to `dest_path` without closing it.
-    ///
-    /// The copy is a complete database on its own: every committed page is
-    /// flushed into the main file first, so the write-ahead log is redundant by
-    /// the time the bytes are read and the destination needs no log beside it.
-    ///
-    /// Exclusive for its duration, like compact. A file copy taken while writes
-    /// land underneath it is torn in ways no checksum on the source would catch,
-    /// so an open transaction is refused rather than worked around.
-    ///
-    /// The destination is written beside the target and renamed into place, so an
-    /// interrupted backup never leaves a partial file that looks usable.
-    pub fn backup(self: *Self, dest_path: []const u8) DatabaseError!BackupStats {
-        if (self.txn_overlays.count() != 0) return DatabaseError.TransactionConflict;
+    pub const PreparedBackup = struct {
+        pages_flushed: u32,
+        page_count: u32,
+        total_bytes: u64,
+        start_ns: i128,
+    };
+
+    /// Quiesce committed state and capture a stable page/byte horizon for an
+    /// online file copy. Active read-only transactions do not conflict; an
+    /// active write transaction returns `DatabaseError.TransactionConflict`.
+    pub fn prepareBackupForCopy(self: *Self, dest_path: []const u8) DatabaseError!PreparedBackup {
+        if (dest_path.len == 0) return DatabaseError.InvalidArgument;
+        if (self.path.len > 0 and !std.mem.eql(u8, self.path, ":memory:") and std.mem.eql(u8, dest_path, self.path)) {
+            return DatabaseError.InvalidArgument;
+        }
+        if (self.active_writer_txn_id != null) return DatabaseError.TransactionConflict;
 
         const start_ns = @import("compat").nanoTimestamp();
-
         const pages_flushed = try self.quiesceForCopy();
+        const total_bytes = self.page_manager.file.size() catch return DatabaseError.IoError;
 
+        return .{
+            .pages_flushed = pages_flushed,
+            .page_count = self.page_manager.pageCount(),
+            .total_bytes = total_bytes,
+            .start_ns = start_ns,
+        };
+    }
+
+    /// Stream a prepared database file snapshot to `<dest_path>.partial`, sync
+    /// it, atomically rename into `dest_path`, and sync the parent directory.
+    /// Safe to execute concurrently with shared readers while writers are held
+    /// back, because `self.page_manager.file` has zero dirty frames and uses
+    /// positional `pread`.
+    pub fn copyPreparedBackupToPath(
+        self: *Self,
+        dest_path: []const u8,
+        prepared: PreparedBackup,
+    ) DatabaseError!BackupStats {
         const temp_path = std.fmt.allocPrint(self.allocator, "{s}.partial", .{dest_path}) catch {
             return DatabaseError.OutOfMemory;
         };
@@ -2235,8 +2255,6 @@ pub const Database = struct {
         // Windows, so a second handle could not read the file at all.
         const source = self.page_manager.file;
 
-        const total_bytes = source.size() catch return DatabaseError.IoError;
-
         var dest = dest_vfs.open(temp_path, .{
             .read = true,
             .write = true,
@@ -2254,8 +2272,8 @@ pub const Database = struct {
             const buffer = self.allocator.alloc(u8, 1024 * 1024) catch return DatabaseError.OutOfMemory;
             defer self.allocator.free(buffer);
 
-            while (copied < total_bytes) {
-                const want = @min(buffer.len, total_bytes - copied);
+            while (copied < prepared.total_bytes) {
+                const want = @min(buffer.len, prepared.total_bytes - copied);
                 const read = source.read(copied, buffer[0..want]) catch return DatabaseError.IoError;
                 if (read == 0) break;
                 dest.write(copied, buffer[0..read]) catch return DatabaseError.IoError;
@@ -2267,22 +2285,35 @@ pub const Database = struct {
         dest.close();
 
         // Only now does a file appear at the path the caller asked for.
-        //
-        // Renaming is a real filesystem operation and the VFS has no equivalent,
-        // which is fine: a backup writes to a path on disk whatever the source
-        // database is stored in. The temporary file is a real file either way.
         @import("compat").fs.cwd().rename(temp_path, dest_path) catch {
             dest_vfs.delete(temp_path) catch {};
             return DatabaseError.IoError;
         };
+        dest_vfs.syncParentDir(dest_path);
 
         const end_ns = @import("compat").nanoTimestamp();
         return BackupStats{
             .bytes_copied = copied,
-            .pages_copied = self.page_manager.pageCount(),
-            .pages_flushed = pages_flushed,
-            .duration_ns = @intCast(end_ns - start_ns),
+            .pages_copied = prepared.page_count,
+            .pages_flushed = prepared.pages_flushed,
+            .duration_ns = @intCast(end_ns - prepared.start_ns),
         };
+    }
+
+    /// Copy this database to `dest_path` without closing it.
+    ///
+    /// The copy is a complete database on its own: every committed page is
+    /// flushed into the main file first, so the write-ahead log is redundant by
+    /// the time the bytes are read and the destination needs no log beside it.
+    ///
+    /// Active read-only transactions do not conflict; an open write transaction
+    /// returns `DatabaseError.TransactionConflict`.
+    ///
+    /// The destination is written beside the target and renamed into place, so an
+    /// interrupted backup never leaves a partial file that looks usable.
+    pub fn backup(self: *Self, dest_path: []const u8) DatabaseError!BackupStats {
+        const prepared = try self.prepareBackupForCopy(dest_path);
+        return self.copyPreparedBackupToPath(dest_path, prepared);
     }
 
     /// Hand back the whole database as a block of bytes.

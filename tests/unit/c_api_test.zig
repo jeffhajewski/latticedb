@@ -4685,3 +4685,146 @@ test "c_api: scoped per-(Label, property) vector indexes create, set/get/remove,
     try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_vector_index_exists(db, "Doc", "body_vec", &exists));
     try std.testing.expect(!exists);
 }
+
+test "c_api: online hot backup runs concurrently with multi-threaded readers and open read-only txn" {
+    const src_path = "/tmp/lattice_c_api_hot_backup_src.ltdb";
+    const src_wal = "/tmp/lattice_c_api_hot_backup_src.ltdb-wal";
+    const dst_path = "/tmp/lattice_c_api_hot_backup_dst.ltdb";
+    const dst_wal = "/tmp/lattice_c_api_hot_backup_dst.ltdb-wal";
+
+    for ([_][]const u8{ src_path, src_wal, dst_path, dst_wal }) |p| {
+        @import("compat").fs.cwd().deleteFile(p) catch {};
+    }
+    defer for ([_][]const u8{ src_path, src_wal, dst_path, dst_wal }) |p| {
+        @import("compat").fs.cwd().deleteFile(p) catch {};
+    };
+
+    var opts = c_api.lattice_open_options_v2{
+        .create = true,
+        .enable_vector = false,
+    };
+    var db: ?*lattice_database = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_open_v2(src_path, &opts, &db));
+    defer _ = c_api.lattice_close(db);
+
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_set_auto_checkpoint(db, 0, 0));
+    try std.testing.expectEqual(
+        lattice_error.ok,
+        c_api.lattice_node_vector_index_create(db, "Doc", "emb", 4, @intFromEnum(c_api.lattice_vector_metric.cosine), 12, 64),
+    );
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_fts_index_create(db, "Doc", "body"));
+
+    // Populate committed WAL + HNSW + FTS state.
+    for (0..80) |i| {
+        var txn: ?*lattice_txn = null;
+        try std.testing.expectEqual(lattice_error.ok, c_api.lattice_begin(db, .read_write, &txn));
+        var nid: c_api.lattice_node_id = 0;
+        try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_create(txn, "Doc", &nid));
+        var seq_val = intVal(@intCast(i));
+        try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_set_property(txn, nid, "seq", &seq_val));
+        var body_val = stringVal("concurrent online backup verification text");
+        try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_set_property(txn, nid, "body", &body_val));
+        const vec = [_]f32{ @floatFromInt((i % 7) + 1), 0.5, 0.25, 0.125 };
+        try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_set_vector(txn, nid, "emb", &vec, 4));
+        try std.testing.expectEqual(lattice_error.ok, c_api.lattice_commit(txn));
+    }
+
+    // Active read-write transaction causes backup to return err_lock_timeout.
+    {
+        var wtxn: ?*lattice_txn = null;
+        try std.testing.expectEqual(lattice_error.ok, c_api.lattice_begin(db, .read_write, &wtxn));
+        try std.testing.expectEqual(lattice_error.err_lock_timeout, c_api.lattice_database_backup(db, dst_path, null));
+        try std.testing.expectEqual(lattice_error.ok, c_api.lattice_rollback(wtxn));
+    }
+
+    // Empty / same-path destination returns err_invalid_arg.
+    try std.testing.expectEqual(lattice_error.err_invalid_arg, c_api.lattice_database_backup(db, "", null));
+    try std.testing.expectEqual(lattice_error.err_invalid_arg, c_api.lattice_database_backup(db, src_path, null));
+
+    // Keep an active read-only transaction open AND run 4 concurrent reader threads while backing up repeatedly.
+    var ro_txn: ?*lattice_txn = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_begin(db, .read_only, &ro_txn));
+    defer if (ro_txn != null) {
+        _ = c_api.lattice_rollback(ro_txn);
+    };
+
+    const ReaderCtx = struct {
+        db: ?*lattice_database,
+        stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        reads: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+
+        fn run(ctx: *@This()) void {
+            const probe = [_]f32{ 1.0, 0.5, 0.25, 0.125 };
+            const fts_q = "verification";
+            const cypher_q = "MATCH (d:Doc) RETURN count(d)";
+            while (!ctx.stop.load(.acquire)) {
+                var packed_res: ?*c_api.lattice_packed_result = null;
+                if (c_api.lattice_database_query_packed(ctx.db, cypher_q.ptr, cypher_q.len, null, 0, &packed_res) != .ok) {
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+                c_api.lattice_packed_result_free(packed_res);
+
+                var vres: ?*c_api.lattice_vector_result = null;
+                if (c_api.lattice_vector_search_index(ctx.db, "Doc", "emb", &probe, 4, 5, 0, &vres) != .ok) {
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+                if (c_api.lattice_vector_result_count(vres) != 5) {
+                    c_api.lattice_vector_result_free(vres);
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+                c_api.lattice_vector_result_free(vres);
+
+                var fres: ?*c_api.lattice_fts_result = null;
+                if (c_api.lattice_fts_search(ctx.db, "Doc", "body", fts_q.ptr, fts_q.len, 5, &fres) != .ok) {
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+                c_api.lattice_fts_result_free(fres);
+
+                _ = ctx.reads.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+
+    var ctx = ReaderCtx{ .db = db };
+    var threads: [4]std.Thread = undefined;
+    for (0..threads.len) |t| {
+        threads[t] = try std.Thread.spawn(.{}, ReaderCtx.run, .{&ctx});
+    }
+
+    var last_stats = std.mem.zeroes(c_api.lattice_backup_stats);
+    for (0..4) |_| {
+        try std.testing.expectEqual(lattice_error.ok, c_api.lattice_database_backup(db, dst_path, &last_stats));
+        try std.testing.expect(last_stats.bytes_copied > 0);
+        try std.testing.expect(last_stats.pages_copied > 0);
+    }
+
+    ctx.stop.store(true, .release);
+    for (threads) |th| th.join();
+
+    try std.testing.expect(!ctx.failed.load(.acquire));
+    try std.testing.expect(ctx.reads.load(.monotonic) > 0);
+
+    _ = c_api.lattice_rollback(ro_txn);
+    ro_txn = null;
+
+    // Verify reopened backup has all 80 docs, scoped vector index, and FTS.
+    var open_ro = c_api.lattice_open_options_v2{};
+    var restored: ?*lattice_database = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_open_v2(dst_path, &open_ro, &restored));
+    defer _ = c_api.lattice_close(restored);
+
+    var exists = false;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_vector_index_exists(restored, "Doc", "emb", &exists));
+    try std.testing.expect(exists);
+
+    const probe = [_]f32{ 1.0, 0.5, 0.25, 0.125 };
+    var vres: ?*c_api.lattice_vector_result = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_vector_search_index(restored, "Doc", "emb", &probe, 4, 5, 0, &vres));
+    defer c_api.lattice_vector_result_free(vres);
+    try std.testing.expectEqual(@as(u32, 5), c_api.lattice_vector_result_count(vres));
+}

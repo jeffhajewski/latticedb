@@ -554,6 +554,15 @@ class LatticeCheckpointStats(Structure):
     ]
 
 
+class LatticeBackupStats(Structure):
+    _fields_ = [
+        ("bytes_copied", c_uint64),
+        ("pages_copied", c_uint32),
+        ("pages_flushed", c_uint32),
+        ("duration_ns", c_uint64),
+    ]
+
+
 # Type aliases
 LatticeDatabase = c_void_p
 LatticeTxn = c_void_p
@@ -618,6 +627,7 @@ class LatticeLib:
         self._has_set_auto_checkpoint = hasattr(self._lib, "lattice_set_auto_checkpoint")
         self._has_packed_query = hasattr(self._lib, "lattice_query_execute_packed")
         self._has_scoped_vector_index = hasattr(self._lib, "lattice_node_vector_index_create")
+        self._has_backup = hasattr(self._lib, "lattice_database_backup")
         self._setup_functions()
 
     def _setup_functions(self) -> None:
@@ -737,6 +747,14 @@ class LatticeLib:
                 c_uint64,
             ]
             self._lib.lattice_set_auto_checkpoint.restype = c_int
+
+        if self._has_backup:
+            self._lib.lattice_database_backup.argtypes = [
+                LatticeDatabase,
+                c_char_p,
+                POINTER(LatticeBackupStats),
+            ]
+            self._lib.lattice_database_backup.restype = c_int
 
         # lattice_begin
         self._lib.lattice_begin.argtypes = [

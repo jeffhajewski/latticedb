@@ -143,6 +143,13 @@ const LatticeCheckpointStats = defineNamedType('lattice_checkpoint_stats', () =>
   wal_truncated: 'bool',
 }));
 
+const LatticeBackupStats = defineNamedType('lattice_backup_stats', () => koffi.struct('lattice_backup_stats', {
+  bytes_copied: 'uint64',
+  pages_copied: 'uint32',
+  pages_flushed: 'uint32',
+  duration_ns: 'uint64',
+}));
+
 // Define struct for string in value union
 const LatticeStringValue = defineNamedType('lattice_string_value', () => koffi.struct('lattice_string_value', {
   ptr: 'void*',
@@ -281,6 +288,18 @@ export interface LatticeBindings {
     max_wal_frames: bigint,
     min_interval_ms: bigint
   ) => number;
+  lattice_database_backup?: ((
+    db: unknown,
+    dest_path: string,
+    stats_out: Buffer | null
+  ) => number) & {
+    async: (
+      db: unknown,
+      dest_path: string,
+      stats_out: Buffer | null,
+      callback: (err: unknown, result: number) => void
+    ) => void;
+  };
 
   // Transaction operations
   lattice_begin: (
@@ -879,6 +898,7 @@ function createBindings(): LatticeBindings {
   const OpenOptionsV4Ptr = koffi.pointer(LatticeOpenOptionsV4);
   const OpenOptionsV5Ptr = koffi.pointer(LatticeOpenOptionsV5);
   const CheckpointStatsPtr = koffi.pointer(LatticeCheckpointStats);
+  const BackupStatsPtr = koffi.pointer(LatticeBackupStats);
   const ValuePtr = koffi.pointer(LatticeValue);
   const ValueConstPtr = koffi.pointer(LatticeValue);
   const ValueConstPtrPtr = koffi.pointer(ValueConstPtr);
@@ -970,6 +990,11 @@ function createBindings(): LatticeBindings {
       DatabasePtr,
       'uint64', // max_wal_frames
       'uint64', // min_interval_ms
+    ]),
+    lattice_database_backup: tryOptionalFunc(lib, 'lattice_database_backup', 'int', [
+      DatabasePtr,
+      'str',
+      BackupStatsPtr,
     ]),
 
     // Transaction operations

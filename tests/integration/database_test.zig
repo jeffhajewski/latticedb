@@ -3095,6 +3095,81 @@ test "database: backup refuses to run while a transaction is open" {
     _ = try db.backup(dest);
 }
 
+test "database: backup allows read-only txns, validates dest path, and preserves scoped vectors and FTS" {
+    const allocator = std.testing.allocator;
+    const path = "/tmp/lattice_backup_online_src.ltdb";
+    const wal_path = "/tmp/lattice_backup_online_src.ltdb-wal";
+    const dest = "/tmp/lattice_backup_online_dst.ltdb";
+    const dest_wal = "/tmp/lattice_backup_online_dst.ltdb-wal";
+    const mem_dest = "/tmp/lattice_backup_online_mem.ltdb";
+
+    for ([_][]const u8{ path, wal_path, dest, dest_wal, mem_dest }) |p| {
+        @import("compat").fs.cwd().deleteFile(p) catch {};
+    }
+    defer for ([_][]const u8{ path, wal_path, dest, dest_wal, mem_dest }) |p| {
+        @import("compat").fs.cwd().deleteFile(p) catch {};
+    };
+
+    var db = try Database.open(allocator, path, .{
+        .create = true,
+        .config = .{ .enable_fts = true, .enable_vector = false, .auto_checkpoint = null },
+    });
+    defer db.close();
+
+    try db.createNodeFtsIndex("Article", "body");
+    try db.createNodeVectorIndex("Article", "emb", .{ .dimensions = 3, .metric = .cosine });
+
+    {
+        var txn = try db.beginTransaction(.read_write);
+        const n1 = try db.createNode(&txn, &[_][]const u8{"Article"});
+        try db.setNodeProperty(&txn, n1, "title", .{ .string_val = "alpha" });
+        try db.setNodeProperty(&txn, n1, "body", .{ .string_val = "hot online snapshot" });
+        try db.setNodeVectorByKeyInTxn(&txn, n1, "emb", &[_]f32{ 1.0, 0.0, 0.0 });
+        try db.commitTransaction(&txn);
+    }
+
+    // Empty and same-path destinations are rejected with InvalidArgument.
+    try std.testing.expectError(DatabaseError.InvalidArgument, db.backup(""));
+    try std.testing.expectError(DatabaseError.InvalidArgument, db.backup(path));
+
+    // Active read-only transactions do NOT block online backup.
+    var ro_txn = try db.beginTransaction(.read_only);
+    const stats = try db.backup(dest);
+    try db.abortTransaction(&ro_txn);
+
+    try std.testing.expect(stats.bytes_copied > 0);
+    try std.testing.expect(stats.pages_copied > 0);
+
+    // Backup creates a standalone file with no -wal sidecar before reopening.
+    try std.testing.expectError(error.FileNotFound, @import("compat").fs.cwd().access(dest_wal, .{}));
+
+    var restored = try Database.open(allocator, dest, .{});
+    defer restored.close();
+
+    var fts_res = try restored.query("MATCH (a:Article) WHERE a.body @@ 'snapshot' RETURN a.title");
+    defer fts_res.deinit();
+    try std.testing.expectEqual(@as(usize, 1), fts_res.rows.len);
+
+    const vec_hits = try restored.scopedVectorSearchInTxn(null, "Article", "emb", &[_]f32{ 1.0, 0.0, 0.0 }, 5, null);
+    defer allocator.free(vec_hits);
+    try std.testing.expectEqual(@as(usize, 1), vec_hits.len);
+
+    // In-memory databases can also be backed up directly to disk.
+    var mem_db = try Database.open(allocator, ":memory:", .{ .create = true });
+    defer mem_db.close();
+    {
+        var txn = try mem_db.beginTransaction(.read_write);
+        _ = try mem_db.createNode(&txn, &[_][]const u8{"MemNode"});
+        try mem_db.commitTransaction(&txn);
+    }
+    const mem_stats = try mem_db.backup(mem_dest);
+    try std.testing.expect(mem_stats.bytes_copied > 0);
+
+    var mem_restored = try Database.open(allocator, mem_dest, .{});
+    defer mem_restored.close();
+    try std.testing.expectEqual(@as(u64, 1), mem_restored.nodeCount());
+}
+
 test "database: WAL reader follows a log the writer still owns" {
     const allocator = std.testing.allocator;
     const path = "/tmp/lattice_wal_reader.ltdb";

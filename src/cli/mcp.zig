@@ -1,0 +1,1743 @@
+//! Model Context Protocol (MCP) Server for LatticeDB (`lattice mcp <path>`).
+//!
+//! Zero-dependency JSON-RPC 2.0 server over stdio supporting both standard MCP
+//! newline-delimited JSON framing (`2024-11-05` / `2025-03-26`) and LSP-style
+//! `Content-Length` framing.
+//!
+//! Exposes both low-level property-graph / Cypher / hybrid-search tools and
+//! high-level temporal agent memory tools (`lattice_remember`, `lattice_recall`,
+//! `lattice_link`, `lattice_forget`).
+
+const std = @import("std");
+const compat = @import("compat");
+const lattice = @import("lattice");
+
+const Allocator = std.mem.Allocator;
+const Database = lattice.storage.database.Database;
+const DatabaseError = lattice.storage.database.DatabaseError;
+const PropertyValue = lattice.core.types.PropertyValue;
+const NodeId = lattice.core.types.NodeId;
+const EdgeId = lattice.core.types.EdgeId;
+const QueryResult = lattice.storage.database.QueryResult;
+const ResultValue = lattice.storage.database.ResultValue;
+const Transaction = lattice.Transaction;
+
+pub const ServeOptions = struct {
+    read_only: bool = false,
+};
+
+const Framing = enum {
+    newline,
+    content_length,
+};
+
+pub const InputStream = struct {
+    ctx: *anyopaque,
+    readFn: *const fn (ctx: *anyopaque, dest: []u8) anyerror!usize,
+    buf: [8192]u8 = undefined,
+    pos: usize = 0,
+    end: usize = 0,
+    eof: bool = false,
+
+    pub fn fromIoFile(file_ctx: *IoFileCtx) InputStream {
+        return .{
+            .ctx = file_ctx,
+            .readFn = IoFileCtx.read,
+        };
+    }
+
+    pub fn fromSlice(slice_ctx: *SliceCtx) InputStream {
+        return .{
+            .ctx = slice_ctx,
+            .readFn = SliceCtx.read,
+        };
+    }
+
+    fn readByte(self: *InputStream) !?u8 {
+        if (self.pos >= self.end) {
+            if (self.eof) return null;
+            const n = self.readFn(self.ctx, &self.buf) catch |err| switch (err) {
+                error.EndOfStream => {
+                    self.eof = true;
+                    return null;
+                },
+                else => return err,
+            };
+            if (n == 0) {
+                self.eof = true;
+                return null;
+            }
+            self.pos = 0;
+            self.end = n;
+        }
+        const b = self.buf[self.pos];
+        self.pos += 1;
+        return b;
+    }
+
+    fn readExact(self: *InputStream, dest: []u8) !bool {
+        var filled: usize = 0;
+        while (filled < dest.len) {
+            const b = (try self.readByte()) orelse return false;
+            dest[filled] = b;
+            filled += 1;
+        }
+        return true;
+    }
+
+    fn readLineAlloc(self: *InputStream, allocator: Allocator, max_bytes: usize) !?[]u8 {
+        var line: std.ArrayList(u8) = .empty;
+        errdefer line.deinit(allocator);
+
+        while (true) {
+            const b = (try self.readByte()) orelse {
+                if (line.items.len == 0) {
+                    line.deinit(allocator);
+                    return null;
+                }
+                return try line.toOwnedSlice(allocator);
+            };
+            if (b == '\n') {
+                if (line.items.len > 0 and line.items[line.items.len - 1] == '\r') {
+                    _ = line.pop();
+                }
+                return try line.toOwnedSlice(allocator);
+            }
+            if (line.items.len >= max_bytes) return error.MessageTooLarge;
+            try line.append(allocator, b);
+        }
+    }
+};
+
+pub const IoFileCtx = struct {
+    io: std.Io,
+    file: std.Io.File,
+
+    pub fn read(ctx: *anyopaque, dest: []u8) anyerror!usize {
+        const self: *IoFileCtx = @ptrCast(@alignCast(ctx));
+        return self.file.readStreaming(self.io, &.{dest});
+    }
+};
+
+pub const SliceCtx = struct {
+    data: []const u8,
+    offset: usize = 0,
+
+    pub fn read(ctx: *anyopaque, dest: []u8) anyerror!usize {
+        const self: *SliceCtx = @ptrCast(@alignCast(ctx));
+        if (self.offset >= self.data.len) return 0;
+        const take = @min(dest.len, self.data.len - self.offset);
+        @memcpy(dest[0..take], self.data[self.offset .. self.offset + take]);
+        self.offset += take;
+        return take;
+    }
+};
+
+const IncomingMessage = struct {
+    payload: []u8,
+    framing: Framing,
+};
+
+const max_message_bytes: usize = 16 * 1024 * 1024;
+
+pub const JsonBuf = struct {
+    list: std.ArrayList(u8) = .empty,
+    allocator: Allocator,
+
+    pub fn init(allocator: Allocator) JsonBuf {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *JsonBuf) void {
+        self.list.deinit(self.allocator);
+    }
+
+    pub fn writeByte(self: *JsonBuf, b: u8) !void {
+        try self.list.append(self.allocator, b);
+    }
+
+    pub fn writeAll(self: *JsonBuf, bytes: []const u8) !void {
+        try self.list.appendSlice(self.allocator, bytes);
+    }
+
+    pub fn print(self: *JsonBuf, comptime fmt: []const u8, args: anytype) !void {
+        var stack_buf: [256]u8 = undefined;
+        if (std.fmt.bufPrint(&stack_buf, fmt, args)) |s| {
+            try self.list.appendSlice(self.allocator, s);
+        } else |_| {
+            const s = try std.fmt.allocPrint(self.allocator, fmt, args);
+            defer self.allocator.free(s);
+            try self.list.appendSlice(self.allocator, s);
+        }
+    }
+
+    pub fn toOwnedSlice(self: *JsonBuf) ![]u8 {
+        return self.list.toOwnedSlice(self.allocator);
+    }
+
+    pub fn flush(_: *JsonBuf) !void {}
+};
+
+fn readNextMessage(allocator: Allocator, input: *InputStream) !?IncomingMessage {
+    while (true) {
+        const line = (try input.readLineAlloc(allocator, max_message_bytes)) orelse return null;
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (trimmed.len == 0) {
+            allocator.free(line);
+            continue;
+        }
+
+        if (trimmed[0] == '{' or trimmed[0] == '[') {
+            if (trimmed.ptr == line.ptr and trimmed.len == line.len) {
+                return .{ .payload = line, .framing = .newline };
+            }
+            const copy = try allocator.dupe(u8, trimmed);
+            allocator.free(line);
+            return .{ .payload = copy, .framing = .newline };
+        }
+
+        const prefix = "content-length:";
+        if (trimmed.len >= prefix.len and std.ascii.eqlIgnoreCase(trimmed[0..prefix.len], prefix)) {
+            const len_str = std.mem.trim(u8, trimmed[prefix.len..], " \t");
+            const content_len = std.fmt.parseInt(usize, len_str, 10) catch {
+                allocator.free(line);
+                return error.InvalidHeader;
+            };
+            allocator.free(line);
+            if (content_len > max_message_bytes) return error.MessageTooLarge;
+
+            // Consume remaining headers until empty line.
+            while (true) {
+                const hdr = (try input.readLineAlloc(allocator, 8192)) orelse return null;
+                const hdr_trimmed = std.mem.trim(u8, hdr, " \t\r");
+                const is_empty = hdr_trimmed.len == 0;
+                allocator.free(hdr);
+                if (is_empty) break;
+            }
+
+            const body = try allocator.alloc(u8, content_len);
+            errdefer allocator.free(body);
+            if (!(try input.readExact(body))) {
+                allocator.free(body);
+                return null;
+            }
+            return .{ .payload = body, .framing = .content_length };
+        }
+
+        // Ignore unknown header lines before Content-Length, or reject invalid input cleanly.
+        allocator.free(line);
+    }
+}
+
+fn writeFramedResponse(stdout: anytype, framing: Framing, payload: []const u8) !void {
+    switch (framing) {
+        .newline => {
+            try stdout.writeAll(payload);
+            try stdout.writeAll("\n");
+        },
+        .content_length => {
+            try stdout.print("Content-Length: {d}\r\n\r\n", .{payload.len});
+            try stdout.writeAll(payload);
+        },
+    }
+    try stdout.flush();
+}
+
+pub fn writeJsonString(writer: anytype, s: []const u8) !void {
+    try writer.writeByte('"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try writer.writeAll("\\\""),
+            '\\' => try writer.writeAll("\\\\"),
+            '\x08' => try writer.writeAll("\\b"),
+            '\x0c' => try writer.writeAll("\\f"),
+            '\n' => try writer.writeAll("\\n"),
+            '\r' => try writer.writeAll("\\r"),
+            '\t' => try writer.writeAll("\\t"),
+            else => {
+                if (c < 0x20) {
+                    try writer.print("\\u00{x:0>2}", .{c});
+                } else {
+                    try writer.writeByte(c);
+                }
+            },
+        }
+    }
+    try writer.writeByte('"');
+}
+
+fn writeJsonValue(writer: anytype, val: std.json.Value) !void {
+    switch (val) {
+        .null => try writer.writeAll("null"),
+        .bool => |b| try writer.writeAll(if (b) "true" else "false"),
+        .integer => |i| try writer.print("{d}", .{i}),
+        .float => |f| {
+            if (std.math.isFinite(f)) {
+                try writer.print("{d}", .{f});
+            } else {
+                try writer.writeAll("null");
+            }
+        },
+        .number_string => |s| try writer.writeAll(s),
+        .string => |s| try writeJsonString(writer, s),
+        .array => |arr| {
+            try writer.writeByte('[');
+            for (arr.items, 0..) |item, i| {
+                if (i > 0) try writer.writeByte(',');
+                try writeJsonValue(writer, item);
+            }
+            try writer.writeByte(']');
+        },
+        .object => |obj| {
+            try writer.writeByte('{');
+            var it = obj.iterator();
+            var first = true;
+            while (it.next()) |entry| {
+                if (!first) try writer.writeByte(',');
+                first = false;
+                try writeJsonString(writer, entry.key_ptr.*);
+                try writer.writeByte(':');
+                try writeJsonValue(writer, entry.value_ptr.*);
+            }
+            try writer.writeByte('}');
+        },
+    }
+}
+
+pub fn writePropertyValueJson(writer: anytype, val: PropertyValue, include_vectors: bool) !void {
+    switch (val) {
+        .null_val => try writer.writeAll("null"),
+        .bool_val => |b| try writer.writeAll(if (b) "true" else "false"),
+        .int_val => |i| try writer.print("{d}", .{i}),
+        .float_val => |f| {
+            if (std.math.isFinite(f)) {
+                try writer.print("{d}", .{f});
+            } else {
+                try writer.writeAll("null");
+            }
+        },
+        .string_val => |s| try writeJsonString(writer, s),
+        .bytes_val => |b| {
+            try writer.print("{{\"_type\":\"bytes\",\"length\":{d}}}", .{b.len});
+        },
+        .vector_val => |v| {
+            if (include_vectors) {
+                try writer.writeByte('[');
+                for (v, 0..) |elem, i| {
+                    if (i > 0) try writer.writeByte(',');
+                    if (std.math.isFinite(elem)) {
+                        try writer.print("{d}", .{elem});
+                    } else {
+                        try writer.writeAll("0");
+                    }
+                }
+                try writer.writeByte(']');
+            } else {
+                try writer.print("{{\"_type\":\"vector\",\"dimensions\":{d}}}", .{v.len});
+            }
+        },
+        .list_val => |items| {
+            try writer.writeByte('[');
+            for (items, 0..) |item, i| {
+                if (i > 0) try writer.writeByte(',');
+                try writePropertyValueJson(writer, item, include_vectors);
+            }
+            try writer.writeByte(']');
+        },
+        .map_val => |entries| {
+            try writer.writeByte('{');
+            for (entries, 0..) |entry, i| {
+                if (i > 0) try writer.writeByte(',');
+                try writeJsonString(writer, entry.key);
+                try writer.writeByte(':');
+                try writePropertyValueJson(writer, entry.value, include_vectors);
+            }
+            try writer.writeByte('}');
+        },
+    }
+}
+
+pub fn writeHydratedNodeJson(
+    writer: anytype,
+    db: *Database,
+    txn: ?*Transaction,
+    node_id: NodeId,
+    include_vectors: bool,
+) !void {
+    const labels = try db.getNodeLabelsInTxn(txn, node_id);
+    defer {
+        for (labels) |lbl| db.allocator.free(lbl);
+        db.allocator.free(labels);
+    }
+    const props = try db.getNodePropertiesInTxn(txn, node_id);
+    defer db.freePropertyEntries(props);
+
+    try writer.print("{{\"_type\":\"node\",\"id\":{d},\"labels\":[", .{node_id});
+    for (labels, 0..) |lbl, i| {
+        if (i > 0) try writer.writeByte(',');
+        try writeJsonString(writer, lbl);
+    }
+    try writer.writeAll("],\"properties\":{");
+    for (props, 0..) |prop, i| {
+        if (i > 0) try writer.writeByte(',');
+        try writeJsonString(writer, prop.key);
+        try writer.writeByte(':');
+        try writePropertyValueJson(writer, prop.value, include_vectors);
+    }
+    try writer.writeAll("}}");
+}
+
+pub fn writeHydratedEdgeJson(
+    writer: anytype,
+    db: *Database,
+    txn: ?*Transaction,
+    edge_id: EdgeId,
+    include_vectors: bool,
+) !void {
+    var edge_opt = try db.getEdgeInTxn(txn, edge_id);
+    if (edge_opt) |*edge| {
+        defer edge.deinit(db.allocator);
+        const type_name = db.symbol_table.resolve(edge.edge_type) catch try db.allocator.dupe(u8, "UNKNOWN");
+        defer db.allocator.free(type_name);
+        const props = try db.getEdgePropertiesInTxn(txn, edge_id);
+        defer db.freePropertyEntries(props);
+
+        try writer.print(
+            "{{\"_type\":\"edge\",\"id\":{d},\"source\":{d},\"target\":{d},\"type\":",
+            .{ edge_id, edge.source, edge.target },
+        );
+        try writeJsonString(writer, type_name);
+        try writer.writeAll(",\"properties\":{");
+        for (props, 0..) |prop, i| {
+            if (i > 0) try writer.writeByte(',');
+            try writeJsonString(writer, prop.key);
+            try writer.writeByte(':');
+            try writePropertyValueJson(writer, prop.value, include_vectors);
+        }
+        try writer.writeAll("}}");
+    } else {
+        try writer.print("{{\"_type\":\"edge\",\"id\":{d}}}", .{edge_id});
+    }
+}
+
+pub fn writeResultValueJson(
+    writer: anytype,
+    db: *Database,
+    txn: ?*Transaction,
+    val: ResultValue,
+    include_vectors: bool,
+) !void {
+    switch (val) {
+        .null_val => try writer.writeAll("null"),
+        .bool_val => |b| try writer.writeAll(if (b) "true" else "false"),
+        .int_val => |i| try writer.print("{d}", .{i}),
+        .float_val => |f| {
+            if (std.math.isFinite(f)) {
+                try writer.print("{d}", .{f});
+            } else {
+                try writer.writeAll("null");
+            }
+        },
+        .string_val => |s| try writeJsonString(writer, s),
+        .node_id => |nid| try writeHydratedNodeJson(writer, db, txn, nid, include_vectors),
+        .edge_id => |eid| try writeHydratedEdgeJson(writer, db, txn, eid, include_vectors),
+        .bytes_val => |b| try writer.print("{{\"_type\":\"bytes\",\"length\":{d}}}", .{b.len}),
+        .vector_val => |v| {
+            if (include_vectors) {
+                try writer.writeByte('[');
+                for (v, 0..) |elem, i| {
+                    if (i > 0) try writer.writeByte(',');
+                    if (std.math.isFinite(elem)) {
+                        try writer.print("{d}", .{elem});
+                    } else {
+                        try writer.writeAll("0");
+                    }
+                }
+                try writer.writeByte(']');
+            } else {
+                try writer.print("{{\"_type\":\"vector\",\"dimensions\":{d}}}", .{v.len});
+            }
+        },
+        .list_val => |list| {
+            try writer.writeByte('[');
+            for (list, 0..) |item, i| {
+                if (i > 0) try writer.writeByte(',');
+                try writeResultValueJson(writer, db, txn, item, include_vectors);
+            }
+            try writer.writeByte(']');
+        },
+        .map_val => |entries| {
+            try writer.writeByte('{');
+            for (entries, 0..) |entry, i| {
+                if (i > 0) try writer.writeByte(',');
+                try writeJsonString(writer, entry.key);
+                try writer.writeByte(':');
+                try writeResultValueJson(writer, db, txn, entry.value, include_vectors);
+            }
+            try writer.writeByte('}');
+        },
+    }
+}
+
+pub fn jsonToPropertyValue(allocator: Allocator, val: std.json.Value) !PropertyValue {
+    return switch (val) {
+        .null => .{ .null_val = {} },
+        .bool => |b| .{ .bool_val = b },
+        .integer => |i| .{ .int_val = i },
+        .float => |f| .{ .float_val = f },
+        .number_string => |s| blk: {
+            if (std.fmt.parseInt(i64, s, 10)) |i| break :blk .{ .int_val = i } else |_| {}
+            const f = try std.fmt.parseFloat(f64, s);
+            break :blk .{ .float_val = f };
+        },
+        .string => |s| .{ .string_val = try allocator.dupe(u8, s) },
+        .array => |arr| blk: {
+            var items = try allocator.alloc(PropertyValue, arr.items.len);
+            var initialized: usize = 0;
+            errdefer {
+                for (items[0..initialized]) |*it| it.deinit(allocator);
+                allocator.free(items);
+            }
+            for (arr.items, 0..) |elem, idx| {
+                items[idx] = try jsonToPropertyValue(allocator, elem);
+                initialized += 1;
+            }
+            break :blk .{ .list_val = items };
+        },
+        .object => |obj| blk: {
+            var entries = try allocator.alloc(PropertyValue.MapEntry, obj.count());
+            var initialized: usize = 0;
+            errdefer {
+                for (entries[0..initialized]) |*entry| {
+                    allocator.free(entry.key);
+                    entry.value.deinit(allocator);
+                }
+                allocator.free(entries);
+            }
+            var it = obj.iterator();
+            while (it.next()) |kv| {
+                const k = try allocator.dupe(u8, kv.key_ptr.*);
+                errdefer allocator.free(k);
+                const v = try jsonToPropertyValue(allocator, kv.value_ptr.*);
+                entries[initialized] = .{ .key = k, .value = v };
+                initialized += 1;
+            }
+            break :blk .{ .map_val = entries };
+        },
+    };
+}
+
+fn jsonNumberToF32(val: std.json.Value) ?f32 {
+    return switch (val) {
+        .integer => |i| @floatFromInt(i),
+        .float => |f| @floatCast(f),
+        .number_string => |s| std.fmt.parseFloat(f32, s) catch null,
+        else => null,
+    };
+}
+
+fn jsonNumberToI64(val: std.json.Value) ?i64 {
+    return switch (val) {
+        .integer => |i| i,
+        .float => |f| @intFromFloat(f),
+        .number_string => |s| std.fmt.parseInt(i64, s, 10) catch null,
+        else => null,
+    };
+}
+
+pub fn buildSchemaJson(allocator: Allocator, db: *Database, read_only: bool) ![]u8 {
+    var out = JsonBuf.init(allocator);
+    errdefer out.deinit();
+    const w = &out;
+
+    const labels = try db.getAllLabels();
+    defer db.freeLabelInfos(labels);
+
+    const edge_types = try db.getAllEdgeTypes();
+    defer db.freeEdgeTypeInfos(edge_types);
+
+    const prop_indexes = try db.propertyIndexes(allocator);
+    defer Database.freePropertyIndexes(allocator, prop_indexes);
+
+    const scoped_vecs = try db.listNodeVectorIndexes(allocator);
+    defer Database.freeNodeVectorIndexInfos(allocator, scoped_vecs);
+
+    const feed = try db.changefeedStatus();
+    var policy_buf: [48]u8 = undefined;
+    const policy = feed.retention.format(&policy_buf);
+
+    try w.print(
+        "{{\"read_only\":{},\"node_count\":{d},\"edge_count\":{d},\"labels\":[",
+        .{ read_only, db.nodeCount(), db.edgeCount() },
+    );
+    for (labels, 0..) |lbl, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.writeAll("{\"name\":");
+        try writeJsonString(w, lbl.name);
+        try w.print(",\"count\":{d}}}", .{lbl.count});
+    }
+    try w.writeAll("],\"relationship_types\":[");
+    for (edge_types, 0..) |et, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.writeAll("{\"name\":");
+        try writeJsonString(w, et.name);
+        try w.print(",\"count\":{d}}}", .{et.count});
+    }
+    try w.writeAll("],\"property_indexes\":[");
+    for (prop_indexes, 0..) |idx, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.print("{{\"entity\":\"{s}\",\"scope\":", .{if (idx.kind == .node) "node" else "relationship"});
+        try writeJsonString(w, idx.scope);
+        try w.writeAll(",\"property\":");
+        try writeJsonString(w, idx.property);
+        try w.print(",\"encoding\":\"{s}\"}}", .{idx.encoding.name()});
+    }
+    try w.writeAll("],\"fts_indexes\":[");
+    {
+        var idx_res = try db.query("CALL db.indexes()");
+        defer idx_res.deinit();
+        var fts_i: usize = 0;
+        for (idx_res.rows) |row| {
+            if (row.values.len >= 4 and row.values[0] == .string_val and
+                std.mem.eql(u8, row.values[0].string_val, "fulltext"))
+            {
+                if (fts_i > 0) try w.writeByte(',');
+                fts_i += 1;
+                try w.writeAll("{\"entity\":");
+                try writeJsonString(w, row.values[1].string_val);
+                try w.writeAll(",\"scope\":");
+                try writeJsonString(w, row.values[2].string_val);
+                try w.writeAll(",\"property\":");
+                try writeJsonString(w, row.values[3].string_val);
+                try w.writeByte('}');
+            }
+        }
+    }
+    try w.writeAll("],\"vector_indexes\":[");
+    var vec_written: usize = 0;
+    if (db.vectorConfig()) |global_cfg| {
+        if (db.hasPersistedVectorIndex()) {
+            try w.print(
+                "{{\"scope\":\"*\",\"property\":\"embedding\",\"dimensions\":{d},\"metric\":\"{s}\",\"m\":{d},\"ef_construction\":{d}}}",
+                .{ global_cfg.dimensions, global_cfg.metric.name(), global_cfg.m, global_cfg.ef_construction },
+            );
+            vec_written += 1;
+        }
+    }
+    for (scoped_vecs) |sv| {
+        if (vec_written > 0) try w.writeByte(',');
+        vec_written += 1;
+        try w.writeAll("{\"scope\":");
+        try writeJsonString(w, sv.label);
+        try w.writeAll(",\"property\":");
+        try writeJsonString(w, sv.property);
+        try w.print(
+            ",\"dimensions\":{d},\"metric\":\"{s}\",\"m\":{d},\"ef_construction\":{d}}}",
+            .{ sv.dimensions, sv.metric.name(), sv.m, sv.ef_construction },
+        );
+    }
+    try w.writeAll("],\"changefeed\":{\"retention\":");
+    try writeJsonString(w, policy);
+    try w.print(
+        ",\"oldest_sequence\":{d},\"last_sequence\":{d}}}}}",
+        .{ feed.oldest_sequence orelse 0, feed.last_sequence },
+    );
+
+    return try out.toOwnedSlice();
+}
+
+pub fn serve(
+    allocator: Allocator,
+    db: *Database,
+    input: *InputStream,
+    stdout: anytype,
+    stderr: anytype,
+    options: ServeOptions,
+) !void {
+    _ = stderr;
+    while (try readNextMessage(allocator, input)) |msg| {
+        defer allocator.free(msg.payload);
+
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        const response_opt = handleRawMessage(a, db, msg.payload, options) catch |err| blk: {
+            var err_buf = JsonBuf.init(a);
+            const ew = &err_buf;
+            try ew.writeAll("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":");
+            try writeJsonString(ew, @errorName(err));
+            try ew.writeAll("}}");
+            break :blk try err_buf.toOwnedSlice();
+        };
+
+        if (response_opt) |resp_bytes| {
+            try writeFramedResponse(stdout, msg.framing, resp_bytes);
+        }
+    }
+}
+
+fn handleRawMessage(
+    allocator: Allocator,
+    db: *Database,
+    raw_json: []const u8,
+    options: ServeOptions,
+) !?[]u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw_json, .{}) catch {
+        return try buildJsonRpcError(allocator, null, -32700, "Parse error: invalid JSON");
+    };
+    const root = parsed.value;
+    if (root != .object) {
+        return try buildJsonRpcError(allocator, null, -32600, "Invalid Request: expected JSON object");
+    }
+
+    const id_opt = root.object.get("id");
+    const method_val = root.object.get("method") orelse {
+        if (id_opt == null) return null;
+        return try buildJsonRpcError(allocator, id_opt, -32600, "Invalid Request: missing method");
+    };
+    if (method_val != .string) {
+        return try buildJsonRpcError(allocator, id_opt, -32600, "Invalid Request: method must be string");
+    }
+    const method = method_val.string;
+
+    // Notifications carry no id and expect no response.
+    if (id_opt == null) {
+        return null;
+    }
+
+    const params_opt = root.object.get("params");
+
+    if (std.mem.eql(u8, method, "initialize")) {
+        return try handleInitialize(allocator, id_opt.?, params_opt);
+    } else if (std.mem.eql(u8, method, "ping")) {
+        return try buildJsonRpcResultRaw(allocator, id_opt.?, "{}");
+    } else if (std.mem.eql(u8, method, "tools/list")) {
+        return try handleToolsList(allocator, id_opt.?, options);
+    } else if (std.mem.eql(u8, method, "tools/call")) {
+        return try handleToolsCall(allocator, db, id_opt.?, params_opt, options);
+    } else if (std.mem.eql(u8, method, "resources/list")) {
+        return try handleResourcesList(allocator, id_opt.?);
+    } else if (std.mem.eql(u8, method, "resources/read")) {
+        return try handleResourcesRead(allocator, db, id_opt.?, params_opt, options);
+    } else if (std.mem.eql(u8, method, "prompts/list")) {
+        return try handlePromptsList(allocator, id_opt.?);
+    } else if (std.mem.eql(u8, method, "prompts/get")) {
+        return try handlePromptsGet(allocator, id_opt.?, params_opt);
+    } else {
+        return try buildJsonRpcError(allocator, id_opt, -32601, "Method not found");
+    }
+}
+
+fn buildJsonRpcError(
+    allocator: Allocator,
+    id_opt: ?std.json.Value,
+    code: i32,
+    message: []const u8,
+) ![]u8 {
+    var out = JsonBuf.init(allocator);
+    const w = &out;
+    try w.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
+    if (id_opt) |id_val| {
+        try writeJsonValue(w, id_val);
+    } else {
+        try w.writeAll("null");
+    }
+    try w.print(",\"error\":{{\"code\":{d},\"message\":", .{code});
+    try writeJsonString(w, message);
+    try w.writeAll("}}");
+    return try out.toOwnedSlice();
+}
+
+fn buildJsonRpcResultRaw(
+    allocator: Allocator,
+    id_val: std.json.Value,
+    raw_result_json: []const u8,
+) ![]u8 {
+    var out = JsonBuf.init(allocator);
+    const w = &out;
+    try w.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
+    try writeJsonValue(w, id_val);
+    try w.writeAll(",\"result\":");
+    try w.writeAll(raw_result_json);
+    try w.writeByte('}');
+    return try out.toOwnedSlice();
+}
+
+fn buildToolTextResult(
+    allocator: Allocator,
+    id_val: std.json.Value,
+    text: []const u8,
+    is_error: bool,
+) ![]u8 {
+    var out = JsonBuf.init(allocator);
+    const w = &out;
+    try w.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
+    try writeJsonValue(w, id_val);
+    try w.print(",\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":", .{});
+    try writeJsonString(w, text);
+    try w.print("}}],\"isError\":{}}}}}", .{is_error});
+    return try out.toOwnedSlice();
+}
+
+fn handleInitialize(
+    allocator: Allocator,
+    id_val: std.json.Value,
+    params_opt: ?std.json.Value,
+) ![]u8 {
+    var proto_version: []const u8 = "2024-11-05";
+    if (params_opt) |p| {
+        if (p == .object) {
+            if (p.object.get("protocolVersion")) |pv| {
+                if (pv == .string) {
+                    if (std.mem.eql(u8, pv.string, "2025-06-18") or
+                        std.mem.eql(u8, pv.string, "2025-03-26") or
+                        std.mem.eql(u8, pv.string, "2024-11-05"))
+                    {
+                        proto_version = pv.string;
+                    }
+                }
+            }
+        }
+    }
+
+    var res = JsonBuf.init(allocator);
+    const w = &res;
+    try w.writeAll("{\"protocolVersion\":");
+    try writeJsonString(w, proto_version);
+    try w.writeAll(",\"capabilities\":{\"tools\":{},\"resources\":{},\"prompts\":{}},\"serverInfo\":{\"name\":\"latticedb\",\"version\":");
+    try writeJsonString(w, lattice.VERSION);
+    try w.writeAll("},\"instructions\":\"Single-file embedded LatticeDB property graph, BM25/fuzzy full-text search, scoped two-tier HNSW vector search, and temporal agent memory server. Use lattice_schema to inspect the graph, lattice_remember/lattice_recall for temporal facts and context, lattice_search for fast BM25/fuzzy/vector lookups, and lattice_query for full Cypher (<=> vector distance, @@ BM25 search, rrf() rank fusion).\"}");
+    return try buildJsonRpcResultRaw(allocator, id_val, res.list.items);
+}
+
+fn handleToolsList(
+    allocator: Allocator,
+    id_val: std.json.Value,
+    options: ServeOptions,
+) ![]u8 {
+    var res = JsonBuf.init(allocator);
+    const w = &res;
+    try w.writeAll("{\"tools\":[");
+
+    // 1. lattice_schema
+    try w.writeAll(
+        \\{"name":"lattice_schema","description":"Inspect database labels, relationship types, node/edge counts, property indexes, full-text indexes, scoped/global HNSW vector indexes, and changefeed status.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}
+    );
+
+    // 2. lattice_query
+    try w.writeAll(
+        \\,{"name":"lattice_query","description":"Execute a Cypher query against LatticeDB (supports MATCH, variable-length paths, <=> vector distance, @@ BM25 full-text search, rrf() hybrid fusion, EXPLAIN, PROFILE, and mutations when writable). Returned nodes and edges are automatically hydrated with their labels and properties.","inputSchema":{"type":"object","properties":{"cypher":{"type":"string","description":"Cypher query string"},"params":{"type":"object","description":"Optional bound query parameters"},"include_vectors":{"type":"boolean","description":"Include raw float vector arrays in hydrated nodes (default false)"}},"required":["cypher"]}}
+    );
+
+    // 3. lattice_search
+    try w.writeAll(
+        \\,{"name":"lattice_search","description":"Fast direct search over a declared BM25 full-text index (fts), typo-tolerant fuzzy index (fuzzy), or HNSW vector index (vector). Hydrates matched nodes with labels and properties.","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["fts","fuzzy","vector"],"description":"Search mode"},"label":{"type":"string","description":"Node label (required for fts/fuzzy and scoped vector indexes)"},"property":{"type":"string","description":"Property name (required for fts/fuzzy and scoped vector indexes)"},"query":{"type":"string","description":"Search query string (for fts/fuzzy, or hashed via hashEmbed when vector array is omitted)"},"vector":{"type":"array","items":{"type":"number"},"description":"Query embedding vector for mode=vector"},"limit":{"type":"integer","description":"Maximum hits to return (default 10)"},"ef_search":{"type":"integer","description":"Optional HNSW ef_search beam width"},"max_distance":{"type":"integer","description":"Fuzzy max Levenshtein edit distance (default 2)"},"min_term_length":{"type":"integer","description":"Fuzzy minimum term length (default 4)"}},"required":["mode"]}}
+    );
+
+    // 4. lattice_recall
+    try w.writeAll(
+        \\,{"name":"lattice_recall","description":"Retrieve relevant agent memories and connected graph neighborhood within a token budget. Supports BM25 + fuzzy text search, exact topic key lookup, temporal filtering (active_only or point-in-time as_of_ms), and degree-penalized multi-hop neighborhood expansion.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Natural-language or keyword search query"},"key":{"type":"string","description":"Optional canonical memory topic key"},"label":{"type":"string","description":"Optional label filter (e.g. Memory)"},"active_only":{"type":"boolean","description":"Exclude memories superseded by newer facts (default true)"},"as_of_ms":{"type":"integer","description":"Optional Unix timestamp in ms for point-in-time temporal recall"},"hops":{"type":"integer","description":"Neighborhood expansion hops 0..2 (default 1)"},"limit":{"type":"integer","description":"Max seed/ranked nodes (default 10)"},"max_tokens":{"type":"integer","description":"Approximate token budget for returned context (default 2000)"}}}}
+    );
+
+    if (!options.read_only) {
+        // 5. lattice_remember
+        try w.writeAll(
+            \\,{"name":"lattice_remember","description":"Store an agent memory, fact, decision, or observation with temporal validity (valid_from / valid_to). Automatically creates full-text and key indexes on first use, supersedes active prior memory with the same (label, key) via a [:SUPERSEDES] relationship, and optionally links related nodes.","inputSchema":{"type":"object","properties":{"text":{"type":"string","description":"Fact, note, or observation to remember"},"key":{"type":"string","description":"Optional canonical topic/entity key (e.g. user.timezone or auth.strategy) for automatic temporal supersession"},"label":{"type":"string","description":"Node label (default Memory)"},"kind":{"type":"string","description":"Optional memory kind (fact, preference, decision, episode)"},"tags":{"type":"array","items":{"type":"string"},"description":"Optional string tags"},"properties":{"type":"object","description":"Optional extra properties to attach"},"supersede":{"type":"boolean","description":"If true (default), mark prior active nodes sharing (label, key) with valid_to and link [:SUPERSEDES]"},"valid_from":{"type":"integer","description":"Optional Unix ms timestamp when fact became valid (default now)"},"links":{"type":"array","items":{"type":"object","properties":{"target_id":{"type":"integer"},"type":{"type":"string"}},"required":["target_id","type"]},"description":"Optional outgoing relationships to existing nodes"}},"required":["text"]}}
+        );
+
+        // 6. lattice_link
+        try w.writeAll(
+            \\,{"name":"lattice_link","description":"Create a typed relationship between two nodes with optional properties and temporal valid_from metadata.","inputSchema":{"type":"object","properties":{"source_id":{"type":"integer","description":"Source node ID"},"target_id":{"type":"integer","description":"Target node ID"},"type":{"type":"string","description":"Relationship type (e.g. RELATES_TO, DEPENDS_ON)"},"properties":{"type":"object","description":"Optional edge properties"},"valid_from":{"type":"integer","description":"Optional Unix ms validity start timestamp"}},"required":["source_id","target_id","type"]}}
+        );
+
+        // 7. lattice_forget
+        try w.writeAll(
+            \\,{"name":"lattice_forget","description":"Invalidate a memory node temporally (sets valid_to so history remains auditable) or permanently detach-delete it when hard_delete is true.","inputSchema":{"type":"object","properties":{"node_id":{"type":"integer","description":"Target node ID"},"hard_delete":{"type":"boolean","description":"Permanently detach-delete node and its edges instead of setting valid_to (default false)"},"valid_to":{"type":"integer","description":"Optional Unix ms invalidation timestamp (default now)"}},"required":["node_id"]}}
+        );
+    }
+
+    try w.writeAll("]}");
+    return try buildJsonRpcResultRaw(allocator, id_val, res.list.items);
+}
+
+fn handleToolsCall(
+    allocator: Allocator,
+    db: *Database,
+    id_val: std.json.Value,
+    params_opt: ?std.json.Value,
+    options: ServeOptions,
+) ![]u8 {
+    const params = params_opt orelse return try buildJsonRpcError(allocator, id_val, -32602, "Missing params");
+    if (params != .object) return try buildJsonRpcError(allocator, id_val, -32602, "params must be an object");
+
+    const name_val = params.object.get("name") orelse return try buildJsonRpcError(allocator, id_val, -32602, "Missing tool name");
+    if (name_val != .string) return try buildJsonRpcError(allocator, id_val, -32602, "Tool name must be string");
+    const tool_name = name_val.string;
+
+    const args_val: ?std.json.ObjectMap = if (params.object.get("arguments")) |av| blk: {
+        if (av == .null) break :blk null;
+        if (av != .object) return try buildJsonRpcError(allocator, id_val, -32602, "arguments must be an object");
+        break :blk av.object;
+    } else null;
+
+    if (std.mem.eql(u8, tool_name, "lattice_schema")) {
+        const schema_json = buildSchemaJson(allocator, db, options.read_only) catch |err| {
+            return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+        };
+        return try buildToolTextResult(allocator, id_val, schema_json, false);
+    } else if (std.mem.eql(u8, tool_name, "lattice_query")) {
+        return try toolQuery(allocator, db, id_val, args_val, options);
+    } else if (std.mem.eql(u8, tool_name, "lattice_search")) {
+        return try toolSearch(allocator, db, id_val, args_val);
+    } else if (std.mem.eql(u8, tool_name, "lattice_recall")) {
+        return try toolRecall(allocator, db, id_val, args_val);
+    } else if (std.mem.eql(u8, tool_name, "lattice_remember")) {
+        if (options.read_only) return try buildToolTextResult(allocator, id_val, "Database is opened read-only", true);
+        return try toolRemember(allocator, db, id_val, args_val);
+    } else if (std.mem.eql(u8, tool_name, "lattice_link")) {
+        if (options.read_only) return try buildToolTextResult(allocator, id_val, "Database is opened read-only", true);
+        return try toolLink(allocator, db, id_val, args_val);
+    } else if (std.mem.eql(u8, tool_name, "lattice_forget")) {
+        if (options.read_only) return try buildToolTextResult(allocator, id_val, "Database is opened read-only", true);
+        return try toolForget(allocator, db, id_val, args_val);
+    } else {
+        return try buildJsonRpcError(allocator, id_val, -32602, "Unknown tool name");
+    }
+}
+
+fn toolQuery(
+    allocator: Allocator,
+    db: *Database,
+    id_val: std.json.Value,
+    args_opt: ?std.json.ObjectMap,
+    options: ServeOptions,
+) ![]u8 {
+    const args = args_opt orelse return try buildToolTextResult(allocator, id_val, "Missing arguments: cypher is required", true);
+    const cypher_val = args.get("cypher") orelse return try buildToolTextResult(allocator, id_val, "Missing required argument: cypher", true);
+    if (cypher_val != .string) return try buildToolTextResult(allocator, id_val, "cypher must be a string", true);
+    const cypher = cypher_val.string;
+
+    const include_vectors = if (args.get("include_vectors")) |iv| (iv == .bool and iv.bool) else false;
+
+    if (options.read_only and db.queryWrites(cypher)) {
+        return try buildToolTextResult(allocator, id_val, "Refused mutating Cypher query: server is running in --read-only mode", true);
+    }
+
+    var param_map = std.StringHashMap(PropertyValue).init(allocator);
+    defer {
+        var it = param_map.iterator();
+        while (it.next()) |kv| {
+            var v = kv.value_ptr.*;
+            v.deinit(allocator);
+        }
+        param_map.deinit();
+    }
+
+    if (args.get("params")) |p_val| {
+        if (p_val == .object) {
+            var pit = p_val.object.iterator();
+            while (pit.next()) |entry| {
+                const pv = jsonToPropertyValue(allocator, entry.value_ptr.*) catch |err| {
+                    return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+                };
+                try param_map.put(entry.key_ptr.*, pv);
+            }
+        }
+    }
+
+    var detailed = (if (param_map.count() > 0)
+        db.queryWithParamsDetailed(cypher, &param_map)
+    else
+        db.queryDetailed(cypher)) catch |err| {
+        return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+    };
+    defer detailed.deinit();
+
+    switch (detailed) {
+        .failure => |failure| {
+            var err_out = JsonBuf.init(allocator);
+            const ew = &err_out;
+            try ew.print("{{\"error\":", .{});
+            try writeJsonString(ew, failure.message);
+            try ew.print(",\"stage\":\"{s}\"", .{@tagName(failure.stage)});
+            if (failure.code) |code| {
+                if (code.len > 0) {
+                    try ew.writeAll(",\"code\":");
+                    try writeJsonString(ew, code);
+                }
+            }
+            if (failure.location) |loc| {
+                try ew.print(",\"line\":{d},\"column\":{d}", .{ loc.line, loc.column });
+            }
+            try ew.writeByte('}');
+            return try buildToolTextResult(allocator, id_val, err_out.list.items, true);
+        },
+        .success => |result| {
+            var out = JsonBuf.init(allocator);
+            const w = &out;
+            try w.writeAll("{\"columns\":[");
+            for (result.columns, 0..) |col, i| {
+                if (i > 0) try w.writeByte(',');
+                try writeJsonString(w, col);
+            }
+            try w.writeAll("],\"rows\":[");
+            for (result.rows, 0..) |row, r_idx| {
+                if (r_idx > 0) try w.writeByte(',');
+                try w.writeByte('{');
+                for (result.columns, 0..) |col, c_idx| {
+                    if (c_idx > 0) try w.writeByte(',');
+                    try writeJsonString(w, col);
+                    try w.writeByte(':');
+                    if (c_idx < row.values.len) {
+                        try writeResultValueJson(w, db, null, row.values[c_idx], include_vectors);
+                    } else {
+                        try w.writeAll("null");
+                    }
+                }
+                try w.writeByte('}');
+            }
+            try w.print("],\"row_count\":{d}}}", .{result.rows.len});
+            return try buildToolTextResult(allocator, id_val, out.list.items, false);
+        },
+    }
+}
+
+fn toolSearch(
+    allocator: Allocator,
+    db: *Database,
+    id_val: std.json.Value,
+    args_opt: ?std.json.ObjectMap,
+) ![]u8 {
+    const args = args_opt orelse return try buildToolTextResult(allocator, id_val, "Missing search arguments", true);
+    const mode_val = args.get("mode") orelse return try buildToolTextResult(allocator, id_val, "Missing mode (fts, fuzzy, or vector)", true);
+    if (mode_val != .string) return try buildToolTextResult(allocator, id_val, "mode must be a string", true);
+    const mode = mode_val.string;
+
+    const label_opt: ?[]const u8 = if (args.get("label")) |v| (if (v == .string and v.string.len > 0) v.string else null) else null;
+    const prop_opt: ?[]const u8 = if (args.get("property")) |v| (if (v == .string and v.string.len > 0) v.string else null) else null;
+    const query_opt: ?[]const u8 = if (args.get("query")) |v| (if (v == .string) v.string else null) else null;
+    const limit_i64 = if (args.get("limit")) |v| (jsonNumberToI64(v) orelse 10) else 10;
+    const limit: u32 = @intCast(@max(@as(i64, 1), @min(limit_i64, 500)));
+
+    var out = JsonBuf.init(allocator);
+    const w = &out;
+
+    if (std.mem.eql(u8, mode, "fts") or std.mem.eql(u8, mode, "fuzzy")) {
+        const label = label_opt orelse return try buildToolTextResult(allocator, id_val, "label is required for fts/fuzzy search", true);
+        const prop = prop_opt orelse return try buildToolTextResult(allocator, id_val, "property is required for fts/fuzzy search", true);
+        const q = query_opt orelse return try buildToolTextResult(allocator, id_val, "query string is required for fts/fuzzy search", true);
+
+        const hits = (if (std.mem.eql(u8, mode, "fuzzy")) blk: {
+            const max_dist: u32 = @intCast(@max(@as(i64, 0), if (args.get("max_distance")) |v| (jsonNumberToI64(v) orelse 0) else 0));
+            const min_len: u32 = @intCast(@max(@as(i64, 0), if (args.get("min_term_length")) |v| (jsonNumberToI64(v) orelse 0) else 0));
+            break :blk db.ftsSearchIndexFuzzy(null, .node, label, prop, q, limit, max_dist, min_len);
+        } else db.ftsSearchIndex(.node, label, prop, q, limit)) catch |err| {
+            return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+        };
+        defer db.freeFtsSearchResults(hits);
+
+        try w.writeAll("{\"results\":[");
+        for (hits, 0..) |hit, i| {
+            if (i > 0) try w.writeByte(',');
+            try w.print("{{\"score\":{d:.6},\"node\":", .{hit.score});
+            try writeHydratedNodeJson(w, db, null, hit.doc_id, false);
+            try w.writeByte('}');
+        }
+        try w.print("],\"count\":{d}}}", .{hits.len});
+        return try buildToolTextResult(allocator, id_val, out.list.items, false);
+    } else if (std.mem.eql(u8, mode, "vector")) {
+        const ef_opt: ?u16 = if (args.get("ef_search")) |v| blk: {
+            const n = jsonNumberToI64(v) orelse 0;
+            break :blk if (n > 0 and n <= 65535) @intCast(n) else null;
+        } else null;
+
+        var vec_buf: []f32 = &.{};
+        if (args.get("vector")) |v_arr| {
+            if (v_arr != .array or v_arr.array.items.len == 0) {
+                return try buildToolTextResult(allocator, id_val, "vector must be a non-empty float array", true);
+            }
+            vec_buf = try allocator.alloc(f32, v_arr.array.items.len);
+            for (v_arr.array.items, 0..) |item, idx| {
+                vec_buf[idx] = jsonNumberToF32(item) orelse return try buildToolTextResult(allocator, id_val, "vector elements must be numbers", true);
+            }
+        } else if (query_opt) |q_text| {
+            // Determine target index dimensions so hashEmbed works seamlessly with text queries.
+            const target_dims: u16 = if (label_opt != null and prop_opt != null) blk: {
+                const inst = db.findScopedVectorIndex(label_opt.?, prop_opt.?) orelse
+                    return try buildToolTextResult(allocator, id_val, "Scoped vector index not found for (label, property)", true);
+                break :blk inst.definition.dimensions;
+            } else blk: {
+                const cfg = db.vectorConfig() orelse
+                    return try buildToolTextResult(allocator, id_val, "Database has no global vector index; provide label and property for a scoped index", true);
+                break :blk cfg.dimensions;
+            };
+            vec_buf = lattice.vector.hash_embed.hashEmbed(allocator, q_text, .{ .dimensions = target_dims }) catch |err| {
+                return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+            };
+        } else {
+            return try buildToolTextResult(allocator, id_val, "Provide either vector (float array) or query (text for hashEmbed)", true);
+        }
+
+        const hits = (if (label_opt != null and prop_opt != null)
+            db.scopedVectorSearchInTxn(null, label_opt.?, prop_opt.?, vec_buf, limit, ef_opt)
+        else
+            db.vectorSearch(vec_buf, limit, ef_opt)) catch |err| {
+            return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+        };
+        defer db.freeVectorSearchResults(hits);
+
+        try w.writeAll("{\"results\":[");
+        for (hits, 0..) |hit, i| {
+            if (i > 0) try w.writeByte(',');
+            try w.print("{{\"distance\":{d:.6},\"node\":", .{hit.distance});
+            try writeHydratedNodeJson(w, db, null, hit.node_id, false);
+            try w.writeByte('}');
+        }
+        try w.print("],\"count\":{d}}}", .{hits.len});
+        return try buildToolTextResult(allocator, id_val, out.list.items, false);
+    } else {
+        return try buildToolTextResult(allocator, id_val, "Unsupported search mode: expected fts, fuzzy, or vector", true);
+    }
+}
+
+fn toolRemember(
+    allocator: Allocator,
+    db: *Database,
+    id_val: std.json.Value,
+    args_opt: ?std.json.ObjectMap,
+) ![]u8 {
+    const args = args_opt orelse return try buildToolTextResult(allocator, id_val, "Missing arguments: text is required", true);
+    const text_val = args.get("text") orelse return try buildToolTextResult(allocator, id_val, "Missing required argument: text", true);
+    if (text_val != .string or text_val.string.len == 0) {
+        return try buildToolTextResult(allocator, id_val, "text must be a non-empty string", true);
+    }
+    const text = text_val.string;
+
+    const label: []const u8 = if (args.get("label")) |v| (if (v == .string and v.string.len > 0) v.string else "Memory") else "Memory";
+    const key_opt: ?[]const u8 = if (args.get("key")) |v| (if (v == .string and v.string.len > 0) v.string else null) else null;
+    const kind_opt: ?[]const u8 = if (args.get("kind")) |v| (if (v == .string and v.string.len > 0) v.string else null) else null;
+    const supersede: bool = if (args.get("supersede")) |v| (if (v == .bool) v.bool else true) else true;
+    const now_ms: i64 = compat.milliTimestamp();
+    const valid_from: i64 = if (args.get("valid_from")) |v| (jsonNumberToI64(v) orelse now_ms) else now_ms;
+
+    // Ensure FTS index on (label, "text") and property index on (label, "key") exist outside write txn.
+    if (!(db.hasNodeFtsIndex(label, "text") catch false)) {
+        db.createNodeFtsIndex(label, "text") catch {};
+    }
+    if (key_opt != null) {
+        if (!(db.hasNodePropertyIndex(label, "key") catch false)) {
+            db.createNodePropertyIndex(label, "key") catch {};
+        }
+    }
+
+    var txn = db.beginTransaction(.read_write) catch |err| {
+        return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+    };
+    var committed = false;
+    defer if (!committed) {
+        db.abortTransaction(&txn) catch {};
+    };
+
+    var superseded_ids: std.ArrayList(NodeId) = .empty;
+    if (key_opt != null and supersede) {
+        const key_pv = PropertyValue{ .string_val = key_opt.? };
+        if (db.findNodesByLabelProperty(&txn, label, "key", key_pv, 64)) |existing_ids| {
+            defer db.allocator.free(existing_ids);
+            for (existing_ids) |old_id| {
+                const vt_opt = db.getNodePropertyInTxn(&txn, old_id, "valid_to") catch null;
+                defer if (vt_opt) |vt| {
+                    var owned = vt;
+                    owned.deinit(db.allocator);
+                };
+                const is_active = vt_opt == null or vt_opt.? == .null_val;
+                if (is_active) {
+                    try db.setNodeProperty(&txn, old_id, "valid_to", .{ .int_val = valid_from });
+                    try superseded_ids.append(allocator, old_id);
+                }
+            }
+        } else |_| {}
+    }
+
+    const new_id = db.createNode(&txn, &.{label}) catch |err| {
+        return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+    };
+
+    try db.setNodeProperty(&txn, new_id, "text", .{ .string_val = text });
+    try db.setNodeProperty(&txn, new_id, "created_at", .{ .int_val = now_ms });
+    try db.setNodeProperty(&txn, new_id, "valid_from", .{ .int_val = valid_from });
+
+    if (key_opt) |k| {
+        try db.setNodeProperty(&txn, new_id, "key", .{ .string_val = k });
+    }
+    if (kind_opt) |k| {
+        try db.setNodeProperty(&txn, new_id, "kind", .{ .string_val = k });
+    }
+    if (args.get("tags")) |tags_val| {
+        if (tags_val == .array) {
+            const pv = try jsonToPropertyValue(allocator, tags_val);
+            try db.setNodeProperty(&txn, new_id, "tags", pv);
+        }
+    }
+    if (args.get("properties")) |props_val| {
+        if (props_val == .object) {
+            var pit = props_val.object.iterator();
+            while (pit.next()) |kv| {
+                if (std.mem.eql(u8, kv.key_ptr.*, "text") or
+                    std.mem.eql(u8, kv.key_ptr.*, "valid_from")) continue;
+                const pv = try jsonToPropertyValue(allocator, kv.value_ptr.*);
+                try db.setNodeProperty(&txn, new_id, kv.key_ptr.*, pv);
+            }
+        }
+    }
+
+    for (superseded_ids.items) |old_id| {
+        const eid = try db.createEdgeAndGetId(&txn, new_id, old_id, "SUPERSEDES");
+        try db.setEdgePropertyById(&txn, eid, "at_ms", .{ .int_val = valid_from });
+    }
+
+    if (args.get("links")) |links_val| {
+        if (links_val == .array) {
+            for (links_val.array.items) |link_item| {
+                if (link_item != .object) continue;
+                const tid_val = link_item.object.get("target_id") orelse continue;
+                const type_val = link_item.object.get("type") orelse continue;
+                const tid_i64 = jsonNumberToI64(tid_val) orelse continue;
+                if (tid_i64 <= 0 or type_val != .string or type_val.string.len == 0) continue;
+                _ = db.createEdgeAndGetId(&txn, new_id, @intCast(tid_i64), type_val.string) catch continue;
+            }
+        }
+    }
+
+    db.commitTransaction(&txn) catch |err| {
+        return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+    };
+    committed = true;
+
+    var out = JsonBuf.init(allocator);
+    const w = &out;
+    try w.print("{{\"node_id\":{d},\"valid_from\":{d},\"superseded_node_ids\":[", .{ new_id, valid_from });
+    for (superseded_ids.items, 0..) |sid, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.print("{d}", .{sid});
+    }
+    try w.writeAll("],\"node\":");
+    try writeHydratedNodeJson(w, db, null, new_id, false);
+    try w.writeByte('}');
+    return try buildToolTextResult(allocator, id_val, out.list.items, false);
+}
+
+fn nodePassesTemporalFilter(
+    db: *Database,
+    node_id: NodeId,
+    active_only: bool,
+    as_of_opt: ?i64,
+) bool {
+    if (as_of_opt) |as_of_ms| {
+        const vf_opt = db.getNodeProperty(node_id, "valid_from") catch null;
+        defer if (vf_opt) |v| {
+            var owned = v;
+            owned.deinit(db.allocator);
+        };
+        if (vf_opt) |vf| {
+            if (vf == .int_val and vf.int_val > as_of_ms) return false;
+        }
+        const vt_opt = db.getNodeProperty(node_id, "valid_to") catch null;
+        defer if (vt_opt) |v| {
+            var owned = v;
+            owned.deinit(db.allocator);
+        };
+        if (vt_opt) |vt| {
+            if (vt == .int_val and vt.int_val <= as_of_ms) return false;
+        }
+        return true;
+    }
+
+    if (active_only) {
+        const vt_opt = db.getNodeProperty(node_id, "valid_to") catch null;
+        defer if (vt_opt) |v| {
+            var owned = v;
+            owned.deinit(db.allocator);
+        };
+        if (vt_opt) |vt| {
+            if (vt != .null_val) return false;
+        }
+    }
+    return true;
+}
+
+fn toolRecall(
+    allocator: Allocator,
+    db: *Database,
+    id_val: std.json.Value,
+    args_opt: ?std.json.ObjectMap,
+) ![]u8 {
+    const query_opt: ?[]const u8 = if (args_opt) |a| (if (a.get("query")) |v| (if (v == .string and v.string.len > 0) v.string else null) else null) else null;
+    const key_opt: ?[]const u8 = if (args_opt) |a| (if (a.get("key")) |v| (if (v == .string and v.string.len > 0) v.string else null) else null) else null;
+    const label_opt: ?[]const u8 = if (args_opt) |a| (if (a.get("label")) |v| (if (v == .string and v.string.len > 0) v.string else null) else null) else null;
+    const as_of_opt: ?i64 = if (args_opt) |a| (if (a.get("as_of_ms")) |v| jsonNumberToI64(v) else null) else null;
+    const active_only: bool = if (as_of_opt != null)
+        false
+    else if (args_opt) |a|
+        (if (a.get("active_only")) |v| (if (v == .bool) v.bool else true) else true)
+    else
+        true;
+
+    const hops_i64 = if (args_opt) |a| (if (a.get("hops")) |v| (jsonNumberToI64(v) orelse 1) else 1) else 1;
+    const max_hops: u8 = @intCast(@max(@as(i64, 0), @min(hops_i64, 2)));
+    const limit_i64 = if (args_opt) |a| (if (a.get("limit")) |v| (jsonNumberToI64(v) orelse 10) else 10) else 10;
+    const limit: usize = @intCast(@max(@as(i64, 1), @min(limit_i64, 100)));
+    const max_tokens_i64 = if (args_opt) |a| (if (a.get("max_tokens")) |v| (jsonNumberToI64(v) orelse 2000) else 2000) else 2000;
+    const max_chars: usize = @intCast(@max(@as(i64, 256), @min(max_tokens_i64, 64000)) * 4);
+
+    const ScoredNode = struct {
+        node_id: NodeId,
+        score: f64,
+        hop: u8,
+    };
+
+    var scores = std.AutoHashMap(NodeId, ScoredNode).init(allocator);
+
+    // 1. Key lookup seeds
+    if (key_opt) |target_key| {
+        var labels_to_check: std.ArrayList([]const u8) = .empty;
+        if (label_opt) |l| {
+            try labels_to_check.append(allocator, l);
+        } else {
+            const all_labels = try db.getAllLabels();
+            defer db.freeLabelInfos(all_labels);
+            for (all_labels) |li| try labels_to_check.append(allocator, try allocator.dupe(u8, li.name));
+        }
+
+        for (labels_to_check.items) |lbl| {
+            if (db.hasNodePropertyIndex(lbl, "key") catch false) {
+                if (db.findNodesByLabelProperty(null, lbl, "key", .{ .string_val = target_key }, 64)) |ids| {
+                    defer db.allocator.free(ids);
+                    for (ids) |nid| {
+                        if (!nodePassesTemporalFilter(db, nid, active_only, as_of_opt)) continue;
+                        try scores.put(nid, .{ .node_id = nid, .score = 2.0, .hop = 0 });
+                    }
+                } else |_| {}
+            } else {
+                const ids = db.getNodesByLabel(lbl) catch continue;
+                defer db.allocator.free(ids);
+                for (ids) |nid| {
+                    const kv_opt = db.getNodeProperty(nid, "key") catch null;
+                    defer if (kv_opt) |v| {
+                        var owned = v;
+                        owned.deinit(db.allocator);
+                    };
+                    if (kv_opt) |kv| {
+                        if (kv == .string_val and std.mem.eql(u8, kv.string_val, target_key)) {
+                            if (!nodePassesTemporalFilter(db, nid, active_only, as_of_opt)) continue;
+                            try scores.put(nid, .{ .node_id = nid, .score = 2.0, .hop = 0 });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. BM25 + Fuzzy FTS search across declared node FTS indexes
+    if (query_opt) |q_text| {
+        var idx_res = try db.query("CALL db.indexes()");
+        defer idx_res.deinit();
+
+        for (idx_res.rows) |row| {
+            if (row.values.len < 4) continue;
+            if (row.values[0] != .string_val or !std.mem.eql(u8, row.values[0].string_val, "fulltext")) continue;
+            if (row.values[1] != .string_val or !std.mem.eql(u8, row.values[1].string_val, "NODE")) continue;
+            const scope = row.values[2].string_val;
+            const prop = row.values[3].string_val;
+            if (label_opt) |wanted_lbl| {
+                if (!std.mem.eql(u8, scope, wanted_lbl)) continue;
+            }
+
+            if (db.ftsSearchIndex(.node, scope, prop, q_text, @intCast(limit * 3))) |hits| {
+                defer db.freeFtsSearchResults(hits);
+                for (hits, 0..) |hit, rank| {
+                    if (!nodePassesTemporalFilter(db, hit.doc_id, active_only, as_of_opt)) continue;
+                    const rrf_bonus = 1.0 / @as(f64, @floatFromInt(60 + rank + 1));
+                    const add_score = @as(f64, hit.score) + rrf_bonus;
+                    const gop = try scores.getOrPut(hit.doc_id);
+                    if (gop.found_existing) {
+                        gop.value_ptr.score += add_score;
+                        gop.value_ptr.hop = 0;
+                    } else {
+                        gop.value_ptr.* = .{ .node_id = hit.doc_id, .score = add_score, .hop = 0 };
+                    }
+                }
+            } else |_| {}
+
+            if (scores.count() < limit) {
+                if (db.ftsSearchIndexFuzzy(null, .node, scope, prop, q_text, @intCast(limit * 2), 0, 0)) |fhits| {
+                    defer db.freeFtsSearchResults(fhits);
+                    for (fhits) |hit| {
+                        if (!nodePassesTemporalFilter(db, hit.doc_id, active_only, as_of_opt)) continue;
+                        const gop = try scores.getOrPut(hit.doc_id);
+                        if (!gop.found_existing) {
+                            gop.value_ptr.* = .{ .node_id = hit.doc_id, .score = @as(f64, hit.score) * 0.6, .hop = 0 };
+                        }
+                    }
+                } else |_| {}
+            }
+        }
+    }
+
+    // 3. Fallback when neither query nor key was provided: surface recent active nodes.
+    if (query_opt == null and key_opt == null) {
+        const target_label = label_opt orelse "Memory";
+        if (db.getNodesByLabel(target_label)) |ids| {
+            defer db.allocator.free(ids);
+            var idx: usize = ids.len;
+            var added: usize = 0;
+            while (idx > 0 and added < limit * 2) {
+                idx -= 1;
+                const nid = ids[idx];
+                if (!nodePassesTemporalFilter(db, nid, active_only, as_of_opt)) continue;
+                try scores.put(nid, .{ .node_id = nid, .score = 1.0 - (@as(f64, @floatFromInt(added)) * 0.01), .hop = 0 });
+                added += 1;
+            }
+        } else |_| {}
+    }
+
+    // 4. Degree-penalized Spreading Activation / Neighborhood Expansion (1..2 hops)
+    if (max_hops > 0 and scores.count() > 0) {
+        var hop: u8 = 1;
+        while (hop <= max_hops) : (hop += 1) {
+            var frontier: std.ArrayList(ScoredNode) = .empty;
+            var sit = scores.valueIterator();
+            while (sit.next()) |sn| {
+                if (sn.hop == hop - 1) try frontier.append(allocator, sn.*);
+            }
+
+            for (frontier.items) |src_sn| {
+                const out_edges = db.getOutgoingEdgesInTxn(null, src_sn.node_id, 64) catch continue;
+                defer db.freeEdgeInfos(out_edges);
+                const in_edges = db.getIncomingEdgesInTxn(null, src_sn.node_id, 64) catch continue;
+                defer db.freeEdgeInfos(in_edges);
+
+                const deg = @max(@as(usize, 1), out_edges.len + in_edges.len);
+                const hub_penalty = @sqrt(@as(f64, @floatFromInt(deg)));
+
+                for (out_edges) |e| {
+                    if (std.mem.eql(u8, e.edge_type, "SUPERSEDES") and (active_only or as_of_opt != null)) continue;
+                    if (!nodePassesTemporalFilter(db, e.target, active_only, as_of_opt)) continue;
+                    const propagated = (src_sn.score * 0.45) / hub_penalty;
+                    const gop = try scores.getOrPut(e.target);
+                    if (gop.found_existing) {
+                        gop.value_ptr.score += propagated * 0.5;
+                    } else {
+                        gop.value_ptr.* = .{ .node_id = e.target, .score = propagated, .hop = hop };
+                    }
+                }
+                for (in_edges) |e| {
+                    if (std.mem.eql(u8, e.edge_type, "SUPERSEDES") and (active_only or as_of_opt != null)) continue;
+                    if (!nodePassesTemporalFilter(db, e.source, active_only, as_of_opt)) continue;
+                    const propagated = (src_sn.score * 0.35) / hub_penalty;
+                    const gop = try scores.getOrPut(e.source);
+                    if (gop.found_existing) {
+                        gop.value_ptr.score += propagated * 0.5;
+                    } else {
+                        gop.value_ptr.* = .{ .node_id = e.source, .score = propagated, .hop = hop };
+                    }
+                }
+            }
+        }
+    }
+
+    // Sort candidates descending by score
+    var ranked: std.ArrayList(ScoredNode) = .empty;
+    {
+        var sit = scores.valueIterator();
+        while (sit.next()) |sn| try ranked.append(allocator, sn.*);
+    }
+    std.mem.sort(ScoredNode, ranked.items, {}, struct {
+        fn desc(_: void, a: ScoredNode, b: ScoredNode) bool {
+            if (a.score != b.score) return a.score > b.score;
+            if (a.hop != b.hop) return a.hop < b.hop;
+            return a.node_id < b.node_id;
+        }
+    }.desc);
+
+    // Select nodes within limit and token budget
+    var selected_set = std.AutoHashMap(NodeId, void).init(allocator);
+    var nodes_json = JsonBuf.init(allocator);
+    const nw = &nodes_json;
+    var included_count: usize = 0;
+    var truncated = false;
+
+    for (ranked.items) |cand| {
+        if (included_count >= limit) {
+            truncated = true;
+            break;
+        }
+        var one_node = JsonBuf.init(allocator);
+        const ow = &one_node;
+        try ow.print("{{\"score\":{d:.4},\"hop\":{d},\"node\":", .{ cand.score, cand.hop });
+        try writeHydratedNodeJson(ow, db, null, cand.node_id, false);
+        try ow.writeByte('}');
+
+        if (included_count > 0 and nodes_json.list.items.len + one_node.list.items.len > max_chars) {
+            truncated = true;
+            break;
+        }
+        if (included_count > 0) try nw.writeByte(',');
+        try nw.writeAll(one_node.list.items);
+        try selected_set.put(cand.node_id, {});
+        included_count += 1;
+    }
+
+    // Collect induced connecting edges among selected nodes
+    var edges_json = JsonBuf.init(allocator);
+    const ew = &edges_json;
+    var edge_count: usize = 0;
+    var seen_edges = std.AutoHashMap(EdgeId, void).init(allocator);
+
+    var sel_it = selected_set.keyIterator();
+    while (sel_it.next()) |nid_ptr| {
+        const out_edges = db.getOutgoingEdgesInTxn(null, nid_ptr.*, 128) catch continue;
+        defer db.freeEdgeInfos(out_edges);
+        for (out_edges) |e| {
+            if (!selected_set.contains(e.target)) continue;
+            if (seen_edges.contains(e.id)) continue;
+            try seen_edges.put(e.id, {});
+            if (edge_count > 0) try ew.writeByte(',');
+            try writeHydratedEdgeJson(ew, db, null, e.id, false);
+            edge_count += 1;
+        }
+    }
+
+    const approx_tokens = (nodes_json.list.items.len + edges_json.list.items.len + 3) / 4;
+    var out = JsonBuf.init(allocator);
+    const w = &out;
+    try w.writeAll("{\"memories\":[");
+    try w.writeAll(nodes_json.list.items);
+    try w.writeAll("],\"relationships\":[");
+    try w.writeAll(edges_json.list.items);
+    try w.print(
+        "],\"node_count\":{d},\"relationship_count\":{d},\"estimated_tokens\":{d},\"truncated\":{}}}",
+        .{ included_count, edge_count, approx_tokens, truncated },
+    );
+    return try buildToolTextResult(allocator, id_val, out.list.items, false);
+}
+
+fn toolLink(
+    allocator: Allocator,
+    db: *Database,
+    id_val: std.json.Value,
+    args_opt: ?std.json.ObjectMap,
+) ![]u8 {
+    const args = args_opt orelse return try buildToolTextResult(allocator, id_val, "Missing arguments", true);
+    const src_val = args.get("source_id") orelse return try buildToolTextResult(allocator, id_val, "Missing source_id", true);
+    const dst_val = args.get("target_id") orelse return try buildToolTextResult(allocator, id_val, "Missing target_id", true);
+    const type_val = args.get("type") orelse return try buildToolTextResult(allocator, id_val, "Missing relationship type", true);
+
+    const src_i64 = jsonNumberToI64(src_val) orelse return try buildToolTextResult(allocator, id_val, "source_id must be integer", true);
+    const dst_i64 = jsonNumberToI64(dst_val) orelse return try buildToolTextResult(allocator, id_val, "target_id must be integer", true);
+    if (src_i64 <= 0 or dst_i64 <= 0) return try buildToolTextResult(allocator, id_val, "node IDs must be positive integers", true);
+    if (type_val != .string or type_val.string.len == 0) return try buildToolTextResult(allocator, id_val, "type must be a non-empty string", true);
+
+    var txn = db.beginTransaction(.read_write) catch |err| {
+        return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+    };
+    var committed = false;
+    defer if (!committed) {
+        db.abortTransaction(&txn) catch {};
+    };
+
+    const edge_id = db.createEdgeAndGetId(&txn, @intCast(src_i64), @intCast(dst_i64), type_val.string) catch |err| {
+        return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+    };
+
+    if (args.get("valid_from")) |vf_val| {
+        if (jsonNumberToI64(vf_val)) |vf| {
+            try db.setEdgePropertyById(&txn, edge_id, "valid_from", .{ .int_val = vf });
+        }
+    }
+    if (args.get("properties")) |props_val| {
+        if (props_val == .object) {
+            var pit = props_val.object.iterator();
+            while (pit.next()) |kv| {
+                const pv = try jsonToPropertyValue(allocator, kv.value_ptr.*);
+                try db.setEdgePropertyById(&txn, edge_id, kv.key_ptr.*, pv);
+            }
+        }
+    }
+
+    db.commitTransaction(&txn) catch |err| {
+        return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+    };
+    committed = true;
+
+    var out = JsonBuf.init(allocator);
+    const w = &out;
+    try w.print("{{\"edge_id\":{d},\"edge\":", .{edge_id});
+    try writeHydratedEdgeJson(w, db, null, edge_id, false);
+    try w.writeByte('}');
+    return try buildToolTextResult(allocator, id_val, out.list.items, false);
+}
+
+fn toolForget(
+    allocator: Allocator,
+    db: *Database,
+    id_val: std.json.Value,
+    args_opt: ?std.json.ObjectMap,
+) ![]u8 {
+    const args = args_opt orelse return try buildToolTextResult(allocator, id_val, "Missing arguments", true);
+    const nid_val = args.get("node_id") orelse return try buildToolTextResult(allocator, id_val, "Missing node_id", true);
+    const nid_i64 = jsonNumberToI64(nid_val) orelse return try buildToolTextResult(allocator, id_val, "node_id must be integer", true);
+    if (nid_i64 <= 0) return try buildToolTextResult(allocator, id_val, "node_id must be positive", true);
+    const node_id: NodeId = @intCast(nid_i64);
+
+    const hard_delete = if (args.get("hard_delete")) |v| (v == .bool and v.bool) else false;
+    const valid_to: i64 = if (args.get("valid_to")) |v| (jsonNumberToI64(v) orelse compat.milliTimestamp()) else compat.milliTimestamp();
+
+    var txn = db.beginTransaction(.read_write) catch |err| {
+        return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+    };
+    var committed = false;
+    defer if (!committed) {
+        db.abortTransaction(&txn) catch {};
+    };
+
+    if (!(db.nodeExistsInTxn(&txn, node_id) catch false)) {
+        return try buildToolTextResult(allocator, id_val, "NodeNotFound", true);
+    }
+
+    if (hard_delete) {
+        db.detachDeleteNode(&txn, node_id) catch |err| {
+            return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+        };
+    } else {
+        db.setNodeProperty(&txn, node_id, "valid_to", .{ .int_val = valid_to }) catch |err| {
+            return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+        };
+    }
+
+    db.commitTransaction(&txn) catch |err| {
+        return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+    };
+    committed = true;
+
+    var out = JsonBuf.init(allocator);
+    const w = &out;
+    if (hard_delete) {
+        try w.print("{{\"node_id\":{d},\"action\":\"hard_deleted\"}}", .{node_id});
+    } else {
+        try w.print("{{\"node_id\":{d},\"action\":\"invalidated\",\"valid_to\":{d}}}", .{ node_id, valid_to });
+    }
+    return try buildToolTextResult(allocator, id_val, out.list.items, false);
+}
+
+fn handleResourcesList(allocator: Allocator, id_val: std.json.Value) ![]u8 {
+    return try buildJsonRpcResultRaw(
+        allocator,
+        id_val,
+        \\{"resources":[{"uri":"lattice://schema","name":"Database Schema & Indexes","description":"Node labels, relationship types, property/FTS/vector indexes, counts, and changefeed status.","mimeType":"application/json"}]}
+        ,
+    );
+}
+
+fn handleResourcesRead(
+    allocator: Allocator,
+    db: *Database,
+    id_val: std.json.Value,
+    params_opt: ?std.json.Value,
+    options: ServeOptions,
+) ![]u8 {
+    const params = params_opt orelse return try buildJsonRpcError(allocator, id_val, -32602, "Missing params");
+    if (params != .object) return try buildJsonRpcError(allocator, id_val, -32602, "params must be object");
+    const uri_val = params.object.get("uri") orelse return try buildJsonRpcError(allocator, id_val, -32602, "Missing uri");
+    if (uri_val != .string) return try buildJsonRpcError(allocator, id_val, -32602, "uri must be string");
+
+    if (std.mem.eql(u8, uri_val.string, "lattice://schema")) {
+        const schema_json = try buildSchemaJson(allocator, db, options.read_only);
+        var out = JsonBuf.init(allocator);
+        const w = &out;
+        try w.writeAll("{\"contents\":[{\"uri\":\"lattice://schema\",\"mimeType\":\"application/json\",\"text\":");
+        try writeJsonString(w, schema_json);
+        try w.writeAll("}]}");
+        return try buildJsonRpcResultRaw(allocator, id_val, out.list.items);
+    }
+    return try buildJsonRpcError(allocator, id_val, -32602, "Unknown resource URI");
+}
+
+fn handlePromptsList(allocator: Allocator, id_val: std.json.Value) ![]u8 {
+    return try buildJsonRpcResultRaw(
+        allocator,
+        id_val,
+        \\{"prompts":[{"name":"cypher-guide","description":"LatticeDB Cypher syntax reference including <=> vector distance, @@ BM25 search, and rrf() hybrid rank fusion."},{"name":"memory-workflow","description":"Recommended workflow for maintaining temporal agent memory in LatticeDB."}]}
+        ,
+    );
+}
+
+fn handlePromptsGet(
+    allocator: Allocator,
+    id_val: std.json.Value,
+    params_opt: ?std.json.Value,
+) ![]u8 {
+    const params = params_opt orelse return try buildJsonRpcError(allocator, id_val, -32602, "Missing params");
+    if (params != .object) return try buildJsonRpcError(allocator, id_val, -32602, "params must be object");
+    const name_val = params.object.get("name") orelse return try buildJsonRpcError(allocator, id_val, -32602, "Missing prompt name");
+    if (name_val != .string) return try buildJsonRpcError(allocator, id_val, -32602, "name must be string");
+
+    const prompt_text: []const u8 = if (std.mem.eql(u8, name_val.string, "cypher-guide"))
+        "LatticeDB Cypher quick reference:\n1. Pattern match: MATCH (a:Person)-[:KNOWS*1..2]->(b:Person) RETURN b\n2. BM25 full-text search: MATCH (d:Doc) WHERE d.body @@ 'graph retrieval' RETURN d\n3. Scoped or global vector search: MATCH (d:Doc) WHERE d.title_vec <=> $vec < 0.4 RETURN d ORDER BY d.title_vec <=> $vec LIMIT 10\n4. Hybrid Reciprocal Rank Fusion: MATCH (d:Doc) WHERE d.body @@ $q OR d.title_vec <=> $vec < 0.8 RETURN d, rrf(rank(), 60) AS score ORDER BY score DESC LIMIT 10\n5. Plan inspection: EXPLAIN MATCH ... or PROFILE MATCH ..."
+    else if (std.mem.eql(u8, name_val.string, "memory-workflow"))
+        "Temporal Agent Memory Workflow:\n1. Before answering user/project questions, call lattice_recall(query=..., hops=1) to retrieve active facts and connected graph context.\n2. When learning a stable fact, decision, or preference, call lattice_remember(key='domain.topic', text='...', kind='fact'|'decision'|'preference'). Re-using key automatically marks outdated facts with valid_to and links [:SUPERSEDES] so history stays auditable.\n3. Connect related memories and entities with lattice_link.\n4. Use lattice_recall(active_only=false) or lattice_recall(as_of_ms=...) to inspect how facts evolved over time."
+    else
+        return try buildJsonRpcError(allocator, id_val, -32602, "Unknown prompt name");
+
+    var out = JsonBuf.init(allocator);
+    const w = &out;
+    try w.writeAll("{\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":");
+    try writeJsonString(w, prompt_text);
+    try w.writeAll("}}]}");
+    return try buildJsonRpcResultRaw(allocator, id_val, out.list.items);
+}
+
+test "mcp: in-memory JSON-RPC initialize, remember, temporal supersede, and recall" {
+    const allocator = std.testing.allocator;
+    const db = try Database.open(allocator, ":memory:", .{ .create = true });
+    defer db.close();
+
+    const input_script =
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"lattice_remember\",\"arguments\":{\"key\":\"deploy.platform\",\"text\":\"Primary deployment runs on Fly.io\",\"kind\":\"decision\"}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"lattice_remember\",\"arguments\":{\"key\":\"deploy.platform\",\"text\":\"Migrated primary deployment to Cloudflare Workers\",\"kind\":\"decision\"}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"lattice_recall\",\"arguments\":{\"query\":\"deployment\",\"active_only\":true}}}\n";
+
+    var slice_ctx = SliceCtx{ .data = input_script };
+    var input = InputStream.fromSlice(&slice_ctx);
+
+    var stdout_buf = JsonBuf.init(allocator);
+    defer stdout_buf.deinit();
+    var stderr_buf = JsonBuf.init(allocator);
+    defer stderr_buf.deinit();
+
+    try serve(
+        allocator,
+        db,
+        &input,
+        &stdout_buf,
+        &stderr_buf,
+        .{ .read_only = false },
+    );
+
+    const output_text = stdout_buf.list.items;
+    try std.testing.expect(std.mem.indexOf(u8, output_text, "\"protocolVersion\":\"2024-11-05\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output_text, "Cloudflare Workers") != null);
+    // Response #4 (active_only recall) should surface Cloudflare Workers and filter out superseded Fly.io.
+    var lines = std.mem.splitScalar(u8, std.mem.trim(u8, output_text, "\n"), '\n');
+    var line_count: usize = 0;
+    var last_line: []const u8 = "";
+    while (lines.next()) |line| {
+        line_count += 1;
+        last_line = line;
+    }
+    try std.testing.expectEqual(@as(usize, 4), line_count);
+    try std.testing.expect(std.mem.indexOf(u8, last_line, "Cloudflare Workers") != null);
+    try std.testing.expect(std.mem.indexOf(u8, last_line, "Fly.io") == null);
+}

@@ -10,6 +10,7 @@ const output = @import("output.zig");
 const repl_mod = @import("repl.zig");
 const import_export = @import("import_export.zig");
 const rdf = import_export.rdf;
+const mcp_mod = @import("mcp.zig");
 
 // A file's tests reach the test binary only once something analyzes the file,
 // and much of the CLI is generic code no test instantiates, so the files are
@@ -18,6 +19,7 @@ test {
     _ = output;
     _ = repl_mod;
     _ = import_export;
+    _ = mcp_mod;
     _ = @import("history.zig");
     _ = @import("rdf/rdf.zig");
 }
@@ -154,6 +156,8 @@ pub fn main(init: std.process.Init) !u8 {
             error.InvalidAutoCheckpoint => output.printError(stderr, "Invalid --auto-checkpoint. Must be a whole number of log frames, 0 for none.", .{}),
             error.InvalidPageSize => output.printError(stderr, "Invalid page size. Must be in the range 4096..65535 bytes.", .{}),
             error.InvalidBatchSize => output.printError(stderr, "Invalid batch size. Must be a positive integer.", .{}),
+            error.InvalidPort => output.printError(stderr, "Invalid --port. Must be in the range 0..65535.", .{}),
+            error.InvalidHost => output.printError(stderr, "Invalid --host. Must be a non-empty bind address.", .{}),
             error.InvalidInterval => output.printError(stderr, "Invalid interval. Must be a whole number of seconds, at least 1.", .{}),
             error.InvalidTimestamp => output.printError(stderr, "Invalid time. Use a UTC time such as 2026-08-25T14:30:00Z or a date such as 2026-08-25.", .{}),
             error.InvalidRdfOption => output.printError(stderr, "Invalid RDF option. See 'lattice import --help' for the values each --rdf-* option takes; --base takes an absolute IRI.", .{}),
@@ -260,6 +264,8 @@ fn runCommand(
         .import => try cmdImport(allocator, stdout, stderr, parsed_args),
         .@"export" => try cmdExport(allocator, stdout, stderr, parsed_args),
         .dump => try cmdDump(allocator, stdout, stderr, parsed_args),
+        .mcp => try cmdMcp(io, allocator, stdout, stderr, parsed_args),
+        .studio => return failCommand(stderr, "lattice studio is not yet initialized in this build", .{}),
     }
 }
 
@@ -2447,6 +2453,41 @@ fn cmdDump(
     }
 }
 
+fn cmdMcp(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    stderr: anytype,
+    parsed_args: *const Args,
+) !void {
+    const path = parsed_args.path.?;
+    const mode: OpenMode = if (parsed_args.read_only) .read_only else .read_write;
+    var opts = openOptions(parsed_args, mode);
+    // For zero-friction MCP client configs (`lattice mcp ~/.agent/memory.ltdb`),
+    // auto-create the database file when running writable unless it already exists.
+    if (!parsed_args.read_only) {
+        opts.create = true;
+    }
+
+    const db = Database.open(allocator, path, opts) catch |err| blk: {
+        if (!parsed_args.read_only and err == DatabaseError.NeedsNewerWriter) {
+            break :blk try openDatabase(allocator, stderr, parsed_args, .read_only);
+        }
+        return failOpen(stderr, path, err, parsed_args.enable_vector);
+    };
+    defer db.close();
+    applyAutoCheckpoint(db, parsed_args);
+
+    var file_ctx = mcp_mod.IoFileCtx{
+        .io = io,
+        .file = std.Io.File.stdin(),
+    };
+    var input = mcp_mod.InputStream.fromIoFile(&file_ctx);
+    try mcp_mod.serve(allocator, db, &input, stdout, stderr, .{
+        .read_only = parsed_args.read_only or db.isReadOnly(),
+    });
+}
+
 // ============================================
 // Help and Version
 // ============================================
@@ -2488,6 +2529,10 @@ fn printUsage(writer: anytype) void {
         \\    types <path>        List all edge types
         \\    schema <path>       Show inferred schema
         \\    count <path>        Show node/edge counts
+        \\
+        \\  Agents & Studio:
+        \\    mcp <path>          Run Model Context Protocol (MCP) server over stdio
+        \\    studio <path>       Launch local visual inspector in your browser
         \\
         \\  Utility:
         \\    update              Update the local LatticeDB installation
@@ -2566,6 +2611,23 @@ fn printCommandHelp(writer: anytype, command: Command) void {
             \\Update the local LatticeDB installation to the latest release.
             \\The updater streams download and install progress directly to
             \\the terminal.
+            \\
+        ) catch {},
+        .mcp => writer.writeAll(
+            \\Usage: lattice mcp <path> [options]
+            \\
+            \\Run a Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio.
+            \\Creates <path> automatically if it does not exist yet (unless --read-only).
+            \\
+            \\Options:
+            \\  --read-only           Serve read-only tools and reject write queries
+            \\  --enable-vector       Create a global vector index if the database has none
+            \\  --vector-dims=<n>     Dimensions for a new global vector index
+            \\  --cache-size=<mb>     Buffer pool size in MB
+            \\  --no-lock             Skip the file lock, for filesystems without one
+            \\
+            \\Example Claude Code / Cursor config:
+            \\  {"command": "lattice", "args": ["mcp", "/path/to/memory.ltdb"]}
             \\
         ) catch {},
         .query => writer.writeAll(

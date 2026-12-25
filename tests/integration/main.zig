@@ -40,6 +40,7 @@ const lcy_cypher_phase2_test = @import("lcy_cypher_phase2_test.zig");
 const lnp_null_property_test = @import("lnp_null_property_test.zig");
 const lbl_bulk_apply_test = @import("lbl_bulk_apply_test.zig");
 const lvi_scoped_vector_test = @import("lvi_scoped_vector_test.zig");
+const mcp_test = @import("mcp_test.zig");
 
 // Re-export tests from all modules
 test {
@@ -101,6 +102,7 @@ test {
     _ = lnp_null_property_test;
     // Scoped per-(Label, property) vector indexes
     _ = lvi_scoped_vector_test;
+    _ = mcp_test;
 }
 
 test "integration test runner initialized" {

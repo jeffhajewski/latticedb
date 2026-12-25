@@ -54,6 +54,10 @@ pub const Command = enum {
     schema,
     count,
 
+    // Agent & Studio Servers
+    mcp,
+    studio,
+
     // Utility
     update,
     version,
@@ -78,6 +82,8 @@ pub const Command = enum {
         if (std.mem.eql(u8, s, "types")) return .types;
         if (std.mem.eql(u8, s, "schema")) return .schema;
         if (std.mem.eql(u8, s, "count")) return .count;
+        if (std.mem.eql(u8, s, "mcp")) return .mcp;
+        if (std.mem.eql(u8, s, "studio")) return .studio;
         if (std.mem.eql(u8, s, "update")) return .update;
         if (std.mem.eql(u8, s, "version") or std.mem.eql(u8, s, "-v") or std.mem.eql(u8, s, "--version")) return .version;
         if (std.mem.eql(u8, s, "help") or std.mem.eql(u8, s, "-h") or std.mem.eql(u8, s, "--help")) return .help;
@@ -111,6 +117,8 @@ pub const Command = enum {
             .types => "List all edge types",
             .schema => "Show inferred schema",
             .count => "Show node/edge counts",
+            .mcp => "Run Model Context Protocol (MCP) server over stdio",
+            .studio => "Launch local visual graph and query inspector in a browser",
             .update => "Update the local LatticeDB installation",
             .version => "Show version information",
             .help => "Show help message",
@@ -292,6 +300,13 @@ pub const Args = struct {
     /// what the upgrade costs and changes nothing.
     apply: bool = false,
 
+    /// Server / MCP / Studio options
+    read_only: bool = false,
+    create: bool = false,
+    port: u16 = 7474,
+    host: []const u8 = "127.0.0.1",
+    open_browser: bool = false,
+
     // Remaining positional args
     positional: []const []const u8 = &.{},
 
@@ -401,6 +416,21 @@ pub const Args = struct {
                     args.upgrade_id_keys = true;
                 } else if (std.mem.eql(u8, arg, "--apply")) {
                     args.apply = true;
+                } else if (std.mem.eql(u8, arg, "--read-only")) {
+                    args.read_only = true;
+                } else if (std.mem.eql(u8, arg, "--create")) {
+                    args.create = true;
+                } else if (std.mem.eql(u8, arg, "--open")) {
+                    args.open_browser = true;
+                } else if (std.mem.startsWith(u8, arg, "--port=")) {
+                    const value = arg["--port=".len..];
+                    args.port = std.fmt.parseInt(u16, value, 10) catch {
+                        return error.InvalidPort;
+                    };
+                } else if (std.mem.startsWith(u8, arg, "--host=")) {
+                    const value = arg["--host=".len..];
+                    if (value.len == 0) return error.InvalidHost;
+                    args.host = value;
                 } else if (std.mem.startsWith(u8, arg, "--at=")) {
                     args.at_ms = parseTimestamp(arg["--at=".len..]) orelse {
                         return error.InvalidTimestamp;
@@ -481,6 +511,8 @@ pub const Error = error{
     InvalidAutoCheckpoint,
     InvalidPageSize,
     InvalidBatchSize,
+    InvalidPort,
+    InvalidHost,
     UnknownOption,
     MissingPath,
     OutOfMemory,

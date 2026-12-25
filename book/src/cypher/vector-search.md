@@ -16,22 +16,34 @@ This finds chunks whose embedding is within distance 0.5 of the query vector, so
 
 ## How It Works
 
-`n.embedding` is the node's vector, the one stored with `set_vector`. A node has
-one vector, and `embedding` is the only property name that reads it; `set_vector`
-accepts `"embedding"` (or an empty key) and rejects any other key as unsupported.
-Under the cosine metric, once committed, the vector reads back normalised to unit
-length, because the index stores only the normalised copy: a stored `[3, 4]`
+LatticeDB supports two ways to index vectors, and both work identically with `<=>`:
+
+1. **Scoped per-`(Label, property)` vector indexes** — declare any number of
+   independent vector indexes on `(Label, property)` pairs (for example,
+   `Doc(title_vec)` with 384-dim cosine and `Doc(body_vec)` or `Image(clip_vec)`
+   with 768-dim Euclidean or dot-product). A single node can carry multiple
+   vector embeddings on different properties, and `CALL db.indexes()` lists
+   every declared vector index alongside property and full-text indexes.
+2. **Database-wide `embedding` index** — enabled when opening or creating a
+   database with `enable_vectors` / `--enable-vector`, storing one vector per
+   node under `n.embedding`. Scoped vector indexes and the database-wide
+   `embedding` index can coexist in the same database.
+
+Under the cosine metric, once committed, a stored vector reads back normalised
+to unit length, because the index stores the normalised copy: a stored `[3, 4]`
 returns as `[0.6, 0.8]`. Under the Euclidean and dot-product metrics vectors are
 stored, and read back, as given.
 
-On a database with a vector index, Cypher writes the vector too:
-`SET n.embedding = $v`, and `embedding` in a `CREATE`, `MERGE` or `SET +=` map,
-store it, and `REMOVE n.embedding` and `SET n.embedding = null` remove it; the
-node stays, and vector search no longer returns it. See
-[Set a Node's Vector](mutations.md#set-a-nodes-vector).
+On any indexed vector property (scoped `(Label, property)` or global
+`embedding`), Cypher writes and maintains the index automatically:
+`SET n.title_vec = $v`, and vector properties in a `CREATE`, `MERGE` or `SET +=`
+map, store and index the vector, while `REMOVE n.title_vec` and
+`SET n.title_vec = null` remove it; the node stays, and vector search no longer
+returns it. See [Set a Node's Vector](mutations.md#set-a-nodes-vector).
 
-A query vector must have the database's dimensions and finite components. A
-vector containing NaN or infinity fails the query, as it fails `set_vector`.
+A query vector must match the target index's dimensions and have finite
+components. A vector containing NaN or infinity fails the query, as it fails
+`set_vector`.
 
 When `WHERE` contains a `<=>` predicate (`n.embedding <=> q < t`, `<= t`, or
 `n.embedding <=> q` on its own, either as the whole `WHERE` or as an `AND`
@@ -129,10 +141,12 @@ aggregation.
 
 ## Distance Metric
 
-Each database's vector index has one metric, chosen when the index is created and
-fixed afterwards (`lattice create --vector-metric=cosine|euclidean|dot_product`, or the
-`vector_metric` open option in the bindings). Search, `<=>` and the scoring of
-vectors not yet committed all use it. Smaller is always nearer.
+Each vector index (either a scoped `(Label, property)` index declared via
+`create_node_vector_index` or the database-wide `embedding` index configured via
+`lattice create --vector-metric=cosine|euclidean|dot_product` / `vector_metric`)
+records its own metric, dimensions, `m`, and `ef_construction` when created.
+Search, `<=>`, and transactional overlay scoring for that index all use its
+configured metric. Smaller is always nearer.
 
 | Metric | `<=>` returns | Range | `[1, 0] <=> [0, 2]` |
 |--------|---------------|-------|---------------------|

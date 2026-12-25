@@ -210,11 +210,13 @@ was not.
 - `await db.open()` - Open the database connection
 - `await db.close()` - Close the database connection
 - `db.serialize()` - Return the whole database as bytes
+- `await db.backup(destPath)` - Write a standalone online hot backup asynchronously on a worker thread without closing the database or blocking concurrent readers; resolves to `BackupStats` (`{ bytesCopied, pagesCopied, pagesFlushed, durationNs }`)
 - `await db.read(fn)` - Execute a read-only transaction
 - `await db.write(fn)` - Execute a read-write transaction
 - `await db.query(cypher, params?)` - Execute a Cypher query asynchronously on a worker thread via packed `LPR1` batch FFI (non-blocking on the Node.js event loop; read-only queries run concurrently across cores)
 - `await db.getNodesByLabel(label)` - IDs of every node with a label
-- `await db.vectorSearch(vector, options?)` - k-NN vector search
+- `await db.vectorSearch(vector, options?)` - k-NN vector search against the database-wide index or, when `{ label, property }` are passed in `options`, one declared scoped `(label, property)` vector index
+- `await db.createNodeVectorIndex(label, property, dimensions, options?)` / `dropNodeVectorIndex(...)` / `hasNodeVectorIndex(...)` - Manage scoped per-`(label, property)` two-tier HNSW vector indexes
 - `await db.ftsSearch(label, property, query, options?)` - Full-text search of one declared index
 - `await db.ftsSearchFuzzy(label, property, query, options?)` - Fuzzy full-text search
 - `await db.createNodeFtsIndex(label, property)` / `dropNodeFtsIndex(...)` / `hasNodeFtsIndex(...)` - Manage node full-text indexes
@@ -259,7 +261,7 @@ Node IDs, edge IDs and stream sequence numbers are `bigint`.
 - `await txn.createNode({ labels, properties })` - Create a node. A property whose value is `null` (or `undefined`) is left out, as in Cypher's `CREATE`, and the returned `Node` leaves it out too
 - `await txn.deleteNode(nodeId, { detach })` - Delete a node. A node that still has relationships is refused with code -17 (`HasRelationships`) and nothing is deleted, as Cypher's `DELETE` does; `{ detach: true }` deletes its relationships with it, as `DETACH DELETE` does. Deleting a node that does not exist does nothing.
 - `await txn.setProperty(nodeId, key, value)` - Set a property. A `null` value removes the property, as Cypher's `SET n.x = null` does; removing one the node does not have does nothing. Before 0.18.1 it stored the `null`
-- `await txn.setVector(nodeId, key, vector)` - Set the node's vector embedding. A node has one vector, which Cypher reads as `n.embedding`; `key` must be `"embedding"` (or `""`), and any other key is rejected with an unsupported-operation error. A vector with NaN or infinite components is rejected as an invalid argument. On a database created without a vector index, `setVector`, `batchInsertVectors` (before it creates any node) and `vectorSearch` reject with a `LatticeError` whose code is `Unsupported` and whose message says so; before 0.18.1 the code was `IoError`. Opening the database with `enableVectors: true` and `vectorDimensions` adds an index.
+- `await txn.setVector(nodeId, key, vector)` - Set a vector embedding on the node. `key` names either a declared scoped `(label, property)` vector index on one of the node's labels, or `"embedding"` (or `""`) for the database-wide vector index; any undeclared key is rejected with `Unsupported`. A vector with NaN or infinite components is rejected as `InvalidArg`.
 - `await txn.removeVector(nodeId, key = "embedding")` - Remove the node's vector. The node keeps its labels and properties, and vector search no longer returns it. Removing a vector the node does not have does nothing. Rejects with code -4 (`NotFound`) if the node does not exist.
 - `await txn.batchInsertVectors(label, vectors)` - Insert vector-bearing nodes in one call
 - `await txn.batchInsert(label, vectors)` - Deprecated compatibility alias for `batchInsertVectors`

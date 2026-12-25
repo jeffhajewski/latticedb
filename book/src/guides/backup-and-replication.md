@@ -33,22 +33,42 @@ process first.
 lattice backup social.lattice --file=/backups/social-2026-08-25.lattice
 ```
 
-From Zig code, the same thing is a method on the database. The C API and the
-language bindings do not expose backup or replication; from Python, TypeScript,
-Go or Java, use the `lattice` command while nothing else has the database open.
+From Zig code, the C API, and every language binding, the same operation runs
+online on an already-open database handle without closing it or blocking
+concurrent read queries:
 
 ```zig
 const stats = try db.backup("/backups/social-2026-08-25.lattice");
 ```
 
-Pending writes are folded into the file before the copy starts, so what you get
-is a complete database on its own. It needs no log beside it, and you can open it
-directly.
+```python
+stats = db.backup("/backups/social-2026-08-25.lattice")
+```
 
-Two things to know. The copy captures the database as of the moment it starts, so
-writes that land while it runs are not included. And it refuses to run while a
-transaction is open, because a copy taken while writes land underneath it is torn
-in ways no later check would catch.
+```typescript
+const stats = await db.backup("/backups/social-2026-08-25.lattice");
+```
+
+```go
+stats, err := db.Backup("/backups/social-2026-08-25.lattice")
+```
+
+```java
+BackupStats stats = db.backup(Path.of("/backups/social-2026-08-25.lattice"));
+```
+
+Pending writes and HNSW vector tiers are quiesced into the main file under a
+brief exclusive lock, after which the handle downgrades to a shared read lock
+while streaming pages to `<dest>.partial`, `fsync`ing, atomically renaming into
+place, and syncing the parent directory. What you get is a complete, standalone
+database file with no `-wal` sidecar beside it, and you can open it directly
+(including when backing up an `:memory:` database to disk).
+
+Two things to know. The copy captures the database as of the moment it starts:
+concurrent read-only transactions and multi-threaded read queries continue
+running at full speed during the file copy, while new writers wait cleanly (or,
+if a read-write transaction is already open when `backup` is called, `backup`
+refuses immediately with `LATTICE_ERROR_LOCK_TIMEOUT` / `TransactionConflict`).
 
 This is the right tool for a nightly snapshot. It is the wrong tool for "I do not
 want to lose the last hour", because an hour is exactly how much you lose.
@@ -242,8 +262,8 @@ should have the same bug rather than a different one.
 
 | What you want | What to use |
 |---------------|-------------|
-| A copy before an upgrade or a risky migration | `lattice backup` |
-| A nightly snapshot | `lattice backup` from cron |
+| A copy before an upgrade or a risky migration | `db.backup(...)` or `lattice backup` |
+| A nightly snapshot without stopping read traffic | `db.backup(...)` in your application, or `lattice backup` from cron |
 | To lose no more than a few seconds of work | `replicateTo` on a timer in your application (Zig only) |
 | To keep restore points of a database written by separate processes | `lattice replicate` on a timer |
 | To undo a bad migration or a bad delete | `lattice restore --at=...` |

@@ -173,8 +173,29 @@ is not cosine, or whose `m` is not 16, marks the file as needing a newer reader,
 and 0.16.0 refuses to open it.
 
 The one setting exposed per query is `ef_search`, as the `ef_search` argument of
-`lattice_vector_search` (0 means the default of 64) and the equivalent binding
-parameters.
+`lattice_vector_search` / `lattice_vector_search_index` (0 means the default of
+64) and the equivalent binding parameters.
+
+### Scoped Per-`(Label, property)` Vector Indexes
+
+In addition to the optional database-wide `embedding` index, a format-5 database
+can declare any number of scoped node vector indexes on `(label, property)`
+pairs (`Database.createNodeVectorIndex` / `lattice_node_vector_index_create`).
+
+Each scoped index is persisted in `VectorCatalog` (`VDEF` records in the catalog
+B+Tree, guarded by the `scoped_vector_indexes` minimum-reader reason) with its
+own independent:
+- `dimensions` (`1..4096`), `metric` (`cosine`, `euclidean`, `dot_product`), `m`
+  (`2..32`), and `ef_construction` (`1..4096`)
+- Two-tier `VectorStorage` (`VSQ8` hot quantized traversal pages + cold exact
+  `f32` pages) and `HnswIndex` B+Tree / connection-pool pages
+
+Nodes can carry multiple embeddings simultaneously (for example `Doc.title_vec`
+and `Doc.body_vec`), mutated either through Cypher (`CREATE`, `MERGE`, `SET`,
+`REMOVE`) or transactional `set_vector(node_id, property, vector)`. On crash
+recovery, committed WAL mutations rebuild every affected scoped HNSW tier
+deterministically, and `lattice check` verifies the SQ8 and exact `f32` tiers of
+each declared scoped index.
 
 ### API Usage
 

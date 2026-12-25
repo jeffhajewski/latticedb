@@ -164,7 +164,8 @@ recover it on disk.
 - `write()` - Start a read-write transaction (context manager)
 - `query(cypher, parameters=None)` - Execute a Cypher query in its own transaction, read-write only if the query writes. Uses packed `LPR1` batch FFI decoding, and read-only queries execute concurrently across threads under a shared `RwLock`. If a write commit fails, the transaction is rolled back before the error is raised, so the writer slot is free for the next write
 - `get_nodes_by_label(label)` - IDs of every node with a label
-- `vector_search(vector, *, k=10, ef_search=64)` - k-NN vector search
+- `vector_search(vector, *, k=10, ef_search=64, label=None, prop=None)` - k-NN vector search against the database-wide index or one declared scoped `(label, prop)` vector index
+- `create_node_vector_index(label, prop, dimensions, *, metric="cosine", m=16, ef_construction=200)` / `drop_node_vector_index(label, prop)` / `has_node_vector_index(label, prop)` - Manage scoped per-`(label, property)` two-tier HNSW vector indexes
 - `create_node_fts_index(label, prop)` / `drop_node_fts_index(label, prop)` / `has_node_fts_index(label, prop)` - Manage full-text indexes on node properties
 - `create_edge_fts_index(edge_type, prop)` / `drop_edge_fts_index(...)` / `has_edge_fts_index(...)` - Manage full-text indexes on edge properties. A node index and a relationship index cannot share a name and property: the second raises `LatticeAlreadyExistsError`
 - `fts_search(label, prop, query, *, limit=10)` - Full-text search over one declared index
@@ -177,6 +178,7 @@ recover it on disk.
 - `changefeed_status()` - The changefeed's policy and range: `ChangefeedStatus(retention, oldest_sequence, last_sequence)`, `oldest_sequence` None when it holds no events
 - `trim_changefeed()` - Apply the retention policy in full now; returns the number of events dropped
 - `serialize()` - Return the whole database as bytes
+- `backup(dest_path)` - Write a standalone online hot backup to `dest_path` without closing the database or blocking concurrent readers; returns `BackupStats`
 - `checkpoint(mode="truncate")` - Fold the log into the database file now; returns `CheckpointStats` (see [Checkpoints](#checkpoints))
 - `set_auto_checkpoint(max_wal_frames, min_interval_ms=0)` - Set when commits checkpoint from now on; `0` frames switches automatic checkpoints off
 - `cache_clear()` - Clear the query cache
@@ -217,7 +219,7 @@ setting any of them raises `LatticeUnsupportedError`.
 - `create_node(labels=[], properties=None)` - Create a node. A property whose value is `None` is left out, as in Cypher's `CREATE`
 - `delete_node(node_id, *, detach=False)` - Delete a node. A node that still has relationships raises `LatticeHasRelationshipsError` and nothing is deleted, as Cypher's `DELETE` does; `detach=True` deletes its relationships with it, as `DETACH DELETE` does. Deleting a node that does not exist does nothing.
 - `set_property(node_id, key, value)` - Set a property on a node. If a full-text index is declared for one of the node's labels and this property, the index is kept current. A value of `None` removes the property, as Cypher's `SET n.x = null` does; before 0.18.1 it stored the `None`.
-- `set_vector(node_id, key, vector)` - Set the node's vector embedding. A node has one vector, which Cypher reads as `n.embedding`; `key` must be `"embedding"` (or `""`), and any other key raises `LatticeUnsupportedError`. A vector with NaN or infinite components raises `LatticeInvalidArgError`. On a database created without a vector index, `set_vector`, `batch_insert_vectors` (before it creates any node) and `vector_search` raise `LatticeUnsupportedError` with a message that says so; before 0.18.1 they raised `LatticeIOError`. Opening the database with `enable_vectors=True` and `vector_dimensions` adds an index.
+- `set_vector(node_id, key, vector)` - Set a vector embedding on the node. `key` names either a declared scoped `(label, property)` vector index on one of the node's labels, or `"embedding"` (or `""`) for the database-wide vector index; any undeclared key raises `LatticeUnsupportedError`. A vector with NaN or infinite components raises `LatticeInvalidArgError`.
 - `remove_vector(node_id, key="embedding")` - Remove the node's vector. The node keeps its labels and properties, and vector search no longer returns it. Removing a vector the node does not have does nothing. Raises `LatticeNotFoundError` if the node does not exist.
 - `batch_insert_vectors(label, vectors)` - Insert vector-bearing nodes in one call
 - `batch_insert(label, vectors)` - Deprecated compatibility alias for `batch_insert_vectors`

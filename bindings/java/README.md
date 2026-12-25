@@ -73,8 +73,8 @@ mvn -q compile exec:java@run-example -Dexec.args=/tmp/knowledge.db
 
 ## API overview
 
-- `Database`: open/close, serialize/deserialize, `beginRead`/`beginWrite`, `read`/`write` (auto-managed
-  transactions), `query` (packed `LPR1` batch FFI with parallel multi-thread read execution and `EXPLAIN`/`PROFILE`/`rrf()` support), `vectorSearch`, full-text index create/drop/exists for node and
+- `Database`: open/close, serialize/deserialize, online `backup` (`BackupStats`), `beginRead`/`beginWrite`, `read`/`write` (auto-managed
+  transactions), `query` (packed `LPR1` batch FFI with parallel multi-thread read execution and `EXPLAIN`/`PROFILE`/`rrf()` support), `vectorSearch` plus scoped per-`(label, property)` `createNodeVectorIndex`/`dropNodeVectorIndex`/`hasNodeVectorIndex`, full-text index create/drop/exists for node and
   edge properties, `ftsSearch`/`ftsSearchFuzzy`,
   `getNodesByLabel`, property-index create/drop, durable streams
   (`readStream`, `getLastSequence`, `getStreamOffset`, `changes`), changefeed

@@ -118,6 +118,13 @@ page is in use, `FULL` leaves the log in place. `db.setAutoCheckpoint(maxWalFram
 minIntervalMs)` sets when commits checkpoint from then on, 0 frames for never.
 Without the setter, the `LATTICE_AUTO_CHECKPOINT_FRAMES` environment variable sets the frame count; without either, the log may grow to an eighth of the page cache, from 1000 frames up to 64 MB (3,200 frames with the default 100 MB cache). A larger interval means fewer pauses, each longer, a longer `-wal` file and more to replay after a crash; see [Checkpointing](../configuration/durability.md#checkpointing).
 
+`db.backup(Path)` (or `db.backup(String)`) writes a consistent, standalone copy
+of the database (with no `-wal` sidecar) to `destPath` without closing the
+database or blocking concurrent read queries and `beginRead()` transactions,
+returning `BackupStats(bytesCopied, pagesCopied, pagesFlushed, durationNs)`. It
+throws `ErrorCode.LOCK_TIMEOUT` if a read-write transaction is active and
+`ErrorCode.INVALID_ARG` if `destPath` is empty or resolves to the live database.
+
 ## Transactions
 
 `read` and `write` run a function in a transaction; `write` commits when the
@@ -175,16 +182,19 @@ transaction.
 `Transaction` has its own `query`, `ftsSearch`, `ftsSearchFuzzy` and `queryVector`
 for searching inside a transaction, including its uncommitted writes.
 
-A node has one vector, which Cypher reads as `n.embedding`. `setVector(nodeId,
-key, vector)` takes a key that must be `"embedding"` (or `""`); any other key
-fails with `ErrorCode.UNSUPPORTED`, and a vector with NaN or infinite components
-with `ErrorCode.INVALID_ARG`.
+Declare, inspect, drop, and search scoped per-`(label, property)` two-tier HNSW
+vector indexes (each with independent dimensions, metric, `m`, and
+`efConstruction`) with `db.createNodeVectorIndex(label, property, dimensions,
+VectorIndexOptions)`, `db.hasNodeVectorIndex(label, property)`,
+`db.dropNodeVectorIndex(label, property)`, `db.vectorSearch(label, property,
+vector, opts)`, and transactional `tx.queryVector(label, property, vector,
+opts)`.
 
-On a database created without a vector index, `setVector`, `batchInsertVectors`
-(before it creates any node), `queryVector` and `Database.vectorSearch` fail with
-`ErrorCode.UNSUPPORTED` and a message that says the database was created without
-a vector index; before 0.18.1 they failed with `ErrorCode.IO`. Opening the
-database with `enableVectors(true)` and `vectorDimensions` adds an index.
+`setVector(nodeId, key, vector)` accepts either a declared scoped vector
+property `key` on one of the node's labels or `"embedding"` (or `""`) for the
+database-wide vector index; any undeclared key fails with
+`ErrorCode.UNSUPPORTED`, and a vector with NaN or infinite components with
+`ErrorCode.INVALID_ARG`.
 
 `getVector(nodeId, key)` returns the node's vector as an `Optional<float[]>`,
 empty when it has none. Under the cosine metric, the default, a committed vector

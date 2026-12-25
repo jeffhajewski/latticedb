@@ -14,7 +14,8 @@ This is a cgo-backed client built on the stable C ABI. The current API supports:
 - explicit node and edge property indexes with equality lookup
 - Cypher queries with nested parameters, packed `LPR1` batch materialization, `EXPLAIN`/`PROFILE` plan inspection, and `rrf()` hybrid rank fusion
 - parallel multi-core read queries across goroutines via shared `RwLock`
-- vector storage and two-tier `VSQ8` + exact `f32` search
+- database-wide and scoped per-`(Label, property)` two-tier `VSQ8` + exact `f32` HNSW vector indexes (`CreateNodeVectorIndex`, `VectorSearchIndex`)
+- non-blocking online hot backup (`DB.Backup` -> `BackupStats`)
 - full-text search and fuzzy search
 - bulk insertion of vector-bearing nodes
 - durable streams, graph changefeeds, and reactive `ChangefeedWorker`

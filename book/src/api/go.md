@@ -161,6 +161,19 @@ writes every changed page, and `CheckpointTruncate` does that and empties the
 log. `CheckpointStats` reports `PagesFlushed`, `Duration`, `CheckpointLSN` and
 `WALTruncated`. Without the setter, the `LATTICE_AUTO_CHECKPOINT_FRAMES` environment variable sets the frame count; without either, the log may grow to an eighth of the page cache, from 1000 frames up to 64 MB (3,200 frames with the default 100 MB cache). A larger interval means fewer pauses, each longer, a longer `-wal` file and more to replay after a crash; see [Checkpointing](../configuration/durability.md#checkpointing).
 
+### Online hot backup
+
+```go
+stats, err := db.Backup("/backups/graph-snapshot.lattice")
+```
+
+`Backup` writes a complete, standalone copy of the database (with no `-wal`
+sidecar) to `destPath` without closing the database or blocking concurrent
+goroutine read queries and `View` / `BeginRead` transactions. `BackupStats`
+reports `BytesCopied`, `PagesCopied`, `PagesFlushed`, and `Duration`. It returns
+`ErrorLockTimeout` if a write transaction is open and `ErrorInvalidArg` if
+`destPath` is empty or resolves to the live database file.
+
 ## Writing
 
 `Update` runs a function inside a write transaction. Return `nil` and it
@@ -322,17 +335,26 @@ values search more of the index and find more of the true nearest neighbours.
 [Benchmarks](../performance/benchmarks.md) shows the measured effect at
 different settings.
 
-Store a vector on a node with `tx.SetVector(nodeID, "embedding", vector)`, and
-load many at once with `tx.BatchInsertVectors`. A node has one vector, which
-Cypher reads as `n.embedding`; a key other than `"embedding"` (or `""`) returns
+Store a vector on a node with `tx.SetVector(nodeID, key, vector)`, and load many
+at once with `tx.BatchInsertVectors`. `key` names either a declared scoped
+`(label, property)` vector index on one of the node's labels, or `"embedding"`
+(or `""`) for the database-wide vector index; any undeclared key returns
 `ErrorUnsupported`, and a vector with NaN or infinite components
 `ErrorInvalidArg`. A `K` larger than `EfSearch` widens the search to `K`.
 
-On a database created without a vector index, `SetVector`, `BatchInsertVectors`
-(before it creates any node) and `VectorSearch` return `ErrorUnsupported`, with a
-message that says the database was created without a vector index; before
-0.18.1 they returned `ErrorIO`. Opening the database with `EnableVectors` and
-`VectorDimensions` adds an index.
+Declare, check, drop, and search scoped per-`(label, property)` vector indexes
+(each with independent dimensions, metric, `M`, and `EfConstruction`) with:
+
+```go
+err := db.CreateNodeVectorIndex("Document", "title_vec", 384, latticedb.VectorIndexOptions{
+    Metric:         latticedb.VectorMetricCosine,
+    M:              16,
+    EfConstruction: 200,
+})
+exists, err := db.HasNodeVectorIndex("Document", "title_vec")
+hits, err := db.VectorSearchIndex("Document", "title_vec", queryVec, latticedb.VectorSearchOptions{K: 10})
+// Or pass Label and Property in VectorSearchOptions to db.VectorSearch / tx.VectorSearch.
+```
 
 `tx.GetVector(nodeID, "embedding")` returns the node's vector, with `ok` false
 when it has none. Under the cosine metric, the default, a committed vector reads

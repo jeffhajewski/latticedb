@@ -363,6 +363,28 @@ given, not scaled to the cache. Without it, the
 larger interval means fewer pauses, each longer, a longer log and more to replay
 after a crash; see [Checkpointing](../configuration/durability.md#checkpointing).
 
+### Online Hot Backup
+
+```c
+lattice_backup_stats stats;
+lattice_error err = lattice_database_backup(db, "/backups/snapshot.ltdb", &stats);
+// stats_out may be NULL
+```
+
+`lattice_database_backup` writes a consistent, standalone copy of `db` (with no
+`-wal` sidecar) to `dest_path` without closing the database or blocking
+concurrent read-only queries and transactions. Committed WAL frames and HNSW
+pages are quiesced under a brief exclusive lock, then streamed under a downgraded
+shared read lock to `<dest_path>.partial`, `fsync`ed, atomically renamed into
+`dest_path`, and parent-directory synced.
+
+- Returns `LATTICE_ERROR_LOCK_TIMEOUT` if a read-write transaction is open.
+- Returns `LATTICE_ERROR_INVALID_ARG` if `dest_path` is empty or resolves to the
+  live source database file.
+- Works on both file-backed and `:memory:` / deserialized databases.
+- `lattice_backup_stats` reports `bytes_copied` (`uint64_t`), `pages_copied`
+  (`uint32_t`), `pages_flushed` (`uint32_t`), and `duration_ns` (`uint64_t`).
+
 ## Transaction Operations
 
 ```c
@@ -461,21 +483,30 @@ lattice_free_string(labels);
 ```c
 float vector[128] = { /* ... */ };
 lattice_node_set_vector(txn, node_id, "embedding", vector, 128);
+
+// Or against a declared scoped (label, property) vector index:
+lattice_node_vector_index_create(
+    db, "Document", "title_vec", 384, LATTICE_VECTOR_METRIC_COSINE, 16, 200
+);
+// ... inside a write transaction on a :Document node:
+lattice_node_set_vector(txn, doc_id, "title_vec", title_embedding, 384);
 ```
 
-A node holds one vector, which Cypher reads as `n.embedding`. The key must be
-`"embedding"`, `""` or `NULL`; any other key returns `LATTICE_ERROR_UNSUPPORTED`.
-A vector whose length is not the database's dimensions, or with a NaN or
+`key` names either a declared scoped `(label, property)` vector index on one of
+the node's labels, or `"embedding"` (or `""` / `NULL`) for the database-wide
+vector index. Any undeclared key returns `LATTICE_ERROR_UNSUPPORTED`. A vector
+whose length does not match the target index's dimensions, or with a NaN or
 infinite component, returns `LATTICE_ERROR_INVALID_ARG`.
 
-A database created without a vector index has nowhere to keep a vector. There
-`lattice_node_set_vector`, `lattice_batch_insert` (before it creates any node),
-`lattice_vector_search` and `lattice_vector_search_txn` return
-`LATTICE_ERROR_UNSUPPORTED`, the code a missing property or full-text index
-gives; before 0.18.1 they returned `LATTICE_ERROR_IO`, which read like a disk
-fault. `lattice_node_get_vector` finds no vector there and
-`lattice_node_remove_vector` has nothing to remove, so both succeed. Opening the
-database with `enable_vector` and `vector_dimensions` set adds an index.
+Manage scoped node vector indexes outside an active write transaction with:
+- `lattice_node_vector_index_create(db, label, property, dimensions, metric, m, ef_construction)` (`metric`, `m`, and `ef_construction` accept `0` for defaults: cosine, `16`, `200`)
+- `lattice_node_vector_index_drop(db, label, property)`
+- `lattice_node_vector_index_exists(db, label, property, &exists)`
+
+On a database with neither a scoped index for `key` nor a database-wide vector
+index, `lattice_node_set_vector`, `lattice_batch_insert`, and vector search
+return `LATTICE_ERROR_UNSUPPORTED`. `lattice_node_get_vector` finds no vector
+there and `lattice_node_remove_vector` has nothing to remove, so both succeed.
 
 ### Get or Remove a Vector
 
@@ -685,6 +716,20 @@ lattice_vector_result_free(results);
 Parameters:
 - `k` — number of nearest neighbors to return
 - `ef_search` — HNSW search parameter (0 = default 64). Higher values improve recall at the cost of latency. The search uses `max(ef_search, k)`, so a `k` above `ef_search` still returns `k` results when the database holds that many.
+
+To search a declared scoped `(label, property)` vector index (either against
+committed state or including uncommitted writes inside `txn`), use
+`lattice_vector_search_index` and `lattice_vector_search_index_txn`:
+
+```c
+lattice_vector_result* scoped;
+lattice_vector_search_index(
+    db, "Document", "title_vec", title_query, 384, 10, 64, &scoped
+);
+// or inside a transaction:
+// lattice_vector_search_index_txn(txn, "Document", "title_vec", title_query, 384, 10, 64, &scoped);
+lattice_vector_result_free(scoped);
+```
 
 A query vector with a NaN or infinite component returns `LATTICE_ERROR_INVALID_ARG`.
 

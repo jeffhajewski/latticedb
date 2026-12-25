@@ -724,40 +724,40 @@ footer .footer-links {
 <!-- Release Notes -->
 <section class="release-notes">
   <div class="container">
-    <h2>What's new in 0.19.1</h2>
-    <p class="caption">Nodes and edges read through a language binding come back with their properties.</p>
+    <h2>What's new in 0.20.0</h2>
+    <p class="caption">Two-tier quantized vector search with zero recall loss, a cost-based hybrid Cypher planner, parallel readers, and reactive changefeed workers.</p>
     <div class="release-grid">
       <div class="release-card">
-        <h3>Properties Included</h3>
+        <h3>Two-Tier Vector Search</h3>
         <ul>
-          <li><code>getNode</code> returns the node's stored properties</li>
-          <li>So do the edge listings, for every edge</li>
-          <li>Fixed in TypeScript, Python, Go and Java</li>
-          <li>Up to 0.19.0 the property map was always empty</li>
+          <li>Hot <code>VSQ8</code> pages cut the HNSW working set ~4&times;</li>
+          <li>4-way SIMD integer traversal + exact <code>f32</code> rescoring</li>
+          <li>Analytical lower bounds keep recall loss at zero</li>
+          <li><code>lattice check</code> verifies both tiers; <code>compact</code> backfills</li>
         </ul>
       </div>
       <div class="release-card">
-        <h3>C API</h3>
+        <h3>Hybrid Planner &amp; Profiling</h3>
         <ul>
-          <li><code>lattice_node_get_properties</code> reads a whole node</li>
-          <li><code>lattice_edge_get_properties</code> reads a whole edge</li>
-          <li>Each returns one map, freed with one call</li>
-          <li>No existing function changed</li>
+          <li><code>EXPLAIN</code> and <code>PROFILE</code> inspect live operator plans</li>
+          <li>Built-in <code>rrf()</code> Reciprocal Rank Fusion for hybrid RAG</li>
+          <li>Cardinality-based anchor selection across <code>&lt;=&gt;</code>, <code>@@</code>, and indexes</li>
+          <li><code>O(V + E)</code> reachability fast path for <code>DISTINCT</code> variable-length hops</li>
         </ul>
       </div>
       <div class="release-card">
-        <h3>From 0.19.0</h3>
+        <h3>Parallel Readers &amp; Bindings</h3>
         <ul>
-          <li>1M nodes and 2M relationships load in 11 s; 0.18.1 took 34 s</li>
-          <li>New databases are format 5, about a tenth smaller</li>
-          <li>0.18 and earlier cannot open a database 0.19 creates</li>
-          <li>Existing databases open and work as they are</li>
+          <li>Multi-core concurrent readers via database-level <code>RwLock</code></li>
+          <li>Packed <code>LPR1</code> single-buffer batch query FFI in all bindings</li>
+          <li>Worker-thread non-blocking <code>query()</code> in TypeScript</li>
+          <li>Reactive <code>ChangefeedWorker</code> in Python, TypeScript, Go, and Java</li>
         </ul>
       </div>
     </div>
     <p class="release-meta">
-      0.19.1 follows 0.19.0. No file format change and no migration.
-      <a href="https://github.com/jeffhajewski/latticedb/blob/main/docs/release_notes_0.19.1.md">Read the 0.19.1 release notes</a>
+      0.20.0 follows 0.19.1. No file format change and no migration.
+      <a href="https://github.com/jeffhajewski/latticedb/blob/main/docs/release_notes_0.20.0.md">Read the 0.20.0 release notes</a>
     </p>
   </div>
 </section>

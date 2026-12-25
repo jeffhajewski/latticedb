@@ -4593,3 +4593,95 @@ test "c_api: packed batch query FFI encodes LPR1 wire format, diagnostics, and m
     try std.testing.expect(c_api.lattice_packed_result_error_has_location(err_packed, &line, &col, &span));
     try std.testing.expect(line >= 1 and col >= 1);
 }
+
+test "c_api: scoped per-(Label, property) vector indexes create, set/get/remove, search, and drop" {
+    const path = "/tmp/lattice_c_api_scoped_vectors.ltdb";
+    @import("compat").fs.cwd().deleteFile(path) catch {};
+    @import("compat").fs.cwd().deleteFile(path ++ "-wal") catch {};
+    defer {
+        @import("compat").fs.cwd().deleteFile(path) catch {};
+        @import("compat").fs.cwd().deleteFile(path ++ "-wal") catch {};
+    }
+
+    var options = c_api.lattice_open_options_v2{
+        .create = true,
+        .enable_vector = false,
+    };
+    var db: ?*lattice_database = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_open_v2(path, &options, &db));
+    defer _ = c_api.lattice_close(db);
+
+    try std.testing.expectEqual(
+        lattice_error.ok,
+        c_api.lattice_node_vector_index_create(db, "Doc", "title_vec", 4, @intFromEnum(c_api.lattice_vector_metric.cosine), 16, 128),
+    );
+    try std.testing.expectEqual(
+        lattice_error.ok,
+        c_api.lattice_node_vector_index_create(db, "Doc", "body_vec", 3, @intFromEnum(c_api.lattice_vector_metric.euclidean), 12, 100),
+    );
+
+    var exists = false;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_vector_index_exists(db, "Doc", "title_vec", &exists));
+    try std.testing.expect(exists);
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_vector_index_exists(db, "Doc", "missing", &exists));
+    try std.testing.expect(!exists);
+
+    var txn: ?*lattice_txn = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_begin(db, .read_write, &txn));
+    var n1: c_api.lattice_node_id = 0;
+    var n2: c_api.lattice_node_id = 0;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_create(txn, "Doc", &n1));
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_create(txn, "Doc", &n2));
+
+    const t1 = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
+    const t2 = [_]f32{ 0.0, 1.0, 0.0, 0.0 };
+    const b1 = [_]f32{ 0.0, 0.0, 0.0 };
+    const b2 = [_]f32{ 5.0, 0.0, 0.0 };
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_set_vector(txn, n1, "title_vec", &t1, 4));
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_set_vector(txn, n2, "title_vec", &t2, 4));
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_set_vector(txn, n1, "body_vec", &b1, 3));
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_set_vector(txn, n2, "body_vec", &b2, 3));
+
+    // Read-your-own-writes search inside txn
+    const q_body = [_]f32{ 4.9, 0.0, 0.0 };
+    var txn_res: ?*c_api.lattice_vector_result = null;
+    try std.testing.expectEqual(
+        lattice_error.ok,
+        c_api.lattice_vector_search_index_txn(txn, "Doc", "body_vec", &q_body, 3, 2, 0, &txn_res),
+    );
+    defer c_api.lattice_vector_result_free(txn_res);
+    try std.testing.expectEqual(@as(u32, 2), c_api.lattice_vector_result_count(txn_res));
+    var top_id: c_api.lattice_node_id = 0;
+    var top_dist: f32 = 0;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_vector_result_get(txn_res, 0, &top_id, &top_dist));
+    try std.testing.expectEqual(n2, top_id);
+
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_commit(txn));
+
+    // Committed search and get_vector / remove_vector
+    var db_res: ?*c_api.lattice_vector_result = null;
+    try std.testing.expectEqual(
+        lattice_error.ok,
+        c_api.lattice_vector_search_index(db, "Doc", "title_vec", &t1, 4, 2, 0, &db_res),
+    );
+    defer c_api.lattice_vector_result_free(db_res);
+    try std.testing.expectEqual(@as(u32, 2), c_api.lattice_vector_result_count(db_res));
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_vector_result_get(db_res, 0, &top_id, &top_dist));
+    try std.testing.expectEqual(n1, top_id);
+
+    var ro_txn: ?*lattice_txn = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_begin(db, .read_only, &ro_txn));
+    defer _ = c_api.lattice_rollback(ro_txn);
+    var vec_out: ?[*]f32 = null;
+    var dims_out: u32 = 0;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_get_vector(ro_txn, n2, "body_vec", &vec_out, &dims_out));
+    defer c_api.lattice_free_vector(vec_out, dims_out);
+    try std.testing.expectEqual(@as(u32, 3), dims_out);
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0), vec_out.?[0], 1e-4);
+
+    _ = c_api.lattice_rollback(ro_txn);
+    ro_txn = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_vector_index_drop(db, "Doc", "body_vec"));
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_vector_index_exists(db, "Doc", "body_vec", &exists));
+    try std.testing.expect(!exists);
+}

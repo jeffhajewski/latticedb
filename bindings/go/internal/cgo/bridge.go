@@ -454,6 +454,54 @@ func (db *DB) HasNodeFTSIndex(label, property string) (bool, error) {
 	return bool(exists), nil
 }
 
+func (db *DB) CreateNodeVectorIndex(label, property string, dimensions uint16, metric uint8, m, efConstruction uint16) error {
+	if db == nil || db.ptr == nil {
+		return &Error{Code: ErrorInvalidArg, Message: "database is not open"}
+	}
+	cLabel := C.CString(label)
+	defer C.free(unsafe.Pointer(cLabel))
+	cProperty := C.CString(property)
+	defer C.free(unsafe.Pointer(cProperty))
+
+	return errorFromCode(ErrorCode(C.lattice_node_vector_index_create(
+		db.ptr,
+		cLabel,
+		cProperty,
+		C.uint16_t(dimensions),
+		C.uint8_t(metric),
+		C.uint16_t(m),
+		C.uint16_t(efConstruction),
+	)))
+}
+
+func (db *DB) DropNodeVectorIndex(label, property string) error {
+	if db == nil || db.ptr == nil {
+		return &Error{Code: ErrorInvalidArg, Message: "database is not open"}
+	}
+	cLabel := C.CString(label)
+	defer C.free(unsafe.Pointer(cLabel))
+	cProperty := C.CString(property)
+	defer C.free(unsafe.Pointer(cProperty))
+
+	return errorFromCode(ErrorCode(C.lattice_node_vector_index_drop(db.ptr, cLabel, cProperty)))
+}
+
+func (db *DB) HasNodeVectorIndex(label, property string) (bool, error) {
+	if db == nil || db.ptr == nil {
+		return false, &Error{Code: ErrorInvalidArg, Message: "database is not open"}
+	}
+	cLabel := C.CString(label)
+	defer C.free(unsafe.Pointer(cLabel))
+	cProperty := C.CString(property)
+	defer C.free(unsafe.Pointer(cProperty))
+
+	var exists C.bool
+	if err := errorFromCode(ErrorCode(C.lattice_node_vector_index_exists(db.ptr, cLabel, cProperty, &exists))); err != nil {
+		return false, err
+	}
+	return bool(exists), nil
+}
+
 func (db *DB) CreateEdgeFTSIndex(edgeType, property string) error {
 	if db == nil || db.ptr == nil {
 		return &Error{Code: ErrorInvalidArg, Message: "database is not open"}
@@ -1219,6 +1267,100 @@ func (db *DB) VectorSearch(vector []float32, k uint32, efSearch uint16) ([]Vecto
 		})
 	}
 
+	return out, nil
+}
+
+func (db *DB) VectorSearchIndex(label, property string, vector []float32, k uint32, efSearch uint16) ([]VectorSearchResult, error) {
+	cLabel := C.CString(label)
+	defer C.free(unsafe.Pointer(cLabel))
+	cProperty := C.CString(property)
+	defer C.free(unsafe.Pointer(cProperty))
+
+	var vectorPtr *C.float
+	if len(vector) > 0 {
+		vectorPtr = (*C.float)(unsafe.Pointer(&vector[0]))
+	}
+
+	var result *C.lattice_vector_result
+	if err := errorFromCode(ErrorCode(C.lattice_vector_search_index(
+		db.ptr,
+		cLabel,
+		cProperty,
+		vectorPtr,
+		C.uint32_t(len(vector)),
+		C.uint32_t(k),
+		C.uint16_t(efSearch),
+		&result,
+	))); err != nil {
+		return nil, err
+	}
+	defer C.lattice_vector_result_free(result)
+
+	count := int(C.lattice_vector_result_count(result))
+	out := make([]VectorSearchResult, 0, count)
+	for i := 0; i < count; i++ {
+		var nodeID C.lattice_node_id
+		var distance C.float
+		if err := errorFromCode(ErrorCode(C.lattice_vector_result_get(
+			result,
+			C.uint32_t(i),
+			&nodeID,
+			&distance,
+		))); err != nil {
+			return nil, err
+		}
+		out = append(out, VectorSearchResult{
+			NodeID:   uint64(nodeID),
+			Distance: float32(distance),
+		})
+	}
+	return out, nil
+}
+
+func (tx *Tx) VectorSearchIndex(label, property string, vector []float32, k uint32, efSearch uint16) ([]VectorSearchResult, error) {
+	cLabel := C.CString(label)
+	defer C.free(unsafe.Pointer(cLabel))
+	cProperty := C.CString(property)
+	defer C.free(unsafe.Pointer(cProperty))
+
+	var vectorPtr *C.float
+	if len(vector) > 0 {
+		vectorPtr = (*C.float)(unsafe.Pointer(&vector[0]))
+	}
+
+	var result *C.lattice_vector_result
+	if err := errorFromCode(ErrorCode(C.lattice_vector_search_index_txn(
+		tx.ptr,
+		cLabel,
+		cProperty,
+		vectorPtr,
+		C.uint32_t(len(vector)),
+		C.uint32_t(k),
+		C.uint16_t(efSearch),
+		&result,
+	))); err != nil {
+		return nil, err
+	}
+	defer C.lattice_vector_result_free(result)
+
+	count := int(C.lattice_vector_result_count(result))
+	out := make([]VectorSearchResult, 0, count)
+	for i := 0; i < count; i++ {
+		var nodeID C.lattice_node_id
+		var distance C.float
+		if err := errorFromCode(ErrorCode(C.lattice_vector_result_get(
+			result,
+			C.uint32_t(i),
+			&nodeID,
+			&distance,
+		))); err != nil {
+			return nil, err
+		}
+		out = append(out, VectorSearchResult{
+			NodeID:   uint64(nodeID),
+			Distance: float32(distance),
+		})
+	}
 	return out, nil
 }
 

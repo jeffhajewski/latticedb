@@ -44,6 +44,7 @@ pub const stream = struct {
 pub const vector = struct {
     pub const hnsw = @import("vector/hnsw.zig");
     pub const storage = @import("vector/storage.zig");
+    pub const catalog = @import("vector/catalog.zig");
     pub const embedding = @import("vector/embedding.zig");
     pub const distance = @import("vector/distance.zig");
     pub const hash_embed = @import("vector/hash_embed.zig");

@@ -671,6 +671,38 @@ lattice_error lattice_node_fts_index_exists(
     bool* exists_out
 );
 
+/* Create or drop a scoped HNSW + SQ8/f32 vector index over one node
+ * label/property pair.
+ *
+ * Each declared index carries its own dimensions (1..4096), distance metric
+ * (a lattice_vector_metric; 0 defaults to COSINE), m (2..32; 0 defaults to 16),
+ * and ef_construction (1..4096; 0 defaults to 200). Multiple vector indexes can
+ * coexist on the same database and on the same label under different property
+ * names. Existing nodes carrying the label and a finite numeric list or vector
+ * of matching dimensions on `property` are indexed immediately. */
+lattice_error lattice_node_vector_index_create(
+    lattice_database* db,
+    const char* label,
+    const char* property,
+    uint16_t dimensions,
+    uint8_t metric,
+    uint16_t m,
+    uint16_t ef_construction
+);
+
+lattice_error lattice_node_vector_index_drop(
+    lattice_database* db,
+    const char* label,
+    const char* property
+);
+
+lattice_error lattice_node_vector_index_exists(
+    lattice_database* db,
+    const char* label,
+    const char* property,
+    bool* exists_out
+);
+
 /* The same over a relationship type and property. A Cypher
  * `-[x:TYPE]->` pattern with `x.property @@ "query"` searches this index. */
 lattice_error lattice_edge_fts_index_create(
@@ -917,13 +949,13 @@ lattice_error lattice_stream_trim(
     uint64_t through_sequence
 );
 
-/* Set a vector on a node. A node holds one vector, read in Cypher as
- * `n.embedding`; `key` must be "embedding", "" or NULL, and any other key
- * returns LATTICE_ERROR_UNSUPPORTED. A database created without a vector index
- * also returns LATTICE_ERROR_UNSUPPORTED (before 0.18.1, LATTICE_ERROR_IO);
- * opening it with enable_vector and vector_dimensions adds one. A vector whose
- * length is not the index's dimensions, or with a NaN or infinite component,
- * returns LATTICE_ERROR_INVALID_ARG. */
+/* Set a vector on a node. When `key` is "embedding", "" or NULL and a global
+ * vector index exists, updates the global node vector (`n.embedding`). When a
+ * scoped vector index is declared on one of the node's labels for `key`,
+ * validates and updates that indexed vector property. Returns
+ * LATTICE_ERROR_UNSUPPORTED if no vector index covers `key` for this node, and
+ * LATTICE_ERROR_INVALID_ARG if the dimensions do not match or a component is
+ * NaN or infinite. */
 lattice_error lattice_node_set_vector(
     lattice_txn* txn,
     lattice_node_id node_id,
@@ -1031,6 +1063,31 @@ lattice_error lattice_vector_search(
 
 lattice_error lattice_vector_search_txn(
     lattice_txn* txn,
+    const float* vector,
+    uint32_t dimensions,
+    uint32_t k,
+    uint16_t ef_search,
+    lattice_vector_result** result_out
+);
+
+/* Search one declared scoped (label, property) vector index. Returns
+ * LATTICE_ERROR_UNSUPPORTED if no vector index is declared for that label and
+ * property. */
+lattice_error lattice_vector_search_index(
+    lattice_database* db,
+    const char* label,
+    const char* property,
+    const float* vector,
+    uint32_t dimensions,
+    uint32_t k,
+    uint16_t ef_search,
+    lattice_vector_result** result_out
+);
+
+lattice_error lattice_vector_search_index_txn(
+    lattice_txn* txn,
+    const char* label,
+    const char* property,
     const float* vector,
     uint32_t dimensions,
     uint32_t k,

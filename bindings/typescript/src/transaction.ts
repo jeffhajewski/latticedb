@@ -615,8 +615,22 @@ export class Transaction {
     this.ensureActive();
     const k = options?.k ?? 10;
     const efSearch = options?.efSearch ?? 0;
+    const hasLabel = options?.label !== undefined;
+    const hasProp = options?.property !== undefined;
+    if (hasLabel !== hasProp) {
+      throw new TypeError('label and property must be provided together or both omitted');
+    }
 
-    const resultHandle = this.ffi.vectorSearchInTxn(this.txnHandle!, vector, k, efSearch);
+    const resultHandle = hasLabel
+      ? this.ffi.vectorSearchIndexInTxn(
+          this.txnHandle!,
+          options!.label!,
+          options!.property!,
+          vector,
+          k,
+          efSearch
+        )
+      : this.ffi.vectorSearchInTxn(this.txnHandle!, vector, k, efSearch);
     try {
       const count = this.ffi.vectorResultCount(resultHandle);
       const results: VectorSearchResult[] = [];

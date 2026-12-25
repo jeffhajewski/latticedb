@@ -13,6 +13,7 @@ const ast = @import("ast.zig");
 const executor = @import("executor.zig");
 const planner_mod = @import("planner.zig");
 const database_mod = @import("../storage/database.zig");
+const hnsw_mod = @import("../vector/hnsw.zig");
 
 const Operator = executor.Operator;
 const ProfileEntry = executor.ProfileEntry;
@@ -310,7 +311,9 @@ fn describeOperator(
     if (castOp(vector_ops.VectorSearchWithInput, op)) |vw| {
         const target = try formatSlot(arena, planner, vw.output_slot);
         const over_label = if (scan_ops.LabelScan.of(vw.input)) |ls| ls.output_slot == vw.output_slot else false;
-        const has_sq8 = if (planner.storage.database) |db|
+        const has_sq8 = if (vw.scoped_index) |scoped|
+            scoped.vector_storage.hasSq8()
+        else if (planner.storage.database) |db|
             (if (db.vector_storage) |*vst| vst.hasSq8() else false)
         else
             false;
@@ -320,8 +323,9 @@ fn describeOperator(
         } else "top-k";
         return .{
             .name = "VectorSearch",
-            .details = try std.fmt.allocPrint(arena, "{s}.embedding <=> {s} ({s}{s}{s})", .{
+            .details = try std.fmt.allocPrint(arena, "{s}.{s} <=> {s} ({s}{s}{s})", .{
                 target,
+                vw.property_name,
                 if (vw.param_name) |p| p else "[literal]",
                 bound_str,
                 if (over_label) ", HNSW label pushdown" else "",
@@ -851,16 +855,20 @@ pub fn buildProfileResult(
             castOp(vector_ops.VectorSearchWithInput, inner_op) != null;
         const det_str = blk: {
             if (is_vec_op) {
-                if (database) |db| {
-                    if (db.hnsw_index) |*hnsw| {
-                        const sq8_eval = hnsw.lastSq8Evaluated();
-                        if (sq8_eval > 0) {
-                            break :blk try std.fmt.allocPrint(
-                                result_allocator,
-                                "{s} [sq8_eval={d}, f32_rescored={d}]",
-                                .{ entry.details, sq8_eval, hnsw.lastF32Rescored() },
-                            );
-                        }
+                const maybe_hnsw: ?*const hnsw_mod.HnswIndex = if (castOp(vector_ops.VectorSearchWithInput, inner_op)) |vw|
+                    (if (vw.scoped_index) |scoped| &scoped.hnsw_index else if (database) |db| (if (db.hnsw_index) |*h| h else null) else null)
+                else if (database) |db|
+                    (if (db.hnsw_index) |*h| h else null)
+                else
+                    null;
+                if (maybe_hnsw) |hnsw| {
+                    const sq8_eval = hnsw.lastSq8Evaluated();
+                    if (sq8_eval > 0) {
+                        break :blk try std.fmt.allocPrint(
+                            result_allocator,
+                            "{s} [sq8_eval={d}, f32_rescored={d}]",
+                            .{ entry.details, sq8_eval, hnsw.lastF32Rescored() },
+                        );
                     }
                 }
             }

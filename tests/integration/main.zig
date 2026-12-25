@@ -39,6 +39,7 @@ const lse_vector_filter_test = @import("lse_vector_filter_test.zig");
 const lcy_cypher_phase2_test = @import("lcy_cypher_phase2_test.zig");
 const lnp_null_property_test = @import("lnp_null_property_test.zig");
 const lbl_bulk_apply_test = @import("lbl_bulk_apply_test.zig");
+const lvi_scoped_vector_test = @import("lvi_scoped_vector_test.zig");
 
 // Re-export tests from all modules
 test {
@@ -98,6 +99,8 @@ test {
     _ = lcy_cypher_phase2_test;
     // A null in a Cypher property map removes the property, never stores it
     _ = lnp_null_property_test;
+    // Scoped per-(Label, property) vector indexes
+    _ = lvi_scoped_vector_test;
 }
 
 test "integration test runner initialized" {

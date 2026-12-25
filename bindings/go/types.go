@@ -195,9 +195,17 @@ type QueryCacheStats struct {
 	Misses  uint64
 }
 
+type VectorIndexOptions struct {
+	Metric         VectorMetric
+	M              uint16
+	EfConstruction uint16
+}
+
 type VectorSearchOptions struct {
 	K        uint32
 	EfSearch uint16
+	Label    string
+	Property string
 }
 
 type FTSSearchOptions struct {

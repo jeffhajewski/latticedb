@@ -380,6 +380,29 @@ func (tx *Tx) BatchInsert(label string, vectors [][]float32) ([]NodeID, error) {
 	return tx.BatchInsertVectors(label, vectors)
 }
 
+// VectorSearchIndex searches one declared scoped (label, property) vector index
+// within this transaction's snapshot.
+func (tx *Tx) VectorSearchIndex(label, property string, vector []float32, opts VectorSearchOptions) ([]VectorSearchResult, error) {
+	if err := tx.ensureActive(); err != nil {
+		return nil, err
+	}
+	opts = opts.withDefaults()
+
+	results, err := tx.raw.VectorSearchIndex(label, property, vector, opts.K, opts.EfSearch)
+	if err != nil {
+		return nil, wrapError(err)
+	}
+
+	out := make([]VectorSearchResult, 0, len(results))
+	for _, result := range results {
+		out = append(out, VectorSearchResult{
+			NodeID:   NodeID(result.NodeID),
+			Distance: result.Distance,
+		})
+	}
+	return out, nil
+}
+
 func (tx *Tx) PublishStream(stream, kind string, payload Value) error {
 	if err := tx.ensureWritable(); err != nil {
 		return err

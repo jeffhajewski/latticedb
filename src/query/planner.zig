@@ -2975,7 +2975,7 @@ pub const QueryPlanner = struct {
             condition = residual orelse return input_op;
         }
 
-        // Check for vector search pattern: x.embedding <=> $query [< threshold]
+        // Check for vector search pattern: x.prop <=> $query [< threshold]
         if (self.detectVectorSearch(condition)) |vector_info| {
             if (standalone_where or self.isIndexedVectorConjunct(vector_info)) {
                 // An ORDER BY keeps the LIMIT bounding the search only when it
@@ -3254,14 +3254,35 @@ pub const QueryPlanner = struct {
         info: VectorSearchInfo,
     };
 
+    const ResolvedVectorTarget = union(enum) {
+        global: void,
+        scoped: *Database.ScopedVectorIndex,
+    };
+
+    fn peekVectorTarget(self: *const Self, info: VectorSearchInfo) ?ResolvedVectorTarget {
+        const prop = info.property_name orelse return null;
+        const var_name = info.variable_name orelse return null;
+        const binding = self.bindings.get(var_name) orelse return null;
+        if (binding.kind != .node) return null;
+
+        if (self.storage.database) |db| {
+            if (self.pattern_labels.get(var_name)) |labels| {
+                for (labels) |label_name| {
+                    if (db.findScopedVectorIndex(label_name, prop)) |scoped| {
+                        return .{ .scoped = scoped };
+                    }
+                }
+            }
+        }
+        if (std.mem.eql(u8, prop, "embedding") and self.storage.hnsw_index != null) {
+            return .{ .global = {} };
+        }
+        return null;
+    }
+
     fn isIndexedVectorConjunct(self: *const Self, info: VectorSearchInfo) bool {
-        if (self.storage.hnsw_index == null) return false;
         if (info.threshold == null) return false;
-        const prop = info.property_name orelse return false;
-        if (!std.mem.eql(u8, prop, "embedding")) return false;
-        const var_name = info.variable_name orelse return false;
-        const binding = self.bindings.get(var_name) orelse return false;
-        return binding.kind == .node;
+        return self.peekVectorTarget(info) != null;
     }
 
     fn canPlanFtsDisjuncts(self: *Self, infos: []const FtsSearchInfo) bool {
@@ -3485,20 +3506,37 @@ pub const QueryPlanner = struct {
 
     /// Plan a vector search operator
     fn planVectorSearch(self: *Self, input: Operator, info: VectorSearchInfo, limit_hint: VectorLimitHint) PlannerError!Operator {
-        // Up to 0.18.0 this was the generic "could not create execution plan".
-        if (self.storage.hnsw_index == null) {
+        const database = self.storage.database orelse return PlannerError.MissingStorage;
+        const prop = info.property_name orelse return PlannerError.InvalidQuery;
+        const target = self.peekVectorTarget(info) orelse {
+            const var_name = info.variable_name orelse "n";
+            const labels = self.pattern_labels.get(var_name) orelse &[_][]const u8{};
+            if (!std.mem.eql(u8, prop, "embedding") or database.scoped_vector_indexes.items.len > 0) {
+                if (labels.len == 0) {
+                    self.setPlanDetail(
+                        "`{s}.{s} <=> ...` needs a label to say which vector index it means. Write it in the pattern, as in ({s}:Label).",
+                        .{ var_name, prop, var_name },
+                    );
+                } else {
+                    self.setPlanDetail(
+                        "No vector index is declared for {s}.{s}. Declare one before searching it.",
+                        .{ labels[0], prop },
+                    );
+                }
+                return PlannerError.MissingVectorIndex;
+            }
+            // Up to 0.18.0 this was the generic "could not create execution plan".
             self.setPlanDetail(
                 "This database was created without a vector index, so `WHERE ... <=> ...` has no index to search. " ++
                     "Open it with vectors enabled and vector dimensions set to add one.",
                 .{},
             );
             return PlannerError.MissingVectorIndex;
-        }
-        const database = self.storage.database orelse return PlannerError.MissingStorage;
+        };
 
         const output_slot = info.variable_slot orelse return PlannerError.InvalidQuery;
         self.vector_queries.set(output_slot, .{
-            .property = info.property_name orelse return PlannerError.InvalidQuery,
+            .property = prop,
             .param_name = info.param_name,
             .literal = info.query_vector,
         });
@@ -3527,6 +3565,11 @@ pub const QueryPlanner = struct {
                 bound,
                 database,
             ) catch return PlannerError.OutOfMemory;
+        };
+        vector_search.property_name = prop;
+        vector_search.scoped_index = switch (target) {
+            .global => null,
+            .scoped => |scoped| scoped,
         };
 
         return vector_search.operator();

@@ -443,6 +443,36 @@ func (db *DB) HasNodeFTSIndex(label, property string) (bool, error) {
 	return ok, wrapError(err)
 }
 
+// CreateNodeVectorIndex declares a scoped HNSW + SQ8/f32 vector index over one
+// (label, property) pair.
+func (db *DB) CreateNodeVectorIndex(label, property string, dimensions uint16, opts ...VectorIndexOptions) error {
+	if db == nil || db.raw == nil {
+		return ErrDatabaseClosed
+	}
+	var opt VectorIndexOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	return wrapError(db.raw.CreateNodeVectorIndex(label, property, dimensions, uint8(opt.Metric), opt.M, opt.EfConstruction))
+}
+
+// DropNodeVectorIndex removes a declared scoped vector index and reclaims its pages.
+func (db *DB) DropNodeVectorIndex(label, property string) error {
+	if db == nil || db.raw == nil {
+		return ErrDatabaseClosed
+	}
+	return wrapError(db.raw.DropNodeVectorIndex(label, property))
+}
+
+// HasNodeVectorIndex reports whether a scoped vector index is declared for label and property.
+func (db *DB) HasNodeVectorIndex(label, property string) (bool, error) {
+	if db == nil || db.raw == nil {
+		return false, ErrDatabaseClosed
+	}
+	ok, err := db.raw.HasNodeVectorIndex(label, property)
+	return ok, wrapError(err)
+}
+
 // CreateEdgeFTSIndex declares a full-text index over one relationship
 // type/property pair.
 //
@@ -514,11 +544,39 @@ func (db *DB) VectorSearch(vector []float32, opts VectorSearchOptions) ([]Vector
 	if db == nil || db.raw == nil {
 		return nil, ErrDatabaseClosed
 	}
+	if (opts.Label == "") != (opts.Property == "") {
+		return nil, &Error{Code: ErrorInvalidArg, Message: "Label and Property must be provided together or both omitted"}
+	}
+	if opts.Label != "" {
+		return db.VectorSearchIndex(opts.Label, opts.Property, vector, opts)
+	}
 	opts = opts.withDefaults()
 
 	results, err := db.raw.VectorSearch(vector, opts.K, opts.EfSearch)
 	if err != nil {
 		return nil, wrapVectorError(err, "search vectors")
+	}
+
+	out := make([]VectorSearchResult, 0, len(results))
+	for _, result := range results {
+		out = append(out, VectorSearchResult{
+			NodeID:   NodeID(result.NodeID),
+			Distance: result.Distance,
+		})
+	}
+	return out, nil
+}
+
+// VectorSearchIndex searches one declared scoped (label, property) vector index.
+func (db *DB) VectorSearchIndex(label, property string, vector []float32, opts VectorSearchOptions) ([]VectorSearchResult, error) {
+	if db == nil || db.raw == nil {
+		return nil, ErrDatabaseClosed
+	}
+	opts = opts.withDefaults()
+
+	results, err := db.raw.VectorSearchIndex(label, property, vector, opts.K, opts.EfSearch)
+	if err != nil {
+		return nil, wrapError(err)
 	}
 
 	out := make([]VectorSearchResult, 0, len(results))

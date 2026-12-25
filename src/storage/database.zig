@@ -118,6 +118,11 @@ const VectorStorage = vector_storage_mod.VectorStorage;
 const VectorStorageError = vector_storage_mod.VectorStorageError;
 const VectorLocation = vector_storage_mod.VectorLocation;
 const vector_distance = lattice.vector.distance;
+const vector_catalog_mod = lattice.vector.catalog;
+const VectorCatalog = vector_catalog_mod.VectorCatalog;
+const VectorCatalogError = vector_catalog_mod.VectorCatalogError;
+const VectorDefinition = vector_catalog_mod.VectorDefinition;
+const VectorEntityKind = vector_catalog_mod.VectorEntityKind;
 
 const hnsw_mod = lattice.vector.hnsw;
 const HnswIndex = hnsw_mod.HnswIndex;
@@ -1288,6 +1293,7 @@ pub const Database = struct {
     fts_declared: bool = false,
     vector_storage: ?VectorStorage,
     hnsw_index: ?HnswIndex,
+    scoped_vector_indexes: std.ArrayListUnmanaged(*ScopedVectorIndex) = .empty,
 
     // Transactions
     txn_manager: ?TxnManager,
@@ -1640,6 +1646,8 @@ pub const Database = struct {
         // Initialize these early since saveTreeRoots() checks them
         self.vector_storage = null;
         self.hnsw_index = null;
+        self.scoped_vector_indexes = .empty;
+        errdefer self.deinitScopedVectorIndexes();
         errdefer if (self.vector_storage) |*vs| vs.deinit();
         errdefer if (self.hnsw_index) |*hnsw| hnsw.deinit();
         self.hnsw_node_tree = null;
@@ -1819,6 +1827,8 @@ pub const Database = struct {
 
         const added_vector_index = vector_config_recorded and !is_new and !options.read_only;
 
+        try self.loadScopedVectorIndexes(options.read_only);
+
         // Recover only after the vector index is available for logical redo.
         var recovered_max_txn_id: u64 = 0;
         if (self.wal) |*wal| {
@@ -1848,6 +1858,7 @@ pub const Database = struct {
             if (stats.redo_operations > 0) {
                 try self.rebuildPropertyIndexes();
                 try self.rebuildFtsIndexes();
+                try self.rebuildScopedVectorIndexes();
                 if (!added_vector_index) {
                     try self.sync();
                     self.page_manager.sync() catch return DatabaseError.IoError;
@@ -1920,14 +1931,16 @@ pub const Database = struct {
 
     fn persistHnswIndex(self: *Self) DatabaseError!void {
         if (self.hnsw_index) |*hnsw| {
-            if (!hnsw.dirty) return;
-            if (self.hnsw_node_tree == null) {
-                self.hnsw_node_tree = BTree.init(self.allocator, &self.buffer_pool) catch return DatabaseError.IoError;
-            }
-            if (self.hnsw_node_tree) |*tree| {
-                hnsw.saveToTree(tree, self.id_key_order) catch return DatabaseError.IoError;
+            if (hnsw.dirty) {
+                if (self.hnsw_node_tree == null) {
+                    self.hnsw_node_tree = BTree.init(self.allocator, &self.buffer_pool) catch return DatabaseError.IoError;
+                }
+                if (self.hnsw_node_tree) |*tree| {
+                    hnsw.saveToTree(tree, self.id_key_order) catch return DatabaseError.IoError;
+                }
             }
         }
+        try self.persistScopedVectorIndexes();
     }
 
     /// Sync all pending writes to disk.
@@ -2544,6 +2557,16 @@ pub const Database = struct {
                 vs.rebuildSq8FromF32(sq8_metric) catch |err| return mapVectorStorageError(err);
             }
         }
+        for (self.scoped_vector_indexes.items) |inst| {
+            if (!inst.vector_storage.hasSq8() and vector_storage_mod.Sq8Tier.supportsInline(inst.vector_storage.dimensions)) {
+                const sq8_metric: vector_distance.Sq8Metric = switch (inst.hnsw_index.config.metric) {
+                    .cosine => .cosine,
+                    .euclidean => .euclidean,
+                    .inner_product => .inner_product,
+                };
+                inst.vector_storage.rebuildSq8FromF32(sq8_metric) catch |err| return mapVectorStorageError(err);
+            }
+        }
         try self.persistHnswIndex();
         self.saveTreeRoots() catch return DatabaseError.IoError;
         try self.checkpointWal(.truncate);
@@ -2613,10 +2636,11 @@ pub const Database = struct {
         }
 
         // 8c. HNSW index
+        if (!self.read_only and !self.failed) {
+            self.persistHnswIndex() catch {};
+        }
+        self.deinitScopedVectorIndexes();
         if (self.hnsw_index) |*hnsw| {
-            if (!self.read_only and !self.failed) {
-                self.persistHnswIndex() catch {};
-            }
             hnsw.deinit();
         }
         if (self.vector_storage) |*vs| vs.deinit();
@@ -3597,6 +3621,7 @@ pub const Database = struct {
             index.replaceNode(node_id, old_labels, old_properties, new_labels, new_properties) catch |err| return mapPropertyIndexError(err);
         }
         try self.ftsReplaceNode(node_id, old_labels, old_properties, new_labels, new_properties);
+        try self.scopedVectorReplaceNode(node_id, old_labels, old_properties, new_labels, new_properties);
     }
 
     fn replaceEdgePropertyIndex(
@@ -3631,6 +3656,7 @@ pub const Database = struct {
                     index.removeNode(node_id, existing.labels, existing.properties) catch |err| return mapPropertyIndexError(err);
                 }
                 try self.ftsReplaceNode(node_id, existing.labels, existing.properties, &.{}, &.{});
+                try self.scopedVectorReplaceNode(node_id, existing.labels, existing.properties, &.{}, &.{});
             }
             return;
         }
@@ -3654,6 +3680,7 @@ pub const Database = struct {
                 index.replaceNode(node_id, existing.labels, existing.properties, state.labels, state.properties) catch |err| return mapPropertyIndexError(err);
             }
             try self.ftsReplaceNode(node_id, existing.labels, existing.properties, state.labels, state.properties);
+            try self.scopedVectorReplaceNode(node_id, existing.labels, existing.properties, state.labels, state.properties);
             return;
         }
 
@@ -3667,6 +3694,7 @@ pub const Database = struct {
             index.indexNode(node_id, state.labels, state.properties) catch |err| return mapPropertyIndexError(err);
         }
         try self.ftsReplaceNode(node_id, &.{}, &.{}, state.labels, state.properties);
+        try self.scopedVectorReplaceNode(node_id, &.{}, &.{}, state.labels, state.properties);
     }
 
     /// How many edges a transaction must create before their traversal keys
@@ -7503,6 +7531,7 @@ pub const Database = struct {
                 index.removeNode(node_id, node.labels, node.properties) catch |err| return mapPropertyIndexError(err);
             }
             try self.ftsReplaceNode(node_id, node.labels, node.properties, &.{}, &.{});
+            try self.scopedVectorReplaceNode(node_id, node.labels, node.properties, &.{}, &.{});
             for (node.labels) |label_id| {
                 self.label_index.remove(label_id, node_id) catch |err| {
                     return switch (err) {
@@ -7590,9 +7619,15 @@ pub const Database = struct {
                     state.deinit(self.allocator);
                     return DatabaseError.IoError;
                 };
+                const coerced_vec = self.validateAndCoerceScopedVector(state.labels, key_id, value) catch |err| {
+                    state.deinit(self.allocator);
+                    return err;
+                };
+                defer if (coerced_vec) |cv| self.allocator.free(cv);
+                const store_val: PropertyValue = if (coerced_vec) |cv| .{ .vector_val = cv } else value;
                 // The state is this call's own copy: change the one property
                 // in it rather than copying every other one again.
-                _ = editProperties(self.allocator, &state.properties, key_id, value) catch {
+                _ = editProperties(self.allocator, &state.properties, key_id, store_val) catch {
                     state.deinit(self.allocator);
                     return DatabaseError.OutOfMemory;
                 };
@@ -7614,6 +7649,9 @@ pub const Database = struct {
         const key_id = self.symbol_table.intern(key) catch {
             return DatabaseError.IoError;
         };
+        const coerced_vec = try self.validateAndCoerceScopedVector(existing_node.labels, key_id, value);
+        defer if (coerced_vec) |cv| self.allocator.free(cv);
+        const store_val: PropertyValue = if (coerced_vec) |cv| .{ .vector_val = cv } else value;
 
         // Build new properties array with the updated/added property
         var new_props: std.ArrayListUnmanaged(node_mod.Property) = .empty;
@@ -7626,7 +7664,7 @@ pub const Database = struct {
         for (existing_node.properties) |prop| {
             if (prop.key_id == key_id) {
                 old_value = prop.value; // Capture old value for undo
-                new_props.append(self.allocator, .{ .key_id = key_id, .value = value }) catch {
+                new_props.append(self.allocator, .{ .key_id = key_id, .value = store_val }) catch {
                     return DatabaseError.IoError;
                 };
                 found = true;
@@ -7639,7 +7677,7 @@ pub const Database = struct {
 
         // Add new property if not found
         if (!found) {
-            new_props.append(self.allocator, .{ .key_id = key_id, .value = value }) catch {
+            new_props.append(self.allocator, .{ .key_id = key_id, .value = store_val }) catch {
                 return DatabaseError.IoError;
             };
         }
@@ -7667,7 +7705,7 @@ pub const Database = struct {
                 const old_value_bytes = try self.serializePropertyValueAlloc(old_value);
                 defer if (old_value_bytes) |b| self.allocator.free(b);
 
-                const new_value_bytes = try self.serializePropertyValueAlloc(value) orelse unreachable;
+                const new_value_bytes = try self.serializePropertyValueAlloc(store_val) orelse unreachable;
                 defer self.allocator.free(new_value_bytes);
 
                 const old_len = if (old_value_bytes) |b| b.len else 0;
@@ -7856,10 +7894,14 @@ pub const Database = struct {
                 }
                 new_labels.append(self.allocator, label_id) catch return DatabaseError.OutOfMemory;
 
+                var cloned_props = cloneProperties(self.allocator, state.properties) catch return DatabaseError.OutOfMemory;
+                errdefer freeProperties(self.allocator, cloned_props);
+                try self.validateAndCoerceNodePropertiesForLabels(new_labels.items, &cloned_props);
+
                 try self.storeNodeOverlayState(overlay, node_id, .{
                     .exists = true,
                     .labels = new_labels.toOwnedSlice(self.allocator) catch return DatabaseError.OutOfMemory,
-                    .properties = cloneProperties(self.allocator, state.properties) catch return DatabaseError.OutOfMemory,
+                    .properties = cloned_props,
                 });
                 overlay.markDirty();
 
@@ -7897,8 +7939,12 @@ pub const Database = struct {
             return DatabaseError.IoError;
         };
 
+        var updated_props = cloneProperties(self.allocator, existing_node.properties) catch return DatabaseError.OutOfMemory;
+        defer freeProperties(self.allocator, updated_props);
+        try self.validateAndCoerceNodePropertiesForLabels(new_labels.items, &updated_props);
+
         // Update the node
-        self.node_store.update(node_id, new_labels.items, existing_node.properties) catch {
+        self.node_store.update(node_id, new_labels.items, updated_props) catch {
             return DatabaseError.IoError;
         };
 
@@ -7911,7 +7957,7 @@ pub const Database = struct {
             existing_node.labels,
             existing_node.properties,
             new_labels.items,
-            existing_node.properties,
+            updated_props,
         );
 
         // Log undo entry for transaction rollback
@@ -8722,6 +8768,951 @@ pub const Database = struct {
     /// Free vector search results allocated by vectorSearch.
     pub fn freeVectorSearchResults(self: *Self, results: []VectorSearchResult) void {
         self.allocator.free(results);
+    }
+
+    // ========================================================================
+    // Scoped Per-(Label, property) Vector Indexes
+    // ========================================================================
+
+    pub const NodeVectorIndexConfig = struct {
+        dimensions: u16,
+        metric: VectorMetric = .cosine,
+        m: u16 = 16,
+        ef_construction: u16 = 200,
+    };
+
+    pub const NodeVectorIndexInfo = struct {
+        label: []u8,
+        property: []u8,
+        dimensions: u16,
+        metric: VectorMetric,
+        m: u16,
+        ef_construction: u16,
+        has_sq8: bool,
+    };
+
+    pub const ScopedVectorIndex = struct {
+        definition: VectorDefinition,
+        vector_storage: VectorStorage,
+        hnsw_tree: BTree,
+        hnsw_index: HnswIndex,
+
+        pub fn deinit(self: *ScopedVectorIndex) void {
+            self.hnsw_index.deinit();
+            self.vector_storage.deinit();
+        }
+    };
+
+    fn vectorCatalog(self: *Self) ?VectorCatalog {
+        const tree = if (self.property_index_catalog_tree) |*t| t else return null;
+        return VectorCatalog.init(tree);
+    }
+
+    fn mapVectorCatalogError(err: VectorCatalogError) DatabaseError {
+        return switch (err) {
+            VectorCatalogError.NotFound => DatabaseError.MissingIndex,
+            VectorCatalogError.AlreadyExists => DatabaseError.AlreadyExists,
+            VectorCatalogError.InvalidData => DatabaseError.InvalidDatabase,
+            VectorCatalogError.OutOfMemory => DatabaseError.OutOfMemory,
+            VectorCatalogError.IoError => DatabaseError.IoError,
+        };
+    }
+
+    fn sq8MetricFor(metric: VectorMetric) vector_distance.Sq8Metric {
+        return switch (metric) {
+            .cosine => .cosine,
+            .euclidean => .euclidean,
+            .dot_product => .inner_product,
+            _ => .cosine,
+        };
+    }
+
+    fn hnswConfigForDefinition(def: VectorDefinition) HnswConfig {
+        return .{
+            .dimensions = def.dimensions,
+            .m = def.m,
+            .m_max0 = def.m_max0,
+            .ef_construction = def.ef_construction,
+            .metric = switch (def.metric) {
+                .euclidean => .euclidean,
+                .dot_product => .inner_product,
+                else => .cosine,
+            },
+        };
+    }
+
+    fn deinitScopedVectorIndexes(self: *Self) void {
+        for (self.scoped_vector_indexes.items) |inst| {
+            inst.deinit();
+            self.allocator.destroy(inst);
+        }
+        self.scoped_vector_indexes.deinit(self.allocator);
+        self.scoped_vector_indexes = .empty;
+    }
+
+    fn freeBTreePages(self: *Self, tree: *BTree) DatabaseError!void {
+        const PageCollector = struct {
+            allocator: Allocator,
+            pages: std.ArrayListUnmanaged(PageId) = .empty,
+
+            pub fn visit(ctx: *@This(), page_id: PageId, kind: BTree.PageKind) BTreeError!void {
+                _ = kind;
+                ctx.pages.append(ctx.allocator, page_id) catch return BTreeError.OutOfMemory;
+            }
+        };
+        var collector = PageCollector{ .allocator = self.allocator };
+        defer collector.pages.deinit(self.allocator);
+        tree.forEachPage(&collector) catch |err| return switch (err) {
+            BTreeError.OutOfMemory => DatabaseError.OutOfMemory,
+            else => DatabaseError.IoError,
+        };
+        for (collector.pages.items) |pid| {
+            self.buffer_pool.freePage(pid) catch return DatabaseError.IoError;
+        }
+    }
+
+    fn loadScopedVectorIndexes(self: *Self, read_only: bool) DatabaseError!void {
+        var catalog = self.vectorCatalog() orelse return;
+        var defs: std.ArrayListUnmanaged(VectorDefinition) = .empty;
+        defer defs.deinit(self.allocator);
+
+        {
+            var iter: VectorCatalog.DefinitionIterator = undefined;
+            catalog.iterate(.node, &iter) catch |err| return mapVectorCatalogError(err);
+            defer iter.deinit();
+            while (iter.next() catch |err| return mapVectorCatalogError(err)) |def| {
+                defs.append(self.allocator, def) catch return DatabaseError.OutOfMemory;
+            }
+        }
+
+        for (defs.items) |def| {
+            if (def.vector_first_page == NULL_PAGE or def.hnsw_tree_root == NULL_PAGE) {
+                return DatabaseError.InvalidDatabase;
+            }
+            const inst = self.allocator.create(ScopedVectorIndex) catch return DatabaseError.OutOfMemory;
+            errdefer self.allocator.destroy(inst);
+
+            const sq8_metric = sq8MetricFor(def.metric);
+            inst.definition = def;
+            inst.vector_storage = VectorStorage.openTwoTier(
+                self.allocator,
+                &self.buffer_pool,
+                def.vector_first_page,
+                def.vector_sq8_first_page,
+                def.isSq8SyncValid(),
+                def.dimensions,
+                sq8_metric,
+                !read_only,
+            ) catch |err| return mapVectorStorageError(err);
+            errdefer inst.vector_storage.deinit();
+
+            inst.hnsw_tree = BTree.open(self.allocator, &self.buffer_pool, def.hnsw_tree_root);
+            inst.hnsw_index = HnswIndex.init(
+                self.allocator,
+                &self.buffer_pool,
+                &inst.vector_storage,
+                hnswConfigForDefinition(def),
+            );
+            errdefer inst.hnsw_index.deinit();
+
+            var loaded = false;
+            if (inst.hnsw_index.loadFromTree(&inst.hnsw_tree, .big)) |ok| {
+                loaded = ok;
+            } else |_| {
+                inst.hnsw_index.resetForRebuild();
+            }
+
+            if (!loaded) {
+                try self.rebuildHnswIndex(&inst.vector_storage, &inst.hnsw_index);
+            } else if (inst.vector_storage.hasSq8()) {
+                var sq8_complete = true;
+                var n_it = inst.hnsw_index.nodes.keyIterator();
+                while (n_it.next()) |vid| {
+                    if (inst.vector_storage.getSq8Location(vid.*) == null) {
+                        sq8_complete = false;
+                        break;
+                    }
+                }
+                if (!sq8_complete) {
+                    if (!read_only) {
+                        inst.vector_storage.rebuildSq8FromF32(sq8_metric) catch |err| return mapVectorStorageError(err);
+                    } else {
+                        inst.vector_storage.sq8.?.deinit();
+                        inst.vector_storage.sq8 = null;
+                    }
+                }
+            }
+
+            self.scoped_vector_indexes.append(self.allocator, inst) catch return DatabaseError.OutOfMemory;
+        }
+    }
+
+    fn persistScopedVectorIndexes(self: *Self) DatabaseError!void {
+        if (self.scoped_vector_indexes.items.len == 0 or self.read_only) return;
+        var catalog = self.vectorCatalog() orelse return;
+        for (self.scoped_vector_indexes.items) |inst| {
+            if (inst.hnsw_index.dirty) {
+                inst.hnsw_index.saveToTree(&inst.hnsw_tree, .big) catch return DatabaseError.IoError;
+            }
+            const sq8_page = inst.vector_storage.sq8FirstPage();
+            const sq8_tag: u16 = if (sq8_page != NULL_PAGE) vector_catalog_mod.SQ8_SYNC_VALID_TAG else 0;
+            const tree_root = inst.hnsw_tree.getRootPage();
+            if (inst.definition.vector_first_page != inst.vector_storage.first_page or
+                inst.definition.vector_sq8_first_page != sq8_page or
+                inst.definition.sq8_sync_tag != sq8_tag or
+                inst.definition.hnsw_tree_root != tree_root)
+            {
+                inst.definition.vector_first_page = inst.vector_storage.first_page;
+                inst.definition.vector_sq8_first_page = sq8_page;
+                inst.definition.sq8_sync_tag = sq8_tag;
+                inst.definition.hnsw_tree_root = tree_root;
+                catalog.update(inst.definition) catch |err| return mapVectorCatalogError(err);
+            }
+        }
+    }
+
+    fn rebuildScopedVectorIndexes(self: *Self) DatabaseError!void {
+        if (self.scoped_vector_indexes.items.len == 0) return;
+        var catalog = self.vectorCatalog() orelse return;
+        for (self.scoped_vector_indexes.items) |inst| {
+            const def = inst.definition;
+            self.freeBTreePages(&inst.hnsw_tree) catch {};
+            inst.hnsw_index.freeAllPages() catch {};
+            inst.vector_storage.freeAllPages() catch {};
+            inst.deinit();
+
+            const sq8_metric = sq8MetricFor(def.metric);
+            inst.vector_storage = VectorStorage.initTwoTier(
+                self.allocator,
+                &self.buffer_pool,
+                def.dimensions,
+                sq8_metric,
+            ) catch |err| return mapVectorStorageError(err);
+            inst.hnsw_tree = BTree.init(self.allocator, &self.buffer_pool) catch return DatabaseError.IoError;
+            inst.hnsw_index = HnswIndex.init(
+                self.allocator,
+                &self.buffer_pool,
+                &inst.vector_storage,
+                hnswConfigForDefinition(def),
+            );
+            try self.populateScopedVectorIndex(inst, true);
+            inst.hnsw_index.saveToTree(&inst.hnsw_tree, .big) catch return DatabaseError.IoError;
+            inst.definition.vector_first_page = inst.vector_storage.first_page;
+            inst.definition.vector_sq8_first_page = inst.vector_storage.sq8FirstPage();
+            inst.definition.sq8_sync_tag = if (inst.definition.vector_sq8_first_page != NULL_PAGE) vector_catalog_mod.SQ8_SYNC_VALID_TAG else 0;
+            inst.definition.hnsw_tree_root = inst.hnsw_tree.getRootPage();
+            catalog.update(inst.definition) catch |err| return mapVectorCatalogError(err);
+        }
+    }
+
+    fn populateScopedVectorIndex(self: *Self, inst: *ScopedVectorIndex, skip_invalid: bool) DatabaseError!void {
+        const node_ids = self.label_index.getNodesByLabel(inst.definition.scope_id) catch return DatabaseError.IoError;
+        defer self.allocator.free(node_ids);
+
+        for (node_ids) |node_id| {
+            var state = (try self.readBaseNodeState(node_id)) orelse continue;
+            defer state.deinit(self.allocator);
+
+            const prop = findPropertyById(state.properties, inst.definition.property_id) orelse continue;
+            const parsed = self.extractOrCoerceScopedVectorSlice(inst.definition.dimensions, prop.value) catch |err| {
+                if (skip_invalid and err == DatabaseError.InvalidArgument) continue;
+                return err;
+            };
+            defer if (parsed.owned) self.allocator.free(@constCast(parsed.slice));
+
+            if (parsed.owned) {
+                _ = editProperties(self.allocator, &state.properties, inst.definition.property_id, .{ .vector_val = parsed.slice }) catch return DatabaseError.OutOfMemory;
+                self.node_store.update(node_id, state.labels, state.properties) catch |err| return mapNodeStoreError(err);
+            }
+            inst.hnsw_index.insert(node_id, parsed.slice) catch |err| return mapHnswError(err);
+        }
+    }
+
+    const ExtractedVector = struct {
+        slice: []const f32,
+        owned: bool,
+    };
+
+    fn extractOrCoerceScopedVectorSlice(self: *Self, expected_dims: u16, value: PropertyValue) DatabaseError!ExtractedVector {
+        switch (value) {
+            .vector_val => |vec| {
+                if (vec.len != expected_dims) return DatabaseError.InvalidArgument;
+                for (vec) |c| {
+                    if (!std.math.isFinite(c)) return DatabaseError.InvalidArgument;
+                }
+                return .{ .slice = vec, .owned = false };
+            },
+            .list_val => |items| {
+                if (items.len != expected_dims) return DatabaseError.InvalidArgument;
+                const buf = self.allocator.alloc(f32, items.len) catch return DatabaseError.OutOfMemory;
+                for (items, 0..) |item, i| {
+                    const c: f32 = switch (item) {
+                        .int_val => |n| @floatFromInt(n),
+                        .float_val => |f| @floatCast(f),
+                        else => {
+                            self.allocator.free(buf);
+                            return DatabaseError.InvalidArgument;
+                        },
+                    };
+                    if (!std.math.isFinite(c)) {
+                        self.allocator.free(buf);
+                        return DatabaseError.InvalidArgument;
+                    }
+                    buf[i] = c;
+                }
+                return .{ .slice = buf, .owned = true };
+            },
+            else => return DatabaseError.InvalidArgument,
+        }
+    }
+
+    fn validateAndCoerceScopedVector(
+        self: *Self,
+        labels: []const symbols_mod.SymbolId,
+        key_id: symbols_mod.SymbolId,
+        value: PropertyValue,
+    ) DatabaseError!?[]f32 {
+        if (self.scoped_vector_indexes.items.len == 0) return null;
+        var required_dims: ?u16 = null;
+        for (self.scoped_vector_indexes.items) |inst| {
+            if (inst.definition.property_id != key_id) continue;
+            if (!containsSymbolId(labels, inst.definition.scope_id)) continue;
+            if (required_dims) |dims| {
+                if (dims != inst.definition.dimensions) return DatabaseError.InvalidArgument;
+            } else {
+                required_dims = inst.definition.dimensions;
+            }
+        }
+        const dims = required_dims orelse return null;
+        const extracted = try self.extractOrCoerceScopedVectorSlice(dims, value);
+        if (extracted.owned) return @constCast(extracted.slice);
+        return null;
+    }
+
+    fn validateAndCoerceNodePropertiesForLabels(
+        self: *Self,
+        labels: []const symbols_mod.SymbolId,
+        properties: *[]node_mod.Property,
+    ) DatabaseError!void {
+        if (self.scoped_vector_indexes.items.len == 0) return;
+        var idx: usize = 0;
+        while (idx < properties.*.len) : (idx += 1) {
+            const prop = properties.*[idx];
+            if (try self.validateAndCoerceScopedVector(labels, prop.key_id, prop.value)) |coerced| {
+                defer self.allocator.free(coerced);
+                _ = editProperties(self.allocator, properties, prop.key_id, .{ .vector_val = coerced }) catch return DatabaseError.OutOfMemory;
+            }
+        }
+    }
+
+    fn extractStoredScopedVector(property_id: symbols_mod.SymbolId, properties: []const node_mod.Property) ?[]const f32 {
+        const prop = findPropertyById(properties, property_id) orelse return null;
+        return switch (prop.value) {
+            .vector_val => |v| v,
+            else => null,
+        };
+    }
+
+    fn scopedVectorReplaceNode(
+        self: *Self,
+        node_id: NodeId,
+        old_labels: []const symbols_mod.SymbolId,
+        old_properties: []const node_mod.Property,
+        new_labels: []const symbols_mod.SymbolId,
+        new_properties: []const node_mod.Property,
+    ) DatabaseError!void {
+        if (self.scoped_vector_indexes.items.len == 0) return;
+        for (self.scoped_vector_indexes.items) |inst| {
+            const def = inst.definition;
+            const was = if (containsSymbolId(old_labels, def.scope_id))
+                extractStoredScopedVector(def.property_id, old_properties)
+            else
+                null;
+            const now = if (containsSymbolId(new_labels, def.scope_id))
+                extractStoredScopedVector(def.property_id, new_properties)
+            else
+                null;
+
+            if (was == null and now == null) continue;
+            if (was != null and now != null and
+                was.?.len == now.?.len and
+                std.mem.eql(u8, std.mem.sliceAsBytes(was.?), std.mem.sliceAsBytes(now.?)))
+            {
+                continue;
+            }
+            if (now) |vec| {
+                if (vec.len == def.dimensions) {
+                    inst.hnsw_index.insert(node_id, vec) catch |err| return mapHnswError(err);
+                }
+            } else if (was != null) {
+                inst.hnsw_index.remove(node_id) catch |err| return mapHnswError(err);
+            }
+        }
+    }
+
+    pub fn createNodeVectorIndex(
+        self: *Self,
+        label: []const u8,
+        property: []const u8,
+        config: NodeVectorIndexConfig,
+    ) DatabaseError!void {
+        if (self.read_only) return DatabaseError.ReadOnly;
+        if (label.len == 0 or property.len == 0) return DatabaseError.InvalidArgument;
+        if (!types.isValidVectorDimensions(config.dimensions)) return DatabaseError.InvalidArgument;
+        if (config.m < 2 or config.m > 32) return DatabaseError.InvalidArgument;
+        if (config.ef_construction == 0 or config.ef_construction > 4096) return DatabaseError.InvalidArgument;
+        switch (config.metric) {
+            .cosine, .euclidean, .dot_product => {},
+            _ => return DatabaseError.InvalidArgument,
+        }
+        if (self.active_writer_txn_id != null) return DatabaseError.TransactionConflict;
+        if (self.hnsw_index != null and std.mem.eql(u8, property, "embedding")) {
+            return DatabaseError.AlreadyExists;
+        }
+
+        try self.ensurePropertyIndexTreesForWrite();
+        const scope_id = self.symbol_table.intern(label) catch return DatabaseError.IoError;
+        const property_id = self.symbol_table.intern(property) catch return DatabaseError.IoError;
+
+        var catalog = self.vectorCatalog() orelse return DatabaseError.IoError;
+        if (catalog.has(.node, scope_id, property_id) catch |err| return mapVectorCatalogError(err)) {
+            return DatabaseError.AlreadyExists;
+        }
+
+        const inst = self.allocator.create(ScopedVectorIndex) catch return DatabaseError.OutOfMemory;
+        var owned_inst = true;
+        errdefer if (owned_inst) self.allocator.destroy(inst);
+
+        const sq8_metric = sq8MetricFor(config.metric);
+        inst.vector_storage = VectorStorage.initTwoTier(
+            self.allocator,
+            &self.buffer_pool,
+            config.dimensions,
+            sq8_metric,
+        ) catch |err| return mapVectorStorageError(err);
+        errdefer if (owned_inst) {
+            inst.vector_storage.freeAllPages() catch {};
+            inst.vector_storage.deinit();
+        };
+
+        inst.hnsw_tree = BTree.init(self.allocator, &self.buffer_pool) catch return DatabaseError.IoError;
+        errdefer if (owned_inst) {
+            self.freeBTreePages(&inst.hnsw_tree) catch {};
+        };
+
+        const sq8_page = inst.vector_storage.sq8FirstPage();
+        inst.definition = .{
+            .kind = .node,
+            .scope_id = scope_id,
+            .property_id = property_id,
+            .dimensions = config.dimensions,
+            .metric = config.metric,
+            .m = config.m,
+            .m_max0 = config.m * 2,
+            .ef_construction = config.ef_construction,
+            .sq8_sync_tag = if (sq8_page != NULL_PAGE) vector_catalog_mod.SQ8_SYNC_VALID_TAG else 0,
+            .vector_first_page = inst.vector_storage.first_page,
+            .vector_sq8_first_page = sq8_page,
+            .hnsw_tree_root = inst.hnsw_tree.getRootPage(),
+        };
+
+        inst.hnsw_index = HnswIndex.init(
+            self.allocator,
+            &self.buffer_pool,
+            &inst.vector_storage,
+            hnswConfigForDefinition(inst.definition),
+        );
+        errdefer if (owned_inst) {
+            inst.hnsw_index.freeAllPages() catch {};
+            inst.hnsw_index.deinit();
+        };
+
+        try self.populateScopedVectorIndex(inst, false);
+        inst.hnsw_index.saveToTree(&inst.hnsw_tree, .big) catch return DatabaseError.IoError;
+        inst.definition.vector_first_page = inst.vector_storage.first_page;
+        inst.definition.vector_sq8_first_page = inst.vector_storage.sq8FirstPage();
+        inst.definition.sq8_sync_tag = if (inst.definition.vector_sq8_first_page != NULL_PAGE) vector_catalog_mod.SQ8_SYNC_VALID_TAG else 0;
+        inst.definition.hnsw_tree_root = inst.hnsw_tree.getRootPage();
+
+        catalog.create(inst.definition) catch |err| return mapVectorCatalogError(err);
+        errdefer if (owned_inst) {
+            catalog.drop(.node, scope_id, property_id) catch {};
+        };
+
+        self.scoped_vector_indexes.append(self.allocator, inst) catch return DatabaseError.OutOfMemory;
+        owned_inst = false;
+
+        self.page_manager.raiseMinReaderVersion(page_mod.FileHeader.ReaderReason.ordered_property_index);
+        try self.sync();
+        self.page_manager.sync() catch return DatabaseError.IoError;
+        if (self.query_cache) |cache| cache.bumpSchemaVersion();
+    }
+
+    pub fn dropNodeVectorIndex(self: *Self, label: []const u8, property: []const u8) DatabaseError!void {
+        if (self.read_only) return DatabaseError.ReadOnly;
+        if (label.len == 0 or property.len == 0) return DatabaseError.InvalidArgument;
+        if (self.active_writer_txn_id != null) return DatabaseError.TransactionConflict;
+
+        const scope_id = self.symbol_table.lookup(label) catch |err| switch (err) {
+            symbols_mod.SymbolError.NotFound => return DatabaseError.MissingIndex,
+            else => return DatabaseError.IoError,
+        };
+        const property_id = self.symbol_table.lookup(property) catch |err| switch (err) {
+            symbols_mod.SymbolError.NotFound => return DatabaseError.MissingIndex,
+            else => return DatabaseError.IoError,
+        };
+
+        var found_idx: ?usize = null;
+        for (self.scoped_vector_indexes.items, 0..) |inst, i| {
+            if (inst.definition.scope_id == scope_id and inst.definition.property_id == property_id) {
+                found_idx = i;
+                break;
+            }
+        }
+        const idx = found_idx orelse return DatabaseError.MissingIndex;
+        var catalog = self.vectorCatalog() orelse return DatabaseError.MissingIndex;
+        catalog.drop(.node, scope_id, property_id) catch |err| return mapVectorCatalogError(err);
+
+        const inst = self.scoped_vector_indexes.orderedRemove(idx);
+        self.freeBTreePages(&inst.hnsw_tree) catch {};
+        inst.hnsw_index.freeAllPages() catch {};
+        inst.vector_storage.freeAllPages() catch {};
+        inst.deinit();
+        self.allocator.destroy(inst);
+
+        try self.sync();
+        self.page_manager.sync() catch return DatabaseError.IoError;
+        if (self.query_cache) |cache| cache.bumpSchemaVersion();
+    }
+
+    pub fn hasNodeVectorIndex(self: *Self, label: []const u8, property: []const u8) DatabaseError!bool {
+        if (label.len == 0 or property.len == 0) return DatabaseError.InvalidArgument;
+        return self.findScopedVectorIndex(label, property) != null;
+    }
+
+    pub fn findScopedVectorIndexById(
+        self: *const Self,
+        scope_id: symbols_mod.SymbolId,
+        property_id: symbols_mod.SymbolId,
+    ) ?*ScopedVectorIndex {
+        for (self.scoped_vector_indexes.items) |inst| {
+            if (inst.definition.scope_id == scope_id and inst.definition.property_id == property_id) {
+                return inst;
+            }
+        }
+        return null;
+    }
+
+    pub fn findScopedVectorIndex(self: *Self, label: []const u8, property: []const u8) ?*ScopedVectorIndex {
+        const scope_id = self.symbol_table.lookup(label) catch return null;
+        const property_id = self.symbol_table.lookup(property) catch return null;
+        return self.findScopedVectorIndexById(scope_id, property_id);
+    }
+
+    pub fn hasAnyScopedVectorIndexForProperty(self: *Self, property: []const u8) bool {
+        if (self.scoped_vector_indexes.items.len == 0) return false;
+        const property_id = self.symbol_table.lookup(property) catch return false;
+        for (self.scoped_vector_indexes.items) |inst| {
+            if (inst.definition.property_id == property_id) return true;
+        }
+        return false;
+    }
+
+    pub fn listNodeVectorIndexes(self: *Self, allocator: Allocator) DatabaseError![]NodeVectorIndexInfo {
+        var list: std.ArrayListUnmanaged(NodeVectorIndexInfo) = .empty;
+        errdefer {
+            for (list.items) |info| {
+                allocator.free(info.label);
+                allocator.free(info.property);
+            }
+            list.deinit(allocator);
+        }
+        for (self.scoped_vector_indexes.items) |inst| {
+            const label_str = self.symbol_table.resolve(inst.definition.scope_id) catch return DatabaseError.IoError;
+            defer self.symbol_table.freeString(label_str);
+            const prop_str = self.symbol_table.resolve(inst.definition.property_id) catch return DatabaseError.IoError;
+            defer self.symbol_table.freeString(prop_str);
+
+            const owned_label = allocator.dupe(u8, label_str) catch return DatabaseError.OutOfMemory;
+            errdefer allocator.free(owned_label);
+            const owned_prop = allocator.dupe(u8, prop_str) catch return DatabaseError.OutOfMemory;
+            errdefer allocator.free(owned_prop);
+
+            list.append(allocator, .{
+                .label = owned_label,
+                .property = owned_prop,
+                .dimensions = inst.definition.dimensions,
+                .metric = inst.definition.metric,
+                .m = inst.definition.m,
+                .ef_construction = inst.definition.ef_construction,
+                .has_sq8 = inst.vector_storage.hasSq8(),
+            }) catch return DatabaseError.OutOfMemory;
+        }
+        return list.toOwnedSlice(allocator) catch return DatabaseError.OutOfMemory;
+    }
+
+    pub fn freeNodeVectorIndexInfos(allocator: Allocator, infos: []NodeVectorIndexInfo) void {
+        for (infos) |info| {
+            allocator.free(info.label);
+            allocator.free(info.property);
+        }
+        allocator.free(infos);
+    }
+
+    fn resolveScopedIndexForNodeKeyInTxn(
+        self: *Self,
+        txn: ?*Transaction,
+        node_id: NodeId,
+        key: []const u8,
+    ) DatabaseError!?*ScopedVectorIndex {
+        var state = (try self.readVisibleNodeState(txn, node_id)) orelse return DatabaseError.NotFound;
+        defer state.deinit(self.allocator);
+        if (!state.exists) return DatabaseError.NotFound;
+        if (self.scoped_vector_indexes.items.len == 0) return null;
+        const prop_id = self.symbol_table.lookup(key) catch |err| switch (err) {
+            symbols_mod.SymbolError.NotFound => return null,
+            else => return DatabaseError.IoError,
+        };
+
+        var matched: ?*ScopedVectorIndex = null;
+        for (self.scoped_vector_indexes.items) |inst| {
+            if (inst.definition.property_id != prop_id) continue;
+            if (!containsSymbolId(state.labels, inst.definition.scope_id)) continue;
+            if (matched) |prev| {
+                if (prev.definition.dimensions != inst.definition.dimensions) {
+                    return DatabaseError.InvalidArgument;
+                }
+            } else {
+                matched = inst;
+            }
+        }
+        return matched;
+    }
+
+    pub fn setNodeVectorByKeyInTxn(
+        self: *Self,
+        txn: ?*Transaction,
+        node_id: NodeId,
+        key: ?[]const u8,
+        vector: []const f32,
+    ) DatabaseError!void {
+        const eff_key = if (key) |k| (if (k.len == 0) "embedding" else k) else "embedding";
+        if (std.mem.eql(u8, eff_key, "embedding") and self.hnsw_index != null) {
+            return self.setNodeVectorInTxn(txn, node_id, vector);
+        }
+        const inst = (try self.resolveScopedIndexForNodeKeyInTxn(txn, node_id, eff_key)) orelse
+            return DatabaseError.MissingIndex;
+        try validateVectorSliceForDimensions(vector, inst.definition.dimensions);
+        self.setNodeProperty(txn, node_id, eff_key, .{ .vector_val = vector }) catch |err| return switch (err) {
+            error.OutOfMemory => DatabaseError.OutOfMemory,
+            error.NotFound => DatabaseError.NotFound,
+            error.PermissionDenied => DatabaseError.PermissionDenied,
+            error.TransactionNotActive => DatabaseError.TransactionNotActive,
+            error.TransactionReadOnly => DatabaseError.TransactionReadOnly,
+            error.InvalidArgument => DatabaseError.InvalidArgument,
+            else => DatabaseError.IoError,
+        };
+    }
+
+    pub fn getNodeVectorByKeyInTxn(
+        self: *Self,
+        txn: ?*Transaction,
+        node_id: NodeId,
+        key: ?[]const u8,
+    ) DatabaseError!?[]f32 {
+        if (!(try self.nodeExistsInTxn(txn, node_id))) return DatabaseError.NotFound;
+        const eff_key = if (key) |k| (if (k.len == 0) "embedding" else k) else "embedding";
+        if (std.mem.eql(u8, eff_key, "embedding") and self.hnsw_index != null) {
+            return self.getNodeVectorInTxn(txn, node_id);
+        }
+        if (self.scoped_vector_indexes.items.len == 0) {
+            if (std.mem.eql(u8, eff_key, "embedding")) {
+                if (!(try self.nodeExistsInTxn(txn, node_id))) return DatabaseError.NotFound;
+                return null;
+            }
+            return DatabaseError.MissingIndex;
+        }
+        const inst = (try self.resolveScopedIndexForNodeKeyInTxn(txn, node_id, eff_key)) orelse {
+            if (std.mem.eql(u8, eff_key, "embedding")) return null;
+            return DatabaseError.MissingIndex;
+        };
+
+        if (txn) |t| {
+            if (self.getTxnOverlay(t)) |overlay| {
+                if (overlay.node_states.getPtr(node_id)) |state| {
+                    if (!state.exists) return DatabaseError.NotFound;
+                    if (extractStoredScopedVector(inst.definition.property_id, state.properties)) |vec| {
+                        return self.allocator.dupe(f32, vec) catch return DatabaseError.OutOfMemory;
+                    }
+                    return null;
+                }
+            }
+        }
+        if (inst.hnsw_index.nodes.get(node_id)) |entry| {
+            const borrowed = inst.vector_storage.borrowByLocation(entry.vector_loc) catch return DatabaseError.IoError;
+            defer borrowed.release();
+            return self.allocator.dupe(f32, borrowed.data) catch return DatabaseError.OutOfMemory;
+        }
+        return null;
+    }
+
+    pub fn removeNodeVectorByKeyInTxn(
+        self: *Self,
+        txn: ?*Transaction,
+        node_id: NodeId,
+        key: ?[]const u8,
+    ) DatabaseError!void {
+        const eff_key = if (key) |k| (if (k.len == 0) "embedding" else k) else "embedding";
+        if (std.mem.eql(u8, eff_key, "embedding") and self.hnsw_index != null) {
+            return self.removeNodeVectorInTxn(txn, node_id);
+        }
+        if (self.scoped_vector_indexes.items.len == 0 and std.mem.eql(u8, eff_key, "embedding")) {
+            return self.removeNodeVectorInTxn(txn, node_id);
+        }
+        _ = (try self.resolveScopedIndexForNodeKeyInTxn(txn, node_id, eff_key)) orelse {
+            if (std.mem.eql(u8, eff_key, "embedding")) return self.removeNodeVectorInTxn(txn, node_id);
+            return DatabaseError.MissingIndex;
+        };
+        self.removeNodeProperty(txn, node_id, eff_key) catch |err| return switch (err) {
+            error.OutOfMemory => DatabaseError.OutOfMemory,
+            error.NotFound => DatabaseError.NotFound,
+            error.PermissionDenied => DatabaseError.PermissionDenied,
+            error.TransactionNotActive => DatabaseError.TransactionNotActive,
+            error.TransactionReadOnly => DatabaseError.TransactionReadOnly,
+            else => DatabaseError.IoError,
+        };
+    }
+
+    fn validateVectorSliceForDimensions(vector: []const f32, expected_dims: u16) DatabaseError!void {
+        if (!types.isValidVectorDimensions(vector.len)) return DatabaseError.InvalidArgument;
+        if (vector.len != expected_dims) return DatabaseError.InvalidArgument;
+        for (vector) |component| {
+            if (!std.math.isFinite(component)) return DatabaseError.InvalidArgument;
+        }
+    }
+
+    pub fn vectorDistanceWithMetric(metric: VectorMetric, a: []const f32, b: []const f32) f32 {
+        std.debug.assert(a.len == b.len);
+        return switch (metric) {
+            .euclidean => vector_distance.euclideanDistance(a, b),
+            .dot_product => vector_distance.innerProductDistance(a, b),
+            else => vector_distance.cosineDistance(a, b),
+        };
+    }
+
+    pub fn scopedVectorSearchInTxn(
+        self: *Self,
+        txn: ?*Transaction,
+        label: []const u8,
+        property: []const u8,
+        query_vector: []const f32,
+        k: u32,
+        ef_search: ?u16,
+    ) DatabaseError![]VectorSearchResult {
+        const inst = self.findScopedVectorIndex(label, property) orelse return DatabaseError.MissingIndex;
+        return self.scopedVectorSearchWhereBoundedInTxn(inst, txn, query_vector, k, ef_search, null, null);
+    }
+
+    pub fn scopedVectorSearchWhereBounded(
+        self: *Self,
+        inst: *ScopedVectorIndex,
+        query_vector: []const f32,
+        k: u32,
+        ef_search: ?u16,
+        filter: ?VectorFilter,
+        max_distance: ?f32,
+    ) DatabaseError![]VectorSearchResult {
+        try validateVectorSliceForDimensions(query_vector, inst.definition.dimensions);
+        const hnsw = &inst.hnsw_index;
+        if (k == 0 or hnsw.vector_count == 0) {
+            return self.allocator.alloc(VectorSearchResult, 0) catch return DatabaseError.OutOfMemory;
+        }
+
+        const beam: u64 = @max(k, ef_search orelse hnsw.config.ef_search);
+        const max_limit: u32 = @intCast(@min(hnsw.vector_count, beam));
+
+        var ask: u32 = @min(k, max_limit);
+        while (true) {
+            const raw_results = hnsw.searchFilteredBounded(query_vector, ask, ef_search, filter, max_distance) catch |err| {
+                return switch (err) {
+                    HnswError.EmptyIndex, HnswError.NotFound => self.allocator.alloc(VectorSearchResult, 0) catch return DatabaseError.OutOfMemory,
+                    HnswError.DimensionMismatch => DatabaseError.InvalidArgument,
+                    HnswError.OutOfMemory => DatabaseError.OutOfMemory,
+                    else => DatabaseError.IoError,
+                };
+            };
+            defer hnsw.freeResults(raw_results);
+
+            var filtered: std.ArrayListUnmanaged(VectorSearchResult) = .empty;
+            errdefer filtered.deinit(self.allocator);
+
+            for (raw_results) |result| {
+                if (filtered.items.len >= k) break;
+                if (!(try self.nodeExists(result.node_id))) continue;
+                filtered.append(self.allocator, result) catch return DatabaseError.OutOfMemory;
+            }
+
+            if (filtered.items.len >= k or raw_results.len < ask or ask >= max_limit) {
+                return filtered.toOwnedSlice(self.allocator) catch return DatabaseError.OutOfMemory;
+            }
+            filtered.deinit(self.allocator);
+            ask = max_limit;
+        }
+    }
+
+    pub fn scopedVectorSearchWhereBoundedInTxn(
+        self: *Self,
+        inst: *ScopedVectorIndex,
+        txn: ?*Transaction,
+        query_vector: []const f32,
+        k: u32,
+        ef_search: ?u16,
+        filter: ?VectorFilter,
+        max_distance: ?f32,
+    ) DatabaseError![]VectorSearchResult {
+        try validateVectorSliceForDimensions(query_vector, inst.definition.dimensions);
+
+        const overlay = (if (txn) |t| self.getTxnOverlay(t) else null) orelse
+            return self.scopedVectorSearchWhereBounded(inst, query_vector, k, ef_search, filter, max_distance);
+        if (overlay.node_states.count() == 0) {
+            return self.scopedVectorSearchWhereBounded(inst, query_vector, k, ef_search, filter, max_distance);
+        }
+
+        const extra: u32 = @intCast(overlay.node_states.count());
+        const base_results = try self.scopedVectorSearchWhereBounded(inst, query_vector, k +| extra, ef_search, filter, max_distance);
+        defer self.freeVectorSearchResults(base_results);
+
+        var merged: std.ArrayListUnmanaged(VectorSearchResult) = .empty;
+        errdefer merged.deinit(self.allocator);
+
+        var seen: std.AutoHashMapUnmanaged(NodeId, void) = .{};
+        defer seen.deinit(self.allocator);
+
+        for (base_results) |result| {
+            try seen.put(self.allocator, result.node_id, {});
+            if (overlay.node_states.getPtr(result.node_id)) |state| {
+                if (!state.exists or !containsSymbolId(state.labels, inst.definition.scope_id)) continue;
+                const vec = extractStoredScopedVector(inst.definition.property_id, state.properties) orelse continue;
+                if (vec.len != inst.definition.dimensions) continue;
+                const dist = inst.hnsw_index.distanceForSearch(query_vector, vec);
+                if (max_distance) |md| {
+                    if (dist > md) continue;
+                }
+                merged.append(self.allocator, .{
+                    .node_id = result.node_id,
+                    .distance = dist,
+                }) catch return DatabaseError.OutOfMemory;
+                continue;
+            }
+            merged.append(self.allocator, result) catch return DatabaseError.OutOfMemory;
+        }
+
+        var overlay_iter = overlay.node_states.iterator();
+        while (overlay_iter.next()) |entry| {
+            const node_id = entry.key_ptr.*;
+            if (seen.contains(node_id)) continue;
+            if (filter) |f| {
+                if (!f.allows(node_id)) continue;
+            }
+            const state = entry.value_ptr.*;
+            if (!state.exists or !containsSymbolId(state.labels, inst.definition.scope_id)) continue;
+            const vec = extractStoredScopedVector(inst.definition.property_id, state.properties) orelse continue;
+            if (vec.len != inst.definition.dimensions) continue;
+            const dist = inst.hnsw_index.distanceForSearch(query_vector, vec);
+            if (max_distance) |md| {
+                if (dist > md) continue;
+            }
+            merged.append(self.allocator, .{
+                .node_id = node_id,
+                .distance = dist,
+            }) catch return DatabaseError.OutOfMemory;
+        }
+
+        sortVectorResults(merged.items);
+        if (merged.items.len > k) merged.items.len = k;
+        return merged.toOwnedSlice(self.allocator) catch return DatabaseError.OutOfMemory;
+    }
+
+    pub fn scopedVectorSearchAmongBoundedInTxn(
+        self: *Self,
+        inst: *ScopedVectorIndex,
+        txn: ?*Transaction,
+        query_vector: []const f32,
+        k: u32,
+        ef_search: ?u16,
+        ids: []const NodeId,
+        member: ?VectorFilter,
+        max_distance: ?f32,
+    ) DatabaseError![]VectorSearchResult {
+        try validateVectorSliceForDimensions(query_vector, inst.definition.dimensions);
+        const hnsw = &inst.hnsw_index;
+
+        if (!exactScanPays(ids.len, hnsw.vector_count, ef_search orelse hnsw.config.ef_search, hnsw.config.m_max0)) {
+            if (member) |m| return self.scopedVectorSearchWhereBoundedInTxn(inst, txn, query_vector, k, ef_search, m, max_distance);
+            var set: std.AutoHashMapUnmanaged(NodeId, void) = .{};
+            defer set.deinit(self.allocator);
+            set.ensureTotalCapacity(self.allocator, @intCast(ids.len)) catch return DatabaseError.OutOfMemory;
+            for (ids) |id| set.putAssumeCapacity(id, {});
+            return self.scopedVectorSearchWhereBoundedInTxn(inst, txn, query_vector, k, ef_search, .{
+                .context = &set,
+                .allowsFn = struct {
+                    fn allows(context: *const anyopaque, node_id: NodeId) bool {
+                        const s: *const std.AutoHashMapUnmanaged(NodeId, void) = @ptrCast(@alignCast(context));
+                        return s.contains(node_id);
+                    }
+                }.allows,
+            }, max_distance);
+        }
+
+        const overlay = if (txn) |t| self.getTxnOverlay(t) else null;
+        var merged: std.ArrayListUnmanaged(VectorSearchResult) = .empty;
+        errdefer merged.deinit(self.allocator);
+        var committed: std.ArrayListUnmanaged(NodeId) = .empty;
+        defer committed.deinit(self.allocator);
+        committed.ensureTotalCapacity(self.allocator, ids.len) catch return DatabaseError.OutOfMemory;
+
+        for (ids) |id| {
+            if (overlay) |o| {
+                if (o.node_states.getPtr(id)) |state| {
+                    if (!state.exists or !containsSymbolId(state.labels, inst.definition.scope_id)) continue;
+                    if (extractStoredScopedVector(inst.definition.property_id, state.properties)) |vec| {
+                        if (vec.len == inst.definition.dimensions) {
+                            const dist = hnsw.distanceForSearch(query_vector, vec);
+                            const within = if (max_distance) |md| dist <= md else true;
+                            if (within) {
+                                merged.append(self.allocator, .{
+                                    .node_id = id,
+                                    .distance = dist,
+                                }) catch return DatabaseError.OutOfMemory;
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            committed.appendAssumeCapacity(id);
+        }
+
+        var want: u32 = k;
+        while (true) {
+            const raw = hnsw.searchExactBounded(query_vector, want, committed.items, max_distance) catch |err| return mapVectorSearchError(err);
+            defer hnsw.freeResults(raw);
+            const before = merged.items.len;
+            var kept: u32 = 0;
+            for (raw) |result| {
+                if (kept >= k) break;
+                if (!(try self.nodeExists(result.node_id))) continue;
+                merged.append(self.allocator, result) catch return DatabaseError.OutOfMemory;
+                kept += 1;
+            }
+            if (kept >= k or raw.len < want or want >= committed.items.len) break;
+            merged.items.len = before;
+            want = @intCast(@min(@as(u64, want) * 2, committed.items.len));
+        }
+
+        sortVectorResults(merged.items);
+        if (merged.items.len > k) merged.items.len = k;
+        return merged.toOwnedSlice(self.allocator) catch return DatabaseError.OutOfMemory;
     }
 
     // ========================================================================

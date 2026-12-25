@@ -174,6 +174,7 @@ pub const CreateNode = struct {
         );
 
         try checkVectorItems(self.database, ctx, evaluated.items);
+        try checkScopedVectorItemsForLabels(self.database, ctx, self.labels, evaluated.items);
 
         // Create node with labels
         const node_id = self.database.createNode(ctx.txn, self.labels) catch |err|
@@ -700,8 +701,10 @@ pub const SetProperty = struct {
                         try checkVectorValue(self.database, ctx, prop_value);
                         try writeNodeVector(self.database, ctx, node_id, prop_value);
                     } else {
-                        self.database.setNodeProperty(ctx.txn, node_id, self.property_name, prop_value) catch |err|
-                            return ctx.storageFailure(err, "setting property '{s}' of node {d}", .{ self.property_name, node_id });
+                        self.database.setNodeProperty(ctx.txn, node_id, self.property_name, prop_value) catch |err| switch (err) {
+                            error.InvalidArgument => return ctx.fail(OperatorError.TypeError, null, "Property '{s}' is covered by a declared vector index on this node and requires a finite numeric vector of matching dimensions", .{self.property_name}),
+                            else => return ctx.storageFailure(err, "setting property '{s}' of node {d}", .{ self.property_name, node_id }),
+                        };
                     }
                 }
             },
@@ -810,8 +813,10 @@ pub const SetLabels = struct {
 
         // Add each label
         for (self.label_names) |label| {
-            self.database.addNodeLabel(ctx.txn, node_id, label) catch |err|
-                return ctx.storageFailure(err, "adding label '{s}' to node {d}", .{ label, node_id });
+            self.database.addNodeLabel(ctx.txn, node_id, label) catch |err| switch (err) {
+                error.InvalidArgument => return ctx.fail(OperatorError.TypeError, null, "Adding label '{s}' fails because node {d} carries a property whose value does not match a vector index declared on '{s}'", .{ label, node_id, label }),
+                else => return ctx.storageFailure(err, "adding label '{s}' to node {d}", .{ label, node_id }),
+            };
         }
 
         return row;
@@ -923,6 +928,7 @@ pub const SetPropertiesReplace = struct {
             .node_ref => |node_id| {
                 // A refused vector must not leave the properties cleared.
                 try checkVectorItems(self.database, ctx, evaluated.items);
+                try checkScopedVectorItemsForNode(self.database, ctx, node_id, evaluated.items);
                 // Clear existing properties and apply new values.
                 self.database.clearNodeProperties(ctx.txn, node_id) catch |err|
                     return ctx.storageFailure(err, "clearing the properties of node {d}", .{node_id});
@@ -1330,6 +1336,70 @@ fn checkVectorItems(database: *Database, ctx: *const ExecutionContext, items: []
     }
 }
 
+fn checkScopedVectorValue(
+    ctx: *const ExecutionContext,
+    key: []const u8,
+    dimensions: usize,
+    value: PropertyValue,
+) OperatorError!void {
+    const len = switch (value) {
+        .null_val => return,
+        .vector_val => |v| v.len,
+        .list_val => |items| items.len,
+        else => return ctx.fail(OperatorError.TypeError, null, "Property '{s}' is covered by a declared vector index and takes a list of {d} numbers, not a {s}", .{ key, dimensions, propertyTypeName(value) }),
+    };
+    if (len != dimensions) return ctx.fail(OperatorError.TypeError, null, "Property '{s}' is covered by a declared vector index of {d} dimensions; the value has {d}", .{ key, dimensions, len });
+    switch (value) {
+        .vector_val => |v| for (v) |component| {
+            if (!std.math.isFinite(component)) return ctx.fail(OperatorError.TypeError, null, "Property '{s}' is covered by a declared vector index, and every element must be a finite number", .{key});
+        },
+        .list_val => |items| for (items) |item| {
+            const component: f32 = switch (item) {
+                .int_val => |n| @floatFromInt(n),
+                .float_val => |f| @floatCast(f),
+                else => return ctx.fail(OperatorError.TypeError, null, "Property '{s}' is covered by a declared vector index, and every element must be a number, not a {s}", .{ key, propertyTypeName(item) }),
+            };
+            if (!std.math.isFinite(component)) return ctx.fail(OperatorError.TypeError, null, "Property '{s}' is covered by a declared vector index, and every element must be a finite number", .{key});
+        },
+        else => unreachable,
+    }
+}
+
+fn checkScopedVectorItemsForLabels(
+    database: *Database,
+    ctx: *const ExecutionContext,
+    labels: []const []const u8,
+    items: []const EvaluatedProperty,
+) OperatorError!void {
+    if (database.scoped_vector_indexes.items.len == 0 or labels.len == 0 or items.len == 0) return;
+    for (items) |item| {
+        if (isVectorKey(database, item.key)) continue;
+        for (labels) |label_name| {
+            if (database.findScopedVectorIndex(label_name, item.key)) |scoped| {
+                try checkScopedVectorValue(ctx, item.key, scoped.definition.dimensions, item.value);
+            }
+        }
+    }
+}
+
+fn checkScopedVectorItemsForNode(
+    database: *Database,
+    ctx: *const ExecutionContext,
+    node_id: NodeId,
+    items: []const EvaluatedProperty,
+) OperatorError!void {
+    if (database.scoped_vector_indexes.items.len == 0 or items.len == 0) return;
+    const labels = database.getNodeLabelsInTxn(ctx.txn, node_id) catch |err| switch (err) {
+        error.NotFound => return,
+        else => return ctx.storageFailure(err, "reading labels of node {d}", .{node_id}),
+    };
+    defer {
+        for (labels) |lbl| database.symbol_table.freeString(lbl);
+        database.allocator.free(labels);
+    }
+    try checkScopedVectorItemsForLabels(database, ctx, labels, items);
+}
+
 /// Write a checked value to a node's vector: null removes it, anything else
 /// replaces it. An ordinary property named `embedding`, hidden by the vector
 /// on read, goes either way, so it cannot come back when the vector does.
@@ -1486,6 +1556,7 @@ fn applyEvaluatedNodeProperties(
     on_null: NullProperty,
 ) OperatorError!void {
     try checkVectorItems(database, ctx, items);
+    try checkScopedVectorItemsForNode(database, ctx, node_id, items);
     for (items) |item| {
         // A null `embedding` removes the node's vector, whichever the mode.
         if (isVectorKey(database, item.key)) {
@@ -1498,8 +1569,10 @@ fn applyEvaluatedNodeProperties(
                 return ctx.storageFailure(err, "removing property '{s}' of node {d}", .{ item.key, node_id });
             continue;
         }
-        database.setNodeProperty(ctx.txn, node_id, item.key, item.value) catch |err|
-            return ctx.storageFailure(err, "setting property '{s}' of node {d}", .{ item.key, node_id });
+        database.setNodeProperty(ctx.txn, node_id, item.key, item.value) catch |err| switch (err) {
+            error.InvalidArgument => return ctx.fail(OperatorError.TypeError, null, "Property '{s}' is covered by a declared vector index on this node and requires a finite numeric vector of matching dimensions", .{item.key}),
+            else => return ctx.storageFailure(err, "setting property '{s}' of node {d}", .{ item.key, node_id }),
+        };
     }
 }
 
@@ -1701,6 +1774,7 @@ pub const MergeNode = struct {
         );
         try refuseNullPatternProperties(ctx, evaluated_pattern.items);
         try checkVectorItems(self.database, ctx, evaluated_pattern.items);
+        try checkScopedVectorItemsForLabels(self.database, ctx, self.labels, evaluated_pattern.items);
 
         // On a database with a vector index, `embedding` in the pattern is
         // the node's vector, which is not among its properties: match the
@@ -1868,12 +1942,16 @@ fn mergeValuesEqual(a: PropertyValue, b: PropertyValue) bool {
             .int_val => |bv| return expression_mod.compareIntFloat(bv, av) == .eq,
             else => return false,
         },
-        .list_val => |list| {
-            if (b != .list_val or b.list_val.len != list.len) return false;
-            for (list, b.list_val) |lhs, rhs| {
-                if (!mergeValuesEqual(lhs, rhs)) return false;
-            }
-            return true;
+        .list_val => |list| switch (b) {
+            .list_val => |rhs_list| {
+                if (rhs_list.len != list.len) return false;
+                for (list, rhs_list) |lhs, rhs| {
+                    if (!mergeValuesEqual(lhs, rhs)) return false;
+                }
+                return true;
+            },
+            .vector_val => |rhs_vec| return listEqualsVector(list, rhs_vec),
+            else => return false,
         },
         .map_val => |map| {
             if (b != .map_val or b.map_val.len != map.len) return false;
@@ -1887,9 +1965,26 @@ fn mergeValuesEqual(a: PropertyValue, b: PropertyValue) bool {
             return true;
         },
         .bytes_val => |v| return b == .bytes_val and std.mem.eql(u8, b.bytes_val, v),
-        .vector_val => |v| return b == .vector_val and std.mem.eql(f32, b.vector_val, v),
+        .vector_val => |v| return switch (b) {
+            .vector_val => |rhs_vec| std.mem.eql(f32, rhs_vec, v),
+            .list_val => |rhs_list| listEqualsVector(rhs_list, v),
+            else => false,
+        },
         else => return propertyValuesEqual(a, b),
     }
+}
+
+fn listEqualsVector(list: []const PropertyValue, vec: []const f32) bool {
+    if (list.len != vec.len) return false;
+    for (list, vec) |item, want| {
+        const got: f32 = switch (item) {
+            .int_val => |n| @floatFromInt(n),
+            .float_val => |f| @floatCast(f),
+            else => return false,
+        };
+        if (got != want) return false;
+    }
+    return true;
 }
 
 // ============================================================================

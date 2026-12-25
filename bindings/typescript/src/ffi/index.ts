@@ -1975,6 +1975,119 @@ export class LatticeFFI {
     return resultOut[0];
   }
 
+  createNodeVectorIndex(
+    db: DatabaseHandle,
+    label: string,
+    property: string,
+    dimensions: number,
+    options?: { metric?: VectorMetric; m?: number; efConstruction?: number }
+  ): void {
+    if (!this.bindings.lattice_node_vector_index_create) {
+      throw new LatticeError(
+        'the native library does not support scoped vector indexes',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    if (!Number.isInteger(dimensions) || dimensions < 1 || dimensions > 4096) {
+      throw new RangeError('dimensions must be an integer between 1 and 4096');
+    }
+    const metric = vectorMetricCode(options?.metric);
+    const m = options?.m ?? 0;
+    const efConstruction = options?.efConstruction ?? 0;
+    const err = this.bindings.lattice_node_vector_index_create(
+      db,
+      label,
+      property,
+      dimensions,
+      metric,
+      m,
+      efConstruction
+    );
+    this.checkError(err);
+  }
+
+  dropNodeVectorIndex(db: DatabaseHandle, label: string, property: string): void {
+    if (!this.bindings.lattice_node_vector_index_drop) {
+      throw new LatticeError(
+        'the native library does not support scoped vector indexes',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    const err = this.bindings.lattice_node_vector_index_drop(db, label, property);
+    this.checkError(err);
+  }
+
+  hasNodeVectorIndex(db: DatabaseHandle, label: string, property: string): boolean {
+    if (!this.bindings.lattice_node_vector_index_exists) {
+      throw new LatticeError(
+        'the native library does not support scoped vector indexes',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    const out = Buffer.alloc(1);
+    const err = this.bindings.lattice_node_vector_index_exists(db, label, property, out);
+    this.checkError(err);
+    return out.readUInt8(0) !== 0;
+  }
+
+  vectorSearchIndex(
+    db: DatabaseHandle,
+    label: string,
+    property: string,
+    vector: Float32Array,
+    k: number,
+    efSearch: number = 0
+  ): VectorResultHandle {
+    if (!this.bindings.lattice_vector_search_index) {
+      throw new LatticeError(
+        'the native library does not support scoped vector indexes',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    const resultOut: unknown[] = [null];
+    const err = this.bindings.lattice_vector_search_index(
+      db,
+      label,
+      property,
+      vector,
+      vector.length,
+      k,
+      efSearch,
+      resultOut
+    );
+    this.checkError(err);
+    return resultOut[0];
+  }
+
+  vectorSearchIndexInTxn(
+    txn: TransactionHandle,
+    label: string,
+    property: string,
+    vector: Float32Array,
+    k: number,
+    efSearch: number = 0
+  ): VectorResultHandle {
+    if (!this.bindings.lattice_vector_search_index_txn) {
+      throw new LatticeError(
+        'the native library does not support scoped vector indexes',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    const resultOut: unknown[] = [null];
+    const err = this.bindings.lattice_vector_search_index_txn(
+      txn,
+      label,
+      property,
+      vector,
+      vector.length,
+      k,
+      efSearch,
+      resultOut
+    );
+    this.checkError(err);
+    return resultOut[0];
+  }
+
   /**
    * Get the count of vector search results.
    */

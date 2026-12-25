@@ -390,6 +390,14 @@ public final class Transaction implements AutoCloseable {
                 "search vectors", () -> Native.vectorSearchTxn(handle, vector, k, efSearch)));
     }
 
+    /** Searches one declared scoped {@code (label, property)} vector index within this transaction. */
+    public List<VectorSearchResult> queryVector(String label, String property,
+                                                float[] vector, int k, int efSearch) {
+        ensureActive();
+        return Database.zipVectorResults(
+                Native.vectorSearchIndexTxn(handle, label, property, vector, k, efSearch));
+    }
+
     /** Searches one declared index within this transaction's snapshot. */
     public List<FTSSearchResult> ftsSearch(String label, String property,
                                            String query, FTSSearchOptions opts) {

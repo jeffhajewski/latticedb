@@ -247,4 +247,52 @@ class SearchTest {
         assertFalse(java.util.Arrays.equals(a, Embedding.hashEmbed("world", 16)),
                 "different inputs must produce different embeddings");
     }
+
+    @Test
+    void scopedNodeVectorIndexes() {
+        try (Database db = Database.open(dir.resolve("scoped.db").toString(),
+                OpenOptions.defaults().create(true))) {
+            db.createNodeVectorIndex("Doc", "title_vec", 4,
+                    VectorIndexOptions.defaults().metric(VectorMetric.COSINE).m(16).efConstruction(128));
+            db.createNodeVectorIndex("Doc", "body_vec", 3,
+                    VectorIndexOptions.defaults().metric(VectorMetric.EUCLIDEAN));
+
+            assertTrue(db.hasNodeVectorIndex("Doc", "title_vec"));
+            assertTrue(db.hasNodeVectorIndex("Doc", "body_vec"));
+            assertFalse(db.hasNodeVectorIndex("Doc", "other_vec"));
+
+            long[] ids = new long[2];
+            db.write(tx -> {
+                Node d1 = tx.createNode(List.of("Doc"), Map.of("name", "alpha"));
+                Node d2 = tx.createNode(List.of("Doc"), Map.of("name", "beta"));
+                ids[0] = d1.id();
+                ids[1] = d2.id();
+                tx.setVector(d1.id(), "title_vec", new float[]{3, 4, 0, 0});
+                tx.setVector(d2.id(), "title_vec", new float[]{0, 0, 1, 0});
+                tx.setVector(d1.id(), "body_vec", new float[]{0, 0, 0});
+                tx.setVector(d2.id(), "body_vec", new float[]{5, 0, 0});
+
+                List<VectorSearchResult> txnHits = tx.queryVector(
+                        "Doc", "body_vec", new float[]{4.8f, 0, 0}, 2, 0);
+                assertEquals(2, txnHits.size());
+                assertEquals(d2.id(), txnHits.get(0).nodeId());
+                return null;
+            });
+
+            List<VectorSearchResult> hits = db.vectorSearch("Doc", "title_vec",
+                    new float[]{0.6f, 0.8f, 0, 0}, VectorSearchOptions.defaults().k(2));
+            assertEquals(2, hits.size());
+            assertEquals(ids[0], hits.get(0).nodeId());
+            assertTrue(Math.abs(hits.get(0).distance()) < 1e-4f);
+
+            QueryResult qr = db.query(
+                    "MATCH (d:Doc) WHERE d.body_vec <=> $q < 2.0 RETURN d.name",
+                    Map.of("q", new float[]{5, 0, 0}));
+            assertEquals(1, qr.rows().size());
+            assertEquals("beta", qr.rows().get(0).get("d.name"));
+
+            db.dropNodeVectorIndex("Doc", "body_vec");
+            assertFalse(db.hasNodeVectorIndex("Doc", "body_vec"));
+        }
+    }
 }

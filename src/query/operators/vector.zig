@@ -192,6 +192,10 @@ pub const VectorSearchWithInput = struct {
     bound: Bound,
     /// Database for txn-aware vector search
     database: *Database,
+    /// Declared per-(Label, property) vector index, or null for the global `embedding` index
+    scoped_index: ?*Database.ScopedVectorIndex = null,
+    /// Property name searched (e.g. "embedding" or "title_vec")
+    property_name: []const u8 = "embedding",
     /// Candidate nodes that matched, nearest first
     results: ?[]SearchResult,
     /// Whether `results` belongs to this operator rather than the database
@@ -529,7 +533,10 @@ pub const VectorSearchWithInput = struct {
         label_id: SymbolId,
         first: *Row,
     ) OperatorError!void {
-        const index = &(self.database.hnsw_index orelse return ctx.storageFailure(error.MissingIndex, "searching the vector index", .{}));
+        const index = if (self.scoped_index) |scoped|
+            &scoped.hnsw_index
+        else
+            &(self.database.hnsw_index orelse return ctx.storageFailure(error.MissingIndex, "searching the vector index", .{}));
         const enough = Database.exactScanCount(index.vector_count, index.config.ef_search, index.config.m_max0);
 
         var ids: std.ArrayListUnmanaged(NodeId) = .empty;
@@ -583,15 +590,27 @@ pub const VectorSearchWithInput = struct {
         found: *std.AutoHashMapUnmanaged(NodeId, void),
     ) OperatorError!void {
         self.freeResults();
-        const results = switch (among) {
+        const results = if (self.scoped_index) |scoped| switch (among) {
+            .set => |set| self.database.scopedVectorSearchAmongBoundedInTxn(scoped, ctx.txn, query_vector, k, null, set.ids, set.member, self.threshold),
+            .filter => |f| self.database.scopedVectorSearchWhereBoundedInTxn(
+                scoped,
+                ctx.txn,
+                query_vector,
+                k,
+                null,
+                if (f.label_id == scoped.definition.scope_id) null else .{ .context = f, .allowsFn = LabelFilter.allows },
+                self.threshold,
+            ),
+        } else switch (among) {
             .set => |set| self.database.vectorSearchAmongBoundedInTxn(ctx.txn, query_vector, k, null, set.ids, set.member, self.threshold),
             .filter => |f| self.database.vectorSearchWhereBoundedInTxn(ctx.txn, query_vector, k, null, .{ .context = f, .allowsFn = LabelFilter.allows }, self.threshold),
-        } catch |err|
+        };
+        const unwrapped = results catch |err|
             return ctx.storageFailure(err, "searching the vector index", .{});
-        self.results = results;
+        self.results = unwrapped;
         found.clearRetainingCapacity();
-        found.ensureTotalCapacity(self.allocator, @intCast(results.len)) catch return OperatorError.OutOfMemory;
-        for (results) |result| found.putAssumeCapacity(result.node_id, {});
+        found.ensureTotalCapacity(self.allocator, @intCast(unwrapped.len)) catch return OperatorError.OutOfMemory;
+        for (unwrapped) |result| found.putAssumeCapacity(result.node_id, {});
     }
 
     fn candidateFor(self: *Self, node_id: NodeId) OperatorError!*Candidate {
@@ -633,13 +652,21 @@ pub const VectorSearchWithInput = struct {
         keys = self.rows_by_node.keyIterator();
         while (keys.next()) |node_id| {
             if (found.contains(node_id.*)) continue;
-            const vector = (self.database.getNodeVectorInTxn(ctx.txn, node_id.*) catch |err|
-                return ctx.storageFailure(err, "reading the vector of node {d}", .{node_id.*})) orelse continue;
-            defer self.database.allocator.free(vector);
-            if (vector.len != query_vector.len) continue;
+            const vector = (if (self.scoped_index != null)
+                self.database.getNodeVectorByKeyInTxn(ctx.txn, node_id.*, self.property_name)
+            else
+                self.database.getNodeVectorInTxn(ctx.txn, node_id.*)) catch |err|
+                return ctx.storageFailure(err, "reading the vector of node {d}", .{node_id.*});
+            const vec = vector orelse continue;
+            defer self.database.allocator.free(vec);
+            if (vec.len != query_vector.len) continue;
+            const distance = if (self.scoped_index) |scoped|
+                Database.vectorDistanceWithMetric(scoped.definition.metric, query_vector, vec)
+            else
+                self.database.vectorDistance(query_vector, vec);
             matches.append(self.allocator, .{
                 .node_id = node_id.*,
-                .distance = self.database.vectorDistance(query_vector, vector),
+                .distance = distance,
             }) catch return OperatorError.OutOfMemory;
         }
         std.mem.sort(SearchResult, matches.items, {}, struct {

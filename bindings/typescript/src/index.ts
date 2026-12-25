@@ -49,6 +49,7 @@ export {
   CreateNodeOptions,
   CreateEdgeOptions,
   DeleteNodeOptions,
+  VectorIndexOptions,
   VectorSearchOptions,
   FtsSearchOptions,
 } from './types';

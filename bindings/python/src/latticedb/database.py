@@ -889,24 +889,20 @@ class Database:
         *,
         k: int = 10,
         ef_search: int = 64,
+        label: Optional[str] = None,
+        prop: Optional[str] = None,
     ) -> List[VectorSearchResult]:
         """
         Search for similar vectors using HNSW index.
 
-        Args:
-            vector: Query vector (numpy array of float32).
-            k: Number of results to return.
-            ef_search: HNSW ef parameter for search (0 for default).
-
-        Returns:
-            List of search results with node IDs and distances, sorted by similarity.
-
-        Raises:
-            LatticeUnsupportedError: If the database was created without a
-                vector index.
+        When ``label`` and ``prop`` are provided, searches that declared scoped
+        ``(label, prop)`` vector index. When omitted, searches the legacy global
+        ``embedding`` vector index.
         """
         if self._handle is None:
             raise RuntimeError("Database is not open")
+        if (label is None) != (prop is None):
+            raise ValueError("label and prop must be provided together or both omitted")
 
         import numpy as np
 
@@ -921,16 +917,33 @@ class Database:
         lib = get_lib()
         result_ptr = c_void_p()
 
-        # Call the C API
-        code = lib._lib.lattice_vector_search(
-            self._handle,
-            vector.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            len(vector),
-            k,
-            ef_search,
-            byref(result_ptr),
-        )
-        check_vector_error(code, "search vectors")
+        if label is not None and prop is not None:
+            if not getattr(lib, "_has_scoped_vector_index", False):
+                raise LatticeUnsupportedError(
+                    "the native library does not support scoped vector indexes",
+                    LATTICE_ERROR_UNSUPPORTED,
+                )
+            code = lib._lib.lattice_vector_search_index(
+                self._handle,
+                label.encode("utf-8"),
+                prop.encode("utf-8"),
+                vector.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                len(vector),
+                k,
+                ef_search,
+                byref(result_ptr),
+            )
+            check_error(code)
+        else:
+            code = lib._lib.lattice_vector_search(
+                self._handle,
+                vector.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                len(vector),
+                k,
+                ef_search,
+                byref(result_ptr),
+            )
+            check_vector_error(code, "search vectors")
 
         try:
             # Get result count
@@ -954,6 +967,75 @@ class Database:
             # Free the result handle
             if result_ptr.value:
                 lib._lib.lattice_vector_result_free(result_ptr)
+
+    def create_node_vector_index(
+        self,
+        label: str,
+        prop: str,
+        dimensions: int,
+        *,
+        metric: str = "cosine",
+        m: int = 16,
+        ef_construction: int = 200,
+    ) -> None:
+        """
+        Declare a scoped HNSW + SQ8/f32 vector index over one ``(label, prop)`` pair.
+        """
+        if self._handle is None:
+            raise RuntimeError("Database is not open")
+        if not (1 <= dimensions <= 4096):
+            raise ValueError("dimensions must be between 1 and 4096")
+        if not (0 <= m <= 65535) or not (0 <= ef_construction <= 65535):
+            raise ValueError("m and ef_construction must fit in uint16")
+        metric_code = _vector_metric_code(metric)
+        lib = get_lib()
+        if not getattr(lib, "_has_scoped_vector_index", False):
+            raise LatticeUnsupportedError(
+                "the native library does not support scoped vector indexes",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+        code = lib._lib.lattice_node_vector_index_create(
+            self._handle,
+            label.encode("utf-8"),
+            prop.encode("utf-8"),
+            dimensions,
+            metric_code,
+            m,
+            ef_construction,
+        )
+        check_error(code)
+
+    def drop_node_vector_index(self, label: str, prop: str) -> None:
+        """Remove a declared scoped vector index and reclaim its pages."""
+        if self._handle is None:
+            raise RuntimeError("Database is not open")
+        lib = get_lib()
+        if not getattr(lib, "_has_scoped_vector_index", False):
+            raise LatticeUnsupportedError(
+                "the native library does not support scoped vector indexes",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+        code = lib._lib.lattice_node_vector_index_drop(
+            self._handle, label.encode("utf-8"), prop.encode("utf-8")
+        )
+        check_error(code)
+
+    def has_node_vector_index(self, label: str, prop: str) -> bool:
+        """Whether a scoped vector index is declared for ``label`` and ``prop``."""
+        if self._handle is None:
+            raise RuntimeError("Database is not open")
+        lib = get_lib()
+        if not getattr(lib, "_has_scoped_vector_index", False):
+            raise LatticeUnsupportedError(
+                "the native library does not support scoped vector indexes",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+        exists = ctypes.c_bool(False)
+        code = lib._lib.lattice_node_vector_index_exists(
+            self._handle, label.encode("utf-8"), prop.encode("utf-8"), byref(exists)
+        )
+        check_error(code)
+        return bool(exists.value)
 
     def create_node_fts_index(self, label: str, prop: str) -> None:
         """

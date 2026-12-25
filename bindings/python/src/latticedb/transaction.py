@@ -858,16 +858,19 @@ class Transaction:
         *,
         k: int = 10,
         ef_search: int = 64,
+        label: Optional[str] = None,
+        prop: Optional[str] = None,
     ) -> List[VectorSearchResult]:
         """
         Search for similar vectors within this transaction.
 
-        Raises:
-            LatticeUnsupportedError: If the database was created without a
-                vector index.
+        When ``label`` and ``prop`` are provided, searches that declared scoped
+        ``(label, prop)`` vector index within this transaction's snapshot.
         """
         if self._handle is None:
             raise RuntimeError("Transaction not started")
+        if (label is None) != (prop is None):
+            raise ValueError("label and prop must be provided together or both omitted")
 
         import numpy as np
 
@@ -880,15 +883,33 @@ class Transaction:
 
         lib = get_lib()
         result_ptr = c_void_p()
-        code = lib._lib.lattice_vector_search_txn(
-            self._handle,
-            vector.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            len(vector),
-            k,
-            ef_search,
-            byref(result_ptr),
-        )
-        check_vector_error(code, "search vectors")
+        if label is not None and prop is not None:
+            if not getattr(lib, "_has_scoped_vector_index", False):
+                raise LatticeUnsupportedError(
+                    "the native library does not support scoped vector indexes",
+                    LATTICE_ERROR_UNSUPPORTED,
+                )
+            code = lib._lib.lattice_vector_search_index_txn(
+                self._handle,
+                label.encode("utf-8"),
+                prop.encode("utf-8"),
+                vector.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                len(vector),
+                k,
+                ef_search,
+                byref(result_ptr),
+            )
+            check_error(code)
+        else:
+            code = lib._lib.lattice_vector_search_txn(
+                self._handle,
+                vector.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                len(vector),
+                k,
+                ef_search,
+                byref(result_ptr),
+            )
+            check_vector_error(code, "search vectors")
 
         try:
             count = lib._lib.lattice_vector_result_count(result_ptr)

@@ -499,6 +499,46 @@ export interface LatticeBindings {
     ef_search: number,
     result_out: unknown[]
   ) => number;
+  lattice_node_vector_index_create?: (
+    db: unknown,
+    label: string,
+    property: string,
+    dimensions: number,
+    metric: number,
+    m: number,
+    ef_construction: number
+  ) => number;
+  lattice_node_vector_index_drop?: (
+    db: unknown,
+    label: string,
+    property: string
+  ) => number;
+  lattice_node_vector_index_exists?: (
+    db: unknown,
+    label: string,
+    property: string,
+    exists_out: Buffer
+  ) => number;
+  lattice_vector_search_index?: (
+    db: unknown,
+    label: string,
+    property: string,
+    vector: Float32Array,
+    dimensions: number,
+    k: number,
+    ef_search: number,
+    result_out: unknown[]
+  ) => number;
+  lattice_vector_search_index_txn?: (
+    txn: unknown,
+    label: string,
+    property: string,
+    vector: Float32Array,
+    dimensions: number,
+    k: number,
+    ef_search: number,
+    result_out: unknown[]
+  ) => number;
   lattice_vector_result_count: (result: unknown) => number;
   lattice_vector_result_get: (
     result: unknown,
@@ -1164,6 +1204,46 @@ function createBindings(): LatticeBindings {
       'uint32', // k
       'uint16', // ef_search
       koffi.out(VectorResultPtrPtr), // result_out
+    ]),
+    lattice_node_vector_index_create: tryOptionalFunc(lib, 'lattice_node_vector_index_create', 'int', [
+      DatabasePtr,
+      'str',
+      'str',
+      'uint16',
+      'uint8',
+      'uint16',
+      'uint16',
+    ]),
+    lattice_node_vector_index_drop: tryOptionalFunc(lib, 'lattice_node_vector_index_drop', 'int', [
+      DatabasePtr,
+      'str',
+      'str',
+    ]),
+    lattice_node_vector_index_exists: tryOptionalFunc(lib, 'lattice_node_vector_index_exists', 'int', [
+      DatabasePtr,
+      'str',
+      'str',
+      koffi.out(koffi.pointer('bool')),
+    ]),
+    lattice_vector_search_index: tryOptionalFunc(lib, 'lattice_vector_search_index', 'int', [
+      DatabasePtr,
+      'str',
+      'str',
+      koffi.pointer('float'),
+      'uint32',
+      'uint32',
+      'uint16',
+      koffi.out(VectorResultPtrPtr),
+    ]),
+    lattice_vector_search_index_txn: tryOptionalFunc(lib, 'lattice_vector_search_index_txn', 'int', [
+      TxnPtr,
+      'str',
+      'str',
+      koffi.pointer('float'),
+      'uint32',
+      'uint32',
+      'uint16',
+      koffi.out(VectorResultPtrPtr),
     ]),
     lattice_vector_result_count: lib.func('lattice_vector_result_count', 'uint32', [
       VectorResultPtr,

@@ -230,6 +230,40 @@ public final class Database implements AutoCloseable {
         return zipVectorResults(out);
     }
 
+    /** Declares a scoped HNSW + SQ8/f32 vector index over {@code (label, property)}. */
+    public void createNodeVectorIndex(String label, String property, int dimensions,
+                                      VectorIndexOptions opts) {
+        int metric = (opts == null || opts.metric() == null) ? 0 : opts.metric().code();
+        int m = opts == null ? 0 : opts.m();
+        int efConstruction = opts == null ? 0 : opts.efConstruction();
+        Native.createNodeVectorIndex(handle(), label, property, dimensions,
+                metric, m, efConstruction);
+    }
+
+    /** Declares a scoped vector index with default cosine metric and HNSW parameters. */
+    public void createNodeVectorIndex(String label, String property, int dimensions) {
+        createNodeVectorIndex(label, property, dimensions, null);
+    }
+
+    /** Removes a declared scoped vector index and reclaims its pages. */
+    public void dropNodeVectorIndex(String label, String property) {
+        Native.dropNodeVectorIndex(handle(), label, property);
+    }
+
+    /** Whether a scoped vector index is declared for {@code label} and {@code property}. */
+    public boolean hasNodeVectorIndex(String label, String property) {
+        return Native.hasNodeVectorIndex(handle(), label, property);
+    }
+
+    /** Searches one declared scoped {@code (label, property)} vector index. */
+    public List<VectorSearchResult> vectorSearch(String label, String property,
+                                                 float[] vector, VectorSearchOptions opts) {
+        int k = opts == null ? 10 : opts.k();
+        int ef = opts == null ? 0 : opts.efSearch();
+        Object[] out = Native.vectorSearchIndex(handle(), label, property, vector, k, ef);
+        return zipVectorResults(out);
+    }
+
     /**
      * Declares a full-text index over one label/property pair.
      *

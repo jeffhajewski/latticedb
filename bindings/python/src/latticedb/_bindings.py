@@ -617,6 +617,7 @@ class LatticeLib:
         self._has_checkpoint = hasattr(self._lib, "lattice_checkpoint")
         self._has_set_auto_checkpoint = hasattr(self._lib, "lattice_set_auto_checkpoint")
         self._has_packed_query = hasattr(self._lib, "lattice_query_execute_packed")
+        self._has_scoped_vector_index = hasattr(self._lib, "lattice_node_vector_index_create")
         self._setup_functions()
 
     def _setup_functions(self) -> None:
@@ -1063,6 +1064,57 @@ class LatticeLib:
             POINTER(LatticeVectorResult),
         ]
         self._lib.lattice_vector_search_txn.restype = c_int
+
+        if self._has_scoped_vector_index:
+            self._lib.lattice_node_vector_index_create.argtypes = [
+                LatticeDatabase,
+                c_char_p,
+                c_char_p,
+                c_uint16,
+                ctypes.c_uint8,
+                c_uint16,
+                c_uint16,
+            ]
+            self._lib.lattice_node_vector_index_create.restype = c_int
+
+            self._lib.lattice_node_vector_index_drop.argtypes = [
+                LatticeDatabase,
+                c_char_p,
+                c_char_p,
+            ]
+            self._lib.lattice_node_vector_index_drop.restype = c_int
+
+            self._lib.lattice_node_vector_index_exists.argtypes = [
+                LatticeDatabase,
+                c_char_p,
+                c_char_p,
+                POINTER(ctypes.c_bool),
+            ]
+            self._lib.lattice_node_vector_index_exists.restype = c_int
+
+            self._lib.lattice_vector_search_index.argtypes = [
+                LatticeDatabase,
+                c_char_p,
+                c_char_p,
+                POINTER(ctypes.c_float),
+                c_uint32,
+                c_uint32,
+                c_uint16,
+                POINTER(LatticeVectorResult),
+            ]
+            self._lib.lattice_vector_search_index.restype = c_int
+
+            self._lib.lattice_vector_search_index_txn.argtypes = [
+                LatticeTxn,
+                c_char_p,
+                c_char_p,
+                POINTER(ctypes.c_float),
+                c_uint32,
+                c_uint32,
+                c_uint16,
+                POINTER(LatticeVectorResult),
+            ]
+            self._lib.lattice_vector_search_index_txn.restype = c_int
 
         # lattice_vector_result_count
         self._lib.lattice_vector_result_count.argtypes = [LatticeVectorResult]

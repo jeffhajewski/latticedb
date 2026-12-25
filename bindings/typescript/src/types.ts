@@ -155,6 +155,18 @@ export interface CreateEdgeOptions {
 }
 
 /**
+ * Options for declaring a scoped node vector index.
+ */
+export interface VectorIndexOptions {
+  /** Distance metric (default: `'cosine'`) */
+  metric?: 'cosine' | 'euclidean' | 'dot_product';
+  /** HNSW connections per node, 2..32 (default: 16) */
+  m?: number;
+  /** HNSW build candidate list size, 1..4096 (default: 200) */
+  efConstruction?: number;
+}
+
+/**
  * Options for vector search.
  */
 export interface VectorSearchOptions {
@@ -162,6 +174,10 @@ export interface VectorSearchOptions {
   k?: number;
   /** HNSW ef parameter */
   efSearch?: number;
+  /** Optional node label for searching a declared scoped `(label, property)` vector index */
+  label?: string;
+  /** Optional property name for searching a declared scoped `(label, property)` vector index */
+  property?: string;
 }
 
 /**

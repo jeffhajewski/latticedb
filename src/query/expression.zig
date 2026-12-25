@@ -1325,7 +1325,7 @@ pub const ExpressionEvaluator = struct {
             .in_ => self.listContains(left, right),
 
             // Special operators (handled by dedicated operators)
-            .vector_distance => try self.vectorDistance(left, right, ctx),
+            .vector_distance => try self.vectorDistance(b, row, left, right, ctx),
             .fts_match => try self.ftsMatch(b, left, right, ctx),
         };
     }
@@ -2456,10 +2456,17 @@ pub const ExpressionEvaluator = struct {
         return distance;
     }
 
-    /// `a <=> b`: the distance under the database's vector metric, the same
-    /// number a vector search reports, or cosine distance where there is no
+    /// `a <=> b`: the distance under the declared or global vector metric, the
+    /// same number a vector search reports, or cosine distance where there is no
     /// vector index to say otherwise.
-    fn vectorDistance(self: *Self, left: EvalResult, right: EvalResult, ctx: *const ExecutionContext) EvalError!EvalResult {
+    fn vectorDistance(
+        self: *Self,
+        b: *const ast.BinaryExpr,
+        row: *const Row,
+        left: EvalResult,
+        right: EvalResult,
+        ctx: *const ExecutionContext,
+    ) EvalError!EvalResult {
         const left_vec = (try self.asVector(left)) orelse return .{ .null_val = {} };
         const right_vec = (try self.asVector(right)) orelse return .{ .null_val = {} };
 
@@ -2467,9 +2474,40 @@ pub const ExpressionEvaluator = struct {
         if (left_vec.len != right_vec.len) return .{ .null_val = {} };
 
         if (ctx.database) |database| {
+            if (scopedMetricForExpr(b.left, row, ctx, database) orelse scopedMetricForExpr(b.right, row, ctx, database)) |metric| {
+                return .{ .float_val = @TypeOf(database.*).vectorDistanceWithMetric(metric, left_vec, right_vec) };
+            }
             return .{ .float_val = database.vectorDistance(left_vec, right_vec) };
         }
         return .{ .float_val = vector_distance.cosineDistance(left_vec, right_vec) };
+    }
+
+    fn scopedMetricForExpr(
+        expr: *const ast.Expression,
+        row: *const Row,
+        ctx: *const ExecutionContext,
+        database: anytype,
+    ) ?@import("../storage/page.zig").FileHeader.VectorMetric {
+        if (database.scoped_vector_indexes.items.len == 0) return null;
+        const access = switch (expr.*) {
+            .property_access => |pa| pa,
+            else => return null,
+        };
+        const variable = switch (access.object.*) {
+            .variable => |v| v,
+            else => return null,
+        };
+        const slot = ctx.getVariableSlot(variable.name) orelse return null;
+        const slot_val = row.getSlot(slot) orelse return null;
+        const node_id = slot_val.asNodeId() orelse return null;
+        const prop_id = database.symbol_table.lookup(access.property) catch return null;
+        for (database.scoped_vector_indexes.items) |inst| {
+            if (inst.definition.property_id != prop_id) continue;
+            if (database.nodeHasLabelInTxn(ctx.txn, node_id, inst.definition.scope_id) catch false) {
+                return inst.definition.metric;
+            }
+        }
+        return null;
     }
 
     fn asVector(self: *Self, value: EvalResult) EvalError!?[]const f32 {

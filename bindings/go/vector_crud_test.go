@@ -193,3 +193,80 @@ func TestVectorCallsWithoutAVectorIndex(t *testing.T) {
 		t.Fatalf("search after adding the index = %+v, %v; want node %d", results, err, node)
 	}
 }
+
+func TestScopedNodeVectorIndexes(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "scoped-vectors.db")
+	db, err := Open(dbPath, OpenOptions{Create: true})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+
+	if err := db.CreateNodeVectorIndex("Doc", "title_vec", 4, VectorIndexOptions{
+		Metric:         VectorMetricCosine,
+		M:              16,
+		EfConstruction: 128,
+	}); err != nil {
+		t.Fatalf("create title_vec index: %v", err)
+	}
+	if err := db.CreateNodeVectorIndex("Doc", "body_vec", 3, VectorIndexOptions{
+		Metric: VectorMetricEuclidean,
+	}); err != nil {
+		t.Fatalf("create body_vec index: %v", err)
+	}
+
+	if ok, err := db.HasNodeVectorIndex("Doc", "title_vec"); err != nil || !ok {
+		t.Fatalf("HasNodeVectorIndex title_vec = %v, %v", ok, err)
+	}
+
+	var d1, d2 NodeID
+	if err := db.Update(func(tx *Tx) error {
+		n1, err := tx.CreateNode(CreateNodeOptions{Labels: []string{"Doc"}, Properties: map[string]Value{"name": "alpha"}})
+		if err != nil {
+			return err
+		}
+		n2, err := tx.CreateNode(CreateNodeOptions{Labels: []string{"Doc"}, Properties: map[string]Value{"name": "beta"}})
+		if err != nil {
+			return err
+		}
+		d1, d2 = n1.ID, n2.ID
+		if err := tx.SetVector(d1, "title_vec", []float32{3, 4, 0, 0}); err != nil {
+			return err
+		}
+		if err := tx.SetVector(d2, "title_vec", []float32{0, 0, 1, 0}); err != nil {
+			return err
+		}
+		if err := tx.SetVector(d1, "body_vec", []float32{0, 0, 0}); err != nil {
+			return err
+		}
+		if err := tx.SetVector(d2, "body_vec", []float32{5, 0, 0}); err != nil {
+			return err
+		}
+		hits, err := tx.VectorSearchIndex("Doc", "body_vec", []float32{4.8, 0, 0}, VectorSearchOptions{K: 2})
+		if err != nil || len(hits) != 2 || hits[0].NodeID != d2 {
+			t.Fatalf("txn VectorSearchIndex = %+v, %v; want top %d", hits, err, d2)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	hits, err := db.VectorSearchIndex("Doc", "title_vec", []float32{0.6, 0.8, 0, 0}, VectorSearchOptions{K: 2})
+	if err != nil || len(hits) != 2 || hits[0].NodeID != d1 || math.Abs(float64(hits[0].Distance)) > 1e-4 {
+		t.Fatalf("VectorSearchIndex title_vec = %+v, %v; want top %d", hits, err, d1)
+	}
+
+	qr, err := db.Query("MATCH (d:Doc) WHERE d.body_vec <=> $q < 2.0 RETURN d.name", map[string]Value{
+		"q": []float32{5, 0, 0},
+	})
+	if err != nil || len(qr.Rows) != 1 || qr.Rows[0]["d.name"] != "beta" {
+		t.Fatalf("cypher scoped search = %+v, %v", qr, err)
+	}
+
+	if err := db.DropNodeVectorIndex("Doc", "body_vec"); err != nil {
+		t.Fatalf("drop body_vec: %v", err)
+	}
+	if ok, err := db.HasNodeVectorIndex("Doc", "body_vec"); err != nil || ok {
+		t.Fatalf("HasNodeVectorIndex after drop = %v, %v", ok, err)
+	}
+}

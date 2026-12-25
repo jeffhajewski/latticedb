@@ -1724,6 +1724,7 @@ fn checkDatabaseFile(allocator: std.mem.Allocator, path: []const u8, lock: bool)
     }
 
     try verifyDatabaseVectorTiers(allocator, &page_manager, page_buf);
+    try verifyScopedVectorTiers(allocator, &page_manager);
 
     return .{
         .blank_pages = blank_pages,
@@ -1846,6 +1847,101 @@ fn verifyDatabaseVectorTiers(
         }
     } else if (sq8_page != NULL_PAGE and sq8_sync_valid and verified.stats.live_f32_count > 0) {
         return CheckError.InvalidDatabase;
+    }
+}
+
+fn verifyScopedVectorTiers(
+    allocator: std.mem.Allocator,
+    page_manager: *PageManager,
+) CheckError!void {
+    const NULL_PAGE = lattice.core.types.NULL_PAGE;
+    const header = page_manager.getHeader();
+    const catalog_root = header.getTreeRoot(.property_index_catalog);
+    if (catalog_root == NULL_PAGE) return;
+    if (!page_manager.isValidPage(catalog_root)) return CheckError.InvalidDatabase;
+
+    const pool_bytes: usize = @max(@as(usize, 8 * 1024 * 1024), @as(usize, page_manager.getPageSize()) * 64);
+    var bp = lattice.storage.buffer_pool.BufferPool.init(allocator, page_manager, pool_bytes) catch |err| return switch (err) {
+        error.OutOfMemory => CheckError.OutOfMemory,
+        else => CheckError.IoError,
+    };
+    defer bp.deinit();
+
+    var catalog_tree = lattice.storage.btree.BTree.open(allocator, &bp, catalog_root);
+    var catalog = lattice.vector.catalog.VectorCatalog.init(&catalog_tree);
+
+    var defs: std.ArrayListUnmanaged(lattice.vector.catalog.VectorDefinition) = .empty;
+    defer defs.deinit(allocator);
+    {
+        var iter: lattice.vector.catalog.VectorCatalog.DefinitionIterator = undefined;
+        catalog.iterate(.node, &iter) catch |err| return switch (err) {
+            error.OutOfMemory => CheckError.OutOfMemory,
+            error.InvalidData => CheckError.InvalidDatabase,
+            else => CheckError.IoError,
+        };
+        defer iter.deinit();
+        while (iter.next() catch |err| return switch (err) {
+            error.OutOfMemory => CheckError.OutOfMemory,
+            error.InvalidData => CheckError.InvalidDatabase,
+            else => CheckError.IoError,
+        }) |def| {
+            defs.append(allocator, def) catch return CheckError.OutOfMemory;
+        }
+    }
+
+    for (defs.items) |def| {
+        if (def.vector_first_page == NULL_PAGE or def.hnsw_tree_root == NULL_PAGE) {
+            return CheckError.InvalidDatabase;
+        }
+        if (!page_manager.isValidPage(def.hnsw_tree_root)) return CheckError.InvalidDatabase;
+        const sq8_metric: lattice.vector.distance.Sq8Metric = switch (def.metric) {
+            .cosine => .cosine,
+            .euclidean => .euclidean,
+            .dot_product => .inner_product,
+            _ => return CheckError.InvalidDatabase,
+        };
+        var verified = lattice.vector.storage.VectorStorage.verifyTwoTierIntegrity(
+            allocator,
+            &bp,
+            def.vector_first_page,
+            def.vector_sq8_first_page,
+            def.isSq8SyncValid(),
+            def.dimensions,
+            sq8_metric,
+        ) catch |err| return switch (err) {
+            error.OutOfMemory => CheckError.OutOfMemory,
+            error.IoError, error.BufferPoolError => CheckError.IoError,
+            else => CheckError.InvalidDatabase,
+        };
+        defer verified.storage.deinit();
+
+        var hnsw_tree = lattice.storage.btree.BTree.open(allocator, &bp, def.hnsw_tree_root);
+        var hnsw = lattice.vector.hnsw.HnswIndex.init(
+            allocator,
+            &bp,
+            &verified.storage,
+            .{
+                .dimensions = def.dimensions,
+                .m = def.m,
+                .m_max0 = def.m_max0,
+                .ef_construction = def.ef_construction,
+                .metric = switch (def.metric) {
+                    .euclidean => .euclidean,
+                    .dot_product => .inner_product,
+                    else => .cosine,
+                },
+            },
+        );
+        defer hnsw.deinit();
+
+        const loaded = hnsw.loadFromTree(&hnsw_tree, .big) catch |err| return switch (err) {
+            error.OutOfMemory => CheckError.OutOfMemory,
+            error.BufferPoolError => CheckError.IoError,
+            else => CheckError.InvalidDatabase,
+        };
+        if (!loaded or hnsw.nodes.count() != verified.stats.live_f32_count) {
+            return CheckError.InvalidDatabase;
+        }
     }
 }
 

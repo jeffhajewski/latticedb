@@ -7,6 +7,7 @@ import {
   QueryResult,
   VectorSearchResult,
   PropertyValue,
+  VectorIndexOptions,
   VectorSearchOptions,
   FtsSearchOptions,
   StreamRecord,
@@ -454,8 +455,15 @@ export class Database {
     const ffi = this.ffi!;
     const k = options?.k ?? 10;
     const efSearch = options?.efSearch ?? 0;
+    const hasLabel = options?.label !== undefined;
+    const hasProp = options?.property !== undefined;
+    if (hasLabel !== hasProp) {
+      throw new TypeError('label and property must be provided together or both omitted');
+    }
 
-    const resultHandle = ffi.vectorSearch(this.dbHandle!, vector, k, efSearch);
+    const resultHandle = hasLabel
+      ? ffi.vectorSearchIndex(this.dbHandle!, options!.label!, options!.property!, vector, k, efSearch)
+      : ffi.vectorSearch(this.dbHandle!, vector, k, efSearch);
     try {
       const count = ffi.vectorResultCount(resultHandle);
       const results: VectorSearchResult[] = [];
@@ -467,6 +475,35 @@ export class Database {
     } finally {
       ffi.vectorResultFree(resultHandle);
     }
+  }
+
+  /**
+   * Declare a scoped HNSW + SQ8/f32 vector index over one `(label, property)` pair.
+   */
+  async createNodeVectorIndex(
+    label: string,
+    property: string,
+    dimensions: number,
+    options?: VectorIndexOptions
+  ): Promise<void> {
+    this.ensureOpen();
+    this.ffi!.createNodeVectorIndex(this.dbHandle!, label, property, dimensions, options);
+  }
+
+  /**
+   * Remove a declared scoped vector index and reclaim its pages.
+   */
+  async dropNodeVectorIndex(label: string, property: string): Promise<void> {
+    this.ensureOpen();
+    this.ffi!.dropNodeVectorIndex(this.dbHandle!, label, property);
+  }
+
+  /**
+   * Whether a scoped vector index is declared for `label` and `property`.
+   */
+  async hasNodeVectorIndex(label: string, property: string): Promise<boolean> {
+    this.ensureOpen();
+    return this.ffi!.hasNodeVectorIndex(this.dbHandle!, label, property);
   }
 
   /**

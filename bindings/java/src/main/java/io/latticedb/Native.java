@@ -116,10 +116,24 @@ final class Native {
     static native Object[] edgesScan(long txn, String edgeType, int limit);
 
     /* Vector search */
+    static native void createNodeVectorIndex(long db, String label, String property,
+                                             int dimensions, int metric, int m,
+                                             int efConstruction);
+
+    static native void dropNodeVectorIndex(long db, String label, String property);
+
+    static native boolean hasNodeVectorIndex(long db, String label, String property);
+
     /** Returns Object[2]: long[] nodeIds, float[] distances. */
     static native Object[] vectorSearch(long db, float[] vector, int k, int efSearch);
 
     static native Object[] vectorSearchTxn(long txn, float[] vector, int k, int efSearch);
+
+    static native Object[] vectorSearchIndex(long db, String label, String property,
+                                             float[] vector, int k, int efSearch);
+
+    static native Object[] vectorSearchIndexTxn(long txn, String label, String property,
+                                                float[] vector, int k, int efSearch);
 
     /* Full-text search */
     static native void createNodeFtsIndex(long db, String label, String property);

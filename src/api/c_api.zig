@@ -2520,6 +2520,76 @@ pub export fn lattice_node_fts_index_exists(
     return .ok;
 }
 
+pub export fn lattice_node_vector_index_create(
+    db: ?*lattice_database,
+    label: [*c]const u8,
+    property: [*c]const u8,
+    dimensions: u16,
+    metric: u8,
+    m: u16,
+    ef_construction: u16,
+) lattice_error {
+    const db_handle = acquireDb(db) orelse return .err_invalid_arg;
+    defer releaseDb(db_handle);
+    const label_slice = cStrToSlice(label) orelse return .err_invalid_arg;
+    const property_slice = cStrToSlice(property) orelse return .err_invalid_arg;
+    const zig_metric: lattice.storage.page.FileHeader.VectorMetric = switch (@as(lattice_vector_metric, @enumFromInt(metric))) {
+        .default, .cosine => .cosine,
+        .euclidean => .euclidean,
+        .dot_product => .dot_product,
+        _ => return .err_invalid_arg,
+    };
+
+    db_handle.rwlock.lock();
+    defer db_handle.rwlock.unlock();
+    const active = ensureActiveDbLocked(db_handle);
+    if (active != .ok) return active;
+    db_handle.db.createNodeVectorIndex(label_slice, property_slice, .{
+        .dimensions = dimensions,
+        .metric = zig_metric,
+        .m = if (m == 0) 16 else m,
+        .ef_construction = if (ef_construction == 0) 200 else ef_construction,
+    }) catch |err| return mapDatabaseError(err);
+    return .ok;
+}
+
+pub export fn lattice_node_vector_index_drop(
+    db: ?*lattice_database,
+    label: [*c]const u8,
+    property: [*c]const u8,
+) lattice_error {
+    const db_handle = acquireDb(db) orelse return .err_invalid_arg;
+    defer releaseDb(db_handle);
+    const label_slice = cStrToSlice(label) orelse return .err_invalid_arg;
+    const property_slice = cStrToSlice(property) orelse return .err_invalid_arg;
+
+    db_handle.rwlock.lock();
+    defer db_handle.rwlock.unlock();
+    const active = ensureActiveDbLocked(db_handle);
+    if (active != .ok) return active;
+    db_handle.db.dropNodeVectorIndex(label_slice, property_slice) catch |err| return mapDatabaseError(err);
+    return .ok;
+}
+
+pub export fn lattice_node_vector_index_exists(
+    db: ?*lattice_database,
+    label: [*c]const u8,
+    property: [*c]const u8,
+    exists_out: *bool,
+) lattice_error {
+    const db_handle = acquireDb(db) orelse return .err_invalid_arg;
+    defer releaseDb(db_handle);
+    const label_slice = cStrToSlice(label) orelse return .err_invalid_arg;
+    const property_slice = cStrToSlice(property) orelse return .err_invalid_arg;
+
+    db_handle.rwlock.lockShared();
+    defer db_handle.rwlock.unlockShared();
+    const active = ensureActiveDbLocked(db_handle);
+    if (active != .ok) return active;
+    exists_out.* = db_handle.db.hasNodeVectorIndex(label_slice, property_slice) catch |err| return mapDatabaseError(err);
+    return .ok;
+}
+
 pub export fn lattice_edge_fts_index_create(
     db: ?*lattice_database,
     edge_type: [*c]const u8,
@@ -3217,12 +3287,7 @@ pub export fn lattice_node_set_vector(
     const txn_handle = acquireTxn(txn) orelse return .err_invalid_arg;
     defer releaseTxn(txn_handle);
 
-    // A node has one vector, which Cypher reads as `n.embedding`. Any other
-    // key used to be accepted and ignored, so a second vector under another
-    // name silently replaced the first.
-    if (cStrToSlice(key)) |key_slice| {
-        if (key_slice.len != 0 and !std.mem.eql(u8, key_slice, "embedding")) return .err_unsupported;
-    }
+    const key_slice = cStrToSlice(key);
 
     // Convert C pointer to Zig slice
     const vector_slice = cEmbeddingVectorToSlice(vector, dimensions) orelse return .err_invalid_arg;
@@ -3235,18 +3300,11 @@ pub export fn lattice_node_set_vector(
 
     const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
 
-    txn_handle.db_handle.db.setNodeVectorInTxn(txn_ptr, node_id, vector_slice) catch |err| {
+    txn_handle.db_handle.db.setNodeVectorByKeyInTxn(txn_ptr, node_id, key_slice, vector_slice) catch |err| {
         return mapDatabaseError(err);
     };
 
     return .ok;
-}
-
-/// A node has one vector, which Cypher reads as `n.embedding`; the vector
-/// calls accept that name, "" or NULL for it.
-fn isVectorKey(key: [*c]const u8) bool {
-    const key_slice = cStrToSlice(key) orelse return true;
-    return key_slice.len == 0 or std.mem.eql(u8, key_slice, "embedding");
 }
 
 /// Get a node's vector as the transaction sees it. A node without one is
@@ -3267,7 +3325,7 @@ pub export fn lattice_node_get_vector(
     const txn_handle = acquireTxn(txn) orelse return .err_invalid_arg;
     defer releaseTxn(txn_handle);
 
-    if (!isVectorKey(key)) return .err_unsupported;
+    const key_slice = cStrToSlice(key);
 
     var lock_mode: DbLockMode = undefined;
     const active_txn_result = lockActiveTxnDbRead(txn_handle, &lock_mode);
@@ -3277,10 +3335,7 @@ pub export fn lattice_node_get_vector(
     const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
     const db = txn_handle.db_handle.db;
 
-    const exists = db.nodeExistsInTxn(txn_ptr, node_id) catch |err| return mapDatabaseError(err);
-    if (!exists) return .err_not_found;
-
-    const vector = (db.getNodeVectorInTxn(txn_ptr, node_id) catch |err| return mapDatabaseError(err)) orelse return .ok;
+    const vector = (db.getNodeVectorByKeyInTxn(txn_ptr, node_id, key_slice) catch |err| return mapDatabaseError(err)) orelse return .ok;
     defer db.allocator.free(vector);
     const copy = global_allocator.dupe(f32, vector) catch return .err_out_of_memory;
     out.* = copy.ptr;
@@ -3304,7 +3359,7 @@ pub export fn lattice_node_remove_vector(
     const txn_handle = acquireTxn(txn) orelse return .err_invalid_arg;
     defer releaseTxn(txn_handle);
 
-    if (!isVectorKey(key)) return .err_unsupported;
+    const key_slice = cStrToSlice(key);
 
     const active_txn_result = lockActiveTxnDb(txn_handle);
     if (active_txn_result != .ok) return active_txn_result;
@@ -3314,7 +3369,7 @@ pub export fn lattice_node_remove_vector(
 
     const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
 
-    txn_handle.db_handle.db.removeNodeVectorInTxn(txn_ptr, node_id) catch |err| {
+    txn_handle.db_handle.db.removeNodeVectorByKeyInTxn(txn_ptr, node_id, key_slice) catch |err| {
         return mapDatabaseError(err);
     };
 
@@ -3477,6 +3532,109 @@ pub export fn lattice_vector_search_txn(
         return register_result;
     }
 
+    result_out.* = toOpaque(lattice_vector_result, result_handle);
+    return .ok;
+}
+
+pub export fn lattice_vector_search_index(
+    db: ?*lattice_database,
+    label: [*c]const u8,
+    property: [*c]const u8,
+    vector: [*c]const f32,
+    dimensions: u32,
+    k: u32,
+    ef_search: u16,
+    result_out: *?*lattice_vector_result,
+) lattice_error {
+    const db_handle = acquireDb(db) orelse return .err_invalid_arg;
+    defer releaseDb(db_handle);
+    const label_slice = cStrToSlice(label) orelse return .err_invalid_arg;
+    const property_slice = cStrToSlice(property) orelse return .err_invalid_arg;
+    if (k == 0) return .err_invalid_arg;
+    const query_vector = cEmbeddingVectorToSlice(vector, dimensions) orelse return .err_invalid_arg;
+    const ef = if (ef_search == 0) null else ef_search;
+
+    db_handle.rwlock.lockShared();
+    defer db_handle.rwlock.unlockShared();
+    const active = ensureActiveDbLocked(db_handle);
+    if (active != .ok) return active;
+
+    const results = db_handle.db.scopedVectorSearchInTxn(
+        null,
+        label_slice,
+        property_slice,
+        query_vector,
+        k,
+        ef,
+    ) catch |err| return mapDatabaseError(err);
+
+    const result_handle = global_allocator.create(VectorResultHandle) catch {
+        global_allocator.free(results);
+        return .err_out_of_memory;
+    };
+    result_handle.* = VectorResultHandle{
+        .header = HandleHeader.init(.vector_result),
+        .results = results,
+        .count = results.len,
+    };
+    const register_result = registerHandle(VectorResultHandle, result_handle);
+    if (register_result != .ok) {
+        global_allocator.free(results);
+        global_allocator.destroy(result_handle);
+        return register_result;
+    }
+    result_out.* = toOpaque(lattice_vector_result, result_handle);
+    return .ok;
+}
+
+pub export fn lattice_vector_search_index_txn(
+    txn: ?*lattice_txn,
+    label: [*c]const u8,
+    property: [*c]const u8,
+    vector: [*c]const f32,
+    dimensions: u32,
+    k: u32,
+    ef_search: u16,
+    result_out: *?*lattice_vector_result,
+) lattice_error {
+    const txn_handle = acquireTxn(txn) orelse return .err_invalid_arg;
+    defer releaseTxn(txn_handle);
+    const label_slice = cStrToSlice(label) orelse return .err_invalid_arg;
+    const property_slice = cStrToSlice(property) orelse return .err_invalid_arg;
+    if (k == 0) return .err_invalid_arg;
+    const query_vector = cEmbeddingVectorToSlice(vector, dimensions) orelse return .err_invalid_arg;
+    const ef = if (ef_search == 0) null else ef_search;
+
+    var lock_mode: DbLockMode = undefined;
+    const active_txn_result = lockActiveTxnDbRead(txn_handle, &lock_mode);
+    if (active_txn_result != .ok) return active_txn_result;
+    defer unlockDb(txn_handle.db_handle, lock_mode);
+
+    const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
+    const results = txn_handle.db_handle.db.scopedVectorSearchInTxn(
+        txn_ptr,
+        label_slice,
+        property_slice,
+        query_vector,
+        k,
+        ef,
+    ) catch |err| return mapDatabaseError(err);
+
+    const result_handle = global_allocator.create(VectorResultHandle) catch {
+        global_allocator.free(results);
+        return .err_out_of_memory;
+    };
+    result_handle.* = VectorResultHandle{
+        .header = HandleHeader.init(.vector_result),
+        .results = results,
+        .count = results.len,
+    };
+    const register_result = registerHandle(VectorResultHandle, result_handle);
+    if (register_result != .ok) {
+        global_allocator.free(results);
+        global_allocator.destroy(result_handle);
+        return register_result;
+    }
     result_out.* = toOpaque(lattice_vector_result, result_handle);
     return .ok;
 }

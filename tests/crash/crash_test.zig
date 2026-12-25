@@ -2608,3 +2608,60 @@ test "a large commit of edges is rebuilt from the log alone" {
     defer db.close();
     try expectEdgesOnce(db, allocator, &nodes, edges.items);
 }
+
+test "scoped per-(Label, property) vector indexes rebuild from WAL after sudden kill" {
+    const allocator = std.testing.allocator;
+    const path = "/tmp/lattice_crash_scoped_vectors.ltdb";
+    const killed = "/tmp/lattice_crash_scoped_vectors_killed.ltdb";
+    cleanup(path);
+    cleanup(killed);
+    defer cleanup(path);
+    defer cleanup(killed);
+
+    var n1: NodeId = 0;
+    var n2: NodeId = 0;
+    {
+        var db = try openCrashTestDb(allocator, path, true);
+        defer db.close();
+
+        try db.createNodeVectorIndex("Doc", "title_vec", .{
+            .dimensions = 4,
+            .metric = .cosine,
+        });
+        try db.createNodeVectorIndex("Doc", "body_vec", .{
+            .dimensions = 3,
+            .metric = .euclidean,
+        });
+
+        var txn = try db.beginTransaction(.read_write);
+        n1 = try db.createNode(&txn, &.{"Doc"});
+        try db.setNodeVectorByKeyInTxn(&txn, n1, "title_vec", &[_]f32{ 1.0, 0.0, 0.0, 0.0 });
+        try db.setNodeVectorByKeyInTxn(&txn, n1, "body_vec", &[_]f32{ 0.0, 0.0, 0.0 });
+
+        n2 = try db.createNode(&txn, &.{"Doc"});
+        try db.setNodeVectorByKeyInTxn(&txn, n2, "title_vec", &[_]f32{ 0.0, 1.0, 0.0, 0.0 });
+        try db.setNodeVectorByKeyInTxn(&txn, n2, "body_vec", &[_]f32{ 5.0, 0.0, 0.0 });
+        try db.commitTransaction(&txn);
+
+        // Copy live DB + WAL before close() flushes or persists HNSW trees.
+        copyAsIfKilled(allocator, path, killed) catch |err| return skipIfLockedOnWindows(err);
+    }
+
+    var db = try openCrashTestDb(allocator, killed, false);
+    defer db.close();
+
+    try std.testing.expect(try db.hasNodeVectorIndex("Doc", "title_vec"));
+    try std.testing.expect(try db.hasNodeVectorIndex("Doc", "body_vec"));
+
+    const q_title = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
+    const r_title = try db.scopedVectorSearchInTxn(null, "Doc", "title_vec", &q_title, 2, null);
+    defer allocator.free(r_title);
+    try std.testing.expectEqual(@as(usize, 2), r_title.len);
+    try std.testing.expectEqual(n1, r_title[0].node_id);
+
+    const q_body = [_]f32{ 4.9, 0.0, 0.0 };
+    const r_body = try db.scopedVectorSearchInTxn(null, "Doc", "body_vec", &q_body, 2, null);
+    defer allocator.free(r_body);
+    try std.testing.expectEqual(@as(usize, 2), r_body.len);
+    try std.testing.expectEqual(n2, r_body[0].node_id);
+}

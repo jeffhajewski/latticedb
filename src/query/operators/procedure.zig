@@ -224,6 +224,10 @@ pub const ProcedureCall = struct {
             const encoding: []const u8 = if (vs.hasSq8()) "hnsw_sq8_f32" else "hnsw_f32";
             try self.addRow(rows, &.{ "vector", "NODE", "*", "embedding", encoding });
         }
+        for (db.scoped_vector_indexes.items) |inst| {
+            const encoding: []const u8 = if (inst.vector_storage.hasSq8()) "hnsw_sq8_f32" else "hnsw_f32";
+            try self.addIndexRow(ctx, rows, "vector", true, inst.definition.scope_id, inst.definition.property_id, encoding);
+        }
     }
 
     fn addIndexRow(

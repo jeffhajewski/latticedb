@@ -1663,6 +1663,148 @@ Java_io_latticedb_Native_vectorSearchTxn(JNIEnv *env, jclass cls, jlong txn_hand
     return search_vectors(env, 0, txn_handle, 1, vector, k, ef_search);
 }
 
+JNIEXPORT void JNICALL
+Java_io_latticedb_Native_createNodeVectorIndex(JNIEnv *env, jclass cls, jlong db_handle,
+                                               jstring label, jstring property,
+                                               jint dimensions, jint metric,
+                                               jint m, jint ef_construction) {
+    init_cache(env); (void)cls;
+    if (dimensions < 1 || dimensions > 65535 || metric < 0 || metric > 255 ||
+        m < 0 || m > 65535 || ef_construction < 0 || ef_construction > 65535) {
+        throw_lattice(env, LATTICE_ERROR_INVALID_ARG);
+        return;
+    }
+    size_t l_len = 0, p_len = 0;
+    char *l = jstring_to_utf8(env, label, &l_len);
+    if ((*env)->ExceptionCheck(env)) { free(l); return; }
+    char *pr = jstring_to_utf8(env, property, &p_len);
+    if ((*env)->ExceptionCheck(env)) { free(l); free(pr); return; }
+    lattice_error rc = lattice_node_vector_index_create(
+        (lattice_database *)(uintptr_t)db_handle, l ? l : "", pr ? pr : "",
+        (uint16_t)dimensions, (uint8_t)metric, (uint16_t)m, (uint16_t)ef_construction);
+    free(l); free(pr);
+    check(env, rc);
+}
+
+JNIEXPORT void JNICALL
+Java_io_latticedb_Native_dropNodeVectorIndex(JNIEnv *env, jclass cls, jlong db_handle,
+                                             jstring label, jstring property) {
+    init_cache(env); (void)cls;
+    size_t l_len = 0, p_len = 0;
+    char *l = jstring_to_utf8(env, label, &l_len);
+    if ((*env)->ExceptionCheck(env)) { free(l); return; }
+    char *pr = jstring_to_utf8(env, property, &p_len);
+    if ((*env)->ExceptionCheck(env)) { free(l); free(pr); return; }
+    lattice_error rc = lattice_node_vector_index_drop(
+        (lattice_database *)(uintptr_t)db_handle, l ? l : "", pr ? pr : "");
+    free(l); free(pr);
+    check(env, rc);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_io_latticedb_Native_hasNodeVectorIndex(JNIEnv *env, jclass cls, jlong db_handle,
+                                            jstring label, jstring property) {
+    init_cache(env); (void)cls;
+    size_t l_len = 0, p_len = 0;
+    char *l = jstring_to_utf8(env, label, &l_len);
+    if ((*env)->ExceptionCheck(env)) { free(l); return JNI_FALSE; }
+    char *pr = jstring_to_utf8(env, property, &p_len);
+    if ((*env)->ExceptionCheck(env)) { free(l); free(pr); return JNI_FALSE; }
+    bool exists = false;
+    lattice_error rc = lattice_node_vector_index_exists(
+        (lattice_database *)(uintptr_t)db_handle, l ? l : "", pr ? pr : "", &exists);
+    free(l); free(pr);
+    if (!check(env, rc)) return JNI_FALSE;
+    return exists ? JNI_TRUE : JNI_FALSE;
+}
+
+static jobject search_scoped_vectors(JNIEnv *env, jlong db_handle, jlong txn_handle,
+                                     jint use_txn, jstring label, jstring property,
+                                     jfloatArray vector, jint k, jint ef_search) {
+    if (k < 0 || ef_search < 0 || ef_search > 65535) {
+        throw_lattice(env, LATTICE_ERROR_INVALID_ARG);
+        return NULL;
+    }
+    size_t l_len = 0, p_len = 0;
+    char *l = jstring_to_utf8(env, label, &l_len);
+    if ((*env)->ExceptionCheck(env)) { free(l); return NULL; }
+    char *pr = jstring_to_utf8(env, property, &p_len);
+    if ((*env)->ExceptionCheck(env)) { free(l); free(pr); return NULL; }
+    jsize dims = vector ? (*env)->GetArrayLength(env, vector) : 0;
+    float *copy = NULL;
+    if (dims > 0) {
+        copy = (float *)malloc(sizeof(float) * (size_t)dims);
+        if (copy == NULL) {
+            free(l); free(pr);
+            throw_lattice(env, LATTICE_ERROR_OUT_OF_MEMORY);
+            return NULL;
+        }
+        (*env)->GetFloatArrayRegion(env, vector, 0, dims, copy);
+    }
+    lattice_vector_result *res = NULL;
+    lattice_error rc;
+    if (use_txn) {
+        rc = lattice_vector_search_index_txn((lattice_txn *)(uintptr_t)txn_handle,
+            l ? l : "", pr ? pr : "", copy, (uint32_t)dims, (uint32_t)k, (uint16_t)ef_search, &res);
+    } else {
+        rc = lattice_vector_search_index((lattice_database *)(uintptr_t)db_handle,
+            l ? l : "", pr ? pr : "", copy, (uint32_t)dims, (uint32_t)k, (uint16_t)ef_search, &res);
+    }
+    free(l); free(pr); free(copy);
+    if (!check(env, rc)) return NULL;
+
+    uint32_t n = res ? lattice_vector_result_count(res) : 0;
+    jlong *ids = (jlong *)malloc(sizeof(jlong) * (n > 0 ? n : 1));
+    float *dists = (float *)malloc(sizeof(float) * (n > 0 ? n : 1));
+    if (ids == NULL || dists == NULL) {
+        free(ids); free(dists); lattice_vector_result_free(res);
+        throw_lattice(env, LATTICE_ERROR_OUT_OF_MEMORY);
+        return NULL;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        lattice_node_id id = 0;
+        float d = 0.0f;
+        lattice_vector_result_get(res, i, &id, &d);
+        ids[i] = (jlong)id;
+        dists[i] = d;
+    }
+    lattice_vector_result_free(res);
+
+    jlongArray idsArr = (*env)->NewLongArray(env, (jsize)n);
+    jfloatArray distsArr = (*env)->NewFloatArray(env, (jsize)n);
+    if (idsArr == NULL || distsArr == NULL) {
+        free(ids); free(dists);
+        throw_lattice(env, LATTICE_ERROR_OUT_OF_MEMORY);
+        return NULL;
+    }
+    if (n > 0) {
+        (*env)->SetLongArrayRegion(env, idsArr, 0, (jsize)n, ids);
+        (*env)->SetFloatArrayRegion(env, distsArr, 0, (jsize)n, dists);
+    }
+    free(ids); free(dists);
+    jobjectArray out = (*env)->NewObjectArray(env, 2, CLS_OBJECT, NULL);
+    if (out == NULL) return NULL;
+    (*env)->SetObjectArrayElement(env, out, 0, idsArr);
+    (*env)->SetObjectArrayElement(env, out, 1, distsArr);
+    return out;
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_io_latticedb_Native_vectorSearchIndex(JNIEnv *env, jclass cls, jlong db_handle,
+                                           jstring label, jstring property,
+                                           jfloatArray vector, jint k, jint ef_search) {
+    init_cache(env); (void)cls;
+    return search_scoped_vectors(env, db_handle, 0, 0, label, property, vector, k, ef_search);
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_io_latticedb_Native_vectorSearchIndexTxn(JNIEnv *env, jclass cls, jlong txn_handle,
+                                              jstring label, jstring property,
+                                              jfloatArray vector, jint k, jint ef_search) {
+    init_cache(env); (void)cls;
+    return search_scoped_vectors(env, 0, txn_handle, 1, label, property, vector, k, ef_search);
+}
+
 /* ------------------------------------------------------------------ */
 /* Full-text search                                                    */
 /* ------------------------------------------------------------------ */

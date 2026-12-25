@@ -1071,6 +1071,29 @@ pub const HnswIndex = struct {
         self.nodes.deinit();
     }
 
+    /// Reclaim every `hnsw_layer` connection-pool page owned by this index back
+    /// to the buffer pool. Only call when dropping a standalone scoped index.
+    pub fn freeAllPages(self: *Self) HnswError!void {
+        var pages: std.ArrayListUnmanaged(PageId) = .empty;
+        defer pages.deinit(self.allocator);
+
+        var head_it = self.connection_pool.pool_heads.valueIterator();
+        while (head_it.next()) |head_ptr| {
+            var page_id = head_ptr.*;
+            while (page_id != NULL_PAGE) {
+                pages.append(self.allocator, page_id) catch return HnswError.OutOfMemory;
+                const frame = self.bp.fetchPage(page_id, .shared) catch return HnswError.BufferPoolError;
+                const hdr = ConnectionPoolPageHeader.read(frame.data);
+                self.bp.unpinPage(frame, false);
+                page_id = hdr.next_page;
+            }
+        }
+        for (pages.items) |pid| {
+            self.bp.freePage(pid) catch return HnswError.StorageError;
+        }
+        self.connection_pool.pool_heads.clearRetainingCapacity();
+    }
+
     // ========================================================================
     // Mutation journal
     // ========================================================================

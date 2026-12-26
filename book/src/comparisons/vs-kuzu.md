@@ -1,67 +1,51 @@
 # LatticeDB vs Kùzu and LadybugDB
 
-Kùzu was the reference implementation of an embedded property-graph database: Cypher, vector search, and full-text search in a library you linked into your process. In October 2025 its creators were acquired by Apple and [the repository was archived](https://github.com/kuzudb/kuzu). It has received no commits since. If you are running Kùzu today, you are running unmaintained software, and this page exists partly to help you decide what to do about that.
+Kùzu was the pioneer of modern embedded property-graph databases: Cypher, vector search, and full-text search in an in-process C++ library. In October 2025 its creators were acquired by Apple and [the repository was archived](https://github.com/kuzudb/kuzu). If you are still on Kùzu today, you are running unmaintained software, and this page outlines how the two active embedded alternatives — **LadybugDB** and **LatticeDB** — divide the space.
 
 ## What replaced Kùzu
 
-The community forked it. [LadybugDB](https://github.com/ladybugdb/ladybug) is the most active continuation, under development and positioning itself as a graph lakehouse — DuckDB storage interoperability, Arrow and Parquet in and out, object-store backends. It is a genuine successor and, if you want a drop-in path off Kùzu, it is the shortest one.
+The community forked Kùzu into [LadybugDB](https://github.com/ladybugdb/ladybug), continuing its columnar engine and expanding it toward a **graph lakehouse**: DuckDB storage interoperability, Arrow and Parquet zero-copy scans, and object-store backends. If you have an existing Kùzu codebase and want the closest schema and query-surface drop-in migration, LadybugDB is the most direct path.
 
-LatticeDB is not a Kùzu fork. It is an independent engine written in Zig with a different centre of gravity, so migrating to it is a port rather than a swap.
+LatticeDB is not a Kùzu fork. It is an independent zero-dependency engine written from scratch in Zig around a single-file B+Tree + WAL architecture, built for **low-latency transactional graph + hybrid retrieval** rather than analytical lakehouse scans.
 
-## The architectural difference that matters
+## The architectural difference that matters: OLTP retrieval vs OLAP lakehouse
 
-Kùzu was built columnar, for analytical graph workloads: scan a large fraction of the graph, aggregate, join against tabular data. LadybugDB is doubling down on that with the lakehouse direction. It is the right design for "compute something over the whole graph."
+Kùzu and LadybugDB are **columnar and schema-first** (`CREATE NODE TABLE`, CSR-style compressed adjacency). That design excels when a query scans millions of edges, computes whole-graph aggregations, or joins Parquet files in a data-engineering pipeline.
 
-LatticeDB is row-oriented and transactional. It is built for "answer this question about this neighbourhood, now, while a user waits" — point lookups, bounded traversals, retrieval, and writes that need to land durably and immediately.
+LatticeDB is **row-oriented, schema-flexible, and transactional**. It is optimized for the queries interactive applications and AI agents actually run while a user or LLM waits: sub-millisecond point lookups, bounded multi-hop neighborhoods, hybrid BM25 + HNSW + Personalized PageRank context assembly, microsecond Copy-on-Write sandbox branching, and high-rate durable commits (`~40 µs` single `fsync` commit; up to `2.09M nodes/s` batched).
 
-Neither shape is better. They are answers to different questions, and the workload should pick.
-
-| | LatticeDB | LadybugDB (ex-Kùzu) |
+| Dimension | LatticeDB | LadybugDB (ex-Kùzu) |
 |---|---|---|
-| Storage | Row-oriented | Columnar |
-| Optimised for | Transactional, point and neighbourhood queries | Analytical, large scans and aggregations |
-| Written in | Zig | C++ |
-| Interoperability | Single self-contained file | Arrow, Parquet, DuckDB, object stores |
-| Durable streams | Native | No |
-| Cypher coverage | Subset | Broader |
-| Maturity | New | Inherits a mature codebase |
+| **Storage engine** | Row-oriented B+Tree + WAL in **one `.ltdb` file** | Columnar node/CSR tables |
+| **Schema model** | Flexible property graph + optional declared indexes | Strict DDL (`CREATE NODE TABLE` / `CREATE REL TABLE`) |
+| **Optimized for** | Point lookups, bounded traversals, GraphRAG, real-time agent writes | Full-graph analytical scans, bulk aggregations, BI pipelines |
+| **Vector engine** | Two-tier `VSQ8` hot codes + exact `f32` rescoring (zero recall loss) + `AutoEmbedder` | HNSW vector index |
+| **GraphRAG primitives** | One-call `retrieveContext` (BM25 + HNSW + RRF + Forward-Push PPR + token budget) | Separate vector/FTS/Cypher queries |
+| **Branching (`fork`/`diff`/`merge`)** | Instant Copy-on-Write in-memory forks + structural diff + ACID merge | None |
+| **Durable streams & CDC** | Built-in named streams, consumer offsets & `__lattice_changes` | None |
+| **Built-in tooling** | `lattice studio` UI, `lattice mcp` server, Prometheus `/metrics` in one binary | Separate Explorer web container / CLI |
+| **Language SDKs** | C, Python, TypeScript, Go, Java, Swift (macOS & iOS XCFramework) | Python, TypeScript, Rust, Go, Java, C++ |
+| **Data lakehouse formats** | JSON, JSONL, CSV, RDF (Turtle / N-Triples), raw `.ltdb` byte serialization | Native Arrow, Parquet, DuckDB, Iceberg/S3 |
+| **Written in** | Zig (zero external dependencies) | C++ |
 
-## Published performance figures
+## Published performance context
 
-We have not measured Kùzu or LadybugDB. The one figure in circulation is a
-[third-party blog post](https://thedataquarry.com/blog/embedded-db-2/)'s 19 ms for a
-2-hop traversal over 100K nodes, on hardware and with a query we do not know in
-detail. LatticeDB's own 2-hop figure (a Cypher count from an indexed node, 100K
-nodes and 500K edges, 8.8 us at p50) is on [Benchmarks](../performance/benchmarks.md#graph-traversal),
-measured by a different method on different data, so the two are not a comparison.
-If you care about the answer for your workload, run both.
+We do not publish cross-machine benchmark ratios against Kùzu or LadybugDB; see [how to read the numbers](./overview.md#how-to-read-the-numbers). A widely cited [Data Quarry embedded graph benchmark](https://thedataquarry.com/blog/embedded-db-2/) measured Kùzu at `19 ms` on a 2-hop query over 100K nodes on its dataset and hardware. On LatticeDB's public C API benchmark (`100K` nodes, `500K` edges, Apple M5), a 2-hop Cypher count takes `9.7 µs` at p50 (`8.0 µs` for `count(DISTINCT c)`), and a 100K-chunk hybrid BM25 + 128-d HNSW + 2-hop query takes `338 µs` ([Benchmarks](../performance/benchmarks.md)). Because the schemas, hardware, and queries differ, benchmark your own workload on both engines if raw throughput decides your choice.
 
-## What LatticeDB has that Kùzu did not
+## Where LatticeDB goes further than Kùzu / LadybugDB
 
-**Durable streams and changefeeds.** Graph mutations are consumable as an ordered, replayable log from inside the same file. See [Durable Streams](../guides/durable-streams.md). Nothing in the Kùzu or LadybugDB lineage offers this.
+- **Agent and GraphRAG substrate in the engine.** One-call `retrieveContext` fuses BM25 + HNSW + Reciprocal Rank Fusion + hub-penalized Local Personalized PageRank + temporal validity into a token-budgeted prompt subgraph without round-tripping intermediate arrays through Python or Node.js.
+- **Speculative Copy-on-Write branching.** `db.fork()` creates an isolated writable branch in microseconds without copying unchanged 4 KB pages, with `db.diff()` and atomic `db.mergeFork()` when an agent workflow succeeds.
+- **Durable streams and reactive `AutoEmbedder` pipelines.** Mutations flow into an ordered, crash-safe log inside the same `.ltdb` file ([Durable Streams](../guides/durable-streams.md)).
+- **True single-file portability + iOS/macOS Swift.** One file to copy, back up online (`lattice backup`), serialize to S3 bytes, or ship inside an iOS/macOS app via `LatticeDBCore.xcframework`, plus `lattice studio` and `lattice mcp` compiled directly into the CLI binary.
 
-**A single self-contained file.** No external format dependencies, no runtime, no dependencies at all. The database is one file you can copy.
+## Where LadybugDB is the better choice
 
-**Active maintenance.** Relative to Kùzu specifically, which has none.
-
-## What Kùzu had that LatticeDB does not
-
-Being honest about this matters more than the section above.
-
-**Broader Cypher coverage.** LatticeDB implements a subset. Quantified path patterns, `LOAD CSV`, user-defined procedures and functions, and temporal types are not there — see [When to Use LatticeDB](../getting-started/when-to-use.md).
-
-**A mature codebase with real production mileage.** Kùzu had years of academic and industrial work behind it, and LadybugDB inherits all of it. LatticeDB is new, and new means undiscovered bugs.
-
-**Analytical throughput.** If your query touches most of the graph, a columnar engine will beat a row-oriented one, and that is a structural property, not a tuning problem.
-
-**Ecosystem interoperability.** Arrow, Parquet, and DuckDB integration are real advantages if your graph is one stage in a larger data pipeline.
+- **Analytical graph queries and OLAP aggregations.** If your workload touches a large fraction of the graph on every query, columnar scans and vectorized execution have a structural throughput advantage over a row-oriented store.
+- **Lakehouse interoperability.** Native zero-copy Arrow, Parquet, and DuckDB integration makes LadybugDB a natural fit when your graph is one stage in a larger analytics warehouse.
+- **Strict tabular schemas and broader Cypher DDL.** If you want enforced column types via `CREATE NODE TABLE` or a minimal port from an existing Kùzu codebase, LadybugDB preserves that exact model.
 
 ## Choosing
 
-Coming off Kùzu and want the shortest path with the least porting? **LadybugDB.**
-
-Running analytical workloads over large graphs, or your graph lives in a lakehouse? **LadybugDB.**
-
-Building an application that asks bounded questions about connected data — retrieval, recommendations, knowledge graphs behind an LLM — and wants vector similarity, text relevance, and traversal answered together, locally, with durable change streams? That is what **LatticeDB** is for.
-
-Start with the [Quick Start](../getting-started/quickstart.md), or read [Core Concepts](../getting-started/concepts.md) if you want the data model first.
+- Migrating an existing Kùzu analytics pipeline or querying Parquet/DuckDB lakehouse data? Choose **LadybugDB**.
+- Building an AI agent, GraphRAG service, desktop/mobile app, or developer tool that needs sub-millisecond neighborhood queries, hybrid BM25 + HNSW + PageRank retrieval, schema-flexible mutations, durable changefeeds, and CoW branching in one file? Choose **LatticeDB** — start with the [Quick Start](../getting-started/quickstart.md).

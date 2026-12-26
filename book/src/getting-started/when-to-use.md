@@ -35,12 +35,12 @@ implemented:
 - user-defined procedures and functions; the only procedures are the catalog
   ones, such as `db.labels()`
 - temporal and spatial types
-- schema and administration statements (`CREATE INDEX`, `SHOW`, `EXPLAIN`)
+- schema and administration statements (`CREATE INDEX`, `SHOW`; query plan inspection via `EXPLAIN` and `PROFILE` *is* supported)
 
 If your queries depend on these, Neo4j is the complete implementation. See
 [Not Supported](../cypher/overview.md#not-supported) for the full list; each one
 fails with an error that names it.
 
-## You need mature tooling and ecosystem
+## You need a large third-party ecosystem or multi-tenant ops suite
 
-Neo4j has visualization tools, admin dashboards, monitoring, drivers in every language, and years of community resources. PostgreSQL has decades of tooling. LatticeDB is new and lean — which is a strength for embedding, but a weakness if you need a rich operational ecosystem around your database.
+LatticeDB ships an embedded visual workbench (`lattice studio`), an MCP server (`lattice mcp`), online hot backup (`lattice backup`), continuous backup/PITR, and Prometheus `/metrics` with a slow-query flight recorder inside the binary. Even so, Neo4j and PostgreSQL have decades of third-party ORMs, cloud clustering, role-based access control, admin suites, and community integrations. LatticeDB is purpose-built for single-node embedded applications — a strength when you want zero operational footprint, and a limitation when you need an enterprise database server ecosystem.

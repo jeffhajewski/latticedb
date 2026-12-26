@@ -273,41 +273,36 @@ See [bindings/java/README.md](bindings/java/README.md) for build instructions an
 
 ## Performance
 
-Measured on 0.17.0 through the public C API with the default options (log on and
-fsynced on every commit, 100 MB cache), ReleaseFast, on an Apple M5 (10 cores,
-24 GB, macOS 26.5), 2026-11-13. Medians of five runs; the full tables, the method
-and the spreads are in [Benchmarks](book/src/performance/benchmarks.md), and
-`zig build capi-benchmark` reproduces them.
+Measured on **0.21** through the public C API (`ReleaseFast`) on an Apple M5 (10 cores, 24 GB RAM, macOS 26.5, 2026-12-26) with default ACID durability (`WAL` on, `fsync` on every commit, `100 MB` page cache). Full tables, run spreads, and commands live in [Benchmarks](book/src/performance/benchmarks.md) (`zig build capi-benchmark`).
 
-| Operation | p50 | p99 |
-|-----------|----:|----:|
-| Create a node, one durable commit | 44 μs | 70 μs |
-| Create nodes, 1,000 per transaction | 332,000 nodes/s | |
-| Read a property by node id (C API, open read transaction) | 0.22 μs | 0.24 μs |
-| Cypher lookup by an indexed property, 100K nodes | 2.3 μs | 2.5 μs |
-| Cypher 2-hop count from an indexed node, 100K nodes / 500K edges | 8.8 μs | 12 μs |
-| Cypher `*1..5` path count (3,905 paths), 100K nodes | 600 μs | 661 μs |
-| Full-text top-10, one word, 10K / 100K documents | 8.5 / 104 μs | 103 μs / 1.2 ms |
-| Vector top-10, 100K vectors, 128-d (recall@10 98.3%) | 122 μs | 192 μs |
-| Vector top-10, 1M vectors, default 100 MB cache (recall@10 95.6%) | 1.34 ms | 3.1 ms |
-| Vector top-10, 1M vectors, 2 GB cache | 0.21 ms | 0.46 ms |
+| Operation | p50 / Rate | p99 / Notes |
+|---|---:|---|
+| Create a node, one durable `fsync` commit | **39.8 μs** | 75 μs (`5.4 μs` / `145K/s` with `sync_mode = normal`) |
+| Batch insert nodes, 1,000/txn (`changefeed = off`, WAL + `fsync`) | **2,087,000 nodes/s** | `0.42 ms`/txn (`lattice_batch_insert_nodes`) |
+| Batch insert nodes, 1,000/txn (default `changefeed = all`, WAL + `fsync`) | **953,000 nodes/s** | `0.83 ms`/txn; also writes 4 durable CDC events/node |
+| Batch insert edges, 10,000/txn (100K nodes present) | **543,000 edges/s** | `458,000 edges/s` at 1,000/txn |
+| Bulk load 1M nodes + 2M edges + close | **20.1 s** (defaults) | **5.1 s** with the [bulk-load recipe](book/src/configuration/durability.md#bulk-loading) |
+| Read a property by node id (C API, open read txn) | **0.24 μs** | 0.30 μs |
+| Cypher lookup by indexed property, 100K nodes | **2.5 μs** | 3.3 μs |
+| Cypher 2-hop count / `DISTINCT` end nodes, 100K nodes / 500K edges | **9.7 μs** / **8.0 μs** | 15.6 μs / 14.3 μs |
+| Cypher `*1..5` path count / `DISTINCT` BFS reachability, 100K nodes | **630 μs** / **919 μs** | 3,905 paths / 3,811 distinct nodes |
+| Hybrid BM25 + 128-d HNSW + RRF + 2-hop graph, 10K / 100K chunks | **119 μs** / **338 μs** | 177 μs / 926 μs (`12.1 ms` w/ Local PPR + prompt assembly) |
+| Vector top-10, 100K / 1M vectors (128-d cosine, two-tier `VSQ8` + `f32`) | **122 μs** / **0.21 ms** | 98.3% / 95.6% recall@10 (`1.34 ms` @ 1M in 100 MB cache) |
 
-With `sync_mode = normal` a single commit takes 6.4 μs.
+### Head-to-head vs SQLite (same machine, same WAL + `fsync` durability)
 
-Batched writes and bulk loads were measured again on 0.19.0, which creates
-format-5 files (2026-11-20 and 2026-11-22). Nodes in transactions
-of 1,000 go in at 408,000 a second. 1M nodes and 2M edges load in 23 s with the
-defaults in transactions of 10,000, in 11 s in transactions of 100,000, and in
-6.4 s with the
-[bulk-load recipe](book/src/configuration/durability.md#bulk-loading); 0.18.1
-took 36 s, 34 s and 8 s.
+Reproducible via `zig build capi-benchmark -- --suite core --suite options --suite sqlite --suite hybrid` against SQLite 3.51.0 (`journal_mode=WAL`, `synchronous=FULL`, `100 MB` cache):
 
-Against SQLite through its own C API with the same durability, LatticeDB is
-level for one to three hops and about twice as fast for `*1..5`, while SQLite
-inserts rows several times faster; see
-[Competitive Analysis](book/src/performance/competitive-analysis.md),
-which also lists other systems' published figures, as citations kept apart from
-these measurements.
+| Workload (100K scale unless noted) | LatticeDB 0.21 | SQLite 3.51 | Comparison |
+|---|---:|---:|---|
+| Batch inserts, 1,000/txn (WAL + `fsync`, no CDC) | **2.09M nodes/s** | 1.82M rows/s | **1.15x faster** (`953K/s` with 4 CDC events/node) |
+| 1–2 hop indexed joins | 5.0 μs / 9.7 μs | 3.7 μs / 9.3 μs | Tie on short relational joins |
+| `*1..5` `DISTINCT` reachability (3,811 nodes) | **919 μs** | 3,168 μs | **3.45x faster** (`O(V + E)` BFS vs recursive CTE) |
+| BM25 lexical top-10 | **92 μs** | 133 μs (FTS5) | **1.45x faster** |
+| 128-d Vector top-10 + 1-hop graph | **160 μs** | 23.1 ms | **144x faster** (HNSW vs compiled C vector scan) |
+| Hybrid BM25 + Vector + RRF + 2-hop graph | **338 μs** | 25.1 ms | **74x faster** (plus native Local PPR, CoW `fork`, and CDC) |
+
+See [Competitive Analysis](book/src/performance/competitive-analysis.md) and the comparison guides ([Overview](book/src/comparisons/overview.md), [vs SQLite](book/src/comparisons/vs-sqlite.md), [vs Kùzu / LadybugDB](book/src/comparisons/vs-kuzu.md), [vs Neo4j](book/src/comparisons/vs-neo4j.md), [vs Vector Databases](book/src/comparisons/vs-vector-databases.md)) for full trade-offs — including where SQLite, LadybugDB, Neo4j, or a distributed vector cluster is the better tool.
 
 ## Features
 
@@ -400,10 +395,10 @@ If your data fits naturally into rows and columns — sales records, user accoun
 LatticeDB stores everything in one file on one machine. It can ship that file's changes elsewhere continuously, so a disk failure costs you seconds rather than everything, but that is backup rather than clustering. If you need sharding, multi-node replicas serving reads, or distributed queries across billions of nodes, look at Neo4j cluster, Dgraph, or a managed service like Neptune.
 
 **You need the full Cypher language.**
-LatticeDB implements most of the Cypher people write day to day, including `OPTIONAL MATCH`, `UNION`, `CASE`, `CALL { }` subqueries, list and pattern comprehensions, named paths and `shortestPath`, but not all of it. Quantified path patterns, `LOAD CSV`, user-defined procedures, temporal and spatial types, and schema statements are not implemented. If your queries depend on these, Neo4j is the complete implementation.
+LatticeDB implements most of the Cypher people write day to day, including `OPTIONAL MATCH`, `UNION`, `CASE`, `CALL { }` subqueries, list and pattern comprehensions, named paths, `shortestPath`, `EXPLAIN`, and `PROFILE`, but not all of it. Quantified path patterns, `LOAD CSV`, user-defined procedures, temporal and spatial types, and schema DDL statements are not implemented. If your queries depend on these, Neo4j is the complete implementation.
 
-**You need mature tooling and ecosystem.**
-Neo4j has visualization tools, admin dashboards, monitoring, drivers in every language, and years of community resources. PostgreSQL has decades of tooling. LatticeDB is new and lean — which is a strength for embedding, but a weakness if you need a rich operational ecosystem around your database.
+**You need a large third-party enterprise ecosystem.**
+LatticeDB ships an embedded visual workbench (`lattice studio`), an MCP server (`lattice mcp`), online hot backup (`lattice backup`), and Prometheus `/metrics` inside the binary. Even so, Neo4j and PostgreSQL have decades of third-party ORMs, cloud clustering, role-based access control, and community integrations. LatticeDB is purpose-built for single-node embedded applications — a strength when you want zero operational footprint, and a limitation when you need a multi-tenant server ecosystem.
 
 ## Building from Source
 

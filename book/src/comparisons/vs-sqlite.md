@@ -1,46 +1,64 @@
 # LatticeDB vs SQLite
 
-SQLite is the closest thing LatticeDB has to a design ancestor: one file, no server, embedded in your process, and boring in all the right ways. The difference is what the file is organised for. SQLite organises rows into tables; LatticeDB organises nodes into a graph, with vector and full-text indexes over their properties.
+SQLite is LatticeDB's closest design ancestor: one portable file, no server process, ACID write-ahead logging, and a small C library you link directly into your application. The difference is what the engine indexes and executes natively. SQLite organizes rows into B-Tree tables queried with SQL; LatticeDB organizes labeled nodes and relationships alongside two-tier HNSW vector indexes, BM25 inverted indexes, Personalized PageRank, and durable change streams inside the same file.
 
-This is the only comparison in this section measured head to head. Both engines run on the same machine, over the same generated data, each through its own public C API with comparable durability settings, in the same program — `zig build capi-benchmark -- --suite core --suite sqlite`. You can reproduce every number below.
+This is the comparison we measure head to head on the same machine, over identical generated datasets, through each engine's public C API with matching durability (`WAL` + `fsync` on every commit, `100 MB` page cache):
+
+```bash
+zig build capi-benchmark -- --suite core --suite options --suite sqlite --suite hybrid
+```
 
 ## When SQLite is the right answer
 
-Start here, because it often is.
+Start here, because for most general-purpose local storage it is.
 
-- **Your data is tabular.** Sales records, user accounts, event logs, time series. If your queries are filters and aggregations over rows, SQLite will be simpler, smaller, and just as fast.
-- **You need many concurrent readers across processes.** SQLite in WAL mode handles this well. LatticeDB is single-writer and single-process.
-- **You need ubiquity.** SQLite ships inside every phone, browser, and operating system on earth, has bindings for every language, and will still be readable in thirty years. LatticeDB is new.
-- **You need the ecosystem.** Migration tools, GUI browsers, ORMs, hosted replicas. SQLite has all of it. LatticeDB has continuous backup and point-in-time restore built in, and almost nothing else yet.
+- **Your data is tabular.** User accounts, settings, billing ledgers, event logs, time series. If your queries are filters, projections, and aggregations over rows, SQLite is simpler, smaller on disk, and just as fast.
+- **Multiple OS processes access the same file concurrently.** SQLite in WAL mode coordinates readers and writers across separate processes. LatticeDB enforces an exclusive file lock for one owning process (supporting parallel multi-core read threads alongside a single writer inside that process).
+- **Ubiquity and long-term archival stability.** SQLite ships in every OS, browser, and mobile runtime, with decades of ORMs, Litestream/LiteFS replication ecosystems, and battle-tested stability.
 
-If relationships in your data are an occasional join rather than the point of the query, use SQLite.
+If relationships in your data are an occasional two-table foreign-key join and you do not need approximate nearest-neighbor vector search or graph ranking, use SQLite.
 
-## Traversal: closer than you might think
+## Head-to-head: OLTP writes, lookups, and graph traversal
 
-Traversal in SQLite means joins of an edge table on itself, or a recursive common table expression for paths of any length. With the edge table indexed on its source column, that is fast, and for a few hops it is as fast as LatticeDB.
+Measured on an Apple M5 (10 cores, 24 GB RAM, macOS 26.5, 2026-12-26) comparing **LatticeDB 0.21** (`ReleaseFast`) and **SQLite 3.51.0**. Both engines run with WAL enabled, `fsync` on every commit (`sync_mode=full` / `PRAGMA synchronous=FULL`, `fullfsync=OFF`), and a `100 MB` page cache. The graph holds `Person` nodes (`uid` integer index + short `name`) with `5` random outgoing `KNOWS` edges per node. Figures are medians of 5 fresh-process runs.
 
-The figures below are LatticeDB 0.17.0 and SQLite 3.51.0 on an Apple M5 (macOS 26.5, 2026-11-13). Both write a log and fsync it on every commit (`journal_mode=WAL` and `synchronous=FULL` for SQLite, LatticeDB's defaults), with a 100 MB page cache each. The graph is Person nodes (rows) with 5 `KNOWS` edges out of each to random others; each query starts from a random node found through an index on an integer `uid` and counts what it reaches. Medians of five runs, p50 of 2,000 queries each.
+| Workload | LatticeDB | SQLite | Notes |
+|---|---:|---:|---|
+| Single insert + durable `fsync` commit (p50) | **39.8 µs** | **37.5 µs** | Within run-to-run disk spread |
+| Single insert + `normal` commit (p50) | **5.4 µs** | **9.8 µs** | OS-buffered WAL write (`1.8x` faster) |
+| Batch insert, 1,000/txn (`changefeed=off`, WAL + `fsync`) | **2,087,000/s** | **1,820,000/s** | Apples-to-apples: node/row + 1 index, no CDC (`1.15x` faster) |
+| Batch insert, 1,000/txn (default `changefeed=all`, WAL + `fsync`) | **953,000/s** | — | Also writes 4 durable CDC events/node (`802K/s` via 3-call C API) |
+| Point lookup by indexed `uid`, 100K (p50) | **2.5 µs** | **2.8 µs** | Direct C API property read by node ID is **0.24 µs** |
+| 1-hop count, 100K nodes / 500K edges (p50) | **5.0 µs** | **3.7 µs** | 5 neighbors; direct C API `get_outgoing` is **0.79 µs** |
+| 2-hop count, 100K nodes / 500K edges (p50) | **9.7 µs** | **9.3 µs** | 25 paths |
+| 2-hop `DISTINCT` end nodes, 100K (p50) | **8.0 µs** | **18.2 µs** | **2.3x faster** deduplication |
+| 3-hop count, 100K nodes / 500K edges (p50) | **23.2 µs** | **30.1 µs** | 125 paths (**1.3x faster**) |
+| `*1..5` path enumeration, 100K (`3,905` paths, p50) | **630 µs** | **1,417 µs** | Cypher `*1..5` vs recursive CTE `UNION ALL` (**2.25x faster**) |
+| `*1..5` `DISTINCT` reachability, 100K (`3,811` nodes, p50) | **919 µs** | **3,168 µs** | Single-visit `O(V + E)` BFS vs recursive CTE `UNION` (**3.45x faster**) |
 
-| Workload | 10K nodes: LatticeDB | SQLite | 100K nodes: LatticeDB | SQLite |
-|----------|---------------------:|-------:|----------------------:|-------:|
-| 1 hop (5 paths) | 2.5 us | 2.5 us | 4.8 us | 3.6 us |
-| 2 hops (25) | 4.4 us | 5.4 us | 8.8 us | 8.9 us |
-| 3 hops (125) | 14 us | 14 us | 21 us | 29 us |
-| 1 to 5 hops (about 3,905) | 472 us | 1,038 us | 600 us | 1,361 us |
+### What the OLTP and traversal numbers mean
 
-LatticeDB runs Cypher (`MATCH (a:Person {uid: $uid})-[:KNOWS*1..5]->(b) RETURN count(b)`); SQLite runs joins, and a recursive CTE with `UNION ALL` for the last row. Both count the same paths. For a few hops the two are level; enumerating longer paths, LatticeDB is about twice as fast. Neither has a reachability operator that visits each node once: both enumerate paths, so the cost of a deep pattern follows the number of paths.
+1. **Batch inserts are now at parity — or faster when doing the same work.** Using `lattice_batch_insert_nodes` (or `batch_insert_nodes` / `batchInsertNodes` in the SDKs) with `changefeed=off` while keeping full WAL + `fsync` durability inserts **2.09M nodes/s** (`419 µs` per 1,000-node transaction) versus SQLite's **1.82M rows/s**. With LatticeDB's default `changefeed=all` enabled, the engine still sustains **953K nodes/s** while additionally writing and WAL-logging four replayable CDC events per node (something SQLite does not record).
+2. **Short 1–2 hop joins are a tie; deep paths and `DISTINCT` reachability favor LatticeDB.** An indexed SQLite self-join is hard to beat for 1 or 2 hops. Beyond 2 hops, and especially on variable-length reachability (`MATCH (a)-[:KNOWS*1..5]->(b) RETURN count(DISTINCT b)`), LatticeDB switches to a dedicated single-visit `O(V + E)` BFS operator (`919 µs` at 100K), whereas SQLite's recursive CTE `UNION` must hash and sort intermediate `(node, depth)` tuples at every expansion depth (`3,168 µs`, **3.45x slower**).
 
-Point lookups by an indexed value are level too: 2.3 us for the Cypher query against 3.0 us for SQLite at 100,000 rows. Writes are not: SQLite inserts rows in transactions of 1,000 at 1.8 million a second, LatticeDB creates nodes at 330,000 a second (410,000 in a format-5 file, which 0.19.0 and later create), because a node also writes a label index entry, separate property records and changefeed events. A single durable commit costs about the same in both (44 us and 42 us at p50, within run-to-run noise). The full table is in [Competitive Analysis](../performance/competitive-analysis.md#measured-here-latticedb-and-sqlite).
+## Head-to-head: Hybrid retrieval (BM25 + 128-d Vector + Graph)
 
-Earlier editions of this page showed LatticeDB tens to thousands of times faster than SQLite at traversal. Those figures came from Zig code calling the storage layer over an in-memory adjacency cache that queries and the bindings never use, with LatticeDB's log off and SQLite doing more work per query; they are withdrawn.
+Where the two engines diverge by orders of magnitude is the workload LatticeDB was built for: answering questions that combine **lexical BM25**, **semantic vector similarity**, and **multi-hop graph context**.
 
-## Search: one engine or three
+The `--suite hybrid` benchmark builds the exact same corpus in both databases (`10,000` and `100,000` `Chunk` entities, each carrying a 50-word Zipf document, a 128-d clustered unit vector, and `5` outgoing edges). SQLite uses its built-in C **external-content FTS5** index (`bm25(chunk_fts)`), an in-process `ReleaseFast`-compiled C `cosine_dist(vec, ?)` function over `float[128]` blobs (the exact execution model of brute-force SQLite vector extensions like `sqlite-vec`, with zero FFI overhead), and indexed SQL joins. LatticeDB uses its native BM25 index, two-tier `VSQ8` + exact `f32` HNSW index (`ef_search = 64`), and B+Tree adjacency. Medians of 3 runs:
 
-The more practical difference is what you have to assemble.
+| Hybrid workload | 10K chunks: LatticeDB | SQLite | 100K chunks: LatticeDB | SQLite | Speedup @ 100K |
+|---|---:|---:|---:|---:|---:|
+| **BM25 top-10** (2-word query, p50) | **11.5 µs** | 31.7 µs | **92.0 µs** | 133 µs | **1.45x** |
+| **128-d Vector top-10 + 1-hop neighbors** (p50) | **81.8 µs** | 1,013 µs | **160 µs** | 23,103 µs | **144x** |
+| **Hybrid BM25 + Vector + RRF + 2-hop graph** (p50) | **119 µs** | 1,098 µs | **338 µs** | 25,072 µs | **74x** |
+| **One-call GraphRAG `retrieveContext`** (BM25 + HNSW + RRF + Local PPR + prompt assembly, p50) | **6.8 ms** | *N/A* | **12.1 ms** | *N/A* | Native primitive |
+| **Corpus + index build time** | 3.3 s | **0.10 s** | 43.5 s | **1.30 s** | SQLite skips HNSW build |
+| **Database file size** | 49.3 MB | **12.5 MB** | 324 MB | **126 MB** | HNSW + positional FTS + CDC |
 
-Doing hybrid retrieval on SQLite means composing three things: FTS5 for text, `sqlite-vec` or a similar extension for vectors, and recursive CTEs for relationships. Each is good. But they are separate indexes with separate query syntax, and combining them means either multiple round trips or a query you would rather not maintain.
-
-In LatticeDB, all three are the same query:
+The engineering trade-off is completely transparent in the last two rows:
+- SQLite writes raw vector blobs in `1.3 s` (`126 MB` at 100K) because it builds **no approximate nearest-neighbor graph** and keeps **no CDC log** — and pays for that on every query with an `O(N)` vector scan (`23.1 ms` at 100K, scaling linearly toward `~230 ms` at 1M).
+- LatticeDB invests upfront during ingestion to construct a persistent HNSW proximity graph (`VSQ8` hot tier + exact `f32` rescoring), positional BM25 postings, and durable changefeed (`43.5 s`, `324 MB` at 100K), delivering **sub-millisecond (`0.34 ms`) hybrid retrieval** and **12.1 ms full Personalized PageRank + token-budgeted GraphRAG prompt assembly** inside one query engine:
 
 ```cypher
 MATCH (chunk:Chunk)-[:PART_OF]->(doc:Document)-[:AUTHORED_BY]->(author:Person)
@@ -51,24 +69,27 @@ ORDER BY chunk.embedding <=> $query_vector
 LIMIT 10
 ```
 
-We have not measured FTS5 or `sqlite-vec` against LatticeDB's full-text and vector indexes. `sqlite-vec` searches by brute force, which its author measured at around 17 ms over 1M vectors; LatticeDB's own full-text and vector figures are on [Benchmarks](../performance/benchmarks.md). Those are not a head-to-head comparison — see [how to read the numbers](./overview.md#how-to-read-the-numbers).
+## Capabilities SQLite has no built-in equivalent for
 
-## Durability and transactions
+- **Copy-on-Write database branching (`fork` / `diff` / `mergeFork`).** Spin up an isolated writable in-memory fork of a live database in microseconds with zero upfront page copying, let an AI agent run speculative mutations or tool calls, inspect a structured `GraphDiff`, and either discard the fork or merge it back atomically.
+- **One-call GraphRAG & Forward-Push Personalized PageRank.** `db.retrieveContext(...)` and `CALL algo.ppr(...)` fuse BM25 + HNSW seeds with hub-penalized graph diffusion, temporal validity filtering, and token-budgeted subgraph hydration in C/Zig.
+- **Durable streams, consumer offsets, and `AutoEmbedder`.** Graph mutations and named event streams live in the same WAL-backed B+Trees, allowing `ChangefeedWorker` and `AutoEmbedder` pipelines to react to writes with crash-safe consumer offsets and built-in feedback-loop suppression.
+- **Embedded Lattice Studio, MCP server & Prometheus metrics.** Run `lattice studio db.ltdb` for an instant local graph explorer, Context Lab, and slow-query profiler, or `lattice mcp db.ltdb` to expose knowledge-graph memory tools directly to Claude, Cursor, and MCP clients.
 
-Both engines are ACID with write-ahead logging and recover committed transactions after a crash. LatticeDB's crash tests simulate a crash by resetting the file header after a clean close; they do not kill a running process or tear data pages. LatticeDB's WAL, checkpointing, and recovery design is documented in [Architecture](../architecture/wal.md).
+## Durability and crash testing
 
-LatticeDB adds one thing SQLite has no equivalent for: [durable streams and changefeeds](../guides/durable-streams.md). Graph mutations can be consumed as an ordered, replayable log from inside the same file, which is useful when something downstream — an index, a cache, an embedding pipeline — needs to react to writes.
+Both engines provide full ACID transactions over a write-ahead log. LatticeDB's crash suite (`zig build crash-test`) runs deterministic power-loss simulations over a fault-injecting virtual filesystem (`FaultVfs` / `DiskModel`), cutting simulated disk power across unsynced writes, partial multi-frame WAL records, checkpoints, and format upgrades to verify that every committed transaction survives and every torn uncommitted write rolls back cleanly.
 
 ## Summary
 
-| | LatticeDB | SQLite |
+| Dimension | LatticeDB | SQLite |
 |---|---|---|
-| Best at | Hybrid retrieval, connected data in one query | Tabular data, universal deployment |
-| Query language | Cypher subset | SQL |
-| Vector search | Native HNSW | Extension, brute force |
-| Full-text search | Native BM25 | FTS5 extension |
-| Concurrency | Single writer, single process | Multi-reader, single writer |
-| Streams | Native | None |
-| Maturity | New | 25 years, everywhere |
-
-The honest framing: SQLite is a better general-purpose embedded database and will remain so. LatticeDB is a better embedded database for the specific shape of problem where relationships, semantics, and text all matter to the same query.
+| **Best at** | Connected data, hybrid BM25 + vector + graph retrieval, agent memory | Tabular OLTP, universal multi-process local storage |
+| **Query language** | Cypher (`EXPLAIN`, `PROFILE`, `rrf()`, `algo.ppr`) | SQL |
+| **Batch insert (1,000/txn, WAL + `fsync`)** | **2.09M/s** (`changefeed=off`) / **953K/s** (`changefeed=all`) | **1.82M/s** |
+| **100K Hybrid BM25 + Vector + 2-hop** | **0.34 ms** (native HNSW + BM25) | **25.1 ms** (FTS5 + brute-force vector scan) |
+| **CoW `fork` / `diff` / `merge`** | Native microsecond branching | None |
+| **Durable streams & CDC** | Native streams + `__lattice_changes` | None |
+| **Concurrency** | In-process multi-reader (`RwLock`), single writer | Multi-process multi-reader, single writer |
+| **Built-in tooling** | `lattice studio`, `lattice mcp`, `lattice backup`, `/metrics` | `sqlite3` CLI + vast third-party ecosystem |
+| **Maturity** | Modern Zig engine | 25+ years, deployed everywhere |

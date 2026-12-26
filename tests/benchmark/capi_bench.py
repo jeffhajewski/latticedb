@@ -76,13 +76,15 @@ CORE = [
      "point lookups, 100K nodes, warm"),
     ("traverse_10k", "traverse", ["--n", "10000", "--ops", "2000"], 5,
      lat("hop1_us") + lat("hop2_us") + lat("hop3_us") + lat("var1_5_us")
-     + lat("hop2_distinct_us") + lat("outgoing_capi_us")
-     + ["hop1_mean_count", "hop2_mean_count", "hop3_mean_count", "var1_5_mean_count"],
+     + lat("var1_5_distinct_us") + lat("hop2_distinct_us") + lat("outgoing_capi_us")
+     + ["hop1_mean_count", "hop2_mean_count", "hop3_mean_count", "var1_5_mean_count",
+        "var1_5_distinct_mean_count"],
      "Cypher traversals, 10K nodes / 50K edges"),
     ("traverse_100k", "traverse", ["--n", "100000", "--ops", "2000"], 5,
      lat("hop1_us") + lat("hop2_us") + lat("hop3_us") + lat("var1_5_us")
-     + lat("hop2_distinct_us") + lat("outgoing_capi_us")
-     + ["hop1_mean_count", "hop2_mean_count", "hop3_mean_count", "var1_5_mean_count"],
+     + lat("var1_5_distinct_us") + lat("hop2_distinct_us") + lat("outgoing_capi_us")
+     + ["hop1_mean_count", "hop2_mean_count", "hop3_mean_count", "var1_5_mean_count",
+        "var1_5_distinct_mean_count"],
      "Cypher traversals, 100K nodes / 500K edges"),
     ("fts_10k", "fts", ["--n", "10000", "--ops", "2000"], 5,
      lat("term1_us") + lat("term2_us") + ["term1_mean_hits", "term2_mean_hits",
@@ -101,6 +103,10 @@ OPTIONS = [
     ("batch_nodes_1000_normal", "batch_nodes",
      ["--ops", "200000", "--batch", "1000", "--sync", "normal"], 5,
      ["per_sec", "txn_us_p50"], "nodes in transactions of 1,000, sync_mode normal"),
+    ("batch_nodes_spec_1000_nocdc", "batch_nodes_spec",
+     ["--ops", "200000", "--batch", "1000", "--changefeed", "off"], 5,
+     ["per_sec", "txn_us_p50"],
+     "nodes in transactions of 1,000, lattice_batch_insert_nodes, changefeed off"),
     ("bulk_default", "bulk", ["--n", "1000000", "--degree", "2", "--batch", "10000"], 3,
      ["total_s", "nodes_s", "edges_s", "close_s", "file_mb", "peak_rss_mb"],
      "1M nodes + 2M edges, transactions of 10,000, defaults"),
@@ -156,14 +162,33 @@ SQLITE = [
      lat("cypher_uid_us"), "lookup by indexed uid, 100K rows"),
     ("sqlite_traverse_10k", "sqlite_traverse", ["--n", "10000", "--ops", "2000"], 5,
      lat("hop1_us") + lat("hop2_us") + lat("hop3_us") + lat("var1_5_us")
-     + lat("hop2_distinct_us")
-     + ["hop1_mean_count", "hop2_mean_count", "hop3_mean_count", "var1_5_mean_count"],
+     + lat("var1_5_distinct_us") + lat("hop2_distinct_us")
+     + ["hop1_mean_count", "hop2_mean_count", "hop3_mean_count", "var1_5_mean_count",
+        "var1_5_distinct_mean_count"],
      "joins / recursive CTE, 10K nodes / 50K edges"),
     ("sqlite_traverse_100k", "sqlite_traverse", ["--n", "100000", "--ops", "2000"], 5,
      lat("hop1_us") + lat("hop2_us") + lat("hop3_us") + lat("var1_5_us")
-     + lat("hop2_distinct_us")
-     + ["hop1_mean_count", "hop2_mean_count", "hop3_mean_count", "var1_5_mean_count"],
+     + lat("var1_5_distinct_us") + lat("hop2_distinct_us")
+     + ["hop1_mean_count", "hop2_mean_count", "hop3_mean_count", "var1_5_mean_count",
+        "var1_5_distinct_mean_count"],
      "joins / recursive CTE, 100K nodes / 500K edges"),
+]
+
+HYBRID = [
+    ("hybrid_10k", "hybrid", ["--n", "10000", "--ops", "500", "--batch", "1000"], 3,
+     lat("fts_us") + lat("vec_1hop_us") + lat("hybrid_2hop_us") + lat("graphrag_ctx_us")
+     + ["build_s", "file_mb"],
+     "LatticeDB hybrid BM25 + HNSW + 2-hop / GraphRAG context, 10K chunks"),
+    ("sqlite_hybrid_10k", "sqlite_hybrid", ["--n", "10000", "--ops", "500", "--batch", "1000"], 3,
+     lat("fts_us") + lat("vec_1hop_us") + lat("hybrid_2hop_us") + ["build_s", "file_mb"],
+     "SQLite FTS5 + C cosine scan + 2-hop SQL joins, 10K chunks"),
+    ("hybrid_100k", "hybrid", ["--n", "100000", "--ops", "200", "--batch", "1000"], 3,
+     lat("fts_us") + lat("vec_1hop_us") + lat("hybrid_2hop_us") + lat("graphrag_ctx_us")
+     + ["build_s", "file_mb"],
+     "LatticeDB hybrid BM25 + HNSW + 2-hop / GraphRAG context, 100K chunks"),
+    ("sqlite_hybrid_100k", "sqlite_hybrid", ["--n", "100000", "--ops", "200", "--batch", "1000"], 3,
+     lat("fts_us") + lat("vec_1hop_us") + lat("hybrid_2hop_us") + ["build_s", "file_mb"],
+     "SQLite FTS5 + C cosine scan + 2-hop SQL joins, 100K chunks"),
 ]
 
 SUITES = {
@@ -173,6 +198,7 @@ SUITES = {
     "vector-1m": VECTOR_1M,
     "vector-cache": VECTOR_CACHE,
     "sqlite": SQLITE,
+    "hybrid": HYBRID,
 }
 DEFAULT_SUITES = ["core", "options", "vector", "sqlite"]
 

@@ -811,6 +811,8 @@ static void wl_traverse(void) {
         {"hop3",
          "MATCH (a:Person {uid: $uid})-[:KNOWS]->()-[:KNOWS]->()-[:KNOWS]->(d) RETURN count(d)"},
         {"var1_5", "MATCH (a:Person {uid: $uid})-[:KNOWS*1..5]->(b) RETURN count(b)"},
+        {"var1_5_distinct",
+         "MATCH (a:Person {uid: $uid})-[:KNOWS*1..5]->(b) RETURN count(DISTINCT b)"},
         {"hop2_distinct",
          "MATCH (a:Person {uid: $uid})-[:KNOWS]->()-[:KNOWS]->(c) RETURN count(DISTINCT c)"},
     };
@@ -1420,6 +1422,13 @@ static void sqlite_traverse(int with_edges) {
          " SELECT k.dst, p.depth + 1 FROM p JOIN knows k ON k.src = p.node WHERE p.depth < 5)"
          " SELECT count(*) FROM p",
          1},
+        {"var1_5_distinct",
+         "WITH RECURSIVE p(node, depth) AS ("
+         " SELECT k.dst, 1 FROM person a JOIN knows k ON k.src = a.id WHERE a.uid = ?"
+         " UNION"
+         " SELECT k.dst, p.depth + 1 FROM p JOIN knows k ON k.src = p.node WHERE p.depth < 5)"
+         " SELECT count(DISTINCT node) FROM p",
+         1},
         {"hop2_distinct",
          "SELECT count(DISTINCT k2.dst) FROM person a JOIN knows k1 ON k1.src = a.id "
          "JOIN knows k2 ON k2.src = k1.dst WHERE a.uid = ?",
@@ -1442,6 +1451,558 @@ static void sqlite_traverse(int with_edges) {
     }
     printf("\n");
     sqlite3_close(db);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Hybrid Retrieval & GraphRAG: LatticeDB vs SQLite (FTS5 + C vec + joins)   */
+/* ------------------------------------------------------------------------ */
+
+typedef struct {
+    uint64_t id;
+    double score;
+} rrf_entry;
+
+static int rrf_fuse_top10(const uint64_t *fts_ids, int n_fts, const uint64_t *vec_ids, int n_vec,
+                          uint64_t *out_ids) {
+    rrf_entry cand[40];
+    int n_cand = 0;
+    for (int r = 0; r < n_fts; r++) {
+        cand[n_cand].id = fts_ids[r];
+        cand[n_cand].score = 1.0 / (60.0 + (double)(r + 1));
+        n_cand++;
+    }
+    for (int r = 0; r < n_vec; r++) {
+        uint64_t id = vec_ids[r];
+        double add = 1.0 / (60.0 + (double)(r + 1));
+        int found = 0;
+        for (int j = 0; j < n_cand; j++) {
+            if (cand[j].id == id) {
+                cand[j].score += add;
+                found = 1;
+                break;
+            }
+        }
+        if (!found && n_cand < 40) {
+            cand[n_cand].id = id;
+            cand[n_cand].score = add;
+            n_cand++;
+        }
+    }
+    /* Selection-sort top 10 by descending RRF score. */
+    int take = n_cand < 10 ? n_cand : 10;
+    for (int i = 0; i < take; i++) {
+        int best = i;
+        for (int j = i + 1; j < n_cand; j++) {
+            if (cand[j].score > cand[best].score) best = j;
+        }
+        if (best != i) {
+            rrf_entry tmp = cand[i];
+            cand[i] = cand[best];
+            cand[best] = tmp;
+        }
+        out_ids[i] = cand[i].id;
+    }
+    return take;
+}
+
+typedef struct {
+    lattice_database *db;
+    char (*qtexts)[64];
+    float *qvecs; /* nq * DIM */
+    long nq;
+} hyb_ctx;
+
+static int64_t op_hyb_fts(void *p, long i) {
+    hyb_ctx *c = p;
+    const char *qt = c->qtexts[i % c->nq];
+    lattice_fts_result *fr;
+    CHECK(lattice_fts_search(c->db, "Chunk", "text", qt, strlen(qt), 10, &fr));
+    int64_t cnt = lattice_fts_result_count(fr);
+    lattice_fts_result_free(fr);
+    return cnt;
+}
+
+static int64_t op_hyb_vec_1hop(void *p, long i) {
+    hyb_ctx *c = p;
+    const float *qv = c->qvecs + (i % c->nq) * DIM;
+    lattice_txn *txn;
+    CHECK(lattice_begin(c->db, LATTICE_TXN_READ_ONLY, &txn));
+    lattice_vector_result *vr;
+    CHECK(lattice_vector_search_txn(txn, qv, DIM, 10, 64, &vr));
+    uint32_t vn = lattice_vector_result_count(vr);
+    int64_t neighbors = 0;
+    for (uint32_t k = 0; k < vn; k++) {
+        lattice_node_id nid = 0;
+        float dist = 0;
+        CHECK(lattice_vector_result_get(vr, k, &nid, &dist));
+        lattice_edge_result *er;
+        CHECK(lattice_edge_get_outgoing(txn, nid, &er));
+        neighbors += lattice_edge_result_count(er);
+        lattice_edge_result_free(er);
+    }
+    lattice_vector_result_free(vr);
+    CHECK(lattice_commit(txn));
+    return neighbors;
+}
+
+static int64_t op_hyb_rrf_2hop(void *p, long i) {
+    hyb_ctx *c = p;
+    long qi = i % c->nq;
+    const char *qt = c->qtexts[qi];
+    const float *qv = c->qvecs + qi * DIM;
+
+    lattice_txn *txn;
+    CHECK(lattice_begin(c->db, LATTICE_TXN_READ_ONLY, &txn));
+
+    lattice_fts_result *fr;
+    CHECK(lattice_fts_search_txn(txn, "Chunk", "text", qt, strlen(qt), 20, &fr));
+    uint32_t fn = lattice_fts_result_count(fr);
+    uint64_t fts_ids[20];
+    if (fn > 20) fn = 20;
+    for (uint32_t k = 0; k < fn; k++) {
+        lattice_node_id nid = 0;
+        float sc = 0;
+        CHECK(lattice_fts_result_get(fr, k, &nid, &sc));
+        fts_ids[k] = nid;
+    }
+    lattice_fts_result_free(fr);
+
+    lattice_vector_result *vr;
+    CHECK(lattice_vector_search_txn(txn, qv, DIM, 20, 64, &vr));
+    uint32_t vn = lattice_vector_result_count(vr);
+    uint64_t vec_ids[20];
+    if (vn > 20) vn = 20;
+    for (uint32_t k = 0; k < vn; k++) {
+        lattice_node_id nid = 0;
+        float dist = 0;
+        CHECK(lattice_vector_result_get(vr, k, &nid, &dist));
+        vec_ids[k] = nid;
+    }
+    lattice_vector_result_free(vr);
+
+    uint64_t seeds[10];
+    int n_seeds = rrf_fuse_top10(fts_ids, (int)fn, vec_ids, (int)vn, seeds);
+    int64_t hop2 = 0;
+    for (int s = 0; s < n_seeds; s++) {
+        lattice_edge_result *er1;
+        CHECK(lattice_edge_get_outgoing(txn, seeds[s], &er1));
+        uint32_t c1 = lattice_edge_result_count(er1);
+        for (uint32_t e1 = 0; e1 < c1; e1++) {
+            lattice_node_id src1, dst1;
+            const char *t1;
+            uint32_t tl1;
+            CHECK(lattice_edge_result_get(er1, e1, &src1, &dst1, &t1, &tl1));
+            lattice_edge_result *er2;
+            CHECK(lattice_edge_get_outgoing(txn, dst1, &er2));
+            hop2 += lattice_edge_result_count(er2);
+            lattice_edge_result_free(er2);
+        }
+        lattice_edge_result_free(er1);
+    }
+
+    CHECK(lattice_commit(txn));
+    return hop2;
+}
+
+static int64_t op_hyb_graphrag_ctx(void *p, long i) {
+    hyb_ctx *c = p;
+    long qi = i % c->nq;
+    const char *qt = c->qtexts[qi];
+    const float *qv = c->qvecs + qi * DIM;
+
+    lattice_context_options copts;
+    memset(&copts, 0, sizeof copts);
+    copts.query_text = qt;
+    copts.query_text_len = strlen(qt);
+    copts.fts_label = "Chunk";
+    copts.fts_property = "text";
+    copts.query_vector = qv;
+    copts.query_vector_dims = DIM;
+    copts.damping = 0.85;
+    copts.epsilon = 1e-4;
+    copts.max_hops = 2;
+    copts.max_nodes = 20;
+    copts.max_tokens = 1500;
+    copts.penalize_hubs = true;
+
+    lattice_context_result *cr = NULL;
+    CHECK(lattice_retrieve_context(c->db, &copts, &cr));
+    uint32_t nodes = lattice_context_result_node_count(cr);
+    const char *txt = NULL;
+    size_t tlen = 0;
+    CHECK(lattice_context_result_text(cr, &txt, &tlen));
+    lattice_context_result_free(cr);
+    return (int64_t)nodes + (tlen > 0 ? 1 : 0);
+}
+
+static void build_hybrid_queries(const vgen *g, long nq, char (**qtexts_out)[64],
+                                 float **qvecs_out) {
+    char (*qtexts)[64] = malloc(sizeof(char[64]) * (size_t)nq);
+    float *qvecs = malloc(sizeof(float) * DIM * (size_t)nq);
+    uint64_t qr = opt.seed + 7;
+    for (long k = 0; k < nq; k++) {
+        char w1[8], w2[8];
+        vocab_word(20 + (long)rand_below(&qr, 1980), w1);
+        vocab_word(20 + (long)rand_below(&qr, 380), w2);
+        snprintf(qtexts[k], 64, "%s %s", w1, w2);
+        vgen_query(g, k, qvecs + k * DIM);
+    }
+    *qtexts_out = qtexts;
+    *qvecs_out = qvecs;
+}
+
+static void wl_hybrid(void) {
+    zipf_init();
+    vgen g;
+    vgen_init(&g, opt.n);
+    remove_db(opt.db);
+
+    lattice_database *db = open_db(1, 1, opt.cache_mb);
+    CHECK(lattice_node_fts_index_create(db, "Chunk", "text"));
+
+    lattice_node_id *ids = malloc(sizeof(lattice_node_id) * (size_t)opt.n);
+    float *vbuf = malloc(sizeof(float) * DIM * (size_t)opt.batch);
+    lattice_node_with_vector *vspecs = malloc(sizeof(lattice_node_with_vector) * (size_t)opt.batch);
+    char doc[FTS_WORDS_PER_DOC * 6 + 1];
+    uint64_t text_rng = opt.seed;
+
+    uint64_t t0 = now_ns();
+    long i = 0;
+    while (i < opt.n) {
+        long m = opt.n - i < opt.batch ? opt.n - i : opt.batch;
+        for (long k = 0; k < m; k++) {
+            vgen_vector(&g, i + k, vbuf + k * DIM);
+            vspecs[k].label = "Chunk";
+            vspecs[k].vector = vbuf + k * DIM;
+            vspecs[k].dimensions = DIM;
+        }
+        lattice_txn *txn;
+        uint32_t made = 0;
+        CHECK(lattice_begin(db, LATTICE_TXN_READ_WRITE, &txn));
+        CHECK(lattice_batch_insert(txn, vspecs, (uint32_t)m, ids + i, &made));
+        for (long k = 0; k < m; k++) {
+            size_t len = 0;
+            for (int w = 0; w < FTS_WORDS_PER_DOC; w++) {
+                if (w) doc[len++] = ' ';
+                len += (size_t)vocab_word(zipf_sample(&text_rng), doc + len);
+            }
+            lattice_value tv = str_value(doc, len);
+            CHECK(lattice_node_set_property(txn, ids[i + k], "text", &tv));
+        }
+        CHECK(lattice_commit(txn));
+        i += m;
+    }
+    uint64_t edge_rng = opt.seed + 11;
+    load_edges(db, ids, opt.n, opt.degree, 10000, &edge_rng);
+    double load_s = (double)(now_ns() - t0) / 1e9;
+    CHECK(lattice_close(db));
+
+    db = open_db(0, 1, opt.cache_mb);
+    long nq = opt.ops;
+    char (*qtexts)[64];
+    float *qvecs;
+    build_hybrid_queries(&g, nq, &qtexts, &qvecs);
+    hyb_ctx c = {.db = db, .qtexts = qtexts, .qvecs = qvecs, .nq = nq};
+    long warm = opt.warmup < 0 ? 50 : opt.warmup;
+
+    printf("RESULT workload=hybrid n=%ld degree=%ld ops=%ld", opt.n, opt.degree, opt.ops);
+    print_common();
+    printf(" build_s=%.2f file_mb=%.1f", load_s, db_files_mb(opt.db));
+
+    stats st_fts = time_ops(op_hyb_fts, &c, warm, 1, NULL);
+    print_stats("fts_us", st_fts);
+
+    stats st_v1 = time_ops(op_hyb_vec_1hop, &c, warm, 1, NULL);
+    print_stats("vec_1hop_us", st_v1);
+
+    stats st_h2 = time_ops(op_hyb_rrf_2hop, &c, warm, 1, NULL);
+    print_stats("hybrid_2hop_us", st_h2);
+
+    stats st_ctx = time_ops(op_hyb_graphrag_ctx, &c, warm, 1, NULL);
+    print_stats("graphrag_ctx_us", st_ctx);
+
+    printf(" peak_rss_mb=%.1f\n", peak_rss_mb());
+    CHECK(lattice_close(db));
+    free(qvecs);
+    free(qtexts);
+    free(vspecs);
+    free(vbuf);
+    free(ids);
+    free(g.centres);
+}
+
+/* Compiled C cosine distance over 128-d float32 blobs (unit vectors: 1 - dot). */
+static void sq_cosine_dist(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    if (argc != 2) {
+        sqlite3_result_null(ctx);
+        return;
+    }
+    int b0 = sqlite3_value_bytes(argv[0]);
+    int b1 = sqlite3_value_bytes(argv[1]);
+    if (b0 != (int)(DIM * sizeof(float)) || b1 != (int)(DIM * sizeof(float))) {
+        sqlite3_result_null(ctx);
+        return;
+    }
+    const float *v0 = (const float *)sqlite3_value_blob(argv[0]);
+    const float *v1 = (const float *)sqlite3_value_blob(argv[1]);
+    float dot = 0.0f;
+    for (int d = 0; d < DIM; d++) dot += v0[d] * v1[d];
+    sqlite3_result_double(ctx, 1.0 - (double)dot);
+}
+
+typedef struct {
+    sqlite3 *db;
+    sqlite3_stmt *st_fts10;
+    sqlite3_stmt *st_fts20;
+    sqlite3_stmt *st_vec10;
+    sqlite3_stmt *st_vec20;
+    sqlite3_stmt *st_hop1;
+    sqlite3_stmt *st_hop2;
+    char (*qtexts)[64];
+    float *qvecs;
+    long nq;
+} sq_hyb_ctx;
+
+static int64_t op_sq_hyb_fts(void *p, long i) {
+    sq_hyb_ctx *c = p;
+    const char *qt = c->qtexts[i % c->nq];
+    sqlite3_exec(c->db, "BEGIN", NULL, NULL, NULL);
+    sqlite3_bind_text(c->st_fts10, 1, qt, -1, SQLITE_STATIC);
+    int64_t cnt = 0;
+    int rc;
+    while ((rc = sqlite3_step(c->st_fts10)) == SQLITE_ROW) cnt++;
+    sq_check(c->db, rc, "fts10");
+    sqlite3_reset(c->st_fts10);
+    sqlite3_exec(c->db, "COMMIT", NULL, NULL, NULL);
+    return cnt;
+}
+
+static int64_t op_sq_hyb_vec_1hop(void *p, long i) {
+    sq_hyb_ctx *c = p;
+    const float *qv = c->qvecs + (i % c->nq) * DIM;
+    sqlite3_exec(c->db, "BEGIN", NULL, NULL, NULL);
+    sqlite3_bind_blob(c->st_vec10, 1, qv, (int)(DIM * sizeof(float)), SQLITE_STATIC);
+    uint64_t top_ids[10];
+    int vn = 0;
+    int rc;
+    while ((rc = sqlite3_step(c->st_vec10)) == SQLITE_ROW && vn < 10) {
+        top_ids[vn++] = (uint64_t)sqlite3_column_int64(c->st_vec10, 0);
+    }
+    sq_check(c->db, rc, "vec10");
+    sqlite3_reset(c->st_vec10);
+
+    int64_t neighbors = 0;
+    for (int k = 0; k < vn; k++) {
+        sqlite3_bind_int64(c->st_hop1, 1, (sqlite3_int64)top_ids[k]);
+        if (sqlite3_step(c->st_hop1) == SQLITE_ROW) {
+            neighbors += sqlite3_column_int64(c->st_hop1, 0);
+        }
+        sqlite3_reset(c->st_hop1);
+    }
+    sqlite3_exec(c->db, "COMMIT", NULL, NULL, NULL);
+    return neighbors;
+}
+
+static int64_t op_sq_hyb_rrf_2hop(void *p, long i) {
+    sq_hyb_ctx *c = p;
+    long qi = i % c->nq;
+    const char *qt = c->qtexts[qi];
+    const float *qv = c->qvecs + qi * DIM;
+
+    sqlite3_exec(c->db, "BEGIN", NULL, NULL, NULL);
+
+    sqlite3_bind_text(c->st_fts20, 1, qt, -1, SQLITE_STATIC);
+    uint64_t fts_ids[20];
+    int fn = 0, rc;
+    while ((rc = sqlite3_step(c->st_fts20)) == SQLITE_ROW && fn < 20) {
+        fts_ids[fn++] = (uint64_t)sqlite3_column_int64(c->st_fts20, 0);
+    }
+    sq_check(c->db, rc, "fts20");
+    sqlite3_reset(c->st_fts20);
+
+    sqlite3_bind_blob(c->st_vec20, 1, qv, (int)(DIM * sizeof(float)), SQLITE_STATIC);
+    uint64_t vec_ids[20];
+    int vn = 0;
+    while ((rc = sqlite3_step(c->st_vec20)) == SQLITE_ROW && vn < 20) {
+        vec_ids[vn++] = (uint64_t)sqlite3_column_int64(c->st_vec20, 0);
+    }
+    sq_check(c->db, rc, "vec20");
+    sqlite3_reset(c->st_vec20);
+
+    uint64_t seeds[10];
+    int n_seeds = rrf_fuse_top10(fts_ids, fn, vec_ids, vn, seeds);
+    int64_t hop2 = 0;
+    for (int s = 0; s < n_seeds; s++) {
+        sqlite3_bind_int64(c->st_hop2, 1, (sqlite3_int64)seeds[s]);
+        if (sqlite3_step(c->st_hop2) == SQLITE_ROW) {
+            hop2 += sqlite3_column_int64(c->st_hop2, 0);
+        }
+        sqlite3_reset(c->st_hop2);
+    }
+
+    sqlite3_exec(c->db, "COMMIT", NULL, NULL, NULL);
+    return hop2;
+}
+
+static sqlite3 *sq_open_hybrid(int fresh) {
+    if (fresh) remove_db(opt.db);
+    sqlite3 *db;
+    if (sqlite3_open(opt.db, &db) != SQLITE_OK) {
+        fprintf(stderr, "capi_bench: sqlite open failed\n");
+        exit(2);
+    }
+    sq_exec(db, "PRAGMA journal_mode=WAL");
+    sq_exec(db, strcmp(opt.sync, "normal") == 0 ? "PRAGMA synchronous=NORMAL"
+                                                : "PRAGMA synchronous=FULL");
+    sq_exec(db, "PRAGMA fullfsync=OFF");
+    sq_exec(db, "PRAGMA checkpoint_fullfsync=OFF");
+    sq_exec(db, "PRAGMA cache_size=-102400");
+    sq_check(db,
+             sqlite3_create_function(db, "cosine_dist", 2,
+                                     SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, sq_cosine_dist,
+                                     NULL, NULL),
+             "create_function cosine_dist");
+    if (fresh) {
+        sq_exec(db, "CREATE TABLE chunk(id INTEGER PRIMARY KEY, text TEXT NOT NULL, vec BLOB NOT NULL)");
+        sq_exec(db, "CREATE VIRTUAL TABLE chunk_fts USING fts5(text, content='chunk', content_rowid='id')");
+        sq_exec(db, "CREATE TABLE knows(src INTEGER NOT NULL, dst INTEGER NOT NULL)");
+        sq_exec(db, "CREATE INDEX knows_src ON knows(src)");
+    }
+    return db;
+}
+
+static void sqlite_hybrid(void) {
+    zipf_init();
+    vgen g;
+    vgen_init(&g, opt.n);
+    sqlite3 *db = sq_open_hybrid(1);
+
+    sqlite3_stmt *ins_chunk, *ins_fts, *ins_edge;
+    sq_check(db, sqlite3_prepare_v2(db, "INSERT INTO chunk(id, text, vec) VALUES(?1, ?2, ?3)", -1, &ins_chunk, NULL), "prep chunk");
+    sq_check(db, sqlite3_prepare_v2(db, "INSERT INTO chunk_fts(rowid, text) VALUES(?1, ?2)", -1, &ins_fts, NULL), "prep fts");
+    sq_check(db, sqlite3_prepare_v2(db, "INSERT INTO knows(src, dst) VALUES(?1, ?2)", -1, &ins_edge, NULL), "prep edge");
+
+    char doc[FTS_WORDS_PER_DOC * 6 + 1];
+    float vec[DIM];
+    uint64_t text_rng = opt.seed;
+
+    uint64_t t0 = now_ns();
+    long i = 0;
+    while (i < opt.n) {
+        sq_exec(db, "BEGIN");
+        for (long k = 0; k < opt.batch && i < opt.n; k++, i++) {
+            size_t len = 0;
+            for (int w = 0; w < FTS_WORDS_PER_DOC; w++) {
+                if (w) doc[len++] = ' ';
+                len += (size_t)vocab_word(zipf_sample(&text_rng), doc + len);
+            }
+            vgen_vector(&g, i, vec);
+            sqlite3_int64 rowid = (sqlite3_int64)(i + 1);
+
+            sqlite3_bind_int64(ins_chunk, 1, rowid);
+            sqlite3_bind_text(ins_chunk, 2, doc, (int)len, SQLITE_STATIC);
+            sqlite3_bind_blob(ins_chunk, 3, vec, (int)(DIM * sizeof(float)), SQLITE_STATIC);
+            sq_check(db, sqlite3_step(ins_chunk), "ins_chunk");
+            sqlite3_reset(ins_chunk);
+
+            sqlite3_bind_int64(ins_fts, 1, rowid);
+            sqlite3_bind_text(ins_fts, 2, doc, (int)len, SQLITE_STATIC);
+            sq_check(db, sqlite3_step(ins_fts), "ins_fts");
+            sqlite3_reset(ins_fts);
+        }
+        sq_exec(db, "COMMIT");
+    }
+
+    uint64_t edge_rng = opt.seed + 11;
+    long total_edges = opt.n * opt.degree, done = 0;
+    while (done < total_edges) {
+        sq_exec(db, "BEGIN");
+        for (long k = 0; k < 10000 && done < total_edges; k++, done++) {
+            long src = done / opt.degree;
+            long dst = (long)rand_below(&edge_rng, (uint64_t)(opt.n - 1));
+            if (dst >= src) dst++;
+            sqlite3_bind_int64(ins_edge, 1, src + 1);
+            sqlite3_bind_int64(ins_edge, 2, dst + 1);
+            sq_check(db, sqlite3_step(ins_edge), "ins_edge");
+            sqlite3_reset(ins_edge);
+        }
+        sq_exec(db, "COMMIT");
+    }
+    sqlite3_finalize(ins_chunk);
+    sqlite3_finalize(ins_fts);
+    sqlite3_finalize(ins_edge);
+    sq_exec(db, "ANALYZE");
+    double load_s = (double)(now_ns() - t0) / 1e9;
+    sqlite3_close(db);
+
+    db = sq_open_hybrid(0);
+    long nq = opt.ops;
+    char (*qtexts)[64];
+    float *qvecs;
+    build_hybrid_queries(&g, nq, &qtexts, &qvecs);
+
+    sq_hyb_ctx c;
+    memset(&c, 0, sizeof c);
+    c.db = db;
+    c.qtexts = qtexts;
+    c.qvecs = qvecs;
+    c.nq = nq;
+    sq_check(db,
+             sqlite3_prepare_v2(db,
+                                "SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH ?1 "
+                                "ORDER BY bm25(chunk_fts) LIMIT 10",
+                                -1, &c.st_fts10, NULL),
+             "prep fts10");
+    sq_check(db,
+             sqlite3_prepare_v2(db,
+                                "SELECT rowid FROM chunk_fts WHERE chunk_fts MATCH ?1 "
+                                "ORDER BY bm25(chunk_fts) LIMIT 20",
+                                -1, &c.st_fts20, NULL),
+             "prep fts20");
+    sq_check(db,
+             sqlite3_prepare_v2(db, "SELECT id FROM chunk ORDER BY cosine_dist(vec, ?1) ASC LIMIT 10",
+                                -1, &c.st_vec10, NULL),
+             "prep vec10");
+    sq_check(db,
+             sqlite3_prepare_v2(db, "SELECT id FROM chunk ORDER BY cosine_dist(vec, ?1) ASC LIMIT 20",
+                                -1, &c.st_vec20, NULL),
+             "prep vec20");
+    sq_check(db,
+             sqlite3_prepare_v2(db, "SELECT count(*) FROM knows WHERE src = ?1", -1, &c.st_hop1, NULL),
+             "prep hop1");
+    sq_check(db,
+             sqlite3_prepare_v2(db,
+                                "SELECT count(*) FROM knows k1 JOIN knows k2 ON k2.src = k1.dst "
+                                "WHERE k1.src = ?1",
+                                -1, &c.st_hop2, NULL),
+             "prep hop2");
+
+    long warm = opt.warmup < 0 ? 50 : opt.warmup;
+    printf("RESULT workload=sqlite_hybrid n=%ld degree=%ld ops=%ld", opt.n, opt.degree, opt.ops);
+    print_sqlite_common();
+    printf(" build_s=%.2f file_mb=%.1f", load_s, db_files_mb(opt.db));
+
+    stats st_fts = time_ops(op_sq_hyb_fts, &c, warm, 1, NULL);
+    print_stats("fts_us", st_fts);
+
+    stats st_v1 = time_ops(op_sq_hyb_vec_1hop, &c, warm, 1, NULL);
+    print_stats("vec_1hop_us", st_v1);
+
+    stats st_h2 = time_ops(op_sq_hyb_rrf_2hop, &c, warm, 1, NULL);
+    print_stats("hybrid_2hop_us", st_h2);
+
+    printf(" peak_rss_mb=%.1f\n", peak_rss_mb());
+
+    sqlite3_finalize(c.st_fts10);
+    sqlite3_finalize(c.st_fts20);
+    sqlite3_finalize(c.st_vec10);
+    sqlite3_finalize(c.st_vec20);
+    sqlite3_finalize(c.st_hop1);
+    sqlite3_finalize(c.st_hop2);
+    sqlite3_close(db);
+    free(qvecs);
+    free(qtexts);
+    free(g.centres);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -1501,6 +2062,7 @@ int main(int argc, char **argv) {
     else if (strcmp(w, "lookup") == 0) wl_lookup();
     else if (strcmp(w, "traverse") == 0) wl_traverse();
     else if (strcmp(w, "fts") == 0) wl_fts();
+    else if (strcmp(w, "hybrid") == 0) wl_hybrid();
     else if (strcmp(w, "vector_build") == 0) {
         wl_vector_build();
         opt.keep = 1;
@@ -1509,6 +2071,7 @@ int main(int argc, char **argv) {
     else if (strcmp(w, "sqlite_batch_nodes") == 0) sqlite_batch_nodes();
     else if (strcmp(w, "sqlite_lookup") == 0) sqlite_traverse(0);
     else if (strcmp(w, "sqlite_traverse") == 0) sqlite_traverse(1);
+    else if (strcmp(w, "sqlite_hybrid") == 0) sqlite_hybrid();
     else usage();
     fflush(stdout);
     if (!opt.keep) {

@@ -586,25 +586,26 @@ footer .footer-links {
     <h2>Built for speed</h2>
     <div class="stats-grid">
       <div class="stat-card">
-        <div class="stat-number">0.22<span class="stat-unit"> &micro;s</span></div>
+        <div class="stat-number">0.24<span class="stat-unit"> &micro;s</span></div>
         <div class="stat-label">Property read by node id</div>
       </div>
       <div class="stat-card">
-        <div class="stat-number">8.8<span class="stat-unit"> &micro;s</span></div>
-        <div class="stat-label">2-hop Cypher traversal @ 100K nodes</div>
+        <div class="stat-number">2.09<span class="stat-unit">M/s</span></div>
+        <div class="stat-label">Durable batch node inserts (WAL + fsync)</div>
       </div>
       <div class="stat-card">
-        <div class="stat-number">122<span class="stat-unit"> &micro;s</span></div>
-        <div class="stat-label">10-NN vector search @ 100K, 98% recall</div>
+        <div class="stat-number">338<span class="stat-unit"> &micro;s</span></div>
+        <div class="stat-label">Hybrid BM25 + HNSW + 2-hop @ 100K</div>
       </div>
       <div class="stat-card">
-        <div class="stat-number">44<span class="stat-unit"> &micro;s</span></div>
-        <div class="stat-label">Durable commit, fsynced</div>
+        <div class="stat-number">39.8<span class="stat-unit"> &micro;s</span></div>
+        <div class="stat-label">Single-row durable commit, fsynced</div>
       </div>
     </div>
     <p class="stats-note">
-      Medians for 0.17.0, measured through the public C API with the default settings on an
-      Apple M5. <a href="https://docs.latticedb.org/performance/benchmarks">Method, spreads and full tables</a>.
+      Medians for 0.21, measured through the public C API on an Apple M5 (<code>2.09M/s</code> with
+      <code>changefeed=off</code>; <code>953K/s</code> with 4 durable CDC events/node).
+      <a href="https://docs.latticedb.org/performance/benchmarks">Method, spreads and full tables</a>.
     </p>
   </div>
 </section>
@@ -612,36 +613,57 @@ footer .footer-links {
 <!-- Competitive Comparison -->
 <section class="comparison">
   <div class="container">
-    <h2>How it compares</h2>
+    <h2>How LatticeDB stacks up</h2>
 
-    <h3>LatticeDB and SQLite, same machine, same durability</h3>
+    <h3>1. Head-to-head with SQLite &mdash; same machine, same WAL + fsync durability</h3>
     <div class="table-wrapper">
       <table>
         <thead>
-          <tr><th>Operation</th><th>LatticeDB</th><th>SQLite</th></tr>
+          <tr><th>Workload (Apple M5, 100 MB cache)</th><th>LatticeDB 0.21</th><th>SQLite 3.51</th><th>Result</th></tr>
         </thead>
         <tbody>
-          <tr><td>One-row durable commit</td><td>44 &micro;s</td><td>42 &micro;s</td></tr>
-          <tr><td>Inserts, 1,000 per transaction</td><td>408K nodes/s</td><td>1.85M rows/s</td></tr>
-          <tr><td>Lookup by an indexed property, 100K rows</td><td>2.3 &micro;s</td><td>3.0 &micro;s</td></tr>
-          <tr><td>2-hop count, 100K nodes</td><td>8.8 &micro;s</td><td>8.9 &micro;s</td></tr>
-          <tr><td>3-hop count, 100K nodes</td><td>21 &micro;s</td><td>29 &micro;s</td></tr>
-          <tr><td>Paths of 1 to 5 hops, 100K nodes</td><td>600 &micro;s</td><td>1,361 &micro;s</td></tr>
+          <tr><td>Single-row durable commit (p50)</td><td>39.8 &micro;s</td><td>37.5 &micro;s</td><td>Parity</td></tr>
+          <tr class="highlight"><td>Batch inserts, 1,000/txn (WAL + fsync, no CDC)</td><td>2.09M nodes/s</td><td>1.82M rows/s</td><td>1.15&times; faster (953K/s w/ 4 CDC events/node)</td></tr>
+          <tr><td>Indexed point lookup @ 100K (p50)</td><td>2.5 &micro;s</td><td>2.8 &micro;s</td><td>Parity (0.24 &micro;s direct C API)</td></tr>
+          <tr><td>2-hop count / 2-hop DISTINCT @ 100K (p50)</td><td>9.7 &micro;s / 8.0 &micro;s</td><td>9.3 &micro;s / 18.2 &micro;s</td><td>2.3&times; faster on DISTINCT</td></tr>
+          <tr class="highlight"><td>1..5-hop DISTINCT reachability @ 100K (p50)</td><td>919 &micro;s</td><td>3,168 &micro;s</td><td>3.45&times; faster (O(V+E) BFS vs CTE)</td></tr>
+          <tr><td>BM25 full-text top-10 @ 100K (p50)</td><td>92 &micro;s</td><td>133 &micro;s (FTS5)</td><td>1.45&times; faster</td></tr>
+          <tr class="highlight"><td>128-d Vector top-10 + 1-hop graph @ 100K (p50)</td><td>160 &micro;s</td><td>23,103 &micro;s</td><td>144&times; faster (VSQ8/f32 HNSW vs scan)</td></tr>
+          <tr class="highlight"><td>Hybrid BM25 + Vector + RRF + 2-hop @ 100K (p50)</td><td>338 &micro;s</td><td>25,072 &micro;s</td><td>74&times; faster (12.1 ms w/ Local PPR + prompt)</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>2. One portable file instead of four stitched local stores</h3>
+    <div class="table-wrapper">
+      <table>
+        <thead>
+          <tr><th>Capability</th><th>LatticeDB</th><th>SQLite + extensions</th><th>LanceDB / Chroma</th><th>LadybugDB (ex-K&ugrave;zu)</th><th>Neo4j</th></tr>
+        </thead>
+        <tbody>
+          <tr class="highlight"><td>Deployment</td><td>1 embedded file</td><td>1 file + extensions</td><td>Embedded dir / server</td><td>Embedded OLAP dir</td><td>JVM server cluster</td></tr>
+          <tr><td>Property graph &amp; Cypher</td><td>Native OLTP + BFS</td><td>SQL joins / CTEs</td><td>None</td><td>Columnar OLAP</td><td>Full Cypher + APOC</td></tr>
+          <tr><td>ANN vector search</td><td>VSQ8 + exact f32 HNSW</td><td>Brute-force scan</td><td>IVF-PQ / HNSW</td><td>Native HNSW</td><td>Native HNSW</td></tr>
+          <tr><td>BM25 + fuzzy text search</td><td>Native</td><td>FTS5 extension</td><td>Native / sparse</td><td>Native</td><td>Lucene</td></tr>
+          <tr class="highlight"><td>One-call GraphRAG &amp; Local PPR</td><td>Built-in retrieveContext</td><td>DIY app code</td><td>Flat reranking only</td><td>DIY app code</td><td>GDS server plugin</td></tr>
+          <tr class="highlight"><td>CoW fork / diff / ACID merge</td><td>Microsecond in-memory</td><td>File copy only</td><td>Dataset versions</td><td>None</td><td>None</td></tr>
+          <tr><td>Durable streams &amp; CDC</td><td>Native in same WAL</td><td>Triggers / polling</td><td>None</td><td>None</td><td>Enterprise CDC</td></tr>
+          <tr><td>Studio UI, MCP &amp; Prometheus</td><td>Built into CLI binary</td><td>External tools</td><td>External tools</td><td>Separate UI</td><td>Browser / Bloom / Ops</td></tr>
         </tbody>
       </table>
     </div>
 
     <p class="compare-note">
-      Medians, each database through its own C API: LatticeDB 0.17.0 with its defaults
-      (the insert row is 0.19.0, with SQLite measured again beside it),
-      SQLite 3.51.0 with WAL and <code>synchronous=FULL</code>, joins on indexed columns
-      and a recursive CTE for the last row. SQLite is level on short traversals and
-      several times faster at bulk inserts; LatticeDB is about twice as fast on long
-      paths. <a href="https://docs.latticedb.org/performance/benchmarks">How it was measured</a>.
-      Other systems' published figures are cited in the docs, apart from these
-      measurements, with an honest account of what each alternative does better:
+      Every SQLite number above is reproduced from one C benchmark binary
+      (<code>zig build capi-benchmark -- --suite core --suite options --suite sqlite --suite hybrid</code>).
+      SQLite builds unindexed vector blobs faster (<code>1.3 s</code> / <code>126 MB</code> vs
+      <code>43.5 s</code> / <code>324 MB</code> for LatticeDB's HNSW + positional BM25 + CDC @ 100K) and
+      supports multi-process writers/readers; LatticeDB invests at index time for sub-millisecond hybrid
+      retrieval in a single owning process.
+      <a href="https://docs.latticedb.org/performance/competitive-analysis">Full methodology &amp; trade-offs</a>:
     </p>
     <div class="compare-links">
+      <a href="https://docs.latticedb.org/comparisons/overview">Landscape overview</a>
       <a href="https://docs.latticedb.org/comparisons/vs-sqlite">vs SQLite</a>
       <a href="https://docs.latticedb.org/comparisons/vs-kuzu">vs K&ugrave;zu / LadybugDB</a>
       <a href="https://docs.latticedb.org/comparisons/vs-neo4j">vs Neo4j</a>

@@ -5055,3 +5055,58 @@ test "c_api: lattice_database_fork parallel speculative branches over disk datab
     for (threads) |th| th.join();
     for (workers) |w| try std.testing.expect(w.ok);
 }
+
+test "c_api: observability metrics exporters slow-query recorder and fork diff/merge" {
+    var db: ?*lattice_database = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_open(":memory:", null, &db));
+    defer _ = c_api.lattice_close(db);
+
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_database_set_slow_query_threshold_us(db, 0));
+
+    const create_q = "CREATE (a:Task {title: 'alpha'}) RETURN id(a)";
+    var packed_res: ?*c_api.lattice_packed_result = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_database_query_packed(db, create_q.ptr, create_q.len, null, 0, &packed_res));
+    c_api.lattice_packed_result_free(packed_res);
+
+    // Fork, mutate fork, diff, and merge back via C API
+    var fork_db: ?*lattice_database = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_database_fork(db, &fork_db));
+    defer _ = c_api.lattice_close(fork_db);
+
+    const fork_q = "MATCH (a:Task {title: 'alpha'}) SET a.done = true CREATE (b:Task {title: 'beta'})-[:NEXT]->(a)";
+    var fork_res: ?*c_api.lattice_packed_result = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_database_query_packed(fork_db, fork_q.ptr, fork_q.len, null, 0, &fork_res));
+    c_api.lattice_packed_result_free(fork_res);
+
+    var diff_ptr: [*c]u8 = null;
+    var diff_len: usize = 0;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_database_diff_json(fork_db, db, &diff_ptr, &diff_len));
+    defer c_api.lattice_free_string(diff_ptr);
+    try std.testing.expect(diff_len > 20);
+    try std.testing.expect(std.mem.indexOf(u8, diff_ptr[0..diff_len], "\"nodes_added\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diff_ptr[0..diff_len], "\"nodes_modified\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diff_ptr[0..diff_len], "\"edges_added\":1") != null);
+
+    var stats: c_api.lattice_merge_stats = .{};
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_database_merge_fork(db, fork_db, &stats));
+    try std.testing.expectEqual(@as(u64, 1), stats.nodes_added);
+    try std.testing.expectEqual(@as(u64, 1), stats.nodes_modified);
+    try std.testing.expectEqual(@as(u64, 1), stats.edges_added);
+
+    // Metrics JSON & Prometheus C API
+    var m_json: [*c]u8 = null;
+    var m_json_len: usize = 0;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_database_metrics_json(db, &m_json, &m_json_len));
+    defer c_api.lattice_free_string(m_json);
+    try std.testing.expect(std.mem.indexOf(u8, m_json[0..m_json_len], "\"nodes\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, m_json[0..m_json_len], "\"slow_queries\":[{") != null);
+
+    var m_prom: [*c]u8 = null;
+    var m_prom_len: usize = 0;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_database_metrics_prometheus(db, &m_prom, &m_prom_len));
+    defer c_api.lattice_free_string(m_prom);
+    try std.testing.expect(std.mem.indexOf(u8, m_prom[0..m_prom_len], "lattice_graph_nodes 2\n") != null);
+
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_database_clear_slow_queries(db));
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_database_metrics_reset(db));
+}

@@ -2067,6 +2067,119 @@ pub export fn lattice_database_fork(
     return adoptDatabase(forked_db, out);
 }
 
+pub const lattice_merge_stats = extern struct {
+    nodes_added: u64 = 0,
+    nodes_modified: u64 = 0,
+    nodes_deleted: u64 = 0,
+    edges_added: u64 = 0,
+    edges_modified: u64 = 0,
+    edges_deleted: u64 = 0,
+};
+
+pub export fn lattice_database_diff_json(
+    branch_db: ?*lattice_database,
+    base_db: ?*lattice_database,
+    json_out: ?*[*c]u8,
+    len_out: ?*usize,
+) lattice_error {
+    const out = json_out orelse return .err_invalid_arg;
+    out.* = null;
+    if (len_out) |l| l.* = 0;
+
+    const branch_handle = acquireDb(branch_db) orelse return .err_invalid_arg;
+    defer releaseDb(branch_handle);
+    const base_handle = acquireDb(base_db) orelse return .err_invalid_arg;
+    defer releaseDb(base_handle);
+
+    if (branch_handle == base_handle) {
+        branch_handle.rwlock.lockShared();
+    } else if (@intFromPtr(branch_handle) < @intFromPtr(base_handle)) {
+        branch_handle.rwlock.lockShared();
+        base_handle.rwlock.lockShared();
+    } else {
+        base_handle.rwlock.lockShared();
+        branch_handle.rwlock.lockShared();
+    }
+    defer {
+        if (branch_handle == base_handle) {
+            branch_handle.rwlock.unlockShared();
+        } else if (@intFromPtr(branch_handle) < @intFromPtr(base_handle)) {
+            base_handle.rwlock.unlockShared();
+            branch_handle.rwlock.unlockShared();
+        } else {
+            branch_handle.rwlock.unlockShared();
+            base_handle.rwlock.unlockShared();
+        }
+    }
+
+    const branch_active = ensureActiveDbLocked(branch_handle);
+    if (branch_active != .ok) return branch_active;
+    const base_active = ensureActiveDbLocked(base_handle);
+    if (base_active != .ok) return base_active;
+
+    const raw_json = branch_handle.db.diffJsonFrom(global_allocator, base_handle.db) catch |err| {
+        return mapDatabaseError(err);
+    };
+    defer global_allocator.free(raw_json);
+
+    const owned_z = global_allocator.dupeZ(u8, raw_json) catch return .err_out_of_memory;
+    out.* = owned_z.ptr;
+    if (len_out) |l| l.* = owned_z.len;
+    return .ok;
+}
+
+pub export fn lattice_database_merge_fork(
+    target_db: ?*lattice_database,
+    fork_db: ?*lattice_database,
+    stats_out: ?*lattice_merge_stats,
+) lattice_error {
+    if (stats_out) |s| s.* = .{};
+
+    const target_handle = acquireDb(target_db) orelse return .err_invalid_arg;
+    defer releaseDb(target_handle);
+    const fork_handle = acquireDb(fork_db) orelse return .err_invalid_arg;
+    defer releaseDb(fork_handle);
+
+    if (target_handle == fork_handle) return .err_invalid_arg;
+
+    if (@intFromPtr(target_handle) < @intFromPtr(fork_handle)) {
+        target_handle.rwlock.lock();
+        fork_handle.rwlock.lockShared();
+    } else {
+        fork_handle.rwlock.lockShared();
+        target_handle.rwlock.lock();
+    }
+    defer {
+        if (@intFromPtr(target_handle) < @intFromPtr(fork_handle)) {
+            fork_handle.rwlock.unlockShared();
+            target_handle.rwlock.unlock();
+        } else {
+            target_handle.rwlock.unlock();
+            fork_handle.rwlock.unlockShared();
+        }
+    }
+
+    const target_active = ensureActiveDbLocked(target_handle);
+    if (target_active != .ok) return target_active;
+    const fork_active = ensureActiveDbLocked(fork_handle);
+    if (fork_active != .ok) return fork_active;
+
+    const stats = target_handle.db.mergeFork(global_allocator, fork_handle.db) catch |err| {
+        return mapDatabaseError(err);
+    };
+    if (stats_out) |s| {
+        s.* = .{
+            .nodes_added = stats.nodes_added,
+            .nodes_modified = stats.nodes_modified,
+            .nodes_deleted = stats.nodes_deleted,
+            .edges_added = stats.edges_added,
+            .edges_modified = stats.edges_modified,
+            .edges_deleted = stats.edges_deleted,
+        };
+    }
+    return .ok;
+}
+
 /// Wake every `lattice_stream_read` waiting on this database and wait for them
 /// to leave, so the database is not freed under them. Called by close with
 /// `mutex` held and the handle already marked closed, which is what the
@@ -5935,6 +6048,108 @@ pub export fn lattice_query_cache_stats(
     if (hits_out) |p| p.* = stats.hits;
     if (misses_out) |p| p.* = stats.misses;
 
+    return .ok;
+}
+
+// ============================================================================
+// Engine Observability, Prometheus Export & Slow-Query Flight Recorder
+// ============================================================================
+
+pub export fn lattice_database_metrics_json(
+    db: ?*lattice_database,
+    json_out: ?*[*c]u8,
+    len_out: ?*usize,
+) lattice_error {
+    const out = json_out orelse return .err_invalid_arg;
+    out.* = null;
+    if (len_out) |l| l.* = 0;
+
+    const db_handle = acquireDb(db) orelse return .err_invalid_arg;
+    defer releaseDb(db_handle);
+
+    db_handle.rwlock.lockShared();
+    defer db_handle.rwlock.unlockShared();
+    const active = ensureActiveDbLocked(db_handle);
+    if (active != .ok) return active;
+
+    const raw_json = db_handle.db.formatMetricsJson(global_allocator) catch |err| {
+        return mapDatabaseError(err);
+    };
+    defer global_allocator.free(raw_json);
+
+    const owned_z = global_allocator.dupeZ(u8, raw_json) catch return .err_out_of_memory;
+    out.* = owned_z.ptr;
+    if (len_out) |l| l.* = owned_z.len;
+    return .ok;
+}
+
+pub export fn lattice_database_metrics_prometheus(
+    db: ?*lattice_database,
+    text_out: ?*[*c]u8,
+    len_out: ?*usize,
+) lattice_error {
+    const out = text_out orelse return .err_invalid_arg;
+    out.* = null;
+    if (len_out) |l| l.* = 0;
+
+    const db_handle = acquireDb(db) orelse return .err_invalid_arg;
+    defer releaseDb(db_handle);
+
+    db_handle.rwlock.lockShared();
+    defer db_handle.rwlock.unlockShared();
+    const active = ensureActiveDbLocked(db_handle);
+    if (active != .ok) return active;
+
+    const raw_prom = db_handle.db.formatMetricsPrometheus(global_allocator) catch |err| {
+        return mapDatabaseError(err);
+    };
+    defer global_allocator.free(raw_prom);
+
+    const owned_z = global_allocator.dupeZ(u8, raw_prom) catch return .err_out_of_memory;
+    out.* = owned_z.ptr;
+    if (len_out) |l| l.* = owned_z.len;
+    return .ok;
+}
+
+pub export fn lattice_database_metrics_reset(db: ?*lattice_database) lattice_error {
+    const db_handle = acquireDb(db) orelse return .err_invalid_arg;
+    defer releaseDb(db_handle);
+
+    db_handle.rwlock.lockShared();
+    defer db_handle.rwlock.unlockShared();
+    const active = ensureActiveDbLocked(db_handle);
+    if (active != .ok) return active;
+
+    db_handle.db.resetMetrics();
+    return .ok;
+}
+
+pub export fn lattice_database_set_slow_query_threshold_us(
+    db: ?*lattice_database,
+    threshold_us: u64,
+) lattice_error {
+    const db_handle = acquireDb(db) orelse return .err_invalid_arg;
+    defer releaseDb(db_handle);
+
+    db_handle.rwlock.lockShared();
+    defer db_handle.rwlock.unlockShared();
+    const active = ensureActiveDbLocked(db_handle);
+    if (active != .ok) return active;
+
+    db_handle.db.setSlowQueryThresholdUs(threshold_us);
+    return .ok;
+}
+
+pub export fn lattice_database_clear_slow_queries(db: ?*lattice_database) lattice_error {
+    const db_handle = acquireDb(db) orelse return .err_invalid_arg;
+    defer releaseDb(db_handle);
+
+    db_handle.rwlock.lockShared();
+    defer db_handle.rwlock.unlockShared();
+    const active = ensureActiveDbLocked(db_handle);
+    if (active != .ok) return active;
+
+    db_handle.db.clearSlowQueries();
     return .ok;
 }
 

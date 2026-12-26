@@ -67,6 +67,7 @@ pub const EdgeRef = edge_mod.EdgeRef;
 pub const EdgeRefIterator = edge_mod.EdgeStore.EdgeRefIterator;
 pub const CompactStats = page_manager.TruncateStats;
 const context_mod = lattice.graph.context;
+const diff_mod = lattice.graph.diff;
 
 /// What a backup did.
 pub const BackupStats = struct {
@@ -1355,6 +1356,12 @@ pub const Database = struct {
     /// Set when the file at `path` was created by `deserialize` and exists only
     /// to back this handle, so closing removes it.
     owns_backing_file: bool,
+    /// When created via `Database.fork()`, records the parent's `next_node_id`
+    /// and `next_edge_id` at the fork horizon so `diffFrom` / `mergeFork`
+    /// distinguish post-fork creations from pre-fork entities even when both
+    /// parent and fork continue allocating sequential IDs independently.
+    fork_horizon_node_id: ?NodeId = null,
+    fork_horizon_edge_id: ?EdgeId = null,
 
     const Self = @This();
 
@@ -1485,6 +1492,8 @@ pub const Database = struct {
         self.failed = false;
         // Only `deserialize` sets this, once its file has actually been opened.
         self.owns_backing_file = false;
+        self.fork_horizon_node_id = null;
+        self.fork_horizon_edge_id = null;
         self.changefeed_retention = .keep_all;
         self.changefeed_appended_since_trim = 0;
         self.changefeed_scratch = .empty;
@@ -2397,8 +2406,30 @@ pub const Database = struct {
             },
             Backend{ .memory = child_backend },
         );
+        forked.fork_horizon_node_id = self.node_store.next_id;
+        forked.fork_horizon_edge_id = self.edge_store.next_edge_id;
         _ = self.metrics.forks_total.fetchAdd(1, .monotonic);
         return forked;
+    }
+
+    /// Compute the structured graph delta of `self` (a fork or candidate database)
+    /// relative to `base_db`.
+    pub fn diffFrom(self: *Self, allocator: Allocator, base_db: *Self) DatabaseError!diff_mod.GraphDiff {
+        return diff_mod.diffFrom(allocator, self, base_db);
+    }
+
+    /// Format the graph delta of `self` relative to `base_db` as canonical JSON.
+    pub fn diffJsonFrom(self: *Self, allocator: Allocator, base_db: *Self) DatabaseError![]u8 {
+        var diff = try diff_mod.diffFrom(allocator, self, base_db);
+        defer diff.deinit();
+        return diff_mod.formatDiffJson(allocator, &diff);
+    }
+
+    /// Atomically merge committed mutations from `fork_db` into `self` inside
+    /// a single `read_write` transaction, remapping newly created fork node IDs
+    /// cleanly if `self` also allocated nodes after `fork()`.
+    pub fn mergeFork(self: *Self, allocator: Allocator, fork_db: *Self) DatabaseError!diff_mod.MergeStats {
+        return diff_mod.mergeFork(allocator, self, fork_db);
     }
 
     /// Hand back the whole database as a block of bytes.

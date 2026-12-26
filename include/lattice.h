@@ -507,6 +507,35 @@ lattice_error lattice_database_fork(
     lattice_database** fork_out
 );
 
+typedef struct {
+    uint64_t nodes_added;
+    uint64_t nodes_modified;
+    uint64_t nodes_deleted;
+    uint64_t edges_added;
+    uint64_t edges_modified;
+    uint64_t edges_deleted;
+} lattice_merge_stats;
+
+/* Compute a structured JSON delta of `branch_db` relative to `base_db`.
+ * Ownership of `*json_out` transfers to the caller; release it with
+ * lattice_free_string(). `len_out` may be NULL. */
+lattice_error lattice_database_diff_json(
+    lattice_database* branch_db,
+    lattice_database* base_db,
+    char** json_out,
+    size_t* len_out
+);
+
+/* Atomically merge committed mutations from `fork_db` into `target_db` inside
+ * a single ACID read-write transaction, remapping newly created fork node IDs
+ * if `target_db` also allocated nodes after the fork point. `stats_out` may be
+ * NULL. */
+lattice_error lattice_database_merge_fork(
+    lattice_database* target_db,
+    lattice_database* fork_db,
+    lattice_merge_stats* stats_out
+);
+
 /*
  * Transaction operations
  */
@@ -1817,6 +1846,43 @@ lattice_error lattice_query_cache_stats(
     uint64_t* hits_out,
     uint64_t* misses_out
 );
+
+/*
+ * Engine observability, Prometheus/OpenMetrics export & slow-query flight recorder
+ */
+
+/* Export a structured JSON observability snapshot (storage, buffer pool, WAL,
+ * transactions, query cache, microsecond latency histograms, stream consumer
+ * lag, and slow-query flight recorder). Free `*json_out` with
+ * lattice_free_string(). `len_out` may be NULL. */
+lattice_error lattice_database_metrics_json(
+    lattice_database* db,
+    char** json_out,
+    size_t* len_out
+);
+
+/* Export engine telemetry in Prometheus / OpenMetrics text exposition format
+ * (version 0.0.4). Free `*text_out` with lattice_free_string(). `len_out` may
+ * be NULL. */
+lattice_error lattice_database_metrics_prometheus(
+    lattice_database* db,
+    char** text_out,
+    size_t* len_out
+);
+
+/* Reset cumulative observability counters, latency histograms, and recorded
+ * slow queries while preserving live gauges. */
+lattice_error lattice_database_metrics_reset(lattice_database* db);
+
+/* Configure the slow-query flight recorder threshold in microseconds.
+ * Set to 0 to capture every executed query (bounded ring buffer of 32 queries). */
+lattice_error lattice_database_set_slow_query_threshold_us(
+    lattice_database* db,
+    uint64_t threshold_us
+);
+
+/* Clear all entries currently held in the slow-query flight recorder. */
+lattice_error lattice_database_clear_slow_queries(lattice_database* db);
 
 /*
  * Utility functions

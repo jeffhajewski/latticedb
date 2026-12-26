@@ -223,3 +223,124 @@ test "fork: disk-backed PosixVfs COW preserves pre-overwrite blocks across paren
         try std.testing.expectEqual(@as(usize, 5), fb_vec.len);
     }
 }
+
+test "fork: diffFrom and mergeFork handle divergent parent/fork IDs, label/property edits, deletions, and vectors atomically" {
+    const allocator = std.testing.allocator;
+    var parent = try Database.open(allocator, ":memory:", .{
+        .create = true,
+        .config = .{
+            .enable_fts = true,
+            .enable_vector = true,
+            .vector_dimensions = 4,
+        },
+    });
+    defer parent.close();
+
+    try parent.createNodeFtsIndex("Memory", "text");
+
+    // Baseline state: 3 nodes (n1, n2, n3) + 1 edge (n1)-[:REL {w: 1}]->(n2)
+    var n1: u64 = 0;
+    var n2: u64 = 0;
+    var n3: u64 = 0;
+    var e12: u64 = 0;
+    {
+        var txn = try parent.beginTransaction(.read_write);
+        n1 = try parent.createNode(&txn, &.{"Memory"});
+        try parent.setNodeProperty(&txn, n1, "text", .{ .string_val = "initial memory one" });
+        try parent.setNodeProperty(&txn, n1, "status", .{ .string_val = "draft" });
+
+        n2 = try parent.createNode(&txn, &.{"Memory"});
+        try parent.setNodeProperty(&txn, n2, "text", .{ .string_val = "obsolete memory two" });
+
+        n3 = try parent.createNode(&txn, &.{"Memory"});
+        try parent.setNodeProperty(&txn, n3, "text", .{ .string_val = "stable memory three" });
+
+        e12 = try parent.createEdgeAndGetId(&txn, n1, n3, "REL");
+        try parent.setEdgePropertyById(&txn, e12, "w", .{ .int_val = 1 });
+        try parent.commitTransaction(&txn);
+    }
+    try parent.setNodeVector(n1, &[_]f32{ 1.0, 0.0, 0.0, 0.0 });
+
+    // Fork!
+    var sandbox = try parent.fork(allocator);
+    defer sandbox.close();
+
+    // Parent ALSO creates a concurrent post-fork node (colliding sequential ID!) while sandbox works!
+    {
+        var ptxn = try parent.beginTransaction(.read_write);
+        const p_concurrent = try parent.createNode(&ptxn, &.{"ParentConcurrent"});
+        try parent.setNodeProperty(&ptxn, p_concurrent, "note", .{ .string_val = "must survive merge" });
+        try parent.commitTransaction(&ptxn);
+    }
+
+    // Sandbox:
+    //  - updates n1 (adds label :Verified, updates status='approved', removes nothing, updates vector)
+    //  - deletes n2
+    //  - updates edge e12 property w=42
+    //  - creates new node n_fork (:Memory {text: 'synthesized conclusion'}) + edge (n_fork)-[:DERIVED_FROM]->(n1)
+    {
+        var stxn = try sandbox.beginTransaction(.read_write);
+        try sandbox.addNodeLabel(&stxn, n1, "Verified");
+        try sandbox.setNodeProperty(&stxn, n1, "status", .{ .string_val = "approved" });
+        try sandbox.setNodeVectorInTxn(&stxn, n1, &[_]f32{ 0.0, 1.0, 0.0, 0.0 });
+
+        try sandbox.detachDeleteNode(&stxn, n2);
+        try sandbox.setEdgePropertyById(&stxn, e12, "w", .{ .int_val = 42 });
+
+        const n_fork = try sandbox.createNode(&stxn, &.{"Memory"});
+        try sandbox.setNodeProperty(&stxn, n_fork, "text", .{ .string_val = "synthesized conclusion" });
+        try sandbox.setNodeVectorInTxn(&stxn, n_fork, &[_]f32{ 0.0, 0.0, 1.0, 0.0 });
+        _ = try sandbox.createEdgeAndGetId(&stxn, n_fork, n1, "DERIVED_FROM");
+        try sandbox.commitTransaction(&stxn);
+    }
+
+    // 1. Inspect structured diff JSON before merging
+    const diff_json = try sandbox.diffJsonFrom(allocator, parent);
+    defer allocator.free(diff_json);
+
+    var parsed_diff = try std.json.parseFromSlice(std.json.Value, allocator, diff_json, .{});
+    defer parsed_diff.deinit();
+    const summary = parsed_diff.value.object.get("summary").?.object;
+    try std.testing.expectEqual(@as(i64, 1), summary.get("nodes_added").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), summary.get("nodes_modified").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), summary.get("nodes_deleted").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), summary.get("edges_added").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), summary.get("edges_modified").?.integer);
+
+    // 2. Merge sandbox back into parent atomically!
+    const merge_stats = try parent.mergeFork(allocator, sandbox);
+    try std.testing.expectEqual(@as(u64, 1), merge_stats.nodes_added);
+    try std.testing.expectEqual(@as(u64, 1), merge_stats.nodes_modified);
+    try std.testing.expectEqual(@as(u64, 1), merge_stats.nodes_deleted);
+    try std.testing.expectEqual(@as(u64, 1), merge_stats.edges_added);
+    try std.testing.expectEqual(@as(u64, 1), merge_stats.edges_modified);
+
+    // 3. Verify parent now has:
+    //    - n1 (:Memory:Verified {status: 'approved'})
+    //    - n3 (:Memory) with edge e12 {w: 42}
+    //    - ParentConcurrent node untouched!
+    //    - newly remapped fork node (:Memory {text: 'synthesized conclusion'}) linked via [:DERIVED_FROM]->(n1)
+    //    - n2 deleted!
+    {
+        var check_p = try parent.query("MATCH (p:ParentConcurrent) RETURN p.note");
+        defer check_p.deinit();
+        try std.testing.expectEqual(@as(usize, 1), check_p.rows.len);
+        try std.testing.expectEqualStrings("must survive merge", check_p.rows[0].values[0].string_val);
+
+        var check_v = try parent.query("MATCH (c:Memory)-[d:DERIVED_FROM]->(a:Verified)-[r:REL]->(b:Memory) RETURN c.text, a.status, r.w");
+        defer check_v.deinit();
+        try std.testing.expectEqual(@as(usize, 1), check_v.rows.len);
+        try std.testing.expectEqualStrings("synthesized conclusion", check_v.rows[0].values[0].string_val);
+        try std.testing.expectEqualStrings("approved", check_v.rows[0].values[1].string_val);
+        try std.testing.expectEqual(@as(i64, 42), check_v.rows[0].values[2].int_val);
+
+        const fts_hits = try parent.ftsSearchIndex(.node, "Memory", "text", "synthesized", 5);
+        defer parent.freeFtsSearchResults(fts_hits);
+        try std.testing.expectEqual(@as(usize, 1), fts_hits.len);
+
+        const vec_hits = try parent.vectorSearch(&[_]f32{ 0.0, 0.0, 1.0, 0.0 }, 1, null);
+        defer parent.freeVectorSearchResults(vec_hits);
+        try std.testing.expectEqual(@as(usize, 1), vec_hits.len);
+        try std.testing.expectEqual(fts_hits[0].doc_id, vec_hits[0].node_id);
+    }
+}

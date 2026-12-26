@@ -116,6 +116,7 @@ pub const graph = struct {
     pub const property_index = @import("graph/property_index.zig");
     pub const adjacency_cache = @import("graph/adjacency_cache.zig");
     pub const context = @import("graph/context.zig");
+    pub const diff = @import("graph/diff.zig");
 };
 
 // C API - explicitly export all C API functions for shared library
@@ -192,6 +193,13 @@ comptime {
     _ = &c_api.lattice_stream_trim;
     _ = &c_api.lattice_database_backup;
     _ = &c_api.lattice_database_fork;
+    _ = &c_api.lattice_database_diff_json;
+    _ = &c_api.lattice_database_merge_fork;
+    _ = &c_api.lattice_database_metrics_json;
+    _ = &c_api.lattice_database_metrics_prometheus;
+    _ = &c_api.lattice_database_metrics_reset;
+    _ = &c_api.lattice_database_set_slow_query_threshold_us;
+    _ = &c_api.lattice_database_clear_slow_queries;
     _ = &c_api.lattice_graph_ppr;
     _ = &c_api.lattice_graph_ppr_txn;
     _ = &c_api.lattice_ppr_result_count;

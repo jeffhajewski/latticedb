@@ -3,8 +3,9 @@ Database class for Lattice Python bindings.
 """
 
 import ctypes
+import json
 import warnings
-from ctypes import POINTER, byref, c_size_t, c_ubyte, c_void_p
+from ctypes import POINTER, byref, c_char_p, c_size_t, c_ubyte, c_void_p
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -42,6 +43,7 @@ from latticedb._bindings import (
     LATTICE_CHECKPOINT_TRUNCATE,
     LatticeBackupStats,
     LatticeCheckpointStats,
+    LatticeMergeStats,
     LATTICE_OK,
     LATTICE_ERROR_IO,
     LATTICE_ERROR_UNSUPPORTED,
@@ -63,6 +65,7 @@ from latticedb.types import (
     ChangefeedStatus,
     CheckpointStats,
     ContextResult,
+    MergeStats,
     PprNode,
     QueryResult,
     VectorSearchResult,
@@ -1486,6 +1489,193 @@ class Database:
         forked._closed = False
         forked._borrowed = getattr(self, "_borrowed", None)
         return forked
+
+    def diff(self, base: "Database") -> Dict[str, Any]:
+        """Compute a structured delta of ``self`` relative to ``base``.
+
+        Returns a dictionary containing ``is_empty``, ``summary``, ``nodes_added``,
+        ``nodes_modified``, ``nodes_deleted``, ``edges_added``, ``edges_modified``,
+        and ``edges_deleted``.
+        """
+        if self._handle is None or self._closed:
+            raise RuntimeError("Database is not open")
+        if not isinstance(base, Database):
+            raise TypeError(f"base must be a Database, not {type(base).__name__}")
+        if base._handle is None or base._closed:
+            raise RuntimeError("Base database is not open")
+        lib = get_lib()
+        if not getattr(lib, "_has_fork_diff_merge", False):
+            raise LatticeUnsupportedError(
+                "the native library does not support fork diff",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+
+        json_ptr = c_char_p()
+        json_len = c_size_t(0)
+        code = lib._lib.lattice_database_diff_json(
+            self._handle,
+            base._handle,
+            byref(json_ptr),
+            byref(json_len),
+        )
+        check_error(code)
+        raw_addr = ctypes.cast(json_ptr, c_void_p).value
+        try:
+            if not raw_addr or json_len.value == 0:
+                return {}
+            payload = ctypes.string_at(raw_addr, json_len.value).decode("utf-8")
+            result: Dict[str, Any] = json.loads(payload)
+            return result
+        finally:
+            if raw_addr:
+                lib._lib.lattice_free_string(json_ptr)
+
+    def merge_fork(self, fork: "Database") -> MergeStats:
+        """Atomically merge committed mutations from ``fork`` into ``self``."""
+        if self._handle is None or self._closed:
+            raise RuntimeError("Database is not open")
+        if not isinstance(fork, Database):
+            raise TypeError(f"fork must be a Database, not {type(fork).__name__}")
+        if fork._handle is None or fork._closed:
+            raise RuntimeError("Fork database is not open")
+        lib = get_lib()
+        if not getattr(lib, "_has_fork_diff_merge", False):
+            raise LatticeUnsupportedError(
+                "the native library does not support merge_fork",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+
+        stats = LatticeMergeStats()
+        code = lib._lib.lattice_database_merge_fork(
+            self._handle,
+            fork._handle,
+            byref(stats),
+        )
+        check_error(code)
+        return MergeStats(
+            nodes_added=int(stats.nodes_added),
+            nodes_modified=int(stats.nodes_modified),
+            nodes_deleted=int(stats.nodes_deleted),
+            edges_added=int(stats.edges_added),
+            edges_modified=int(stats.edges_modified),
+            edges_deleted=int(stats.edges_deleted),
+        )
+
+    def metrics(self) -> Dict[str, Any]:
+        """Return a structured observability snapshot for this database.
+
+        Includes storage, buffer pool, WAL, transaction counters, query cache,
+        microsecond latency histograms, stream/AutoEmbedder consumer lag, and
+        the slow-query flight recorder.
+        """
+        if self._handle is None or self._closed:
+            raise RuntimeError("Database is not open")
+        lib = get_lib()
+        if not getattr(lib, "_has_metrics", False):
+            raise LatticeUnsupportedError(
+                "the native library does not support metrics",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+
+        json_ptr = c_char_p()
+        json_len = c_size_t(0)
+        code = lib._lib.lattice_database_metrics_json(
+            self._handle,
+            byref(json_ptr),
+            byref(json_len),
+        )
+        check_error(code)
+        raw_addr = ctypes.cast(json_ptr, c_void_p).value
+        try:
+            if not raw_addr or json_len.value == 0:
+                return {}
+            payload = ctypes.string_at(raw_addr, json_len.value).decode("utf-8")
+            result: Dict[str, Any] = json.loads(payload)
+            return result
+        finally:
+            if raw_addr:
+                lib._lib.lattice_free_string(json_ptr)
+
+    def metrics_prometheus(self) -> str:
+        """Export engine telemetry in Prometheus / OpenMetrics text format."""
+        if self._handle is None or self._closed:
+            raise RuntimeError("Database is not open")
+        lib = get_lib()
+        if not getattr(lib, "_has_metrics", False):
+            raise LatticeUnsupportedError(
+                "the native library does not support metrics_prometheus",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+
+        text_ptr = c_char_p()
+        text_len = c_size_t(0)
+        code = lib._lib.lattice_database_metrics_prometheus(
+            self._handle,
+            byref(text_ptr),
+            byref(text_len),
+        )
+        check_error(code)
+        raw_addr = ctypes.cast(text_ptr, c_void_p).value
+        try:
+            if not raw_addr or text_len.value == 0:
+                return ""
+            return ctypes.string_at(raw_addr, text_len.value).decode("utf-8")
+        finally:
+            if raw_addr:
+                lib._lib.lattice_free_string(text_ptr)
+
+    def reset_metrics(self) -> None:
+        """Reset cumulative counters, latency histograms, and recorded slow queries."""
+        if self._handle is None or self._closed:
+            raise RuntimeError("Database is not open")
+        lib = get_lib()
+        if not getattr(lib, "_has_metrics", False):
+            raise LatticeUnsupportedError(
+                "the native library does not support reset_metrics",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+
+        code = lib._lib.lattice_database_metrics_reset(self._handle)
+        check_error(code)
+
+    def set_slow_query_threshold_us(self, threshold_us: int) -> None:
+        """Configure the slow-query flight recorder threshold in microseconds (0 captures all)."""
+        if isinstance(threshold_us, bool) or not isinstance(threshold_us, int):
+            raise TypeError(
+                f"threshold_us must be an int, not {type(threshold_us).__name__}"
+            )
+        if threshold_us < 0 or threshold_us > _MAX_U64:
+            raise ValueError(
+                f"threshold_us must be between 0 and 2**64 - 1, not {threshold_us}"
+            )
+        if self._handle is None or self._closed:
+            raise RuntimeError("Database is not open")
+        lib = get_lib()
+        if not getattr(lib, "_has_metrics", False):
+            raise LatticeUnsupportedError(
+                "the native library does not support set_slow_query_threshold_us",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+
+        code = lib._lib.lattice_database_set_slow_query_threshold_us(
+            self._handle,
+            threshold_us,
+        )
+        check_error(code)
+
+    def clear_slow_queries(self) -> None:
+        """Clear all entries currently held in the slow-query flight recorder."""
+        if self._handle is None or self._closed:
+            raise RuntimeError("Database is not open")
+        lib = get_lib()
+        if not getattr(lib, "_has_metrics", False):
+            raise LatticeUnsupportedError(
+                "the native library does not support clear_slow_queries",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+
+        code = lib._lib.lattice_database_clear_slow_queries(self._handle)
+        check_error(code)
 
     def auto_embed(
         self,

@@ -184,6 +184,15 @@ const LatticeBackupStats = defineNamedType('lattice_backup_stats', () => koffi.s
   duration_ns: 'uint64',
 }));
 
+const LatticeMergeStats = defineNamedType('lattice_merge_stats', () => koffi.struct('lattice_merge_stats', {
+  nodes_added: 'uint64',
+  nodes_modified: 'uint64',
+  nodes_deleted: 'uint64',
+  edges_added: 'uint64',
+  edges_modified: 'uint64',
+  edges_deleted: 'uint64',
+}));
+
 // Define struct for string in value union
 const LatticeStringValue = defineNamedType('lattice_string_value', () => koffi.struct('lattice_string_value', {
   ptr: 'void*',
@@ -335,6 +344,33 @@ export interface LatticeBindings {
     ) => void;
   };
   lattice_database_fork?: (db: unknown, fork_out: unknown[]) => number;
+  lattice_database_diff_json?: (
+    branch_db: unknown,
+    base_db: unknown,
+    json_out: unknown[],
+    len_out: number[]
+  ) => number;
+  lattice_database_merge_fork?: (
+    target_db: unknown,
+    fork_db: unknown,
+    stats_out: Buffer | null
+  ) => number;
+  lattice_database_metrics_json?: (
+    db: unknown,
+    json_out: unknown[],
+    len_out: number[]
+  ) => number;
+  lattice_database_metrics_prometheus?: (
+    db: unknown,
+    text_out: unknown[],
+    len_out: number[]
+  ) => number;
+  lattice_database_metrics_reset?: (db: unknown) => number;
+  lattice_database_set_slow_query_threshold_us?: (
+    db: unknown,
+    threshold_us: bigint
+  ) => number;
+  lattice_database_clear_slow_queries?: (db: unknown) => number;
 
   // Transaction operations
   lattice_begin: (
@@ -1005,6 +1041,7 @@ function createBindings(): LatticeBindings {
   const OpenOptionsV5Ptr = koffi.pointer(LatticeOpenOptionsV5);
   const CheckpointStatsPtr = koffi.pointer(LatticeCheckpointStats);
   const BackupStatsPtr = koffi.pointer(LatticeBackupStats);
+  const MergeStatsPtr = koffi.pointer(LatticeMergeStats);
   const ValuePtr = koffi.pointer(LatticeValue);
   const ValueConstPtr = koffi.pointer(LatticeValue);
   const ValueConstPtrPtr = koffi.pointer(ValueConstPtr);
@@ -1111,6 +1148,50 @@ function createBindings(): LatticeBindings {
       DatabasePtr,
       koffi.out(DatabasePtrPtr),
     ]),
+    lattice_database_diff_json: tryOptionalFunc(lib, 'lattice_database_diff_json', 'int', [
+      DatabasePtr,
+      DatabasePtr,
+      koffi.out(koffi.pointer('void*')),
+      koffi.out(koffi.pointer('size_t')),
+    ]),
+    lattice_database_merge_fork: tryOptionalFunc(lib, 'lattice_database_merge_fork', 'int', [
+      DatabasePtr,
+      DatabasePtr,
+      MergeStatsPtr,
+    ]),
+    lattice_database_metrics_json: tryOptionalFunc(lib, 'lattice_database_metrics_json', 'int', [
+      DatabasePtr,
+      koffi.out(koffi.pointer('void*')),
+      koffi.out(koffi.pointer('size_t')),
+    ]),
+    lattice_database_metrics_prometheus: tryOptionalFunc(
+      lib,
+      'lattice_database_metrics_prometheus',
+      'int',
+      [
+        DatabasePtr,
+        koffi.out(koffi.pointer('void*')),
+        koffi.out(koffi.pointer('size_t')),
+      ]
+    ),
+    lattice_database_metrics_reset: tryOptionalFunc(
+      lib,
+      'lattice_database_metrics_reset',
+      'int',
+      [DatabasePtr]
+    ),
+    lattice_database_set_slow_query_threshold_us: tryOptionalFunc(
+      lib,
+      'lattice_database_set_slow_query_threshold_us',
+      'int',
+      [DatabasePtr, 'uint64']
+    ),
+    lattice_database_clear_slow_queries: tryOptionalFunc(
+      lib,
+      'lattice_database_clear_slow_queries',
+      'int',
+      [DatabasePtr]
+    ),
 
     // Transaction operations
     lattice_begin: lib.func('lattice_begin', 'int', [

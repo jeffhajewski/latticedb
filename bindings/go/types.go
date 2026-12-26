@@ -356,3 +356,23 @@ type ContextResult struct {
 	EstimatedTokens uint32
 	Truncated       bool
 }
+
+type MergeStats struct {
+	NodesAdded    uint64 `json:"nodes_added"`
+	NodesModified uint64 `json:"nodes_modified"`
+	NodesDeleted  uint64 `json:"nodes_deleted"`
+	EdgesAdded    uint64 `json:"edges_added"`
+	EdgesModified uint64 `json:"edges_modified"`
+	EdgesDeleted  uint64 `json:"edges_deleted"`
+}
+
+type GraphDiff struct {
+	IsEmpty       bool             `json:"is_empty"`
+	Summary       MergeStats       `json:"summary"`
+	NodesAdded    []map[string]any `json:"nodes_added"`
+	NodesModified []map[string]any `json:"nodes_modified"`
+	NodesDeleted  []map[string]any `json:"nodes_deleted"`
+	EdgesAdded    []map[string]any `json:"edges_added"`
+	EdgesModified []map[string]any `json:"edges_modified"`
+	EdgesDeleted  []map[string]any `json:"edges_deleted"`
+}

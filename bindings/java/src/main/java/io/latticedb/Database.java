@@ -590,6 +590,76 @@ public final class Database implements AutoCloseable {
         return new Database(":memory:", OpenOptions.defaults(), forkHandle);
     }
 
+    /**
+     * Computes a structured JSON delta of this database relative to {@code base}.
+     *
+     * @throws NullPointerException if {@code base} is null
+     */
+    public String diffJson(Database base) {
+        Objects.requireNonNull(base, "base");
+        return Native.diffJson(handle(), base.handle());
+    }
+
+    /**
+     * Atomically merges committed mutations from {@code fork} into this database
+     * inside a single ACID write transaction.
+     *
+     * @throws NullPointerException if {@code fork} is null
+     */
+    public MergeStats mergeFork(Database fork) {
+        Objects.requireNonNull(fork, "fork");
+        long[] s = Native.mergeFork(handle(), fork.handle());
+        return new MergeStats(s[0], s[1], s[2], s[3], s[4], s[5]);
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Engine observability & slow-query flight recorder                   */
+    /* ------------------------------------------------------------------ */
+
+    /**
+     * Exports a structured JSON observability snapshot (storage, buffer pool,
+     * WAL, transactions, query cache, microsecond latency histograms, stream
+     * consumer lag, and slow-query flight recorder).
+     */
+    public String metricsJson() {
+        return Native.metricsJson(handle());
+    }
+
+    /**
+     * Exports engine telemetry in Prometheus / OpenMetrics text exposition
+     * format (version 0.0.4).
+     */
+    public String metricsPrometheus() {
+        return Native.metricsPrometheus(handle());
+    }
+
+    /**
+     * Resets cumulative counters, latency histograms, and recorded slow queries
+     * while preserving live gauges.
+     */
+    public void resetMetrics() {
+        Native.metricsReset(handle());
+    }
+
+    /**
+     * Configures the slow-query flight recorder threshold in microseconds
+     * ({@code 0} captures every executed query).
+     *
+     * @throws IllegalArgumentException if {@code thresholdUs} is negative
+     */
+    public void setSlowQueryThresholdMicros(long thresholdUs) {
+        if (thresholdUs < 0) {
+            throw new IllegalArgumentException(
+                    "thresholdUs must not be negative: " + thresholdUs);
+        }
+        Native.setSlowQueryThresholdMicros(handle(), thresholdUs);
+    }
+
+    /** Clears all entries currently held in the slow-query flight recorder. */
+    public void clearSlowQueries() {
+        Native.clearSlowQueries(handle());
+    }
+
     /** Starts building a declarative {@link AutoEmbedder} pipeline over this database. */
     public AutoEmbedder.Builder autoEmbed(String label, String sourceProperty, int dimensions) {
         return AutoEmbedder.builder(this, label, sourceProperty, dimensions);

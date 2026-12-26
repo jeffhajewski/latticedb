@@ -563,6 +563,17 @@ class LatticeBackupStats(Structure):
     ]
 
 
+class LatticeMergeStats(Structure):
+    _fields_ = [
+        ("nodes_added", c_uint64),
+        ("nodes_modified", c_uint64),
+        ("nodes_deleted", c_uint64),
+        ("edges_added", c_uint64),
+        ("edges_modified", c_uint64),
+        ("edges_deleted", c_uint64),
+    ]
+
+
 # Type aliases
 LatticeDatabase = c_void_p
 LatticeTxn = c_void_p
@@ -656,6 +667,8 @@ class LatticeLib:
         self._has_scoped_vector_index = hasattr(self._lib, "lattice_node_vector_index_create")
         self._has_backup = hasattr(self._lib, "lattice_database_backup")
         self._has_fork = hasattr(self._lib, "lattice_database_fork")
+        self._has_fork_diff_merge = hasattr(self._lib, "lattice_database_merge_fork")
+        self._has_metrics = hasattr(self._lib, "lattice_database_metrics_json")
         self._has_context_retrieval = hasattr(self._lib, "lattice_retrieve_context")
         self._setup_functions()
 
@@ -791,6 +804,49 @@ class LatticeLib:
                 POINTER(LatticeDatabase),
             ]
             self._lib.lattice_database_fork.restype = c_int
+
+        if self._has_fork_diff_merge:
+            self._lib.lattice_database_diff_json.argtypes = [
+                LatticeDatabase,
+                LatticeDatabase,
+                POINTER(c_char_p),
+                POINTER(c_size_t),
+            ]
+            self._lib.lattice_database_diff_json.restype = c_int
+
+            self._lib.lattice_database_merge_fork.argtypes = [
+                LatticeDatabase,
+                LatticeDatabase,
+                POINTER(LatticeMergeStats),
+            ]
+            self._lib.lattice_database_merge_fork.restype = c_int
+
+        if self._has_metrics:
+            self._lib.lattice_database_metrics_json.argtypes = [
+                LatticeDatabase,
+                POINTER(c_char_p),
+                POINTER(c_size_t),
+            ]
+            self._lib.lattice_database_metrics_json.restype = c_int
+
+            self._lib.lattice_database_metrics_prometheus.argtypes = [
+                LatticeDatabase,
+                POINTER(c_char_p),
+                POINTER(c_size_t),
+            ]
+            self._lib.lattice_database_metrics_prometheus.restype = c_int
+
+            self._lib.lattice_database_metrics_reset.argtypes = [LatticeDatabase]
+            self._lib.lattice_database_metrics_reset.restype = c_int
+
+            self._lib.lattice_database_set_slow_query_threshold_us.argtypes = [
+                LatticeDatabase,
+                c_uint64,
+            ]
+            self._lib.lattice_database_set_slow_query_threshold_us.restype = c_int
+
+            self._lib.lattice_database_clear_slow_queries.argtypes = [LatticeDatabase]
+            self._lib.lattice_database_clear_slow_queries.restype = c_int
 
         # lattice_begin
         self._lib.lattice_begin.argtypes = [

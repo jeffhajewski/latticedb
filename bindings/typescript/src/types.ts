@@ -309,6 +309,116 @@ export interface ContextResult {
 }
 
 /**
+ * Summary of mutations applied by {@link Database.mergeFork}.
+ */
+export interface MergeStats {
+  nodesAdded: bigint;
+  nodesModified: bigint;
+  nodesDeleted: bigint;
+  edgesAdded: bigint;
+  edgesModified: bigint;
+  edgesDeleted: bigint;
+}
+
+/**
+ * Structured delta returned by {@link Database.diff}.
+ */
+export interface GraphDiff {
+  is_empty: boolean;
+  summary: {
+    nodes_added: number;
+    nodes_modified: number;
+    nodes_deleted: number;
+    edges_added: number;
+    edges_modified: number;
+    edges_deleted: number;
+  };
+  nodes_added: Array<Record<string, unknown>>;
+  nodes_modified: Array<Record<string, unknown>>;
+  nodes_deleted: Array<Record<string, unknown>>;
+  edges_added: Array<Record<string, unknown>>;
+  edges_modified: Array<Record<string, unknown>>;
+  edges_deleted: Array<Record<string, unknown>>;
+}
+
+/**
+ * Microsecond latency histogram summary inside {@link DatabaseMetrics}.
+ */
+export interface LatencyHistogramMetrics {
+  count: number;
+  sum_us: number;
+  avg_us: number;
+  p50_us: number;
+  p95_us: number;
+  p99_us: number;
+  max_us: number;
+  buckets?: Array<{ le_us: number | null; count: number }>;
+}
+
+/**
+ * Recorded slow-query entry inside {@link DatabaseMetrics}.
+ */
+export interface SlowQueryEntry {
+  id: number;
+  timestamp_ms: number;
+  duration_us: number;
+  rows_returned: number;
+  cache_hit: boolean;
+  writes: boolean;
+  failed: boolean;
+  error_stage: string;
+  cypher: string;
+}
+
+/**
+ * Stream or AutoEmbedder consumer lag entry inside {@link DatabaseMetrics}.
+ */
+export interface StreamConsumerLag {
+  stream: string;
+  consumer: string;
+  offset: number;
+  last_sequence: number;
+  lag: number;
+}
+
+/**
+ * Structured engine observability snapshot returned by {@link Database.metrics}.
+ */
+export interface DatabaseMetrics {
+  version: string;
+  path: string;
+  read_only: boolean;
+  uptime_ms: number;
+  timestamp_ms: number;
+  graph: {
+    nodes: number;
+    edges: number;
+  };
+  storage: Record<string, number>;
+  buffer_pool: Record<string, number>;
+  wal: Record<string, number>;
+  transactions: Record<string, number>;
+  queries: Record<string, number>;
+  latencies: {
+    query: LatencyHistogramMetrics;
+    commit: LatencyHistogramMetrics;
+    checkpoint: LatencyHistogramMetrics;
+    vector_search: LatencyHistogramMetrics;
+    fts_search: LatencyHistogramMetrics;
+    ppr: LatencyHistogramMetrics;
+    context_retrieval: LatencyHistogramMetrics;
+  };
+  streams: {
+    changefeed_retention: string;
+    changefeed_oldest_sequence: number;
+    changefeed_last_sequence: number;
+    consumers: StreamConsumerLag[];
+  };
+  slow_queries: SlowQueryEntry[];
+  [key: string]: unknown;
+}
+
+/**
  * API format for HTTP embedding services.
  */
 export enum EmbeddingApiFormat {

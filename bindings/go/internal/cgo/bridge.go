@@ -2506,3 +2506,100 @@ func (db *DB) Fork() (*DB, error) {
 	}
 	return &DB{ptr: forkPtr}, nil
 }
+
+type MergeStats struct {
+	NodesAdded    uint64
+	NodesModified uint64
+	NodesDeleted  uint64
+	EdgesAdded    uint64
+	EdgesModified uint64
+	EdgesDeleted  uint64
+}
+
+func (db *DB) DiffJSON(base *DB) ([]byte, error) {
+	if db == nil || db.ptr == nil || base == nil || base.ptr == nil {
+		return nil, &Error{Code: ErrorInvalidArg, Message: "database is closed"}
+	}
+	var jsonPtr *C.char
+	var jsonLen C.size_t
+	rc := C.lattice_database_diff_json(db.ptr, base.ptr, &jsonPtr, &jsonLen)
+	if err := errorFromCode(ErrorCode(rc)); err != nil {
+		return nil, err
+	}
+	if jsonPtr != nil {
+		defer C.lattice_free_string(jsonPtr)
+	}
+	return copyCBytes(unsafe.Pointer(jsonPtr), uint64(jsonLen)), nil
+}
+
+func (db *DB) MergeFork(fork *DB) (MergeStats, error) {
+	if db == nil || db.ptr == nil || fork == nil || fork.ptr == nil {
+		return MergeStats{}, &Error{Code: ErrorInvalidArg, Message: "database is closed"}
+	}
+	var cStats C.lattice_merge_stats
+	rc := C.lattice_database_merge_fork(db.ptr, fork.ptr, &cStats)
+	if err := errorFromCode(ErrorCode(rc)); err != nil {
+		return MergeStats{}, err
+	}
+	return MergeStats{
+		NodesAdded:    uint64(cStats.nodes_added),
+		NodesModified: uint64(cStats.nodes_modified),
+		NodesDeleted:  uint64(cStats.nodes_deleted),
+		EdgesAdded:    uint64(cStats.edges_added),
+		EdgesModified: uint64(cStats.edges_modified),
+		EdgesDeleted:  uint64(cStats.edges_deleted),
+	}, nil
+}
+
+func (db *DB) MetricsJSON() ([]byte, error) {
+	if db == nil || db.ptr == nil {
+		return nil, &Error{Code: ErrorInvalidArg, Message: "database is closed"}
+	}
+	var jsonPtr *C.char
+	var jsonLen C.size_t
+	rc := C.lattice_database_metrics_json(db.ptr, &jsonPtr, &jsonLen)
+	if err := errorFromCode(ErrorCode(rc)); err != nil {
+		return nil, err
+	}
+	if jsonPtr != nil {
+		defer C.lattice_free_string(jsonPtr)
+	}
+	return copyCBytes(unsafe.Pointer(jsonPtr), uint64(jsonLen)), nil
+}
+
+func (db *DB) MetricsPrometheus() (string, error) {
+	if db == nil || db.ptr == nil {
+		return "", &Error{Code: ErrorInvalidArg, Message: "database is closed"}
+	}
+	var textPtr *C.char
+	var textLen C.size_t
+	rc := C.lattice_database_metrics_prometheus(db.ptr, &textPtr, &textLen)
+	if err := errorFromCode(ErrorCode(rc)); err != nil {
+		return "", err
+	}
+	if textPtr != nil {
+		defer C.lattice_free_string(textPtr)
+	}
+	return string(copyCBytes(unsafe.Pointer(textPtr), uint64(textLen))), nil
+}
+
+func (db *DB) ResetMetrics() error {
+	if db == nil || db.ptr == nil {
+		return &Error{Code: ErrorInvalidArg, Message: "database is closed"}
+	}
+	return errorFromCode(ErrorCode(C.lattice_database_metrics_reset(db.ptr)))
+}
+
+func (db *DB) SetSlowQueryThresholdMicros(thresholdUS uint64) error {
+	if db == nil || db.ptr == nil {
+		return &Error{Code: ErrorInvalidArg, Message: "database is closed"}
+	}
+	return errorFromCode(ErrorCode(C.lattice_database_set_slow_query_threshold_us(db.ptr, C.uint64_t(thresholdUS))))
+}
+
+func (db *DB) ClearSlowQueries() error {
+	if db == nil || db.ptr == nil {
+		return &Error{Code: ErrorInvalidArg, Message: "database is closed"}
+	}
+	return errorFromCode(ErrorCode(C.lattice_database_clear_slow_queries(db.ptr)))
+}

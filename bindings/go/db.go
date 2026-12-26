@@ -1,6 +1,7 @@
 package latticedb
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -800,6 +801,115 @@ func (db *DB) Fork() (*DB, error) {
 		options: forkOpts,
 		raw:     rawFork,
 	}, nil
+}
+
+// DiffJSON returns the raw JSON delta of db relative to base.
+func (db *DB) DiffJSON(base *DB) ([]byte, error) {
+	if db == nil || db.raw == nil || base == nil || base.raw == nil {
+		return nil, ErrDatabaseClosed
+	}
+	raw, err := db.raw.DiffJSON(base.raw)
+	if err != nil {
+		return nil, wrapError(err)
+	}
+	return raw, nil
+}
+
+// Diff computes a structured delta of db relative to base.
+func (db *DB) Diff(base *DB) (GraphDiff, error) {
+	raw, err := db.DiffJSON(base)
+	if err != nil {
+		return GraphDiff{}, err
+	}
+	var out GraphDiff
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &out); err != nil {
+			return GraphDiff{}, err
+		}
+	}
+	return out, nil
+}
+
+// MergeFork atomically merges committed mutations from fork into db.
+func (db *DB) MergeFork(fork *DB) (MergeStats, error) {
+	if db == nil || db.raw == nil || fork == nil || fork.raw == nil {
+		return MergeStats{}, ErrDatabaseClosed
+	}
+	stats, err := db.raw.MergeFork(fork.raw)
+	if err != nil {
+		return MergeStats{}, wrapError(err)
+	}
+	return MergeStats{
+		NodesAdded:    stats.NodesAdded,
+		NodesModified: stats.NodesModified,
+		NodesDeleted:  stats.NodesDeleted,
+		EdgesAdded:    stats.EdgesAdded,
+		EdgesModified: stats.EdgesModified,
+		EdgesDeleted:  stats.EdgesDeleted,
+	}, nil
+}
+
+// MetricsJSON returns the raw JSON observability snapshot for db.
+func (db *DB) MetricsJSON() ([]byte, error) {
+	if db == nil || db.raw == nil {
+		return nil, ErrDatabaseClosed
+	}
+	raw, err := db.raw.MetricsJSON()
+	if err != nil {
+		return nil, wrapError(err)
+	}
+	return raw, nil
+}
+
+// Metrics returns a parsed JSON observability snapshot for db.
+func (db *DB) Metrics() (map[string]any, error) {
+	raw, err := db.MetricsJSON()
+	if err != nil {
+		return nil, err
+	}
+	var out map[string]any
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &out); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// MetricsPrometheus exports engine telemetry in Prometheus / OpenMetrics text format.
+func (db *DB) MetricsPrometheus() (string, error) {
+	if db == nil || db.raw == nil {
+		return "", ErrDatabaseClosed
+	}
+	text, err := db.raw.MetricsPrometheus()
+	if err != nil {
+		return "", wrapError(err)
+	}
+	return text, nil
+}
+
+// ResetMetrics resets cumulative counters, histograms, and recorded slow queries.
+func (db *DB) ResetMetrics() error {
+	if db == nil || db.raw == nil {
+		return ErrDatabaseClosed
+	}
+	return wrapError(db.raw.ResetMetrics())
+}
+
+// SetSlowQueryThresholdMicros configures the slow-query flight recorder threshold in microseconds (0 captures all).
+func (db *DB) SetSlowQueryThresholdMicros(thresholdUS uint64) error {
+	if db == nil || db.raw == nil {
+		return ErrDatabaseClosed
+	}
+	return wrapError(db.raw.SetSlowQueryThresholdMicros(thresholdUS))
+}
+
+// ClearSlowQueries clears all entries held in the slow-query flight recorder.
+func (db *DB) ClearSlowQueries() error {
+	if db == nil || db.raw == nil {
+		return ErrDatabaseClosed
+	}
+	return wrapError(db.raw.ClearSlowQueries())
 }
 
 func toCGOContextOptions(opts ContextOptions) cgobridge.ContextOptions {

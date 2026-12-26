@@ -24,7 +24,10 @@ import type {
   ContextNode,
   ContextOptions,
   ContextResult,
+  DatabaseMetrics,
   Edge,
+  GraphDiff,
+  MergeStats,
   PprNode,
   PprOptions,
   PprSeed,
@@ -1032,6 +1035,124 @@ export class LatticeFFI {
     const forkOut: unknown[] = [null];
     this.checkError(this.bindings.lattice_database_fork(db, forkOut));
     return forkOut[0];
+  }
+
+  private decodeOwnedCString(ptr: unknown, byteLen: number): string {
+    try {
+      if (!ptr || byteLen === 0) {
+        return '';
+      }
+      return Buffer.from(
+        koffi.decode(ptr, koffi.array('uint8_t', byteLen)) as Uint8Array
+      ).toString('utf8');
+    } finally {
+      if (ptr) {
+        this.bindings.lattice_free_string(ptr);
+      }
+    }
+  }
+
+  diff(branchDb: DatabaseHandle, baseDb: DatabaseHandle): GraphDiff {
+    if (!this.bindings.lattice_database_diff_json) {
+      throw new LatticeError(
+        'the native library does not support fork diff',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    const jsonOut: unknown[] = [null];
+    const lenOut = [0];
+    this.checkError(this.bindings.lattice_database_diff_json(branchDb, baseDb, jsonOut, lenOut));
+    const text = this.decodeOwnedCString(jsonOut[0], lenOut[0] ?? 0);
+    return JSON.parse(text || '{}') as GraphDiff;
+  }
+
+  mergeFork(targetDb: DatabaseHandle, forkDb: DatabaseHandle): MergeStats {
+    if (!this.bindings.lattice_database_merge_fork) {
+      throw new LatticeError(
+        'the native library does not support mergeFork',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    const statsOut = Buffer.alloc(48);
+    this.checkError(this.bindings.lattice_database_merge_fork(targetDb, forkDb, statsOut));
+    return {
+      nodesAdded: statsOut.readBigUInt64LE(0),
+      nodesModified: statsOut.readBigUInt64LE(8),
+      nodesDeleted: statsOut.readBigUInt64LE(16),
+      edgesAdded: statsOut.readBigUInt64LE(24),
+      edgesModified: statsOut.readBigUInt64LE(32),
+      edgesDeleted: statsOut.readBigUInt64LE(40),
+    };
+  }
+
+  metrics(db: DatabaseHandle): DatabaseMetrics {
+    if (!this.bindings.lattice_database_metrics_json) {
+      throw new LatticeError(
+        'the native library does not support metrics',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    const jsonOut: unknown[] = [null];
+    const lenOut = [0];
+    this.checkError(this.bindings.lattice_database_metrics_json(db, jsonOut, lenOut));
+    const text = this.decodeOwnedCString(jsonOut[0], lenOut[0] ?? 0);
+    return JSON.parse(text || '{}') as DatabaseMetrics;
+  }
+
+  metricsPrometheus(db: DatabaseHandle): string {
+    if (!this.bindings.lattice_database_metrics_prometheus) {
+      throw new LatticeError(
+        'the native library does not support metricsPrometheus',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    const textOut: unknown[] = [null];
+    const lenOut = [0];
+    this.checkError(this.bindings.lattice_database_metrics_prometheus(db, textOut, lenOut));
+    return this.decodeOwnedCString(textOut[0], lenOut[0] ?? 0);
+  }
+
+  resetMetrics(db: DatabaseHandle): void {
+    if (!this.bindings.lattice_database_metrics_reset) {
+      throw new LatticeError(
+        'the native library does not support resetMetrics',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    this.checkError(this.bindings.lattice_database_metrics_reset(db));
+  }
+
+  setSlowQueryThresholdUs(db: DatabaseHandle, thresholdUs: number | bigint): void {
+    if (!this.bindings.lattice_database_set_slow_query_threshold_us) {
+      throw new LatticeError(
+        'the native library does not support setSlowQueryThresholdUs',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    let thresholdBig: bigint;
+    if (typeof thresholdUs === 'bigint') {
+      if (thresholdUs < 0n || thresholdUs > 0xffff_ffff_ffff_ffffn) {
+        throw new RangeError('thresholdUs must fit in an unsigned 64-bit integer');
+      }
+      thresholdBig = thresholdUs;
+    } else if (typeof thresholdUs === 'number' && Number.isInteger(thresholdUs) && thresholdUs >= 0) {
+      thresholdBig = BigInt(thresholdUs);
+    } else {
+      throw new RangeError('thresholdUs must be a non-negative integer');
+    }
+    this.checkError(
+      this.bindings.lattice_database_set_slow_query_threshold_us(db, thresholdBig)
+    );
+  }
+
+  clearSlowQueries(db: DatabaseHandle): void {
+    if (!this.bindings.lattice_database_clear_slow_queries) {
+      throw new LatticeError(
+        'the native library does not support clearSlowQueries',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    this.checkError(this.bindings.lattice_database_clear_slow_queries(db));
   }
 
   // ============================================================

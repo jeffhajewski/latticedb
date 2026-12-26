@@ -232,6 +232,22 @@ final class Native {
 
     static native long fork(long db);
 
+    static native String diffJson(long branchDb, long baseDb);
+
+    /** Returns long[6]: nodesAdded, nodesModified, nodesDeleted, edgesAdded, edgesModified, edgesDeleted. */
+    static native long[] mergeFork(long targetDb, long forkDb);
+
+    /* Engine observability & slow-query flight recorder */
+    static native String metricsJson(long db);
+
+    static native String metricsPrometheus(long db);
+
+    static native void metricsReset(long db);
+
+    static native void setSlowQueryThresholdMicros(long db, long thresholdUs);
+
+    static native void clearSlowQueries(long db);
+
     /* Embedding helpers */
     static native float[] hashEmbed(String text, int dimensions);
 

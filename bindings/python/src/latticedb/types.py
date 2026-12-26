@@ -238,6 +238,18 @@ class BackupStats:
 
 
 @dataclass(frozen=True)
+class MergeStats:
+    """Summary of entity mutations applied by :meth:`Database.merge_fork`."""
+
+    nodes_added: int
+    nodes_modified: int
+    nodes_deleted: int
+    edges_added: int
+    edges_modified: int
+    edges_deleted: int
+
+
+@dataclass(frozen=True)
 class PprNode:
     """A node ranked by Forward-Push Local Personalized PageRank."""
 

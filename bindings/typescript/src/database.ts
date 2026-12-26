@@ -14,6 +14,9 @@ import {
   StreamRecord,
   CheckpointStats,
   BackupStats,
+  MergeStats,
+  GraphDiff,
+  DatabaseMetrics,
   PprSeed,
   PprOptions,
   PprNode,
@@ -729,6 +732,72 @@ export class Database {
       borrowed: maybeBorrowed,
     });
     return forked;
+  }
+
+  /**
+   * Compute a structured delta of this database relative to `base`.
+   */
+  async diff(base: Database): Promise<GraphDiff> {
+    this.ensureOpen();
+    if (!(base instanceof Database)) {
+      throw new TypeError('base must be a Database');
+    }
+    base.ensureOpen();
+    return this.ffi!.diff(this.dbHandle!, base.dbHandle!);
+  }
+
+  /**
+   * Atomically merge committed mutations from `fork` into this database.
+   */
+  async mergeFork(fork: Database): Promise<MergeStats> {
+    this.ensureOpen();
+    if (!(fork instanceof Database)) {
+      throw new TypeError('fork must be a Database');
+    }
+    fork.ensureOpen();
+    return this.ffi!.mergeFork(this.dbHandle!, fork.dbHandle!);
+  }
+
+  /**
+   * Return a structured observability snapshot (storage, buffer pool, WAL,
+   * transactions, query cache, microsecond latency histograms, stream lag,
+   * and slow-query flight recorder).
+   */
+  async metrics(): Promise<DatabaseMetrics> {
+    this.ensureOpen();
+    return this.ffi!.metrics(this.dbHandle!);
+  }
+
+  /**
+   * Export engine telemetry in Prometheus / OpenMetrics text exposition format.
+   */
+  async metricsPrometheus(): Promise<string> {
+    this.ensureOpen();
+    return this.ffi!.metricsPrometheus(this.dbHandle!);
+  }
+
+  /**
+   * Reset cumulative counters, latency histograms, and recorded slow queries.
+   */
+  async resetMetrics(): Promise<void> {
+    this.ensureOpen();
+    this.ffi!.resetMetrics(this.dbHandle!);
+  }
+
+  /**
+   * Configure the slow-query flight recorder threshold in microseconds (0 captures all).
+   */
+  async setSlowQueryThresholdUs(thresholdUs: number | bigint): Promise<void> {
+    this.ensureOpen();
+    this.ffi!.setSlowQueryThresholdUs(this.dbHandle!, thresholdUs);
+  }
+
+  /**
+   * Clear all entries currently held in the slow-query flight recorder.
+   */
+  async clearSlowQueries(): Promise<void> {
+    this.ensureOpen();
+    this.ffi!.clearSlowQueries(this.dbHandle!);
   }
 
   /**

@@ -3068,3 +3068,120 @@ Java_io_latticedb_Native_retrieveContextTxn(
         fts_label, fts_prop, vec_label, vec_prop, use_hash_embed, damping, epsilon,
         max_hops, max_nodes, max_tokens, penalize_hubs, active_only, has_as_of_ms, as_of_ms);
 }
+
+/* ------------------------------------------------------------------ */
+/* Fork Diff/Merge & Engine Observability                              */
+/* ------------------------------------------------------------------ */
+
+JNIEXPORT jstring JNICALL
+Java_io_latticedb_Native_diffJson(JNIEnv *env, jclass cls, jlong branch_handle, jlong base_handle) {
+    init_cache(env); (void)cls;
+    char *json_out = NULL;
+    size_t len_out = 0;
+    lattice_error rc = lattice_database_diff_json(
+        (lattice_database *)(uintptr_t)branch_handle,
+        (lattice_database *)(uintptr_t)base_handle,
+        &json_out,
+        &len_out
+    );
+    if (!check(env, rc)) {
+        if (json_out) lattice_free_string(json_out);
+        return NULL;
+    }
+    jstring result = utf8_to_jstring(env, json_out ? json_out : "{}", len_out);
+    if (json_out) lattice_free_string(json_out);
+    return result;
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_io_latticedb_Native_mergeFork(JNIEnv *env, jclass cls, jlong target_handle, jlong fork_handle) {
+    init_cache(env); (void)cls;
+    lattice_merge_stats stats;
+    memset(&stats, 0, sizeof(stats));
+    lattice_error rc = lattice_database_merge_fork(
+        (lattice_database *)(uintptr_t)target_handle,
+        (lattice_database *)(uintptr_t)fork_handle,
+        &stats
+    );
+    if (!check(env, rc)) return NULL;
+    jlong vals[6] = {
+        (jlong)stats.nodes_added,
+        (jlong)stats.nodes_modified,
+        (jlong)stats.nodes_deleted,
+        (jlong)stats.edges_added,
+        (jlong)stats.edges_modified,
+        (jlong)stats.edges_deleted
+    };
+    jlongArray out = (*env)->NewLongArray(env, 6);
+    if (out != NULL) {
+        (*env)->SetLongArrayRegion(env, out, 0, 6, vals);
+    }
+    return out;
+}
+
+JNIEXPORT jstring JNICALL
+Java_io_latticedb_Native_metricsJson(JNIEnv *env, jclass cls, jlong db_handle) {
+    init_cache(env); (void)cls;
+    char *json_out = NULL;
+    size_t len_out = 0;
+    lattice_error rc = lattice_database_metrics_json(
+        (lattice_database *)(uintptr_t)db_handle,
+        &json_out,
+        &len_out
+    );
+    if (!check(env, rc)) {
+        if (json_out) lattice_free_string(json_out);
+        return NULL;
+    }
+    jstring result = utf8_to_jstring(env, json_out ? json_out : "{}", len_out);
+    if (json_out) lattice_free_string(json_out);
+    return result;
+}
+
+JNIEXPORT jstring JNICALL
+Java_io_latticedb_Native_metricsPrometheus(JNIEnv *env, jclass cls, jlong db_handle) {
+    init_cache(env); (void)cls;
+    char *text_out = NULL;
+    size_t len_out = 0;
+    lattice_error rc = lattice_database_metrics_prometheus(
+        (lattice_database *)(uintptr_t)db_handle,
+        &text_out,
+        &len_out
+    );
+    if (!check(env, rc)) {
+        if (text_out) lattice_free_string(text_out);
+        return NULL;
+    }
+    jstring result = utf8_to_jstring(env, text_out ? text_out : "", len_out);
+    if (text_out) lattice_free_string(text_out);
+    return result;
+}
+
+JNIEXPORT void JNICALL
+Java_io_latticedb_Native_metricsReset(JNIEnv *env, jclass cls, jlong db_handle) {
+    init_cache(env); (void)cls;
+    lattice_error rc = lattice_database_metrics_reset(
+        (lattice_database *)(uintptr_t)db_handle
+    );
+    check(env, rc);
+}
+
+JNIEXPORT void JNICALL
+Java_io_latticedb_Native_setSlowQueryThresholdMicros(
+        JNIEnv *env, jclass cls, jlong db_handle, jlong threshold_us) {
+    init_cache(env); (void)cls;
+    lattice_error rc = lattice_database_set_slow_query_threshold_us(
+        (lattice_database *)(uintptr_t)db_handle,
+        (uint64_t)threshold_us
+    );
+    check(env, rc);
+}
+
+JNIEXPORT void JNICALL
+Java_io_latticedb_Native_clearSlowQueries(JNIEnv *env, jclass cls, jlong db_handle) {
+    init_cache(env); (void)cls;
+    lattice_error rc = lattice_database_clear_slow_queries(
+        (lattice_database *)(uintptr_t)db_handle
+    );
+    check(env, rc);
+}

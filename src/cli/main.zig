@@ -11,6 +11,7 @@ const repl_mod = @import("repl.zig");
 const import_export = @import("import_export.zig");
 const rdf = import_export.rdf;
 const mcp_mod = @import("mcp.zig");
+const studio_mod = @import("studio.zig");
 
 // A file's tests reach the test binary only once something analyzes the file,
 // and much of the CLI is generic code no test instantiates, so the files are
@@ -20,6 +21,7 @@ test {
     _ = repl_mod;
     _ = import_export;
     _ = mcp_mod;
+    _ = studio_mod;
     _ = @import("history.zig");
     _ = @import("rdf/rdf.zig");
 }
@@ -265,7 +267,7 @@ fn runCommand(
         .@"export" => try cmdExport(allocator, stdout, stderr, parsed_args),
         .dump => try cmdDump(allocator, stdout, stderr, parsed_args),
         .mcp => try cmdMcp(io, allocator, stdout, stderr, parsed_args),
-        .studio => return failCommand(stderr, "lattice studio is not yet initialized in this build", .{}),
+        .studio => try cmdStudio(io, allocator, stdout, stderr, parsed_args),
     }
 }
 
@@ -2488,6 +2490,38 @@ fn cmdMcp(
     });
 }
 
+fn cmdStudio(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    stderr: anytype,
+    parsed_args: *const Args,
+) !void {
+    const path = parsed_args.path.?;
+    const mode: OpenMode = if (parsed_args.read_only) .read_only else .read_write;
+    var opts = openOptions(parsed_args, mode);
+    if (parsed_args.create and !parsed_args.read_only) {
+        opts.create = true;
+    }
+
+    const db = Database.open(allocator, path, opts) catch |err| blk: {
+        if (!parsed_args.read_only and err == DatabaseError.NeedsNewerWriter) {
+            break :blk try openDatabase(allocator, stderr, parsed_args, .read_only);
+        }
+        return failOpen(stderr, path, err, parsed_args.enable_vector);
+    };
+    defer db.close();
+    applyAutoCheckpoint(db, parsed_args);
+
+    try studio_mod.serve(io, allocator, db, stdout, stderr, .{
+        .host = parsed_args.host,
+        .port = parsed_args.port,
+        .read_only = parsed_args.read_only or db.isReadOnly(),
+        .open_browser = parsed_args.open_browser,
+        .db_path = path,
+    });
+}
+
 // ============================================
 // Help and Version
 // ============================================
@@ -2628,6 +2662,27 @@ fn printCommandHelp(writer: anytype, command: Command) void {
             \\
             \\Example Claude Code / Cursor config:
             \\  {"command": "lattice", "args": ["mcp", "/path/to/memory.ltdb"]}
+            \\
+        ) catch {},
+        .studio => writer.writeAll(
+            \\Usage: lattice studio <path> [options]
+            \\
+            \\Launch the embedded Lattice Studio visual property-graph, Cypher,
+            \\vector, changefeed, and GraphRAG Personalized PageRank inspector.
+            \\
+            \\Options:
+            \\  --port=<n>            HTTP port to listen on (default: 7474, 0 for ephemeral)
+            \\  --host=<addr>         Bind address (default: 127.0.0.1)
+            \\  --open                Open Studio automatically in your default browser
+            \\  --read-only           Open database read-only and disable all mutations
+            \\  --create              Create <path> if it does not exist yet
+            \\  --cache-size=<mb>     Buffer pool size in MB
+            \\  --no-lock             Skip the file lock, for filesystems without one
+            \\
+            \\Examples:
+            \\  lattice studio mydb.lattice --open
+            \\  lattice studio memory.ltdb --create --port=8080
+            \\  lattice studio prod-snapshot.lattice --read-only
             \\
         ) catch {},
         .query => writer.writeAll(

@@ -7,7 +7,7 @@ LatticeDB supports storing and searching vector embeddings on nodes. This guide 
 To use embeddings:
 
 1. Enable vector storage when creating the database
-2. Generate embeddings (built-in hash or external service)
+2. Generate embeddings (built-in native GGUF BERT engine, hash helper, local Python/Node adapters, or HTTP service)
 3. Attach embeddings to nodes
 4. Search by similarity
 
@@ -85,6 +85,102 @@ search query. Under the cosine metric the database keeps only the normalised
 (unit-length) copy of a vector, so a committed vector reads back normalised. Under
 the Euclidean and dot-product metrics vectors are kept as given.
 
+## Native GGUF Embedding Engine (Built-in, Zero Dependencies)
+
+LatticeDB compiles a native memory-mapped GGUF v2/v3 BERT-family inference engine (`F32`, `F16`, `Q8_0`, `Q4_0`, `Q4_1` quantizations, WordPiece and SentencePiece vocabularies, `CLS` and `MEAN` pooling) directly into `liblattice`. No Python runtime, ONNX runtime, PyTorch install, or external HTTP server is required.
+
+On macOS, `liblattice` dynamically binds Apple's `Accelerate.framework` (AMX matrix coprocessor via `cblas_sgemm` for ultra-low ~2.5–4.6 ms single-query latency) and `Metal.framework` (unified-memory tiled `16x16` MSL GPU compute kernels with fused GELU for high-throughput multi-sequence batches). On Linux and Windows, it executes portable `@Vector(8, f32)` SIMD kernels.
+
+### Model Presets, Mirrors, and Air-Gapped Paths
+
+Pass a preset alias, a HuggingFace `hf://` URI, an `https://` URL, or a local `.gguf` file path anywhere LatticeDB accepts a model spec (omitting the model defaults to `$LATTICE_EMBED_MODEL`, or `bge-small`):
+
+| Preset | Model | Dimensions | Size | Notes |
+|--------|-------|-----------:|-----:|-------|
+| `bge-small` *(default)* | `BAAI/bge-small-en-v1.5` (`Q8_0`) | 384 | 35.1 MB | Strong retrieval quality, SHA-256 verified |
+| `minilm` | `sentence-transformers/all-MiniLM-L6-v2` (`Q8_0`) | 384 | 23.8 MB | Ultra-fast 6-layer encoder, SHA-256 verified |
+| `bge-small-f16` | `BAAI/bge-small-en-v1.5` (`F16`) | 384 | 64.2 MB | Unquantized half-precision weights |
+
+Models are downloaded atomically on first use, verified against their pinned SHA-256 digest when using a preset, cached on disk at `~/.cache/latticedb/models` (`%LOCALAPPDATA%\latticedb\models` on Windows), and kept memory-mapped in a thread-safe process-wide engine cache.
+
+Environment variables control resolution and enterprise/self-hosted mirrors:
+
+- `LATTICE_EMBED_MODEL`: Default preset, `hf://<org>/<repo>/<file.gguf>`, URL, or local `.gguf` path when no model argument is supplied.
+- `LATTICE_MODEL_CACHE_DIR`: Override the local `.gguf` cache directory.
+- `LATTICE_MODEL_BASE_URL`: Point preset downloads at your own self-hosted mirror or S3/CDN bucket (`<LATTICE_MODEL_BASE_URL>/<filename>`), so users and CI jobs never touch HuggingFace directly.
+- `HF_ENDPOINT` / `HF_TOKEN`: Custom HuggingFace mirror host and bearer token for private repositories.
+
+You can pre-fetch or inspect models from the CLI before going offline:
+
+```bash
+lattice models list
+lattice models pull bge-small
+lattice embed "Write-ahead log crash recovery" --model=bge-small
+```
+
+### Inline Cypher `embed()`
+
+Because the encoder lives inside the database engine, Cypher queries can embed text directly with `embed(text[, model])`:
+
+```cypher
+// Store a node and compute its 384-d semantic vector inline
+CREATE (c:Chunk {
+  text: "Write-ahead logging guarantees atomic crash recovery.",
+  embedding: embed("Write-ahead logging guarantees atomic crash recovery.")
+})
+```
+
+```cypher
+// Search the HNSW index directly — embed($q) is evaluated once at plan open,
+// pushed down into the HNSW search operator, and its distance is reused in RETURN/ORDER BY
+MATCH (c:Chunk)
+WHERE c.embedding <=> embed($q) < 0.35
+RETURN c.text, c.embedding <=> embed($q) AS distance
+ORDER BY distance
+LIMIT 10
+```
+
+GraphRAG context retrieval and entity resolution can also embed queries automatically inside the engine:
+
+```cypher
+CALL db.retrieveContext("How does crash recovery work?", {
+  useLocalEmbed: true,
+  embedModel: "bge-small",
+  tokenBudget: 2000
+})
+YIELD node, score, text
+RETURN text, score
+```
+
+### Programmatic Native Embeddings
+
+**Python:**
+```python
+from latticedb.embedding import native_embed, native_embed_batch, native_embed_info
+
+info = native_embed_info("bge-small")  # dimensions=384, backend="apple_accelerate_amx" | ...
+vec = native_embed("Write-ahead log crash recovery")
+batch = native_embed_batch(["WAL recovery", "HNSW vector quantization"], model="bge-small")
+```
+
+**TypeScript:**
+```typescript
+import { nativeEmbed, nativeEmbedBatch, nativeEmbedInfo } from "@hajewski/latticedb/embedding";
+
+const info = nativeEmbedInfo("bge-small");
+const vec = nativeEmbed("Write-ahead log crash recovery");
+const batch = nativeEmbedBatch(["WAL recovery", "HNSW vector quantization"], "bge-small");
+```
+
+**Go:**
+```go
+import "github.com/jeffhajewski/latticedb/bindings/go/embedding"
+
+info, err := embedding.NativeInfo("bge-small")
+vec, err := embedding.Native("Write-ahead log crash recovery", "bge-small")
+batch, err := embedding.NativeBatch([]string{"WAL recovery", "HNSW vector quantization"}, "bge-small")
+```
+
 ## Hash Embeddings (Built-in)
 
 `hash_embed` generates deterministic embeddings from text without an external service. It uses feature hashing to map text tokens to a fixed-dimension vector.
@@ -109,28 +205,29 @@ const vec = hashEmbed("hello world", 128);
 
 ## Offline Local Embeddings (`LocalEmbedder`)
 
-For completely local, air-gapped semantic embeddings without running an external HTTP daemon, use `LocalEmbedder`. It adds **zero required package dependencies** and lazily loads local ONNX/PyTorch backends or wraps any custom single/batch embedding callback—automatically batching vector inference when paired with `AutoEmbedder`:
+`LocalEmbedder` provides a unified batching interface for `AutoEmbedder` pipelines. By default (`backend="native"` / `backend: "native"`), it uses LatticeDB's built-in GGUF engine (`bge-small`, 384 dimensions) with **zero extra Python or Node.js packages**. You can also point it at a specific `.gguf` file or preset, lazy-load `fastembed` / `sentence-transformers` / `@huggingface/transformers`, or wrap any custom batch callable:
 
-**Python (`fastembed`, `sentence-transformers`, `hash`, or custom `batch_fn`):**
+**Python (`native` [default], `fastembed`, `sentence-transformers`, `hash`, or custom `batch_fn`):**
 ```python
 from latticedb.embedding import LocalEmbedder
 
-# Lazy-loads fastembed (`pip install fastembed`), default BAAI/bge-small-en-v1.5 (384-d)
-embedder = LocalEmbedder(backend="fastembed")
+# Zero-dependency native GGUF engine (defaults to "bge-small", 384-d)
+embedder = LocalEmbedder()
 
-# Or wrap any custom batch callable:
+# Or lazy-load fastembed (`pip install fastembed`) / wrap any custom batch callable:
+onnx_embedder = LocalEmbedder(backend="fastembed")
 custom = LocalEmbedder(batch_fn=my_batch_encoder, dimensions=384, normalize=True)
 
 pipeline = db.auto_embed("Chunk", "text", embedder=embedder)
-pipeline.backfill()  # Embeds pending nodes in batch calls
+pipeline.backfill()  # Embeds pending nodes in packed multi-sequence batches
 ```
 
-**TypeScript (`@huggingface/transformers`, `hash`, or custom `batchFn`):**
+**TypeScript (`native` [default], `@huggingface/transformers`, `hash`, or custom `batchFn`):**
 ```typescript
 import { LocalEmbedder } from "@hajewski/latticedb/embedding";
 
-// Lazy-loads @huggingface/transformers (default Xenova/all-MiniLM-L6-v2)
-const embedder = new LocalEmbedder({ backend: "transformers" });
+// Zero-dependency native GGUF engine (defaults to "bge-small", 384-d)
+const embedder = new LocalEmbedder();
 
 const pipeline = await db.autoEmbed({
   label: "Chunk",
@@ -263,7 +360,8 @@ The `vector_dimensions` parameter is set when the database is created, is stored
 
 | Model | Dimensions |
 |-------|-----------|
-| `hash_embed` (built-in) | Configurable (default 128) |
+| `bge-small` / `minilm` (built-in native GGUF) | 384 |
+| `hash_embed` (built-in feature hash) | Configurable (default 128) |
 | `text-embedding-3-small` (OpenAI) | 1536 |
 | `text-embedding-3-large` (OpenAI) | 3072 |
 | `nomic-embed-text` (Ollama) | 768 |

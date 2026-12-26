@@ -689,10 +689,10 @@ footer .footer-links {
       <div class="feature-card">
         <h3>Vector Search</h3>
         <ul>
-          <li>HNSW approximate nearest neighbor</li>
-          <li>ef_search tunable per query</li>
-          <li>98% recall@10 at 100K vectors with the defaults</li>
-          <li>Built-in hash embeddings or Ollama/OpenAI</li>
+          <li>Two-tier <code>VSQ8</code> + exact <code>f32</code> HNSW (0.21 ms @ 1M warm)</li>
+          <li>Built-in zero-dep GGUF BERT engine (Metal / AMX / SIMD) &amp; Cypher <code>embed()</code></li>
+          <li>98.3% recall@10 at 100K vectors with the defaults</li>
+          <li>Auto-downloaded model presets, custom mirrors, or Ollama/OpenAI</li>
         </ul>
       </div>
       <div class="feature-card">

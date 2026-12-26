@@ -12,8 +12,8 @@ Every command follows the same shape:
 lattice <command> [options] <path>
 ```
 
-The path is the database file. Almost every command needs one; `version`, `help`, and
-`update` are the exceptions.
+The path is the database file. Almost every command needs one; `version`, `help`,
+`update`, `models`, and `embed` are the exceptions.
 
 If you ever forget what something does, ask it:
 
@@ -1057,7 +1057,21 @@ log of counts taken over time:
 lattice count social.lattice --format=csv >> counts.csv
 ```
 
-## Agents & Visual Inspection (`mcp` and `studio`)
+## Agents & Visual Inspection (`models`, `embed`, `mcp`, and `studio`)
+
+### Built-in Local Embedding Models (`lattice models` and `lattice embed`)
+
+LatticeDB embeds a zero-dependency GGUF BERT inference engine directly inside the CLI and shared library (accelerated via Apple `Accelerate` AMX and `Metal` GPU compute shaders on macOS, and SIMD everywhere else). You can list curated model presets, pre-fetch and verify `.gguf` weights into `~/.cache/latticedb/models`, or generate vectors directly from your terminal:
+
+```bash
+lattice models                          # List curated presets and local cache status
+lattice models pull bge-small           # Download & SHA-256 verify BAAI/bge-small-en-v1.5 (384-d)
+lattice models path bge-small           # Print the resolved local .gguf path
+lattice embed "Write-ahead log recovery" --model=bge-small
+lattice embed "Graph traversal" --model=minilm --format=json
+```
+
+Set `LATTICE_MODEL_BASE_URL` to fetch presets from your own self-hosted mirror or `LATTICE_MODEL_CACHE_DIR` to customize where weights are cached. See [Working with Embeddings](../guides/embeddings.md) for inline Cypher `embed("...")` and programmatic SDK APIs.
 
 ### Model Context Protocol Server (`lattice mcp`)
 
@@ -1090,6 +1104,8 @@ Or via Python's `uvx`:
 #### Co-Hosted Live Studio Inspection (`--studio` / `--studio-port=<port>`)
 
 Because LatticeDB uses a single-process file lock for writes, running a separate `lattice studio` process against a database owned by `lattice mcp` would normally conflict with the active writer lock. Passing `--studio` (default port `7474`) or `--studio-port=<port>` to `lattice mcp` co-hosts Lattice Studio on a background thread inside the **same process**, sharing a single database handle and reader-writer lock (`RwLock`) while logging Studio's URL to `stderr` so MCP JSON-RPC `stdout` stays clean. You can watch every `lattice_remember`, `lattice_resolve_entity`, `lattice_link`, and `lattice_recall` operation stream live onto the Studio graph canvas and SSE changefeed tape as your agent thinks.
+
+Pass `--embed-model=bge-small` (or set `$LATTICE_EMBED_MODEL`) to enable zero-dependency semantic memory in `lattice mcp`: `lattice_remember` and `lattice_resolve_entity` automatically create 384-dimensional scoped `(Label, "embedding")` HNSW indexes and embed stored content, while `lattice_recall` and `lattice_search` fuse HNSW semantic similarity with BM25 lexical search and Personalized PageRank graph traversal.
 
 Pass `--read-only` to expose only inspection and retrieval tools (`lattice_schema`, `lattice_query`, `lattice_search`, `lattice_recall`, and read-only `lattice_resolve_entity`) while blocking mutations (`lattice_remember`, `lattice_link`, `lattice_forget`, `create_if_missing` entity creation, and mutating Cypher statements).
 
@@ -1140,7 +1156,9 @@ See [Observability and Metrics](../guides/observability.md) for Prometheus scrap
 | `schema <path>` | Show the shape of the data |
 | `count <path>` | Show node and edge totals |
 | `metrics <path>` | Export storage, buffer pool, WAL, stream lag, and latency metrics (`table`, `json`, `csv`, `prometheus`) |
-| `mcp <path>` | Run a zero-dependency MCP server over stdio (`--studio` / `--studio-port=<n>` co-hosts Studio live) |
+| `models [list\|pull\|path]` | List, download/verify, or locate local GGUF embedding models (`bge-small`, `minilm`, `hf://...`) |
+| `embed <text>` | Generate a normalized semantic embedding vector using the built-in GGUF engine (`--model=<spec>`) |
+| `mcp <path>` | Run a zero-dependency MCP server over stdio (`--embed-model=<spec>`, `--studio` / `--studio-port=<n>`) |
 | `studio <path>` | Launch the embedded local visual graph, Cypher, GraphRAG, and Prometheus `/metrics` inspector |
 | `update` | Update your LatticeDB installation |
 | `version` | Print the version and file format version |

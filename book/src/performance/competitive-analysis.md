@@ -97,6 +97,8 @@ Collected from vendor documentation and third-party benchmarks for order-of-magn
 | Pinecone P2 | ~15 ms (including network) | Managed cloud | [Pinecone blog](https://www.pinecone.io/blog/dedicated-read-nodes/) |
 | `sqlite-vec` (brute force) | 17 ms | SQLite extension | [Alex Garcia](https://alexgarcia.xyz/blog/2024/sqlite-vec-stable-release/index.html) |
 
+For LatticeDB's own 1M-vector measurements (`0.21 ms` p50 warm with a 2 GB cache; `1.34 ms` p50 out-of-core inside the default 100 MB cache at `185 MB` RSS) alongside these systems, see [Benchmarks — Vector search](./benchmarks.md#vector-search) and [LatticeDB vs Vector Databases](../comparisons/vs-vector-databases.md#1m-vector-10-nn-latency-comparison).
+
 ### Graph traversal & full-text search
 
 | System | Published figure | Source |

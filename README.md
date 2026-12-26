@@ -75,12 +75,9 @@ Version 0.5 moved embedding helpers into dedicated modules and subpackages. See 
 
 A complete example: create a small knowledge graph with documents and authors, store embeddings, index text, then query across all three search modes.
 
-The examples use the built-in hash embedding helper (`hash_embed` / `hashEmbed` / `Hash` / `Embedding.hashEmbed`) so they run with no
-external service. It is a deterministic bag-of-words hash, not a semantic embedding: texts that share words get
-nearby vectors, but synonyms and paraphrases do not, so a distance threshold is arbitrary and a
-similarity query may match nothing.
-Use a real embedding model for anything where the results should mean something — see
-[Working with Embeddings](https://docs.latticedb.org/guides/embeddings).
+The quickstart examples below use the built-in hash embedding helper (`hash_embed` / `hashEmbed` / `Hash` / `Embedding.hashEmbed`) so they run completely offline without downloading a model file. It is a deterministic bag-of-words hash, not a semantic embedding: texts that share words get nearby vectors, while synonyms and paraphrases do not.
+
+For real semantic retrieval with **zero external services or Python/Node ML dependencies**, LatticeDB also builds a native GGUF BERT embedding engine directly into `liblattice` (Apple `Accelerate` AMX + `Metal` GPU compute shaders on macOS, SIMD everywhere else) with auto-downloaded, SHA-256 verified presets (`bge-small`, `minilm`), inline Cypher `embed("...")`, `lattice models` / `lattice embed`, `lattice mcp --embed-model=bge-small`, and `native_embed` / `LocalEmbedder()` across SDKs — see [Working with Embeddings](https://docs.latticedb.org/guides/embeddings).
 
 ### Python
 
@@ -323,7 +320,8 @@ See [Competitive Analysis](book/src/performance/competitive-analysis.md) and the
   file records the index, so reopening needs no vector options
 - Set, read and remove a node's vector from any binding, or from Cypher with
   `SET n.embedding = $vector` and `REMOVE n.embedding`
-- Built-in hash embeddings, offline `LocalEmbedder` adapters (`fastembed`, `sentence-transformers`, `@huggingface/transformers`, or custom batch callables), or HTTP client for Ollama/OpenAI
+- Native zero-dependency GGUF BERT embedding engine inside `liblattice` (Apple `Accelerate` AMX + `Metal` GPU compute shaders on macOS, `@Vector(8, f32)` SIMD on Linux/Windows) with auto-downloaded SHA-256 cached presets (`bge-small`, `minilm`, `bge-small-f16`), custom self-hosted mirrors (`LATTICE_MODEL_BASE_URL`), HuggingFace `hf://...` specs, and local `.gguf` paths
+- Built-in `LocalEmbedder` defaulting to the native GGUF engine (plus optional `fastembed`, `sentence-transformers`, `@huggingface/transformers`, or custom batch callables), deterministic hash embeddings, or HTTP client for Ollama/OpenAI
 - Multi-core wave-parallel HNSW bulk vector construction for large transactional vector ingestion
 
 **Full-Text Search**
@@ -337,6 +335,7 @@ See [Competitive Analysis](book/src/performance/competitive-analysis.md) and the
 - Cost-based hybrid planner decomposing conjunctive `WHERE` clauses across vector (`<=>`), full-text (`@@`), and ordered property indexes, with bidirectional expansion and `O(V + E)` BFS `DISTINCT` variable-length reachability
 - ORDER BY, LIMIT, SKIP, DETACH DELETE, UNION, CASE, `CALL { }` subqueries
 - Named paths, `shortestPath`, list and pattern comprehensions, `EXISTS`, `COUNT` and `COLLECT` subqueries, map projection, label expressions
+- Built-in `embed(text[, model])` and `hashEmbed(text[, dimensions])` scalar functions with planner HNSW index pushdown and per-row distance caching (`WHERE n.embedding <=> embed($q) < 0.35`)
 - Built-in `rrf(rank1, rank2, ...)` Reciprocal Rank Fusion function for single-query hybrid retrieval
 - Vector distance operator: `<=>`
 - Full-text search operator: `@@`
@@ -354,7 +353,7 @@ See [Competitive Analysis](book/src/performance/competitive-analysis.md) and the
 - Native 4-tier lexical & semantic entity resolution (`resolve_entity` / `resolveEntity` / `ResolveEntity` / `lattice_resolve_entity`) fusing folded exact lookup, recorded aliases, length-guarded Levenshtein fuzzy search, and HNSW vector similarity
 - Instant Copy-on-Write in-memory database branching (`db.fork()`), structural `diff()`, atomic ACID `mergeFork()`, and 3-way object-store snapshot rebasing (`SnapshotSession` / `sync_snapshot` / `syncSnapshot`)
 - Zero-dependency `AgentMemoryToolkit` in Python and TypeScript with OpenAI / Vercel AI SDK / LiteLLM JSON-Schema tool definitions and speculative CoW branch contexts
-- Embedded `lattice studio` visual graph & GraphRAG workbench and zero-dependency `lattice mcp` server—runnable together in one process (`lattice mcp memory.ltdb --studio`) and directly via `uvx latticedb` or `npx @hajewski/latticedb` with zero separate binary install
+- Embedded `lattice studio` visual graph & GraphRAG workbench, `lattice models` / `lattice embed` local GGUF embedding CLI, and zero-dependency `lattice mcp` server—runnable together in one process (`lattice mcp memory.ltdb --embed-model=bge-small --studio`) and directly via `uvx latticedb` or `npx @hajewski/latticedb` with zero separate binary install
 - Built-in microsecond latency histograms, stream consumer-lag tracking, and `lattice metrics` CLI exporter
 - Reactive `ChangefeedWorker` in Python, TypeScript, Go, and Java with durable consumer offsets, atomic batch enrichment + checkpointing, and `ignore_properties` feedback-loop prevention
 - `lattice check` verifies page checksums plus two-tier `VSQ8`, `VOF1` overflow `f32`, and HNSW vector integrity; `lattice compact` upgrades older vector databases with a `VSQ8` hot tier online

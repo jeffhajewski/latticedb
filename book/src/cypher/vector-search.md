@@ -47,12 +47,13 @@ components. A vector containing NaN or infinity fails the query, as it fails
 
 When `WHERE` contains a `<=>` predicate (`n.embedding <=> q < t`, `<= t`, or
 `n.embedding <=> q` on its own, either as the whole `WHERE` or as an `AND`
-branch of a conjunctive `WHERE`), with `q` a parameter or a list literal and `t`
-a number or a parameter, the cost-based planner can answer it with the two-tier
-HNSW index (traversing hot `VSQ8` quantized codes with SIMD integer kernels and
-exact-rescoring shortlist candidates against cold `f32` vectors with zero recall
-loss). The rows the `MATCH` pattern produces are the candidates, and the search
-looks only among their nodes:
+branch of a conjunctive `WHERE`), with `q` a parameter, a list literal, or an
+invariant `embed(...)` / `hashEmbed(...)` call and `t` a number or a parameter,
+the cost-based planner can answer it with the two-tier HNSW index (evaluating
+`embed(...)` once when the operator opens, traversing hot `VSQ8` quantized codes
+with SIMD integer kernels, and exact-rescoring shortlist candidates against cold
+`f32` vectors with zero recall loss). The rows the `MATCH` pattern produces are
+the candidates, and the search looks only among their nodes:
 
 - **With a threshold**: every candidate within it. `<` excludes a distance of
   exactly `t` and `<=` includes it. A null threshold matches nothing.
@@ -124,13 +125,13 @@ when the database holds that many.
 ## Returning the Distance
 
 Writing the search's own distance in the `RETURN`, the same way as in the `WHERE`
-(same variable, property, and parameter or literal), returns the distance the search
-already measured instead of computing it again:
+(same variable, property, and parameter, literal, or `embed(...)` / `hashEmbed(...)` call),
+returns the distance the search already measured instead of computing it (or re-running the embedding model) again:
 
 ```cypher
 MATCH (d:Doc)
-WHERE d.embedding <=> $q < 3
-RETURN d.name, d.embedding <=> $q AS dist
+WHERE d.embedding <=> embed($q) < 0.35
+RETURN d.name, d.embedding <=> embed($q) AS dist
 ORDER BY dist
 LIMIT 10
 ```

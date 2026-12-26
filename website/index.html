@@ -746,40 +746,40 @@ footer .footer-links {
 <!-- Release Notes -->
 <section class="release-notes">
   <div class="container">
-    <h2>What's new in 0.21.0</h2>
-    <p class="caption">Embedded Lattice Studio &amp; MCP server, one-call hybrid GraphRAG with Personalized PageRank, Copy-on-Write fork/diff/merge, and Prometheus observability.</p>
+    <h2>What's new in 0.22.0</h2>
+    <p class="caption">Built-in zero-dependency GGUF BERT embedding engine (Metal GPU + AMX + SIMD), 2.09M/s durable batch graph inserts, native entity resolution, and co-hosted MCP + Studio.</p>
     <div class="release-grid">
       <div class="release-card">
-        <h3>Studio, MCP &amp; Observability</h3>
+        <h3>Native GGUF Embedding Engine</h3>
         <ul>
-          <li><code>lattice studio</code> visual graph workbench &amp; Context Lab</li>
-          <li><code>lattice mcp</code> zero-dependency stdio agent memory server</li>
-          <li>Lock-free &micro;s latency histograms &amp; slow-query flight recorder</li>
-          <li><code>GET /metrics</code> Prometheus scrape &amp; <code>CALL db.metrics()</code></li>
+          <li>Memory-mapped GGUF BERT inside <code>liblattice</code> (Metal + AMX + SIMD)</li>
+          <li>Auto-downloaded SHA-256 verified presets (<code>bge-small</code>, <code>minilm</code>) &amp; mirrors</li>
+          <li>Inline Cypher <code>embed()</code> with HNSW pushdown &amp; distance caching</li>
+          <li><code>lattice models</code>, <code>lattice embed</code> &amp; <code>LocalEmbedder()</code> zero-dep default</li>
         </ul>
       </div>
       <div class="release-card">
-        <h3>GraphRAG &amp; Scoped Vectors</h3>
+        <h3>2.09M/s Batch Writes &amp; Benchmarks</h3>
         <ul>
-          <li>Sub-ms Forward-Push Local Personalized PageRank (<code>algo.ppr</code>)</li>
-          <li>One-call token-budgeted <code>retrieveContext</code> fusing BM25 + HNSW + RRF</li>
-          <li>Scoped per-<code>(Label, prop)</code> two-tier <code>VSQ8</code> + <code>f32</code> HNSW indexes</li>
-          <li>Declarative <code>AutoEmbedder</code> pipelines over <code>__lattice_changes</code></li>
+          <li>Pinned <code>BatchInsertCursor</code> B+Tree leaf runs &amp; right-edge splits</li>
+          <li><code>TxnOverlay</code> arena staging &amp; chunk-packed WAL batch frames</li>
+          <li>2.09M nodes/s (<code>changefeed=off</code>) &amp; 953K/s w/ 4 CDC events/node</li>
+          <li>Reproducible head-to-head SQLite &amp; vector DB comparison suites</li>
         </ul>
       </div>
       <div class="release-card">
-        <h3>CoW Branching &amp; Apple Swift</h3>
+        <h3>Agent Ergonomics &amp; Package CLIs</h3>
         <ul>
-          <li>Microsecond zero-page-copy <code>db.fork()</code> sandbox branching</li>
-          <li>Horizon-aware structural <code>diff()</code> &amp; atomic ACID <code>mergeFork()</code></li>
-          <li>Non-blocking online hot <code>db.backup()</code> while readers stay live</li>
-          <li>Universal <code>LatticeDBCore.xcframework</code> for Swift 6 on macOS &amp; iOS</li>
+          <li><code>uvx latticedb</code> &amp; <code>npx @hajewski/latticedb</code> bundle the full CLI</li>
+          <li><code>lattice mcp --embed-model=bge-small --studio</code> co-hosts Studio live</li>
+          <li>4-tier lexical + fuzzy + HNSW <code>resolveEntity</code> &amp; Ebbinghaus decay</li>
+          <li><code>AgentMemoryToolkit</code> &amp; 3-way CoW object-store <code>SnapshotSession</code></li>
         </ul>
       </div>
     </div>
     <p class="release-meta">
-      0.21.0 follows 0.20.0. No file format change and no migration.
-      <a href="https://github.com/jeffhajewski/latticedb/blob/main/docs/release_notes_0.21.0.md">Read the 0.21.0 release notes</a>
+      0.22.0 follows 0.21.0. No file format change and no migration.
+      <a href="https://github.com/jeffhajewski/latticedb/blob/main/docs/release_notes_0.22.0.md">Read the 0.22.0 release notes</a>
     </p>
   </div>
 </section>

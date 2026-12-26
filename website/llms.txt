@@ -26,13 +26,13 @@ sync — a database is one file on disk.
 - [LatticeDB vs SQLite](https://docs.latticedb.org/comparisons/vs-sqlite): head-to-head traversal and search benchmarks
 - [LatticeDB vs Kuzu and LadybugDB](https://docs.latticedb.org/comparisons/vs-kuzu): Kuzu was archived in October 2025; what replaced it
 - [LatticeDB vs Neo4j](https://docs.latticedb.org/comparisons/vs-neo4j): embedded versus server, and what you give up
-- [LatticeDB vs Vector Databases](https://docs.latticedb.org/comparisons/vs-vector-databases): Chroma, LanceDB, pgvector, and sqlite-vec for RAG
+- [LatticeDB vs Vector Databases](https://docs.latticedb.org/comparisons/vs-vector-databases): Qdrant, Weaviate, Milvus, LanceDB, Chroma, pgvector, and sqlite-vec for RAG
 
 ## Guides
 
 - [Building a RAG System](https://docs.latticedb.org/guides/rag-system): chunk, embed, and retrieve with graph context
 - [Knowledge Graph Modeling](https://docs.latticedb.org/guides/knowledge-graph): schema design for connected data
-- [Working with Embeddings](https://docs.latticedb.org/guides/embeddings): storing and indexing vectors
+- [Working with Embeddings](https://docs.latticedb.org/guides/embeddings): built-in zero-dependency GGUF BERT engine (Metal/AMX/SIMD), Cypher `embed()`, and storing/indexing vectors
 - [Full-Text Search](https://docs.latticedb.org/guides/full-text-search): BM25 ranking over node properties
 - [Durable Streams](https://docs.latticedb.org/guides/durable-streams): append-only streams and changefeeds
 - [The Changefeed](https://docs.latticedb.org/guides/changefeed): the record of every change, its event order, retention policies and stored format

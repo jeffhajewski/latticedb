@@ -13,6 +13,7 @@ const lattice = @import("lattice");
 // Core types
 const types = lattice.core.types;
 const IdKeyOrder = lattice.core.id_key.IdKeyOrder;
+const metrics_mod = lattice.core.metrics;
 const PageId = types.PageId;
 const NodeId = types.NodeId;
 const EdgeId = types.EdgeId;
@@ -1340,6 +1341,9 @@ pub const Database = struct {
     adjacency_cache: ?AdjacencyCache,
     query_cache: ?*QueryCache,
 
+    // Observability
+    metrics: metrics_mod.DatabaseMetrics = .{},
+
     // Configuration
     config: DatabaseConfig,
     /// How this file writes ids as keys in the node tree, the edge id index,
@@ -1485,6 +1489,7 @@ pub const Database = struct {
         self.changefeed_appended_since_trim = 0;
         self.changefeed_scratch = .empty;
         errdefer self.changefeed_scratch.deinit(allocator);
+        self.metrics = metrics_mod.DatabaseMetrics.initNow();
 
         // Copy path for later use
         self.path = allocator.dupe(u8, path) catch return DatabaseError.OutOfMemory;
@@ -2138,9 +2143,16 @@ pub const Database = struct {
             &self.page_manager,
             wal,
         );
-        return checkpointer.checkpoint(mode) catch {
+        const stats = checkpointer.checkpoint(mode) catch {
             return DatabaseError.IoError;
         };
+        _ = self.metrics.checkpoints_total.fetchAdd(1, .monotonic);
+        _ = self.metrics.checkpoint_pages_flushed_total.fetchAdd(stats.pages_flushed, .monotonic);
+        if (stats.wal_truncated) {
+            _ = self.metrics.checkpoint_wal_truncations_total.fetchAdd(1, .monotonic);
+        }
+        self.metrics.checkpoint_latency.recordNs(stats.duration_ns);
+        return stats;
     }
 
     /// Checkpoint if the WAL has grown enough and it is safe to do so.
@@ -2301,6 +2313,7 @@ pub const Database = struct {
         dest_vfs.syncParentDir(dest_path);
 
         const end_ns = @import("compat").nanoTimestamp();
+        _ = self.metrics.backups_total.fetchAdd(1, .monotonic);
         return BackupStats{
             .bytes_copied = copied,
             .pages_copied = prepared.page_count,
@@ -2372,7 +2385,7 @@ pub const Database = struct {
         fork_config.vector_ef_construction = null;
 
         handed_over = true;
-        return Self.openWithBackend(
+        const forked = try Self.openWithBackend(
             allocator,
             MEMORY_PATH,
             .{
@@ -2384,6 +2397,8 @@ pub const Database = struct {
             },
             Backend{ .memory = child_backend },
         );
+        _ = self.metrics.forks_total.fetchAdd(1, .monotonic);
+        return forked;
     }
 
     /// Hand back the whole database as a block of bytes.
@@ -2830,6 +2845,7 @@ pub const Database = struct {
         if (self.failed) return DatabaseError.IoError;
         if (self.txn_manager) |*tm| {
             if (mode == .read_write and self.active_writer_txn_id != null) {
+                _ = self.metrics.txns_conflicted_total.fetchAdd(1, .monotonic);
                 return DatabaseError.TransactionConflict;
             }
 
@@ -2845,6 +2861,11 @@ pub const Database = struct {
             };
             if (mode == .read_write) {
                 self.active_writer_txn_id = txn.id;
+                _ = self.metrics.txns_begun_write_total.fetchAdd(1, .monotonic);
+                _ = self.metrics.active_writers.fetchAdd(1, .monotonic);
+            } else {
+                _ = self.metrics.txns_begun_read_total.fetchAdd(1, .monotonic);
+                _ = self.metrics.active_readers.fetchAdd(1, .monotonic);
             }
             return txn;
         }
@@ -2867,6 +2888,7 @@ pub const Database = struct {
     pub fn commitTransaction(self: *Self, txn: *Transaction) DatabaseError!void {
         if (self.txn_manager) |*tm| {
             if (self.failed) return DatabaseError.IoError;
+            const commit_start_ns = @import("compat").nanoTimestamp();
 
             var should_broadcast_streams = false;
             var has_changes = false;
@@ -2920,6 +2942,8 @@ pub const Database = struct {
             }
 
             self.releaseTxnState(txn.id);
+            _ = self.metrics.txns_committed_total.fetchAdd(1, .monotonic);
+            self.metrics.commit_latency.recordNs(@intCast(@max(0, @import("compat").nanoTimestamp() - commit_start_ns)));
             self.relieveBufferPressure();
             if (should_broadcast_streams) {
                 self.stream_mutex.lock();
@@ -2935,11 +2959,17 @@ pub const Database = struct {
 
     /// Drop a finished transaction's overlay and its claim on the writer slot.
     fn releaseTxnState(self: *Self, txn_id: u64) void {
+        const was_writer = (self.active_writer_txn_id == txn_id);
         if (self.txn_overlays.fetchRemove(txn_id)) |entry| {
             var overlay = entry.value;
             overlay.deinit(self.allocator);
+            if (was_writer) {
+                _ = self.metrics.active_writers.fetchSub(1, .monotonic);
+            } else {
+                _ = self.metrics.active_readers.fetchSub(1, .monotonic);
+            }
         }
-        if (self.active_writer_txn_id == txn_id) {
+        if (was_writer) {
             self.active_writer_txn_id = null;
         }
     }
@@ -2979,6 +3009,7 @@ pub const Database = struct {
                 };
             };
             self.releaseTxnState(txn.id);
+            _ = self.metrics.txns_aborted_total.fetchAdd(1, .monotonic);
             return;
         }
         return DatabaseError.TransactionsNotEnabled;
@@ -5136,13 +5167,7 @@ pub const Database = struct {
         query_text: []const u8,
         limit: u32,
     ) DatabaseError![]FtsSearchResult {
-        const definition = try self.ftsDefinitionFor(kind, scope, property, false);
-        var catalog = self.ftsCatalog() orelse return DatabaseError.MissingIndex;
-        if (!(catalog.has(definition) catch |err| return mapFtsCatalogError(err))) {
-            return DatabaseError.MissingIndex;
-        }
-        var index = self.ftsIndexFor(definition);
-        return index.search(query_text, limit) catch |err| return mapFtsError(err);
+        return self.ftsSearchIndexInTxn(null, kind, scope, property, query_text, limit);
     }
 
     /// Search one declared index, including what an open transaction has written
@@ -5200,6 +5225,12 @@ pub const Database = struct {
         var catalog = self.ftsCatalog() orelse return DatabaseError.MissingIndex;
         if (!(catalog.has(definition) catch |err| return mapFtsCatalogError(err))) {
             return DatabaseError.MissingIndex;
+        }
+
+        const start_ns = @import("compat").nanoTimestamp();
+        defer {
+            _ = self.metrics.fts_searches_total.fetchAdd(1, .monotonic);
+            self.metrics.fts_search_latency.recordNs(@intCast(@max(0, @import("compat").nanoTimestamp() - start_ns)));
         }
 
         var index = self.ftsIndexFor(definition);
@@ -5271,6 +5302,12 @@ pub const Database = struct {
         query_text: []const u8,
         limit: u32,
     ) DatabaseError![]FtsSearchResult {
+        const start_ns = @import("compat").nanoTimestamp();
+        defer {
+            _ = self.metrics.fts_searches_total.fetchAdd(1, .monotonic);
+            self.metrics.fts_search_latency.recordNs(@intCast(@max(0, @import("compat").nanoTimestamp() - start_ns)));
+        }
+
         const overlay = blk: {
             const t = txn orelse break :blk null;
             const found = self.getTxnOverlay(t) orelse break :blk null;
@@ -8716,6 +8753,12 @@ pub const Database = struct {
             }, max_distance);
         }
 
+        const start_ns = @import("compat").nanoTimestamp();
+        defer {
+            _ = self.metrics.vector_searches_total.fetchAdd(1, .monotonic);
+            self.metrics.vector_search_latency.recordNs(@intCast(@max(0, @import("compat").nanoTimestamp() - start_ns)));
+        }
+
         const overlay = if (txn) |t| self.getTxnOverlay(t) else null;
         var merged: std.ArrayListUnmanaged(VectorSearchResult) = .empty;
         errdefer merged.deinit(self.allocator);
@@ -8833,6 +8876,11 @@ pub const Database = struct {
     ) DatabaseError![]VectorSearchResult {
         try self.validateVectorValue(query_vector);
         const hnsw = &(self.hnsw_index orelse return DatabaseError.MissingIndex);
+        const start_ns = @import("compat").nanoTimestamp();
+        defer {
+            _ = self.metrics.vector_searches_total.fetchAdd(1, .monotonic);
+            self.metrics.vector_search_latency.recordNs(@intCast(@max(0, @import("compat").nanoTimestamp() - start_ns)));
+        }
         if (k == 0 or hnsw.vector_count == 0) {
             return self.allocator.alloc(VectorSearchResult, 0) catch return DatabaseError.OutOfMemory;
         }
@@ -9631,6 +9679,11 @@ pub const Database = struct {
         max_distance: ?f32,
     ) DatabaseError![]VectorSearchResult {
         try validateVectorSliceForDimensions(query_vector, inst.definition.dimensions);
+        const start_ns = @import("compat").nanoTimestamp();
+        defer {
+            _ = self.metrics.vector_searches_total.fetchAdd(1, .monotonic);
+            self.metrics.vector_search_latency.recordNs(@intCast(@max(0, @import("compat").nanoTimestamp() - start_ns)));
+        }
         const hnsw = &inst.hnsw_index;
         if (k == 0 or hnsw.vector_count == 0) {
             return self.allocator.alloc(VectorSearchResult, 0) catch return DatabaseError.OutOfMemory;
@@ -9770,6 +9823,12 @@ pub const Database = struct {
                     }
                 }.allows,
             }, max_distance);
+        }
+
+        const start_ns = @import("compat").nanoTimestamp();
+        defer {
+            _ = self.metrics.vector_searches_total.fetchAdd(1, .monotonic);
+            self.metrics.vector_search_latency.recordNs(@intCast(@max(0, @import("compat").nanoTimestamp() - start_ns)));
         }
 
         const overlay = if (txn) |t| self.getTxnOverlay(t) else null;
@@ -11419,7 +11478,15 @@ pub const Database = struct {
         prepared: PreparedQuery,
         params: ?*const std.StringHashMap(types.PropertyValue),
     ) QueryError!QueryDetailedResult {
-        return self.executeParsed(txn, prepared.entry.query, params);
+        const start_ns = @import("compat").nanoTimestamp();
+        _ = self.metrics.queries_prepared_total.fetchAdd(1, .monotonic);
+        const writes = prepared.entry.query.writesData();
+        const res = self.executeParsed(txn, prepared.entry.query, params) catch |err| {
+            self.recordCompletedQuery(prepared.entry.query_text, writes, true, start_ns, null, err);
+            return err;
+        };
+        self.recordCompletedQuery(prepared.entry.query_text, writes, true, start_ns, &res, null);
+        return res;
     }
 
     /// Internal: Execute a query with optional parameters, using the cache when available.
@@ -11429,23 +11496,92 @@ pub const Database = struct {
         cypher: []const u8,
         params: ?*const std.StringHashMap(types.PropertyValue),
     ) QueryError!QueryDetailedResult {
+        const start_ns = @import("compat").nanoTimestamp();
         const normalized_cypher = normalizeCypher(cypher);
 
         if (self.query_cache) |cache| {
             if (cache.get(normalized_cypher)) |entry| {
                 defer entry.unpin();
-                return self.executeParsed(txn, entry.query, params);
+                const writes = entry.query.writesData();
+                const res = self.executeParsed(txn, entry.query, params) catch |err| {
+                    self.recordCompletedQuery(normalized_cypher, writes, true, start_ns, null, err);
+                    return err;
+                };
+                self.recordCompletedQuery(normalized_cypher, writes, true, start_ns, &res, null);
+                return res;
             }
         }
 
-        switch (try self.parseQuery(normalized_cypher)) {
-            .failure => |failure| return failure,
+        const parse_outcome = self.parseQuery(normalized_cypher) catch |err| {
+            self.recordCompletedQuery(normalized_cypher, false, false, start_ns, null, err);
+            return err;
+        };
+        switch (parse_outcome) {
+            .failure => |failure| {
+                self.recordCompletedQuery(normalized_cypher, false, false, start_ns, &failure, null);
+                return failure;
+            },
             .parsed => |parsed| {
                 var owned = parsed;
                 defer owned.deinit();
-                return self.executeParsed(txn, owned.query, params);
+                const writes = owned.query.writesData();
+                const res = self.executeParsed(txn, owned.query, params) catch |err| {
+                    self.recordCompletedQuery(normalized_cypher, writes, false, start_ns, null, err);
+                    return err;
+                };
+                self.recordCompletedQuery(normalized_cypher, writes, false, start_ns, &res, null);
+                return res;
             },
         }
+    }
+
+    fn recordCompletedQuery(
+        self: *Self,
+        cypher_text: []const u8,
+        writes: bool,
+        cache_hit: bool,
+        start_ns: i128,
+        outcome: ?*const QueryDetailedResult,
+        hard_err: ?QueryError,
+    ) void {
+        const elapsed_ns: u64 = @intCast(@max(0, @import("compat").nanoTimestamp() - start_ns));
+        _ = self.metrics.queries_total.fetchAdd(1, .monotonic);
+        if (writes) {
+            _ = self.metrics.queries_write_total.fetchAdd(1, .monotonic);
+        } else {
+            _ = self.metrics.queries_read_total.fetchAdd(1, .monotonic);
+        }
+        self.metrics.query_latency.recordNs(elapsed_ns);
+
+        var failed = false;
+        var rows: u64 = 0;
+        var err_stage: []const u8 = "";
+        if (hard_err) |e| {
+            failed = true;
+            err_stage = @errorName(e);
+        } else if (outcome) |res| {
+            switch (res.*) {
+                .success => |*qr| {
+                    rows = qr.rows.len;
+                },
+                .failure => |*f| {
+                    failed = true;
+                    err_stage = @tagName(f.stage);
+                },
+            }
+        }
+        if (failed) {
+            _ = self.metrics.queries_failed_total.fetchAdd(1, .monotonic);
+        }
+        self.metrics.slow_queries.record(
+            cypher_text,
+            elapsed_ns,
+            rows,
+            cache_hit,
+            writes,
+            failed,
+            err_stage,
+        );
     }
 
     /// A parse tree that stays valid until deinit: a pinned cache entry, or
@@ -11670,6 +11806,778 @@ pub const Database = struct {
         }
 
         return .{ .success = converted };
+    }
+
+    // ========================================================================
+    // Observability, Slow-Query Flight Recorder & OpenMetrics/Prometheus Export
+    // ========================================================================
+
+    pub fn setSlowQueryThresholdUs(self: *Self, threshold_us: u64) void {
+        self.metrics.slow_queries.setThresholdUs(threshold_us);
+    }
+
+    pub fn getSlowQueryThresholdUs(self: *const Self) u64 {
+        return self.metrics.slow_queries.getThresholdUs();
+    }
+
+    pub fn clearSlowQueries(self: *Self) void {
+        self.metrics.slow_queries.clear();
+    }
+
+    /// Reset cumulative metrics counters, latency histograms, and slow queries while preserving live gauges.
+    pub fn resetMetrics(self: *Self) void {
+        self.metrics.resetCounters();
+        self.buffer_pool.resetMetrics();
+        self.page_manager.resetMetrics();
+        if (self.wal) |*w| w.resetMetrics();
+    }
+
+    /// Scan committed durable stream and changefeed consumer offsets and compute live sequence lag.
+    pub fn collectConsumerLag(self: *Self, allocator: Allocator) DatabaseError![]metrics_mod.ConsumerLagEntry {
+        const trees = self.streamTrees() orelse {
+            return allocator.alloc(metrics_mod.ConsumerLagEntry, 0) catch return DatabaseError.OutOfMemory;
+        };
+
+        const RawOffset = struct {
+            stream: []u8,
+            consumer: []u8,
+            offset: u64,
+        };
+        var raw: std.ArrayListUnmanaged(RawOffset) = .empty;
+        errdefer {
+            for (raw.items) |r| {
+                allocator.free(r.stream);
+                allocator.free(r.consumer);
+            }
+            raw.deinit(allocator);
+        }
+
+        {
+            var iter = trees.offsets.range(null, null) catch return DatabaseError.IoError;
+            defer iter.deinit();
+            while (iter.next() catch return DatabaseError.IoError) |entry| {
+                if (entry.key.len < 3 or entry.value.len != 8) continue;
+                const stream_len: usize = entry.key[0];
+                if (stream_len == 0 or entry.key.len < 1 + stream_len + 1) continue;
+                const consumer_len: usize = entry.key[1 + stream_len];
+                if (entry.key.len != 2 + stream_len + consumer_len) continue;
+
+                const s_copy = allocator.dupe(u8, entry.key[1..][0..stream_len]) catch return DatabaseError.OutOfMemory;
+                errdefer allocator.free(s_copy);
+                const c_copy = allocator.dupe(u8, entry.key[2 + stream_len ..][0..consumer_len]) catch return DatabaseError.OutOfMemory;
+                errdefer allocator.free(c_copy);
+                const offset = std.mem.readInt(u64, entry.value[0..8], .little);
+
+                raw.append(allocator, .{
+                    .stream = s_copy,
+                    .consumer = c_copy,
+                    .offset = offset,
+                }) catch {
+                    allocator.free(c_copy);
+                    allocator.free(s_copy);
+                    return DatabaseError.OutOfMemory;
+                };
+            }
+        }
+
+        const changefeed_head = if (self.changefeedStatus()) |cf| cf.last_sequence else |_| 0;
+
+        var out = allocator.alloc(metrics_mod.ConsumerLagEntry, raw.items.len) catch return DatabaseError.OutOfMemory;
+        for (raw.items, 0..) |r, idx| {
+            const head: u64 = if (std.mem.eql(u8, r.stream, stream_store_mod.changes_stream))
+                changefeed_head
+            else
+                (self.getStreamLastSequence(r.stream) catch 0);
+
+            out[idx] = .{
+                .stream = r.stream,
+                .consumer = r.consumer,
+                .offset = r.offset,
+                .last_sequence = head,
+                .lag = head -| r.offset,
+            };
+        }
+        raw.deinit(allocator);
+        return out;
+    }
+
+    pub fn freeConsumerLag(allocator: Allocator, entries: []metrics_mod.ConsumerLagEntry) void {
+        for (entries) |*e| e.deinit(allocator);
+        allocator.free(entries);
+    }
+
+    fn countVectorIndexes(self: *const Self) u64 {
+        const global_count: u64 = if (self.hasPersistedVectorIndex() or self.hnsw_index != null) 1 else 0;
+        return global_count + @as(u64, self.scoped_vector_indexes.items.len);
+    }
+
+    /// Export all engine telemetry in standard Prometheus / OpenMetrics text exposition format (0.0.4).
+    pub fn formatMetricsPrometheus(self: *Self, allocator: Allocator) DatabaseError![]u8 {
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        errdefer out.deinit();
+        const w = &out.writer;
+
+        const uptime_sec = @as(f64, @floatFromInt(self.metrics.uptimeNs())) / 1_000_000_000.0;
+        const node_count: u64 = self.nodeCount();
+        const edge_count: u64 = self.edgeCount();
+        const page_size: u64 = self.page_manager.getPageSize();
+        const pages_total: u64 = self.page_manager.pageCount();
+        const file_size: u64 = self.page_manager.file.size() catch (pages_total * page_size);
+        const bp = self.buffer_pool.metricsSnapshot();
+        const qcache = self.queryCacheStats();
+        const cf = self.changefeedStatus() catch ChangefeedStatus{
+            .retention = self.changefeed_retention,
+            .oldest_sequence = null,
+            .last_sequence = 0,
+        };
+
+        const consumers = try self.collectConsumerLag(allocator);
+        defer Self.freeConsumerLag(allocator, consumers);
+
+        const writeImpl = struct {
+            fn run(
+                writer: anytype,
+                db: *Self,
+                up_sec: f64,
+                nodes: u64,
+                edges: u64,
+                pg_sz: u64,
+                pg_tot: u64,
+                f_sz: u64,
+                bp_snap: BufferPool.MetricsSnapshot,
+                qc: cache_mod.CacheStats,
+                cf_stat: ChangefeedStatus,
+                lags: []const metrics_mod.ConsumerLagEntry,
+            ) !void {
+                try writer.print(
+                    "# HELP lattice_build_info LatticeDB build and format metadata.\n" ++
+                        "# TYPE lattice_build_info gauge\n" ++
+                        "lattice_build_info{{version=\"{s}\",format_version=\"{d}\"}} 1\n" ++
+                        "# HELP lattice_uptime_seconds Time since database handle opened in seconds.\n" ++
+                        "# TYPE lattice_uptime_seconds gauge\n" ++
+                        "lattice_uptime_seconds {d:.3}\n" ++
+                        "# HELP lattice_read_only Whether the database handle is read-only (1) or writable (0).\n" ++
+                        "# TYPE lattice_read_only gauge\n" ++
+                        "lattice_read_only {d}\n" ++
+                        "# HELP lattice_graph_nodes Total committed nodes in the property graph.\n" ++
+                        "# TYPE lattice_graph_nodes gauge\n" ++
+                        "lattice_graph_nodes {d}\n" ++
+                        "# HELP lattice_graph_edges Total committed relationships in the property graph.\n" ++
+                        "# TYPE lattice_graph_edges gauge\n" ++
+                        "lattice_graph_edges {d}\n",
+                    .{
+                        lattice.VERSION,
+                        types.FORMAT_VERSION,
+                        up_sec,
+                        @as(u8, @intFromBool(db.read_only)),
+                        nodes,
+                        edges,
+                    },
+                );
+
+                // Storage
+                try writer.print(
+                    "# HELP lattice_storage_page_size_bytes Configured database page size in bytes.\n" ++
+                        "# TYPE lattice_storage_page_size_bytes gauge\n" ++
+                        "lattice_storage_page_size_bytes {d}\n" ++
+                        "# HELP lattice_storage_pages_total Total physical pages in the database file.\n" ++
+                        "# TYPE lattice_storage_pages_total gauge\n" ++
+                        "lattice_storage_pages_total {d}\n" ++
+                        "# HELP lattice_storage_file_size_bytes Main database file size in bytes.\n" ++
+                        "# TYPE lattice_storage_file_size_bytes gauge\n" ++
+                        "lattice_storage_file_size_bytes {d}\n" ++
+                        "# HELP lattice_storage_disk_reads_total Physical page reads from the backing VFS.\n" ++
+                        "# TYPE lattice_storage_disk_reads_total counter\n" ++
+                        "lattice_storage_disk_reads_total {d}\n" ++
+                        "# HELP lattice_storage_disk_writes_total Physical page writes to the backing VFS.\n" ++
+                        "# TYPE lattice_storage_disk_writes_total counter\n" ++
+                        "lattice_storage_disk_writes_total {d}\n" ++
+                        "# HELP lattice_storage_disk_syncs_total Main database fsync operations.\n" ++
+                        "# TYPE lattice_storage_disk_syncs_total counter\n" ++
+                        "lattice_storage_disk_syncs_total {d}\n" ++
+                        "# HELP lattice_storage_pages_allocated_total Pages allocated from freelist or EOF.\n" ++
+                        "# TYPE lattice_storage_pages_allocated_total counter\n" ++
+                        "lattice_storage_pages_allocated_total {d}\n" ++
+                        "# HELP lattice_storage_pages_freed_total Pages returned to the deferred freelist.\n" ++
+                        "# TYPE lattice_storage_pages_freed_total counter\n" ++
+                        "lattice_storage_pages_freed_total {d}\n",
+                    .{
+                        pg_sz,
+                        pg_tot,
+                        f_sz,
+                        db.page_manager.disk_reads.load(.monotonic),
+                        db.page_manager.disk_writes.load(.monotonic),
+                        db.page_manager.disk_syncs.load(.monotonic),
+                        db.page_manager.pages_allocated.load(.monotonic),
+                        db.page_manager.pages_freed.load(.monotonic),
+                    },
+                );
+
+                // Buffer Pool
+                try writer.print(
+                    "# HELP lattice_buffer_pool_capacity_frames Configured primary buffer pool frame capacity.\n" ++
+                        "# TYPE lattice_buffer_pool_capacity_frames gauge\n" ++
+                        "lattice_buffer_pool_capacity_frames {d}\n" ++
+                        "# HELP lattice_buffer_pool_resident_frames Pages currently cached in the buffer pool.\n" ++
+                        "# TYPE lattice_buffer_pool_resident_frames gauge\n" ++
+                        "lattice_buffer_pool_resident_frames {d}\n" ++
+                        "# HELP lattice_buffer_pool_pinned_frames Buffer frames currently pinned by active operations.\n" ++
+                        "# TYPE lattice_buffer_pool_pinned_frames gauge\n" ++
+                        "lattice_buffer_pool_pinned_frames {d}\n" ++
+                        "# HELP lattice_buffer_pool_dirty_frames Unflushed dirty frames in the buffer pool.\n" ++
+                        "# TYPE lattice_buffer_pool_dirty_frames gauge\n" ++
+                        "lattice_buffer_pool_dirty_frames {d}\n" ++
+                        "# HELP lattice_buffer_pool_overflow_frames Temporary dirty-pressure overflow frames allocated.\n" ++
+                        "# TYPE lattice_buffer_pool_overflow_frames gauge\n" ++
+                        "lattice_buffer_pool_overflow_frames {d}\n" ++
+                        "# HELP lattice_buffer_pool_hits_total Buffer pool page cache hits.\n" ++
+                        "# TYPE lattice_buffer_pool_hits_total counter\n" ++
+                        "lattice_buffer_pool_hits_total {d}\n" ++
+                        "# HELP lattice_buffer_pool_misses_total Buffer pool page cache misses requiring VFS reads.\n" ++
+                        "# TYPE lattice_buffer_pool_misses_total counter\n" ++
+                        "lattice_buffer_pool_misses_total {d}\n" ++
+                        "# HELP lattice_buffer_pool_hit_ratio Buffer pool hit ratio in [0.0, 1.0].\n" ++
+                        "# TYPE lattice_buffer_pool_hit_ratio gauge\n" ++
+                        "lattice_buffer_pool_hit_ratio {d:.6}\n" ++
+                        "# HELP lattice_buffer_pool_evictions_total Clean frames evicted by the Clock sweep.\n" ++
+                        "# TYPE lattice_buffer_pool_evictions_total counter\n" ++
+                        "lattice_buffer_pool_evictions_total {d}\n" ++
+                        "# HELP lattice_buffer_pool_cold_recycles_total Cold rescoring frames recycled without Clock sweep.\n" ++
+                        "# TYPE lattice_buffer_pool_cold_recycles_total counter\n" ++
+                        "lattice_buffer_pool_cold_recycles_total {d}\n" ++
+                        "# HELP lattice_buffer_pool_overflow_allocs_total Overflow frames dynamically allocated.\n" ++
+                        "# TYPE lattice_buffer_pool_overflow_allocs_total counter\n" ++
+                        "lattice_buffer_pool_overflow_allocs_total {d}\n" ++
+                        "# HELP lattice_buffer_pool_flushes_total Atomic buffer pool flush batches.\n" ++
+                        "# TYPE lattice_buffer_pool_flushes_total counter\n" ++
+                        "lattice_buffer_pool_flushes_total {d}\n" ++
+                        "# HELP lattice_buffer_pool_pages_flushed_total Dirty pages written across atomic flushes.\n" ++
+                        "# TYPE lattice_buffer_pool_pages_flushed_total counter\n" ++
+                        "lattice_buffer_pool_pages_flushed_total {d}\n",
+                    .{
+                        bp_snap.capacity_frames,
+                        bp_snap.resident_frames,
+                        bp_snap.pinned_frames,
+                        bp_snap.dirty_frames,
+                        bp_snap.overflow_frames,
+                        bp_snap.hits_total,
+                        bp_snap.misses_total,
+                        bp_snap.hit_ratio,
+                        bp_snap.evictions_total,
+                        bp_snap.cold_recycles_total,
+                        bp_snap.overflow_allocs_total,
+                        bp_snap.flushes_total,
+                        bp_snap.pages_flushed_total,
+                    },
+                );
+
+                // WAL & Checkpoints
+                const wal_enabled: u8 = if (db.wal != null) 1 else 0;
+                const wal_frames: u64 = if (db.wal) |*wl| wl.header.frame_count else 0;
+                const wal_durable: u64 = if (db.wal) |*wl| wl.durable_frames else 0;
+                const wal_lsn: u64 = if (db.wal) |*wl| wl.getCurrentLsn() else 0;
+                const wal_ckpt_lsn: u64 = if (db.wal) |*wl| wl.getCheckpointLsn() else 0;
+                const wal_recs: u64 = if (db.wal) |*wl| wl.records_appended.load(.monotonic) else 0;
+                const wal_flushed: u64 = if (db.wal) |*wl| wl.frames_flushed.load(.monotonic) else 0;
+                const wal_bytes: u64 = if (db.wal) |*wl| wl.bytes_written.load(.monotonic) else 0;
+                const wal_syncs: u64 = if (db.wal) |*wl| wl.syncs.load(.monotonic) else 0;
+
+                try writer.print(
+                    "# HELP lattice_wal_enabled Whether write-ahead logging is active (1) or disabled (0).\n" ++
+                        "# TYPE lattice_wal_enabled gauge\n" ++
+                        "lattice_wal_enabled {d}\n" ++
+                        "# HELP lattice_wal_frames Active frames currently in the write-ahead log.\n" ++
+                        "# TYPE lattice_wal_frames gauge\n" ++
+                        "lattice_wal_frames {d}\n" ++
+                        "# HELP lattice_wal_durable_frames Synced durable frames in the write-ahead log.\n" ++
+                        "# TYPE lattice_wal_durable_frames gauge\n" ++
+                        "lattice_wal_durable_frames {d}\n" ++
+                        "# HELP lattice_wal_current_lsn Current log sequence number.\n" ++
+                        "# TYPE lattice_wal_current_lsn gauge\n" ++
+                        "lattice_wal_current_lsn {d}\n" ++
+                        "# HELP lattice_wal_checkpoint_lsn LSN of the last completed checkpoint.\n" ++
+                        "# TYPE lattice_wal_checkpoint_lsn gauge\n" ++
+                        "lattice_wal_checkpoint_lsn {d}\n" ++
+                        "# HELP lattice_wal_records_appended_total Logical records appended to the WAL.\n" ++
+                        "# TYPE lattice_wal_records_appended_total counter\n" ++
+                        "lattice_wal_records_appended_total {d}\n" ++
+                        "# HELP lattice_wal_frames_flushed_total WAL frames written to storage.\n" ++
+                        "# TYPE lattice_wal_frames_flushed_total counter\n" ++
+                        "lattice_wal_frames_flushed_total {d}\n" ++
+                        "# HELP lattice_wal_bytes_written_total Total bytes written to the WAL file.\n" ++
+                        "# TYPE lattice_wal_bytes_written_total counter\n" ++
+                        "lattice_wal_bytes_written_total {d}\n" ++
+                        "# HELP lattice_wal_syncs_total WAL fsync durability barriers.\n" ++
+                        "# TYPE lattice_wal_syncs_total counter\n" ++
+                        "lattice_wal_syncs_total {d}\n" ++
+                        "# HELP lattice_checkpoints_total Completed WAL checkpoints.\n" ++
+                        "# TYPE lattice_checkpoints_total counter\n" ++
+                        "lattice_checkpoints_total {d}\n" ++
+                        "# HELP lattice_checkpoint_pages_flushed_total Pages flushed during checkpoints.\n" ++
+                        "# TYPE lattice_checkpoint_pages_flushed_total counter\n" ++
+                        "lattice_checkpoint_pages_flushed_total {d}\n" ++
+                        "# HELP lattice_checkpoint_wal_truncations_total Checkpoints that truncated and reset the WAL.\n" ++
+                        "# TYPE lattice_checkpoint_wal_truncations_total counter\n" ++
+                        "lattice_checkpoint_wal_truncations_total {d}\n" ++
+                        "# HELP lattice_backups_total Online backups completed from this handle.\n" ++
+                        "# TYPE lattice_backups_total counter\n" ++
+                        "lattice_backups_total {d}\n" ++
+                        "# HELP lattice_forks_total Copy-on-Write forks created from this handle.\n" ++
+                        "# TYPE lattice_forks_total counter\n" ++
+                        "lattice_forks_total {d}\n",
+                    .{
+                        wal_enabled,
+                        wal_frames,
+                        wal_durable,
+                        wal_lsn,
+                        wal_ckpt_lsn,
+                        wal_recs,
+                        wal_flushed,
+                        wal_bytes,
+                        wal_syncs,
+                        db.metrics.checkpoints_total.load(.monotonic),
+                        db.metrics.checkpoint_pages_flushed_total.load(.monotonic),
+                        db.metrics.checkpoint_wal_truncations_total.load(.monotonic),
+                        db.metrics.backups_total.load(.monotonic),
+                        db.metrics.forks_total.load(.monotonic),
+                    },
+                );
+
+                // Transactions
+                try writer.print(
+                    "# HELP lattice_transactions_active_readers Currently open read-only snapshot transactions.\n" ++
+                        "# TYPE lattice_transactions_active_readers gauge\n" ++
+                        "lattice_transactions_active_readers {d}\n" ++
+                        "# HELP lattice_transactions_active_writer Whether a read-write transaction is currently open (1 or 0).\n" ++
+                        "# TYPE lattice_transactions_active_writer gauge\n" ++
+                        "lattice_transactions_active_writer {d}\n" ++
+                        "# HELP lattice_transactions_begun_total Transactions started by mode.\n" ++
+                        "# TYPE lattice_transactions_begun_total counter\n" ++
+                        "lattice_transactions_begun_total{{mode=\"read_only\"}} {d}\n" ++
+                        "lattice_transactions_begun_total{{mode=\"read_write\"}} {d}\n" ++
+                        "# HELP lattice_transactions_committed_total Transactions committed.\n" ++
+                        "# TYPE lattice_transactions_committed_total counter\n" ++
+                        "lattice_transactions_committed_total {d}\n" ++
+                        "# HELP lattice_transactions_aborted_total Transactions rolled back or aborted.\n" ++
+                        "# TYPE lattice_transactions_aborted_total counter\n" ++
+                        "lattice_transactions_aborted_total {d}\n" ++
+                        "# HELP lattice_transactions_conflicted_total Write transaction conflicts rejected.\n" ++
+                        "# TYPE lattice_transactions_conflicted_total counter\n" ++
+                        "lattice_transactions_conflicted_total {d}\n",
+                    .{
+                        db.metrics.active_readers.load(.monotonic),
+                        db.metrics.active_writers.load(.monotonic),
+                        db.metrics.txns_begun_read_total.load(.monotonic),
+                        db.metrics.txns_begun_write_total.load(.monotonic),
+                        db.metrics.txns_committed_total.load(.monotonic),
+                        db.metrics.txns_aborted_total.load(.monotonic),
+                        db.metrics.txns_conflicted_total.load(.monotonic),
+                    },
+                );
+
+                // Queries, caches & GraphRAG retrieval
+                try writer.print(
+                    "# HELP lattice_queries_total Executed Cypher queries by read/write classification.\n" ++
+                        "# TYPE lattice_queries_total counter\n" ++
+                        "lattice_queries_total{{type=\"read\"}} {d}\n" ++
+                        "lattice_queries_total{{type=\"write\"}} {d}\n" ++
+                        "# HELP lattice_queries_failed_total Cypher queries that failed parsing, planning, or execution.\n" ++
+                        "# TYPE lattice_queries_failed_total counter\n" ++
+                        "lattice_queries_failed_total {d}\n" ++
+                        "# HELP lattice_queries_prepared_total Executions via pinned prepared statements.\n" ++
+                        "# TYPE lattice_queries_prepared_total counter\n" ++
+                        "lattice_queries_prepared_total {d}\n" ++
+                        "# HELP lattice_queries_slow_total Queries exceeding the slow-query threshold.\n" ++
+                        "# TYPE lattice_queries_slow_total counter\n" ++
+                        "lattice_queries_slow_total {d}\n" ++
+                        "# HELP lattice_query_cache_entries Parsed AST entries currently in the query cache.\n" ++
+                        "# TYPE lattice_query_cache_entries gauge\n" ++
+                        "lattice_query_cache_entries {d}\n" ++
+                        "# HELP lattice_query_cache_hits_total Query AST cache hits.\n" ++
+                        "# TYPE lattice_query_cache_hits_total counter\n" ++
+                        "lattice_query_cache_hits_total {d}\n" ++
+                        "# HELP lattice_query_cache_misses_total Query AST cache misses.\n" ++
+                        "# TYPE lattice_query_cache_misses_total counter\n" ++
+                        "lattice_query_cache_misses_total {d}\n" ++
+                        "# HELP lattice_vector_indexes Active global and scoped HNSW vector indexes.\n" ++
+                        "# TYPE lattice_vector_indexes gauge\n" ++
+                        "lattice_vector_indexes {d}\n" ++
+                        "# HELP lattice_vector_searches_total HNSW and exact vector similarity searches executed.\n" ++
+                        "# TYPE lattice_vector_searches_total counter\n" ++
+                        "lattice_vector_searches_total {d}\n" ++
+                        "# HELP lattice_fts_searches_total BM25 and fuzzy full-text searches executed.\n" ++
+                        "# TYPE lattice_fts_searches_total counter\n" ++
+                        "lattice_fts_searches_total {d}\n" ++
+                        "# HELP lattice_ppr_runs_total Forward-Push Local Personalized PageRank runs.\n" ++
+                        "# TYPE lattice_ppr_runs_total counter\n" ++
+                        "lattice_ppr_runs_total {d}\n" ++
+                        "# HELP lattice_context_retrievals_total Budgeted GraphRAG context retrievals.\n" ++
+                        "# TYPE lattice_context_retrievals_total counter\n" ++
+                        "lattice_context_retrievals_total {d}\n",
+                    .{
+                        db.metrics.queries_read_total.load(.monotonic),
+                        db.metrics.queries_write_total.load(.monotonic),
+                        db.metrics.queries_failed_total.load(.monotonic),
+                        db.metrics.queries_prepared_total.load(.monotonic),
+                        db.metrics.slow_queries.total_recorded.load(.monotonic),
+                        qc.entries,
+                        qc.hits,
+                        qc.misses,
+                        db.countVectorIndexes(),
+                        db.metrics.vector_searches_total.load(.monotonic),
+                        db.metrics.fts_searches_total.load(.monotonic),
+                        db.metrics.ppr_runs_total.load(.monotonic),
+                        db.metrics.context_retrievals_total.load(.monotonic),
+                    },
+                );
+
+                // Changefeed & Stream consumer lag
+                try writer.print(
+                    "# HELP lattice_changefeed_last_sequence Highest committed changefeed sequence number.\n" ++
+                        "# TYPE lattice_changefeed_last_sequence gauge\n" ++
+                        "lattice_changefeed_last_sequence {d}\n" ++
+                        "# HELP lattice_changefeed_oldest_sequence Oldest retained changefeed sequence (0 if empty).\n" ++
+                        "# TYPE lattice_changefeed_oldest_sequence gauge\n" ++
+                        "lattice_changefeed_oldest_sequence {d}\n",
+                    .{
+                        cf_stat.last_sequence,
+                        cf_stat.oldest_sequence orelse 0,
+                    },
+                );
+
+                if (lags.len > 0) {
+                    try writer.writeAll(
+                        "# HELP lattice_stream_consumer_offset Last committed sequence offset for a stream consumer.\n" ++
+                            "# TYPE lattice_stream_consumer_offset gauge\n",
+                    );
+                    for (lags) |lag_entry| {
+                        try writer.writeAll("lattice_stream_consumer_offset{stream=\"");
+                        try metrics_mod.writePrometheusLabelValue(writer, lag_entry.stream);
+                        try writer.writeAll("\",consumer=\"");
+                        try metrics_mod.writePrometheusLabelValue(writer, lag_entry.consumer);
+                        try writer.print("\"}} {d}\n", .{lag_entry.offset});
+                    }
+
+                    try writer.writeAll(
+                        "# HELP lattice_stream_consumer_lag Unconsumed sequence lag (last_sequence - offset) for a stream consumer.\n" ++
+                            "# TYPE lattice_stream_consumer_lag gauge\n",
+                    );
+                    for (lags) |lag_entry| {
+                        try writer.writeAll("lattice_stream_consumer_lag{stream=\"");
+                        try metrics_mod.writePrometheusLabelValue(writer, lag_entry.stream);
+                        try writer.writeAll("\",consumer=\"");
+                        try metrics_mod.writePrometheusLabelValue(writer, lag_entry.consumer);
+                        try writer.print("\"}} {d}\n", .{lag_entry.lag});
+                    }
+                }
+
+                // Latency Histograms
+                const q_snap = db.metrics.query_latency.snapshot();
+                try metrics_mod.writePrometheusHistogram(writer, "lattice_query_duration_seconds", "Cypher query execution latency in seconds.", &q_snap);
+
+                const c_snap = db.metrics.commit_latency.snapshot();
+                try metrics_mod.writePrometheusHistogram(writer, "lattice_commit_duration_seconds", "Transaction commit latency in seconds.", &c_snap);
+
+                const ck_snap = db.metrics.checkpoint_latency.snapshot();
+                try metrics_mod.writePrometheusHistogram(writer, "lattice_checkpoint_duration_seconds", "WAL checkpoint duration in seconds.", &ck_snap);
+
+                const v_snap = db.metrics.vector_search_latency.snapshot();
+                try metrics_mod.writePrometheusHistogram(writer, "lattice_vector_search_duration_seconds", "HNSW vector search latency in seconds.", &v_snap);
+
+                const f_snap = db.metrics.fts_search_latency.snapshot();
+                try metrics_mod.writePrometheusHistogram(writer, "lattice_fts_search_duration_seconds", "Full-text search latency in seconds.", &f_snap);
+
+                const p_snap = db.metrics.ppr_latency.snapshot();
+                try metrics_mod.writePrometheusHistogram(writer, "lattice_ppr_duration_seconds", "Forward-Push Personalized PageRank latency in seconds.", &p_snap);
+
+                const ctx_snap = db.metrics.context_latency.snapshot();
+                try metrics_mod.writePrometheusHistogram(writer, "lattice_context_retrieval_duration_seconds", "Budgeted GraphRAG context retrieval latency in seconds.", &ctx_snap);
+            }
+        }.run;
+
+        writeImpl(w, self, uptime_sec, node_count, edge_count, page_size, pages_total, file_size, bp, qcache, cf, consumers) catch {
+            return DatabaseError.OutOfMemory;
+        };
+        return out.toOwnedSlice() catch return DatabaseError.OutOfMemory;
+    }
+
+    /// Export structured JSON observability snapshot including histograms, consumer lag, and slow queries.
+    pub fn formatMetricsJson(self: *Self, allocator: Allocator) DatabaseError![]u8 {
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        errdefer out.deinit();
+        const w = &out.writer;
+
+        const uptime_ms: u64 = self.metrics.uptimeNs() / 1_000_000;
+        const now_ms: i64 = @intCast(@import("compat").milliTimestamp());
+        const node_count: u64 = self.nodeCount();
+        const edge_count: u64 = self.edgeCount();
+        const page_size: u64 = self.page_manager.getPageSize();
+        const pages_total: u64 = self.page_manager.pageCount();
+        const file_size: u64 = self.page_manager.file.size() catch (pages_total * page_size);
+        const bp = self.buffer_pool.metricsSnapshot();
+        const qcache = self.queryCacheStats();
+        const cf = self.changefeedStatus() catch ChangefeedStatus{
+            .retention = self.changefeed_retention,
+            .oldest_sequence = null,
+            .last_sequence = 0,
+        };
+        var policy_buf: [48]u8 = undefined;
+        const policy_str = cf.retention.format(&policy_buf);
+
+        const consumers = try self.collectConsumerLag(allocator);
+        defer Self.freeConsumerLag(allocator, consumers);
+
+        var slow_buf: [metrics_mod.MAX_SLOW_QUERIES]metrics_mod.SlowQueryEntry = undefined;
+        const slow_count = self.metrics.slow_queries.snapshotNewestFirst(&slow_buf);
+
+        const wal_enabled = self.wal != null;
+        const wal_frames: u64 = if (self.wal) |*wl| wl.header.frame_count else 0;
+        const wal_durable: u64 = if (self.wal) |*wl| wl.durable_frames else 0;
+        const wal_lsn: u64 = if (self.wal) |*wl| wl.getCurrentLsn() else 0;
+        const wal_ckpt_lsn: u64 = if (self.wal) |*wl| wl.getCheckpointLsn() else 0;
+        const wal_recs: u64 = if (self.wal) |*wl| wl.records_appended.load(.monotonic) else 0;
+        const wal_flushed: u64 = if (self.wal) |*wl| wl.frames_flushed.load(.monotonic) else 0;
+        const wal_bytes: u64 = if (self.wal) |*wl| wl.bytes_written.load(.monotonic) else 0;
+        const wal_syncs: u64 = if (self.wal) |*wl| wl.syncs.load(.monotonic) else 0;
+
+        const q_snap = self.metrics.query_latency.snapshot();
+        const c_snap = self.metrics.commit_latency.snapshot();
+        const ck_snap = self.metrics.checkpoint_latency.snapshot();
+        const v_snap = self.metrics.vector_search_latency.snapshot();
+        const f_snap = self.metrics.fts_search_latency.snapshot();
+        const p_snap = self.metrics.ppr_latency.snapshot();
+        const ctx_snap = self.metrics.context_latency.snapshot();
+
+        const writeJson = struct {
+            fn run(
+                writer: anytype,
+                db: *Self,
+                up_ms: u64,
+                ts_ms: i64,
+                nodes: u64,
+                edges: u64,
+                pg_sz: u64,
+                pg_tot: u64,
+                f_sz: u64,
+                bp_snap: BufferPool.MetricsSnapshot,
+                qc: cache_mod.CacheStats,
+                cf_stat: ChangefeedStatus,
+                pol: []const u8,
+                lags: []const metrics_mod.ConsumerLagEntry,
+                slow_slice: []const metrics_mod.SlowQueryEntry,
+                w_en: bool,
+                w_fr: u64,
+                w_dur: u64,
+                w_lsn: u64,
+                w_ckpt: u64,
+                w_recs: u64,
+                w_fl: u64,
+                w_by: u64,
+                w_sy: u64,
+                qs: *const metrics_mod.HistogramSnapshot,
+                cs: *const metrics_mod.HistogramSnapshot,
+                cks: *const metrics_mod.HistogramSnapshot,
+                vs: *const metrics_mod.HistogramSnapshot,
+                fs: *const metrics_mod.HistogramSnapshot,
+                ps: *const metrics_mod.HistogramSnapshot,
+                ctxs: *const metrics_mod.HistogramSnapshot,
+            ) !void {
+                try writer.print(
+                    "{{\"version\":{f},\"path\":{f},\"read_only\":{},\"uptime_ms\":{d},\"timestamp_ms\":{d},",
+                    .{
+                        std.json.fmt(lattice.VERSION, .{}),
+                        std.json.fmt(db.path, .{}),
+                        db.read_only,
+                        up_ms,
+                        ts_ms,
+                    },
+                );
+                try writer.print(
+                    "\"graph\":{{\"nodes\":{d},\"edges\":{d}}},",
+                    .{ nodes, edges },
+                );
+                try writer.print(
+                    "\"storage\":{{\"page_size_bytes\":{d},\"pages_total\":{d},\"file_size_bytes\":{d},\"disk_reads_total\":{d},\"disk_writes_total\":{d},\"disk_syncs_total\":{d},\"pages_allocated_total\":{d},\"pages_freed_total\":{d}}},",
+                    .{
+                        pg_sz,
+                        pg_tot,
+                        f_sz,
+                        db.page_manager.disk_reads.load(.monotonic),
+                        db.page_manager.disk_writes.load(.monotonic),
+                        db.page_manager.disk_syncs.load(.monotonic),
+                        db.page_manager.pages_allocated.load(.monotonic),
+                        db.page_manager.pages_freed.load(.monotonic),
+                    },
+                );
+                try writer.print(
+                    "\"buffer_pool\":{{\"capacity_frames\":{d},\"resident_frames\":{d},\"pinned_frames\":{d},\"dirty_frames\":{d},\"overflow_frames\":{d},\"hits_total\":{d},\"misses_total\":{d},\"hit_ratio\":{d:.6},\"evictions_total\":{d},\"cold_recycles_total\":{d},\"overflow_allocs_total\":{d},\"flushes_total\":{d},\"pages_flushed_total\":{d}}},",
+                    .{
+                        bp_snap.capacity_frames,
+                        bp_snap.resident_frames,
+                        bp_snap.pinned_frames,
+                        bp_snap.dirty_frames,
+                        bp_snap.overflow_frames,
+                        bp_snap.hits_total,
+                        bp_snap.misses_total,
+                        bp_snap.hit_ratio,
+                        bp_snap.evictions_total,
+                        bp_snap.cold_recycles_total,
+                        bp_snap.overflow_allocs_total,
+                        bp_snap.flushes_total,
+                        bp_snap.pages_flushed_total,
+                    },
+                );
+                try writer.print(
+                    "\"wal\":{{\"enabled\":{},\"frames\":{d},\"durable_frames\":{d},\"current_lsn\":{d},\"checkpoint_lsn\":{d},\"records_appended_total\":{d},\"frames_flushed_total\":{d},\"bytes_written_total\":{d},\"syncs_total\":{d},\"checkpoints_total\":{d},\"checkpoint_pages_flushed_total\":{d},\"checkpoint_wal_truncations_total\":{d},\"backups_total\":{d},\"forks_total\":{d}}},",
+                    .{
+                        w_en,
+                        w_fr,
+                        w_dur,
+                        w_lsn,
+                        w_ckpt,
+                        w_recs,
+                        w_fl,
+                        w_by,
+                        w_sy,
+                        db.metrics.checkpoints_total.load(.monotonic),
+                        db.metrics.checkpoint_pages_flushed_total.load(.monotonic),
+                        db.metrics.checkpoint_wal_truncations_total.load(.monotonic),
+                        db.metrics.backups_total.load(.monotonic),
+                        db.metrics.forks_total.load(.monotonic),
+                    },
+                );
+                try writer.print(
+                    "\"transactions\":{{\"active_readers\":{d},\"active_writer\":{},\"begun_read_total\":{d},\"begun_write_total\":{d},\"committed_total\":{d},\"aborted_total\":{d},\"conflicted_total\":{d}}},",
+                    .{
+                        db.metrics.active_readers.load(.monotonic),
+                        db.metrics.active_writers.load(.monotonic) > 0,
+                        db.metrics.txns_begun_read_total.load(.monotonic),
+                        db.metrics.txns_begun_write_total.load(.monotonic),
+                        db.metrics.txns_committed_total.load(.monotonic),
+                        db.metrics.txns_aborted_total.load(.monotonic),
+                        db.metrics.txns_conflicted_total.load(.monotonic),
+                    },
+                );
+                try writer.print(
+                    "\"queries\":{{\"total\":{d},\"read_total\":{d},\"write_total\":{d},\"failed_total\":{d},\"prepared_total\":{d},\"slow_total\":{d},\"slow_threshold_us\":{d},\"cache_entries\":{d},\"cache_hits_total\":{d},\"cache_misses_total\":{d},\"vector_indexes\":{d},\"vector_searches_total\":{d},\"fts_searches_total\":{d},\"ppr_runs_total\":{d},\"context_retrievals_total\":{d}}},",
+                    .{
+                        db.metrics.queries_total.load(.monotonic),
+                        db.metrics.queries_read_total.load(.monotonic),
+                        db.metrics.queries_write_total.load(.monotonic),
+                        db.metrics.queries_failed_total.load(.monotonic),
+                        db.metrics.queries_prepared_total.load(.monotonic),
+                        db.metrics.slow_queries.total_recorded.load(.monotonic),
+                        db.metrics.slow_queries.getThresholdUs(),
+                        qc.entries,
+                        qc.hits,
+                        qc.misses,
+                        db.countVectorIndexes(),
+                        db.metrics.vector_searches_total.load(.monotonic),
+                        db.metrics.fts_searches_total.load(.monotonic),
+                        db.metrics.ppr_runs_total.load(.monotonic),
+                        db.metrics.context_retrievals_total.load(.monotonic),
+                    },
+                );
+
+                // Latencies
+                try writer.writeAll("\"latencies\":{\"query\":");
+                try metrics_mod.writeHistogramJson(writer, qs);
+                try writer.writeAll(",\"commit\":");
+                try metrics_mod.writeHistogramJson(writer, cs);
+                try writer.writeAll(",\"checkpoint\":");
+                try metrics_mod.writeHistogramJson(writer, cks);
+                try writer.writeAll(",\"vector_search\":");
+                try metrics_mod.writeHistogramJson(writer, vs);
+                try writer.writeAll(",\"fts_search\":");
+                try metrics_mod.writeHistogramJson(writer, fs);
+                try writer.writeAll(",\"ppr\":");
+                try metrics_mod.writeHistogramJson(writer, ps);
+                try writer.writeAll(",\"context_retrieval\":");
+                try metrics_mod.writeHistogramJson(writer, ctxs);
+                try writer.writeAll("},");
+
+                // Streams & consumer lag
+                try writer.print(
+                    "\"streams\":{{\"changefeed_retention\":{f},\"changefeed_oldest_sequence\":{d},\"changefeed_last_sequence\":{d},\"consumers\":[",
+                    .{
+                        std.json.fmt(pol, .{}),
+                        cf_stat.oldest_sequence orelse 0,
+                        cf_stat.last_sequence,
+                    },
+                );
+                for (lags, 0..) |lag_entry, i| {
+                    if (i > 0) try writer.writeByte(',');
+                    try writer.print(
+                        "{{\"stream\":{f},\"consumer\":{f},\"offset\":{d},\"last_sequence\":{d},\"lag\":{d}}}",
+                        .{
+                            std.json.fmt(lag_entry.stream, .{}),
+                            std.json.fmt(lag_entry.consumer, .{}),
+                            lag_entry.offset,
+                            lag_entry.last_sequence,
+                            lag_entry.lag,
+                        },
+                    );
+                }
+                try writer.writeAll("]},");
+
+                // Slow queries (newest first)
+                try writer.writeAll("\"slow_queries\":[");
+                for (slow_slice, 0..) |*sq, i| {
+                    if (i > 0) try writer.writeByte(',');
+                    try writer.print(
+                        "{{\"id\":{d},\"timestamp_ms\":{d},\"duration_us\":{d:.3},\"rows_returned\":{d},\"cache_hit\":{},\"writes\":{},\"failed\":{},\"error_stage\":{f},\"cypher\":{f}}}",
+                        .{
+                            sq.id,
+                            sq.timestamp_ms,
+                            sq.durationUs(),
+                            sq.rows_returned,
+                            sq.cache_hit,
+                            sq.writes,
+                            sq.failed,
+                            std.json.fmt(sq.errorStage(), .{}),
+                            std.json.fmt(sq.cypher(), .{}),
+                        },
+                    );
+                }
+                try writer.writeAll("]}");
+            }
+        }.run;
+
+        writeJson(
+            w,
+            self,
+            uptime_ms,
+            now_ms,
+            node_count,
+            edge_count,
+            page_size,
+            pages_total,
+            file_size,
+            bp,
+            qcache,
+            cf,
+            policy_str,
+            consumers,
+            slow_buf[0..slow_count],
+            wal_enabled,
+            wal_frames,
+            wal_durable,
+            wal_lsn,
+            wal_ckpt_lsn,
+            wal_recs,
+            wal_flushed,
+            wal_bytes,
+            wal_syncs,
+            &q_snap,
+            &c_snap,
+            &ck_snap,
+            &v_snap,
+            &f_snap,
+            &p_snap,
+            &ctx_snap,
+        ) catch return DatabaseError.OutOfMemory;
+
+        return out.toOwnedSlice() catch return DatabaseError.OutOfMemory;
     }
 
     fn normalizeCypher(cypher: []const u8) []const u8 {

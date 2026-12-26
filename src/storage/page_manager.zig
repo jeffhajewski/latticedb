@@ -116,6 +116,13 @@ pub const PageManager = struct {
     /// other page, the header reaches the file only as part of a flush.
     header_dirty: bool = false,
 
+    // Lock-free I/O telemetry counters
+    disk_reads: std.atomic.Value(u64) = .init(0),
+    disk_writes: std.atomic.Value(u64) = .init(0),
+    disk_syncs: std.atomic.Value(u64) = .init(0),
+    pages_allocated: std.atomic.Value(u64) = .init(0),
+    pages_freed: std.atomic.Value(u64) = .init(0),
+
     const Self = @This();
 
     /// Open or create a database file.
@@ -243,6 +250,7 @@ pub const PageManager = struct {
         var buf: [4096]u8 = undefined;
         const n = self.file.read(0, &buf) catch return PageManagerError.IoError;
         if (n != 4096) return PageManagerError.InvalidHeader;
+        _ = self.disk_reads.fetchAdd(1, .monotonic);
 
         // Copy header from buffer
         self.header = std.mem.bytesAsValue(FileHeader, buf[0..@sizeOf(FileHeader)]).*;
@@ -338,6 +346,7 @@ pub const PageManager = struct {
         @memcpy(buf[0..header_bytes.len], header_bytes);
 
         self.file.write(0, buf) catch return PageManagerError.IoError;
+        _ = self.disk_writes.fetchAdd(1, .monotonic);
         self.noteWritten(0);
     }
 
@@ -349,6 +358,7 @@ pub const PageManager = struct {
         // file has not heard that it was freed.
         if (self.deferred_frees.pop()) |page_id| {
             _ = self.deferred_free_set.remove(page_id);
+            _ = self.pages_allocated.fetchAdd(1, .monotonic);
             return page_id;
         }
 
@@ -382,6 +392,8 @@ pub const PageManager = struct {
         if (self.header.pagesSealed()) header_ptr.checksum = calculateChecksum(zeros[8..]);
 
         self.file.write(offset, zeros) catch return PageManagerError.IoError;
+        _ = self.disk_writes.fetchAdd(1, .monotonic);
+        _ = self.pages_allocated.fetchAdd(1, .monotonic);
         self.noteWritten(page_id);
 
         return page_id;
@@ -423,6 +435,7 @@ pub const PageManager = struct {
         if (next_free == page_id or next_free >= count) next_free = NULL_PAGE;
         self.header.freelist_page = next_free;
         self.header_dirty = true;
+        _ = self.pages_allocated.fetchAdd(1, .monotonic);
 
         return page_id;
     }
@@ -448,6 +461,7 @@ pub const PageManager = struct {
             _ = self.deferred_free_set.remove(page_id);
             return PageManagerError.OutOfMemory;
         };
+        _ = self.pages_freed.fetchAdd(1, .monotonic);
     }
 
     /// Pages freed since the last flush, in the order they will be chained
@@ -506,6 +520,7 @@ pub const PageManager = struct {
         if (self.read_only) return PageManagerError.PermissionDenied;
         if (buf.len != self.page_size) return PageManagerError.InvalidPageId;
         self.file.write(self.pageOffset(page_id), buf) catch return PageManagerError.IoError;
+        _ = self.disk_writes.fetchAdd(1, .monotonic);
         self.noteWritten(page_id);
     }
 
@@ -603,6 +618,7 @@ pub const PageManager = struct {
         const offset = self.pageOffset(page_id);
         const n = self.file.read(offset, buf) catch return PageManagerError.IoError;
         if (n != self.page_size) return PageManagerError.IoError;
+        _ = self.disk_reads.fetchAdd(1, .monotonic);
     }
 
     /// Write a page to disk (calculates checksum automatically).
@@ -617,6 +633,7 @@ pub const PageManager = struct {
 
         const offset = self.pageOffset(page_id);
         self.file.write(offset, buf) catch return PageManagerError.IoError;
+        _ = self.disk_writes.fetchAdd(1, .monotonic);
         // Recovery replays pages past the end of the file when the crash came
         // before the file's growth reached disk, and the write grows it.
         self.noteWritten(page_id);
@@ -625,6 +642,15 @@ pub const PageManager = struct {
     /// Sync all changes to disk.
     pub fn sync(self: *Self) PageManagerError!void {
         self.file.sync() catch return PageManagerError.IoError;
+        _ = self.disk_syncs.fetchAdd(1, .monotonic);
+    }
+
+    pub fn resetMetrics(self: *Self) void {
+        self.disk_reads.store(0, .monotonic);
+        self.disk_writes.store(0, .monotonic);
+        self.disk_syncs.store(0, .monotonic);
+        self.pages_allocated.store(0, .monotonic);
+        self.pages_freed.store(0, .monotonic);
     }
 
     /// Remove contiguous free pages from the physical end of the database.

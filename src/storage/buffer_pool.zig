@@ -131,6 +131,31 @@ pub const BufferPool = struct {
     /// hand across hot working-set frames.
     last_cold_frame: FrameId = INVALID_FRAME,
 
+    // Lock-free telemetry counters
+    hits: std.atomic.Value(u64) = .init(0),
+    misses: std.atomic.Value(u64) = .init(0),
+    evictions: std.atomic.Value(u64) = .init(0),
+    cold_recycles: std.atomic.Value(u64) = .init(0),
+    overflow_allocs: std.atomic.Value(u64) = .init(0),
+    flushes: std.atomic.Value(u64) = .init(0),
+    pages_flushed: std.atomic.Value(u64) = .init(0),
+
+    pub const MetricsSnapshot = struct {
+        capacity_frames: u64,
+        resident_frames: u64,
+        pinned_frames: u64,
+        dirty_frames: u64,
+        overflow_frames: u64,
+        hits_total: u64,
+        misses_total: u64,
+        hit_ratio: f64,
+        evictions_total: u64,
+        cold_recycles_total: u64,
+        overflow_allocs_total: u64,
+        flushes_total: u64,
+        pages_flushed_total: u64,
+    };
+
     const Self = @This();
 
     /// Initialize a buffer pool with the given size in bytes.
@@ -258,6 +283,7 @@ pub const BufferPool = struct {
                 return self.settleHit(frame, page_id, mode, cold);
             }
 
+            _ = self.hits.fetchAdd(1, .monotonic);
             return frame;
         }
 
@@ -319,6 +345,7 @@ pub const BufferPool = struct {
             .none => frame.latch.releaseExclusive(),
         }
 
+        _ = self.misses.fetchAdd(1, .monotonic);
         return frame;
     }
 
@@ -336,6 +363,7 @@ pub const BufferPool = struct {
             _ = frame.pin_count.fetchSub(1, .release);
             return self.fetchPageWithHint(page_id, mode, cold);
         }
+        _ = self.hits.fetchAdd(1, .monotonic);
         return frame;
     }
 
@@ -436,6 +464,9 @@ pub const BufferPool = struct {
         self.pm.completeFlush();
         // Only now, with every latch released, may frames be given back.
         self.releaseIdleOverflow();
+
+        _ = self.flushes.fetchAdd(1, .monotonic);
+        _ = self.pages_flushed.fetchAdd(dirty.items.len, .monotonic);
 
         return @intCast(dirty.items.len);
     }
@@ -788,6 +819,7 @@ pub const BufferPool = struct {
             .usage_count = 0,
             .latch = RwLatch{},
         };
+        _ = self.overflow_allocs.fetchAdd(1, .monotonic);
 
         if (self.overflow_holes > 0) {
             for (self.overflow.items, 0..) |*slot, i| {
@@ -831,6 +863,7 @@ pub const BufferPool = struct {
                     const victim_id = self.last_cold_frame;
                     self.forgetPage(candidate.page_id);
                     candidate.page_id = NULL_PAGE;
+                    _ = self.cold_recycles.fetchAdd(1, .monotonic);
                     return victim_id;
                 }
             }
@@ -845,6 +878,7 @@ pub const BufferPool = struct {
                 {
                     self.forgetPage(candidate.page_id);
                     candidate.page_id = NULL_PAGE;
+                    _ = self.cold_recycles.fetchAdd(1, .monotonic);
                     return @intCast(idx);
                 }
             }
@@ -862,6 +896,7 @@ pub const BufferPool = struct {
                 {
                     self.forgetPage(candidate.page_id);
                     candidate.page_id = NULL_PAGE;
+                    _ = self.evictions.fetchAdd(1, .monotonic);
                     return @intCast(idx);
                 }
             }
@@ -903,6 +938,7 @@ pub const BufferPool = struct {
             // Found a clean victim - evict it
             self.forgetPage(frame.page_id);
             frame.page_id = NULL_PAGE;
+            _ = self.evictions.fetchAdd(1, .monotonic);
 
             self.advanceClock();
             return frame_id;
@@ -924,6 +960,69 @@ pub const BufferPool = struct {
     /// Advance the clock hand to the next frame.
     fn advanceClock(self: *Self) void {
         self.clock_hand = (self.clock_hand + 1) % self.frame_count;
+    }
+
+    pub fn metricsSnapshot(self: *Self) MetricsSnapshot {
+        var resident: u64 = 0;
+        var pinned: u64 = 0;
+        var dirty: u64 = 0;
+        var overflow_live: u64 = 0;
+
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+
+            resident = self.page_table.count();
+            for (self.frames) |*f| {
+                if (f.page_id != NULL_PAGE) {
+                    if (f.pin_count.load(.monotonic) > 0) pinned += 1;
+                    if (f.dirty) dirty += 1;
+                }
+            }
+            for (self.overflow.items) |slot| {
+                if (slot) |f| {
+                    overflow_live += 1;
+                    if (f.page_id != NULL_PAGE) {
+                        if (f.pin_count.load(.monotonic) > 0) pinned += 1;
+                        if (f.dirty) dirty += 1;
+                    }
+                }
+            }
+        }
+
+        const hits = self.hits.load(.monotonic);
+        const misses = self.misses.load(.monotonic);
+        const total = hits + misses;
+        const ratio: f64 = if (total > 0)
+            @as(f64, @floatFromInt(hits)) / @as(f64, @floatFromInt(total))
+        else
+            0.0;
+
+        return .{
+            .capacity_frames = self.frame_count,
+            .resident_frames = resident,
+            .pinned_frames = pinned,
+            .dirty_frames = dirty,
+            .overflow_frames = overflow_live,
+            .hits_total = hits,
+            .misses_total = misses,
+            .hit_ratio = ratio,
+            .evictions_total = self.evictions.load(.monotonic),
+            .cold_recycles_total = self.cold_recycles.load(.monotonic),
+            .overflow_allocs_total = self.overflow_allocs.load(.monotonic),
+            .flushes_total = self.flushes.load(.monotonic),
+            .pages_flushed_total = self.pages_flushed.load(.monotonic),
+        };
+    }
+
+    pub fn resetMetrics(self: *Self) void {
+        self.hits.store(0, .monotonic);
+        self.misses.store(0, .monotonic);
+        self.evictions.store(0, .monotonic);
+        self.cold_recycles.store(0, .monotonic);
+        self.overflow_allocs.store(0, .monotonic);
+        self.flushes.store(0, .monotonic);
+        self.pages_flushed.store(0, .monotonic);
     }
 
     /// Acquire latch based on mode.

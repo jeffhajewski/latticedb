@@ -375,6 +375,12 @@ pub const WalManager = struct {
     /// Every frame written states it. See `WalFrameHeader.synced_frames`.
     durable_frames: u64 = 0,
 
+    // Lock-free WAL telemetry counters
+    records_appended: std.atomic.Value(u64) = .init(0),
+    frames_flushed: std.atomic.Value(u64) = .init(0),
+    bytes_written: std.atomic.Value(u64) = .init(0),
+    syncs: std.atomic.Value(u64) = .init(0),
+
     const Self = @This();
 
     /// Open or create a WAL file
@@ -663,11 +669,13 @@ pub const WalManager = struct {
 
         if (record_type == .large_fragment) return WalError.CorruptedFrame;
 
-        if (payload.len <= self.maxRecordPayloadSize()) {
-            return self.appendPhysicalRecordLocked(record_type, txn_id, prev_lsn, payload);
-        }
+        const lsn = if (payload.len <= self.maxRecordPayloadSize())
+            try self.appendPhysicalRecordLocked(record_type, txn_id, prev_lsn, payload)
+        else
+            try self.appendFragmentedRecordLocked(record_type, txn_id, prev_lsn, payload);
 
-        return self.appendFragmentedRecordLocked(record_type, txn_id, prev_lsn, payload);
+        _ = self.records_appended.fetchAdd(1, .monotonic);
+        return lsn;
     }
 
     fn appendPhysicalRecordLocked(
@@ -791,6 +799,9 @@ pub const WalManager = struct {
 
         // Update header on disk
         self.writeHeader() catch return WalError.IoError;
+
+        _ = self.frames_flushed.fetchAdd(1, .monotonic);
+        _ = self.bytes_written.fetchAdd(@as(u64, self.frame_size) + @sizeOf(WalHeader), .monotonic);
     }
 
     /// Sync WAL to disk (force durability)
@@ -805,6 +816,14 @@ pub const WalManager = struct {
 
         self.file.sync() catch return WalError.IoError;
         self.durable_frames = self.header.frame_count;
+        _ = self.syncs.fetchAdd(1, .monotonic);
+    }
+
+    pub fn resetMetrics(self: *Self) void {
+        self.records_appended.store(0, .monotonic);
+        self.frames_flushed.store(0, .monotonic);
+        self.bytes_written.store(0, .monotonic);
+        self.syncs.store(0, .monotonic);
     }
 
     /// Hand buffered records to the operating system without waiting for

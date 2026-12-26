@@ -53,6 +53,7 @@ pub const Command = enum {
     types,
     schema,
     count,
+    metrics,
 
     // Agent & Studio Servers
     mcp,
@@ -82,6 +83,7 @@ pub const Command = enum {
         if (std.mem.eql(u8, s, "types")) return .types;
         if (std.mem.eql(u8, s, "schema")) return .schema;
         if (std.mem.eql(u8, s, "count")) return .count;
+        if (std.mem.eql(u8, s, "metrics")) return .metrics;
         if (std.mem.eql(u8, s, "mcp")) return .mcp;
         if (std.mem.eql(u8, s, "studio")) return .studio;
         if (std.mem.eql(u8, s, "update")) return .update;
@@ -117,6 +119,7 @@ pub const Command = enum {
             .types => "List all edge types",
             .schema => "Show inferred schema",
             .count => "Show node/edge counts",
+            .metrics => "Export engine observability metrics and consumer lag",
             .mcp => "Run Model Context Protocol (MCP) server over stdio",
             .studio => "Launch local visual graph and query inspector in a browser",
             .update => "Update the local LatticeDB installation",
@@ -240,6 +243,7 @@ pub const Args = struct {
     query_string: ?[]const u8 = null,
     file: ?[]const u8 = null,
     format: OutputFormat = .table,
+    prometheus_format: bool = false,
     help_requested: bool = false,
 
     // Database options
@@ -327,7 +331,9 @@ pub const Args = struct {
                     args.command = .version;
                 } else if (std.mem.startsWith(u8, arg, "--format=")) {
                     const value = arg["--format=".len..];
-                    if (rdf_options.syntaxFromName(value)) |syntax| {
+                    if (std.mem.eql(u8, value, "prometheus") or std.mem.eql(u8, value, "openmetrics")) {
+                        args.prometheus_format = true;
+                    } else if (rdf_options.syntaxFromName(value)) |syntax| {
                         args.rdf.syntax = syntax;
                     } else {
                         args.format = OutputFormat.fromString(value) orelse {
@@ -452,9 +458,13 @@ pub const Args = struct {
                     args.command = .version;
                 } else if (std.mem.eql(u8, arg, "-f") and i + 1 < argv.len) {
                     i += 1;
-                    args.format = OutputFormat.fromString(argv[i]) orelse {
-                        return error.InvalidFormat;
-                    };
+                    if (std.mem.eql(u8, argv[i], "prometheus") or std.mem.eql(u8, argv[i], "openmetrics")) {
+                        args.prometheus_format = true;
+                    } else {
+                        args.format = OutputFormat.fromString(argv[i]) orelse {
+                            return error.InvalidFormat;
+                        };
+                    }
                 } else {
                     return error.UnknownOption;
                 }
@@ -485,6 +495,9 @@ pub const Args = struct {
         }
         if (args.interval_set and !args.follow) return error.IntervalWithoutFollow;
         if (args.apply and !args.upgrade_id_keys) return error.ApplyWithoutUpgradeIdKeys;
+        if (args.prometheus_format and args.command != null and args.command.? != .metrics) {
+            return error.InvalidFormat;
+        }
 
         args.positional = try positional.toOwnedSlice();
         return args;

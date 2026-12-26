@@ -9,6 +9,7 @@ const std = @import("std");
 pub const core = struct {
     pub const types = @import("core/types.zig");
     pub const id_key = @import("core/id_key.zig");
+    pub const metrics = @import("core/metrics.zig");
 };
 
 // Storage modules

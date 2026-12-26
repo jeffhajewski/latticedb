@@ -270,6 +270,7 @@ pub fn personalizedPageRankInTxn(
     seeds: []const PprSeed,
     options: PprOptions,
 ) DatabaseError![]PprNode {
+    const start_ns = @import("compat").nanoTimestamp();
     if (!std.math.isFinite(options.damping) or options.damping <= 0.0 or options.damping >= 1.0) {
         return DatabaseError.InvalidArgument;
     }
@@ -277,7 +278,9 @@ pub fn personalizedPageRankInTxn(
         return DatabaseError.InvalidArgument;
     }
     if (options.max_results == 0 or seeds.len == 0) {
-        return allocator.alloc(PprNode, 0) catch return DatabaseError.OutOfMemory;
+        const empty_out = allocator.alloc(PprNode, 0) catch return DatabaseError.OutOfMemory;
+        db.metrics.recordPpr(@intCast(@max(0, @import("compat").nanoTimestamp() - start_ns)));
+        return empty_out;
     }
 
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -300,7 +303,9 @@ pub fn personalizedPageRankInTxn(
     }
 
     if (seed_set.count() == 0 or total_weight <= 0.0) {
-        return allocator.alloc(PprNode, 0) catch return DatabaseError.OutOfMemory;
+        const empty_out = allocator.alloc(PprNode, 0) catch return DatabaseError.OutOfMemory;
+        db.metrics.recordPpr(@intCast(@max(0, @import("compat").nanoTimestamp() - start_ns)));
+        return empty_out;
     }
 
     const alpha: f64 = 1.0 - options.damping;
@@ -483,6 +488,7 @@ pub fn personalizedPageRankInTxn(
     const take = @min(candidates.items.len, @as(usize, options.max_results));
     const out = allocator.alloc(PprNode, take) catch return DatabaseError.OutOfMemory;
     @memcpy(out, candidates.items[0..take]);
+    db.metrics.recordPpr(@intCast(@max(0, @import("compat").nanoTimestamp() - start_ns)));
     return out;
 }
 
@@ -496,6 +502,7 @@ pub fn retrieveContextInTxn(
     txn: ?*Transaction,
     options: ContextOptions,
 ) DatabaseError!ContextResult {
+    const start_ns = @import("compat").nanoTimestamp();
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -870,6 +877,8 @@ pub fn retrieveContextInTxn(
     const json_slice = full_json.toOwnedSlice() catch return DatabaseError.OutOfMemory;
     errdefer allocator.free(json_slice);
     const edges_slice = owned_edges.toOwnedSlice(allocator) catch return DatabaseError.OutOfMemory;
+
+    db.metrics.recordContextRetrieval(@intCast(@max(0, @import("compat").nanoTimestamp() - start_ns)));
 
     return .{
         .allocator = allocator,

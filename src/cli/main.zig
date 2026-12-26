@@ -262,6 +262,7 @@ fn runCommand(
         .labels => try cmdLabels(allocator, stdout, stderr, parsed_args),
         .types => try cmdTypes(allocator, stdout, stderr, parsed_args),
         .schema => try cmdSchema(allocator, stdout, stderr, parsed_args),
+        .metrics => try cmdMetrics(allocator, stdout, stderr, parsed_args),
         .check => try cmdCheck(allocator, stdout, stderr, parsed_args),
         .import => try cmdImport(allocator, stdout, stderr, parsed_args),
         .@"export" => try cmdExport(allocator, stdout, stderr, parsed_args),
@@ -1580,6 +1581,122 @@ fn cmdCheckpoint(
     }
 }
 
+fn cmdMetrics(
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    stderr: anytype,
+    parsed_args: *const Args,
+) !void {
+    const path = parsed_args.path.?;
+    const db = try openDatabase(allocator, stderr, parsed_args, .read_only);
+    defer db.close();
+
+    if (parsed_args.prometheus_format) {
+        const prom = db.formatMetricsPrometheus(allocator) catch |err| {
+            return failCommand(stderr, "Failed to export Prometheus metrics: {s}", .{@errorName(err)});
+        };
+        defer allocator.free(prom);
+        try stdout.writeAll(prom);
+        return;
+    }
+
+    switch (parsed_args.format) {
+        .json => {
+            const json_bytes = db.formatMetricsJson(allocator) catch |err| {
+                return failCommand(stderr, "Failed to export JSON metrics: {s}", .{@errorName(err)});
+            };
+            defer allocator.free(json_bytes);
+            try stdout.writeAll(json_bytes);
+            try stdout.writeAll("\n");
+        },
+        .table => {
+            const bp = db.buffer_pool.metricsSnapshot();
+            const qcache = db.queryCacheStats();
+            const page_size: u64 = db.page_manager.getPageSize();
+            const pages_total: u64 = db.page_manager.pageCount();
+            const file_bytes: u64 = db.page_manager.file.size() catch (pages_total * page_size);
+            const cf = db.changefeedStatus() catch Database.ChangefeedStatus{
+                .retention = db.changefeed_retention,
+                .oldest_sequence = null,
+                .last_sequence = 0,
+            };
+            const lags = db.collectConsumerLag(allocator) catch |err| {
+                return failCommand(stderr, "Failed to collect stream consumer lag: {s}", .{@errorName(err)});
+            };
+            defer Database.freeConsumerLag(allocator, lags);
+
+            try stdout.print("LatticeDB Metrics: {s}\n", .{path});
+            try stdout.writeAll("────────────────────────────────────────────\n");
+            try stdout.print("Graph:          {d} nodes, {d} edges\n", .{ db.nodeCount(), db.edgeCount() });
+            try stdout.print("Storage:        {d} pages ({d} KB), page_size={d} B\n", .{
+                pages_total,
+                file_bytes / 1024,
+                page_size,
+            });
+            try stdout.print("Disk I/O:       reads={d}, writes={d}, syncs={d}\n", .{
+                db.page_manager.disk_reads.load(.monotonic),
+                db.page_manager.disk_writes.load(.monotonic),
+                db.page_manager.disk_syncs.load(.monotonic),
+            });
+            try stdout.print("Buffer Pool:    {d}/{d} frames resident, hit_ratio={d:.2}% (hits={d}, misses={d}, evictions={d})\n", .{
+                bp.resident_frames,
+                bp.capacity_frames,
+                bp.hit_ratio * 100.0,
+                bp.hits_total,
+                bp.misses_total,
+                bp.evictions_total,
+            });
+            try stdout.print("Query Cache:    {d} entries (hits={d}, misses={d})\n", .{
+                qcache.entries,
+                qcache.hits,
+                qcache.misses,
+            });
+            try stdout.print("Changefeed:     last_sequence={d}, oldest_sequence={d}\n", .{
+                cf.last_sequence,
+                cf.oldest_sequence orelse 0,
+            });
+            if (lags.len == 0) {
+                try stdout.writeAll("Consumers:      none registered\n");
+            } else {
+                try stdout.writeAll("Consumers:\n");
+                for (lags) |lag_entry| {
+                    try stdout.print("  {s} / {s}: offset={d}, head={d}, lag={d}\n", .{
+                        lag_entry.stream,
+                        lag_entry.consumer,
+                        lag_entry.offset,
+                        lag_entry.last_sequence,
+                        lag_entry.lag,
+                    });
+                }
+            }
+        },
+        .csv => {
+            const bp = db.buffer_pool.metricsSnapshot();
+            const lags = db.collectConsumerLag(allocator) catch |err| {
+                return failCommand(stderr, "Failed to collect stream consumer lag: {s}", .{@errorName(err)});
+            };
+            defer Database.freeConsumerLag(allocator, lags);
+            try stdout.writeAll("metric,value\n");
+            try stdout.print("graph_nodes,{d}\n", .{db.nodeCount()});
+            try stdout.print("graph_edges,{d}\n", .{db.edgeCount()});
+            try stdout.print("storage_pages_total,{d}\n", .{db.page_manager.pageCount()});
+            try stdout.print("storage_disk_reads_total,{d}\n", .{db.page_manager.disk_reads.load(.monotonic)});
+            try stdout.print("storage_disk_writes_total,{d}\n", .{db.page_manager.disk_writes.load(.monotonic)});
+            try stdout.print("buffer_pool_resident_frames,{d}\n", .{bp.resident_frames});
+            try stdout.print("buffer_pool_hits_total,{d}\n", .{bp.hits_total});
+            try stdout.print("buffer_pool_misses_total,{d}\n", .{bp.misses_total});
+            try stdout.print("buffer_pool_hit_ratio,{d:.6}\n", .{bp.hit_ratio});
+            for (lags) |lag_entry| {
+                try stdout.print("stream_consumer_lag:{s}:{s},{d}\n", .{
+                    lag_entry.stream,
+                    lag_entry.consumer,
+                    lag_entry.lag,
+                });
+            }
+        },
+    }
+}
+
 fn cmdCheck(
     allocator: std.mem.Allocator,
     stdout: anytype,
@@ -2563,6 +2680,7 @@ fn printUsage(writer: anytype) void {
         \\    types <path>        List all edge types
         \\    schema <path>       Show inferred schema
         \\    count <path>        Show node/edge counts
+        \\    metrics <path>      Export engine metrics (table, json, prometheus)
         \\
         \\  Agents & Studio:
         \\    mcp <path>          Run Model Context Protocol (MCP) server over stdio
@@ -2683,6 +2801,22 @@ fn printCommandHelp(writer: anytype, command: Command) void {
             \\  lattice studio mydb.lattice --open
             \\  lattice studio memory.ltdb --create --port=8080
             \\  lattice studio prod-snapshot.lattice --read-only
+            \\
+        ) catch {},
+        .metrics => writer.writeAll(
+            \\Usage: lattice metrics <path> [options]
+            \\
+            \\Export storage, buffer pool, WAL, query cache, and stream consumer-lag
+            \\telemetry for a database file.
+            \\
+            \\Options:
+            \\  --format=<fmt>        Output format: table (default), json, csv, prometheus
+            \\  --no-lock             Skip the file lock, for filesystems without one
+            \\
+            \\Examples:
+            \\  lattice metrics mydb.lattice
+            \\  lattice metrics mydb.lattice --format=prometheus
+            \\  lattice metrics mydb.lattice --format=json
             \\
         ) catch {},
         .query => writer.writeAll(
@@ -3255,6 +3389,7 @@ fn runForTest(allocator: std.mem.Allocator, argv: []const []const u8, out: *std.
     switch (parsed.command.?) {
         .changefeed => try cmdChangefeed(allocator, &out.writer, &err_buf.writer, &parsed),
         .info => try cmdInfo(allocator, &out.writer, &err_buf.writer, &parsed),
+        .metrics => try cmdMetrics(allocator, &out.writer, &err_buf.writer, &parsed),
         else => unreachable,
     }
 }
@@ -3353,4 +3488,39 @@ test "lcf changefeed command sets the policy, trims and reports it" {
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "Retention:      off") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "Events held:    0") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "Last sequence:  10") != null);
+}
+
+test "cli metrics command exports table json and prometheus formats" {
+    const allocator = std.testing.allocator;
+    const path = "/tmp/lattice_cli_metrics_cmd.ltdb";
+    cleanupTestDatabaseFiles(path);
+    defer cleanupTestDatabaseFiles(path);
+
+    {
+        var db = try Database.open(allocator, path, .{
+            .create = true,
+            .config = .{ .enable_fts = false },
+        });
+        defer db.close();
+        var txn = try db.beginTransaction(.read_write);
+        _ = try db.createNode(&txn, &.{"Service"});
+        try db.setStreamOffset(&txn, "__lattice_changes", "worker_a", 1);
+        try db.commitTransaction(&txn);
+    }
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+
+    try runForTest(allocator, &.{ "lattice", "metrics", path }, &out);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Buffer Pool:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "worker_a") != null);
+
+    out.clearRetainingCapacity();
+    try runForTest(allocator, &.{ "lattice", "metrics", path, "--format=prometheus" }, &out);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "lattice_graph_nodes 1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "lattice_stream_consumer_lag{stream=\"__lattice_changes\",consumer=\"worker_a\"}") != null);
+
+    out.clearRetainingCapacity();
+    try runForTest(allocator, &.{ "lattice", "metrics", path, "--format=json" }, &out);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"buffer_pool\":") != null);
 }

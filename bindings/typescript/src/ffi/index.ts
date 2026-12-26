@@ -3001,6 +3001,126 @@ export class LatticeFFI {
   }
 
   /**
+   * Generate a neural embedding locally using LatticeDB's native GGUF BERT engine.
+   */
+  localEmbed(text: string, model?: string): Float32Array {
+    if (!this.bindings.lattice_local_embed) {
+      throw new LatticeError(
+        'lattice_local_embed is not available in the native library',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    const vectorOut: unknown[] = [null];
+    const dimsOut = Buffer.alloc(4);
+    const err = this.bindings.lattice_local_embed(
+      text,
+      Buffer.byteLength(text, 'utf8'),
+      model ?? null,
+      vectorOut,
+      dimsOut
+    );
+    this.checkError(err);
+
+    const dims = dimsOut.readUInt32LE();
+    const ptr = vectorOut[0];
+    try {
+      const floats = koffi.decode(ptr, 'float', dims) as number[];
+      return new Float32Array(floats);
+    } finally {
+      this.bindings.lattice_hash_embed_free(ptr, dims);
+    }
+  }
+
+  /**
+   * Embed a batch of UTF-8 strings in one native GGUF forward pass.
+   */
+  localEmbedBatch(texts: string[], model?: string): Float32Array[] {
+    if (texts.length === 0) {
+      return [];
+    }
+    if (!this.bindings.lattice_local_embed_batch || texts.some((t) => t.includes('\0'))) {
+      return texts.map((t) => this.localEmbed(t, model));
+    }
+
+    const vectorsOut: unknown[] = [null];
+    const dimsOut = Buffer.alloc(4);
+    const err = this.bindings.lattice_local_embed_batch(
+      texts,
+      null,
+      texts.length,
+      model ?? null,
+      vectorsOut,
+      dimsOut
+    );
+    this.checkError(err);
+
+    const dims = dimsOut.readUInt32LE();
+    const total = texts.length * dims;
+    const ptr = vectorsOut[0];
+    try {
+      const floats = koffi.decode(ptr, 'float', total) as number[];
+      const flat = new Float32Array(floats);
+      const out: Float32Array[] = [];
+      for (let i = 0; i < texts.length; i++) {
+        out.push(flat.slice(i * dims, (i + 1) * dims));
+      }
+      return out;
+    } finally {
+      this.bindings.lattice_hash_embed_free(ptr, total);
+    }
+  }
+
+  /**
+   * Inspect or pre-pull a local GGUF embedding model.
+   */
+  localEmbedInfo(
+    model?: string,
+    pullIfMissing: boolean = true
+  ): { dimensions: number; backend: string; path: string } {
+    if (!this.bindings.lattice_local_embed_info) {
+      throw new LatticeError(
+        'lattice_local_embed_info is not available in the native library',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    const dimsOut = Buffer.alloc(4);
+    const backendOut: unknown[] = [null];
+    const pathOut: unknown[] = [null];
+    const err = this.bindings.lattice_local_embed_info(
+      model ?? null,
+      pullIfMissing,
+      dimsOut,
+      backendOut,
+      pathOut
+    );
+    this.checkError(err);
+
+    let backendStr = '';
+    let pathStr = '';
+    try {
+      if (backendOut[0]) {
+        backendStr = koffi.decode(backendOut[0], 'char', -1) as string;
+      }
+      if (pathOut[0]) {
+        pathStr = koffi.decode(pathOut[0], 'char', -1) as string;
+      }
+    } finally {
+      if (backendOut[0]) {
+        this.bindings.lattice_free_string(backendOut[0]);
+      }
+      if (pathOut[0]) {
+        this.bindings.lattice_free_string(pathOut[0]);
+      }
+    }
+
+    return {
+      dimensions: dimsOut.readUInt32LE(),
+      backend: backendStr,
+      path: pathStr,
+    };
+  }
+
+  /**
    * Create an HTTP embedding client.
    */
   embeddingClientCreate(config: {

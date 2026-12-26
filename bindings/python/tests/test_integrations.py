@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import math
+import struct
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 
 import numpy as np
 
 import latticedb
-from latticedb.embedding import LocalEmbedder
+from latticedb.embedding import (
+    LocalEmbedder,
+    native_embed,
+    native_embed_batch,
+    native_embed_info,
+)
 
 
 def test_local_embedder_batch_and_auto_embedder(tmp_path: Path) -> None:
@@ -158,3 +165,143 @@ def test_sync_snapshot_three_way_cas_rebase() -> None:
         assert texts == ["Written by Worker A", "Written by Worker B"]
         roots = list(final_db.query("MATCH (e:Entity {name: 'SharedRoot'}) RETURN count(e) AS c"))
         assert roots[0]["c"] == 1
+
+
+def _write_synthetic_bert_gguf(path: Path) -> None:
+    """Build a deterministic 1-layer 8-d BERT GGUF v3 file for offline tests."""
+    vocab = [
+        "[PAD]",
+        "[UNK]",
+        "[CLS]",
+        "[SEP]",
+        "\u2581hello",
+        "\u2581world",
+        "\u2581graph",
+        "\u2581vector",
+    ]
+    specs: List[Tuple[str, Tuple[int, ...]]] = [
+        ("token_embd.weight", (8, len(vocab))),
+        ("position_embd.weight", (8, 16)),
+        ("token_types.weight", (8, 2)),
+        ("token_embd_norm.weight", (8,)),
+        ("token_embd_norm.bias", (8,)),
+        ("blk.0.attn_q.weight", (8, 8)),
+        ("blk.0.attn_q.bias", (8,)),
+        ("blk.0.attn_k.weight", (8, 8)),
+        ("blk.0.attn_k.bias", (8,)),
+        ("blk.0.attn_v.weight", (8, 8)),
+        ("blk.0.attn_v.bias", (8,)),
+        ("blk.0.attn_output.weight", (8, 8)),
+        ("blk.0.attn_output.bias", (8,)),
+        ("blk.0.attn_output_norm.weight", (8,)),
+        ("blk.0.attn_output_norm.bias", (8,)),
+        ("blk.0.ffn_up.weight", (8, 16)),
+        ("blk.0.ffn_up.bias", (16,)),
+        ("blk.0.ffn_down.weight", (16, 8)),
+        ("blk.0.ffn_down.bias", (8,)),
+        ("blk.0.layer_output_norm.weight", (8,)),
+        ("blk.0.layer_output_norm.bias", (8,)),
+    ]
+
+    hdr = bytearray()
+
+    def w_str(buf: bytearray, s: str) -> None:
+        raw = s.encode("utf-8")
+        buf += struct.pack("<Q", len(raw)) + raw
+
+    def kv_str(key: str, val: str) -> None:
+        w_str(hdr, key)
+        hdr.extend(struct.pack("<I", 8))
+        w_str(hdr, val)
+
+    def kv_u32(key: str, val: int) -> None:
+        w_str(hdr, key)
+        hdr.extend(struct.pack("<II", 4, val))
+
+    def kv_f32(key: str, val: float) -> None:
+        w_str(hdr, key)
+        hdr.extend(struct.pack("<If", 6, val))
+
+    hdr += b"GGUF" + struct.pack("<IQQ", 3, len(specs), 14)
+    kv_str("general.architecture", "bert")
+    kv_str("general.name", "py-synthetic-bert")
+    kv_u32("bert.block_count", 1)
+    kv_u32("bert.context_length", 16)
+    kv_u32("bert.embedding_length", 8)
+    kv_u32("bert.feed_forward_length", 16)
+    kv_u32("bert.attention.head_count", 2)
+    kv_f32("bert.attention.layer_norm_epsilon", 1e-12)
+    kv_u32("bert.pooling_type", 1)
+    kv_u32("tokenizer.ggml.cls_token_id", 2)
+    kv_u32("tokenizer.ggml.seperator_token_id", 3)
+    kv_u32("tokenizer.ggml.unknown_token_id", 1)
+    kv_u32("tokenizer.ggml.padding_token_id", 0)
+
+    w_str(hdr, "tokenizer.ggml.tokens")
+    hdr += struct.pack("<IIQ", 9, 8, len(vocab))
+    for tok in vocab:
+        w_str(hdr, tok)
+
+    data = bytearray()
+    for s_idx, (name, dims) in enumerate(specs):
+        while len(data) % 32 != 0:
+            data.append(0)
+        rel_off = len(data)
+        w_str(hdr, name)
+        hdr += struct.pack("<I", len(dims))
+        count = 1
+        for d in dims:
+            hdr += struct.pack("<Q", d)
+            count *= d
+        hdr += struct.pack("<IQ", 0, rel_off)  # F32 = 0
+
+        is_norm_w = name.endswith("norm.weight")
+        is_bias = name.endswith(".bias")
+        for k in range(count):
+            val = 1.0 if is_norm_w else (0.0 if is_bias else 0.05 * math.sin(s_idx * 37 + k))
+            data += struct.pack("<f", val)
+
+    while len(hdr) % 32 != 0:
+        hdr.append(0)
+    path.write_bytes(bytes(hdr + data))
+
+
+def test_native_gguf_embed_and_default_local_embedder(tmp_path: Path, monkeypatch: Any) -> None:
+    gguf_path = tmp_path / "synthetic_bert.gguf"
+    _write_synthetic_bert_gguf(gguf_path)
+
+    info = native_embed_info(str(gguf_path), pull=False)
+    assert info.dimensions == 8
+    assert info.backend in ("apple_metal_amx", "apple_accelerate_amx", "simd_cpu")
+    assert Path(info.path) == gguf_path
+
+    v_hello = native_embed("hello world", model=str(gguf_path))
+    assert v_hello.shape == (8,)
+    assert abs(float(np.linalg.norm(v_hello)) - 1.0) < 1e-4
+
+    batch = native_embed_batch(["hello world", "graph vector"], model=str(gguf_path))
+    assert len(batch) == 2
+    assert np.allclose(v_hello, batch[0], atol=1e-5)
+    assert not np.allclose(batch[0], batch[1], atol=1e-3)
+
+    # Default LocalEmbedder() uses native GGUF backend out-of-the-box!
+    monkeypatch.setenv("LATTICE_EMBED_MODEL", str(gguf_path))
+    default_embedder = LocalEmbedder()
+    assert default_embedder.dimensions == 8
+    v_default = default_embedder.embed("hello world")
+    assert np.allclose(v_hello, v_default, atol=1e-5)
+
+    # Cypher `embed(...)` + HNSW index search works seamlessly from Python too!
+    with latticedb.Database(":memory:", enable_vectors=True, vector_dimensions=8) as db:
+        db.query("CREATE (d:Doc {title: 'hello'}) SET d.embedding = embed('hello world')")
+        db.query("CREATE (d:Doc {title: 'graph'}) SET d.embedding = embed('graph vector')")
+        rows = list(
+            db.query(
+                "MATCH (d:Doc) WHERE d.embedding <=> embed('hello world') < 0.5 "
+                "RETURN d.title AS t, d.embedding <=> embed('hello world') AS dist "
+                "ORDER BY dist LIMIT 1"
+            )
+        )
+        assert len(rows) == 1
+        assert rows[0]["t"] == "hello"
+        assert float(rows[0]["dist"]) < 1e-4

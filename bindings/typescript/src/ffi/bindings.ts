@@ -1089,6 +1089,28 @@ export interface LatticeBindings {
     dims_out: Buffer
   ) => number;
   lattice_hash_embed_free: (vector: unknown, dimensions: number) => void;
+  lattice_local_embed?: (
+    text: string,
+    text_len: number,
+    model: string | null,
+    vector_out: unknown[],
+    dims_out: Buffer
+  ) => number;
+  lattice_local_embed_batch?: (
+    texts: string[],
+    text_lens: unknown,
+    count: number,
+    model: string | null,
+    vectors_flat_out: unknown[],
+    dims_out: Buffer
+  ) => number;
+  lattice_local_embed_info?: (
+    model: string | null,
+    pull_if_missing: boolean,
+    dims_out: Buffer,
+    backend_out: unknown[],
+    path_out: unknown[]
+  ) => number;
   lattice_embedding_client_create: (
     config: unknown,
     client_out: unknown[]
@@ -2030,6 +2052,28 @@ function createBindings(): LatticeBindings {
     lattice_hash_embed_free: tryFunc(lib, 'lattice_hash_embed_free', 'void', [
       koffi.pointer('float'), // vector
       'uint32', // dimensions
+    ]),
+    lattice_local_embed: tryOptionalFunc(lib, 'lattice_local_embed', 'int', [
+      'str',
+      'uintptr_t',
+      'str',
+      koffi.out(koffi.pointer(koffi.pointer('float'))),
+      koffi.out(koffi.pointer('uint32')),
+    ]),
+    lattice_local_embed_batch: tryOptionalFunc(lib, 'lattice_local_embed_batch', 'int', [
+      koffi.pointer('const char*'),
+      'const size_t*',
+      'size_t',
+      'str',
+      koffi.out(koffi.pointer(koffi.pointer('float'))),
+      koffi.out(koffi.pointer('uint32')),
+    ]),
+    lattice_local_embed_info: tryOptionalFunc(lib, 'lattice_local_embed_info', 'int', [
+      'str',
+      'bool',
+      koffi.out(koffi.pointer('uint32')),
+      koffi.out(koffi.pointer('void*')),
+      koffi.out(koffi.pointer('void*')),
     ]),
     lattice_embedding_client_create: tryFunc(lib, 'lattice_embedding_client_create', 'int', [
       EmbeddingConfigPtr, // config

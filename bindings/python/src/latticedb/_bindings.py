@@ -769,6 +769,7 @@ class LatticeLib:
         self._has_batch_insert_nodes = hasattr(self._lib, "lattice_batch_insert_nodes")
         self._has_batch_insert_edges = hasattr(self._lib, "lattice_batch_insert_edges")
         self._has_cli_run = hasattr(self._lib, "lattice_cli_run")
+        self._has_local_embed = hasattr(self._lib, "lattice_local_embed")
         self._setup_functions()
 
     def _setup_functions(self) -> None:
@@ -1884,6 +1885,35 @@ class LatticeLib:
         if self._has_cli_run:
             self._lib.lattice_cli_run.argtypes = [c_int, POINTER(c_char_p)]
             self._lib.lattice_cli_run.restype = c_int
+
+        if self._has_local_embed:
+            self._lib.lattice_local_embed.argtypes = [
+                c_char_p,
+                c_size_t,
+                c_char_p,
+                POINTER(POINTER(ctypes.c_float)),
+                POINTER(c_uint32),
+            ]
+            self._lib.lattice_local_embed.restype = c_int
+
+            self._lib.lattice_local_embed_batch.argtypes = [
+                POINTER(c_char_p),
+                POINTER(c_size_t),
+                c_size_t,
+                c_char_p,
+                POINTER(POINTER(ctypes.c_float)),
+                POINTER(c_uint32),
+            ]
+            self._lib.lattice_local_embed_batch.restype = c_int
+
+            self._lib.lattice_local_embed_info.argtypes = [
+                c_char_p,
+                c_bool,
+                POINTER(c_uint32),
+                POINTER(c_void_p),
+                POINTER(c_void_p),
+            ]
+            self._lib.lattice_local_embed_info.restype = c_int
 
 
 # Global library instance (lazy loaded)

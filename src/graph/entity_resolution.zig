@@ -23,6 +23,7 @@ const DatabaseError = database_mod.DatabaseError;
 const Transaction = lattice.transaction.manager.Transaction;
 const fuzzy_mod = lattice.fts.fuzzy;
 const hash_embed_mod = lattice.vector.hash_embed;
+const model_registry_mod = lattice.vector.model_registry;
 
 pub const EntityMatchKind = enum(u8) {
     none = 0,
@@ -54,6 +55,8 @@ pub const ResolveEntityOptions = struct {
     max_edit_distance: u32 = 2,
     max_vector_distance: f32 = 0.15,
     use_hash_embed: bool = false,
+    use_local_embed: bool = false,
+    embed_model: ?[]const u8 = null,
     create_if_missing: bool = true,
     record_alias: bool = true,
 };
@@ -379,11 +382,19 @@ pub fn resolveEntityInTxn(
 
     // 3. Semantic vector similarity fallback (scoped or global HNSW)
     const max_vec_dist: f32 = if (options.max_vector_distance <= 0.0) 0.15 else options.max_vector_distance;
-    if (options.query_vector != null or options.use_hash_embed) {
+    const local_vec_opt: ?[]const f32 = if (options.query_vector == null and (options.use_local_embed or options.embed_model != null))
+        (model_registry_mod.embedTextGlobal(a, trimmed_name, options.embed_model) catch null)
+    else
+        null;
+
+    if (options.query_vector != null or local_vec_opt != null or options.use_hash_embed) {
         if (options.vector_property) |vprop| {
             if (vprop.len > 0) {
                 if (db.findScopedVectorIndex(label, vprop)) |inst| {
                     var vec_opt: ?[]const f32 = options.query_vector;
+                    if (vec_opt == null and local_vec_opt != null and local_vec_opt.?.len == inst.definition.dimensions) {
+                        vec_opt = local_vec_opt;
+                    }
                     if (vec_opt == null and options.use_hash_embed) {
                         vec_opt = hash_embed_mod.hashEmbed(a, trimmed_name, .{ .dimensions = inst.definition.dimensions }) catch null;
                     }
@@ -410,9 +421,13 @@ pub fn resolveEntityInTxn(
             }
         } else if (db.hasPersistedVectorIndex() or db.hnsw_index != null) {
             var vec_opt: ?[]const f32 = options.query_vector;
-            if (vec_opt == null and options.use_hash_embed) {
+            if (vec_opt == null) {
                 if (db.vectorConfig()) |cfg| {
-                    vec_opt = hash_embed_mod.hashEmbed(a, trimmed_name, .{ .dimensions = cfg.dimensions }) catch null;
+                    if (local_vec_opt != null and local_vec_opt.?.len == cfg.dimensions) {
+                        vec_opt = local_vec_opt;
+                    } else if (options.use_hash_embed) {
+                        vec_opt = hash_embed_mod.hashEmbed(a, trimmed_name, .{ .dimensions = cfg.dimensions }) catch null;
+                    }
                 }
             }
             if (vec_opt) |qv| {
@@ -457,13 +472,21 @@ pub fn resolveEntityInTxn(
     const new_id = try db.createNode(write_txn, &.{label});
     try db.setNodeProperty(write_txn, new_id, name_prop, .{ .string_val = trimmed_name });
 
-    if (options.query_vector) |qv| {
+    if (options.query_vector orelse local_vec_opt) |qv| {
         if (options.vector_property) |vprop| {
-            if (vprop.len > 0 and db.findScopedVectorIndex(label, vprop) != null) {
-                try db.setNodeVectorByKeyInTxn(write_txn, new_id, vprop, qv);
+            if (vprop.len > 0) {
+                if (db.findScopedVectorIndex(label, vprop)) |inst| {
+                    if (options.query_vector != null or qv.len == inst.definition.dimensions) {
+                        try db.setNodeVectorByKeyInTxn(write_txn, new_id, vprop, qv);
+                    }
+                }
             }
         } else if (db.hnsw_index != null) {
-            try db.setNodeVectorByKeyInTxn(write_txn, new_id, null, qv);
+            if (db.vectorConfig()) |cfg| {
+                if (options.query_vector != null or qv.len == cfg.dimensions) {
+                    try db.setNodeVectorByKeyInTxn(write_txn, new_id, null, qv);
+                }
+            }
         }
     }
 

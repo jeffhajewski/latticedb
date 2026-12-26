@@ -31,6 +31,8 @@ const FtsSearchResult = database.FtsSearchResult;
 const StreamBatch = database.StreamBatch;
 const hash_embed_mod = lattice.vector.hash_embed;
 const embedding_mod = lattice.vector.embedding;
+const model_registry_mod = lattice.vector.model_registry;
+const apple_accel_mod = lattice.vector.apple_accel;
 const node_mod = lattice.graph.node;
 const context_mod = lattice.graph.context;
 const entity_resolution_mod = lattice.graph.entity_resolution;
@@ -6781,7 +6783,7 @@ pub export fn lattice_hash_embed(
     return .ok;
 }
 
-/// Free a vector returned by lattice_hash_embed or lattice_embedding_client_embed.
+/// Free a vector returned by lattice_hash_embed, lattice_local_embed, or lattice_embedding_client_embed.
 pub export fn lattice_hash_embed_free(
     vector_ptr: ?[*]f32,
     dimensions: u32,
@@ -6791,6 +6793,181 @@ pub export fn lattice_hash_embed_free(
             global_allocator.free(ptr[0..dimensions]);
         }
     }
+}
+
+fn mapModelRegistryError(err: model_registry_mod.RegistryError) lattice_error {
+    return switch (err) {
+        error.OutOfMemory => .err_out_of_memory,
+        error.ModelNotFound => .err_not_found,
+        error.ChecksumMismatch => .err_checksum,
+        error.UnsupportedTensorType,
+        error.UnsupportedArchitecture,
+        => .err_unsupported,
+        error.DownloadFailed,
+        error.CacheDirUnavailable,
+        error.FileOpenFailed,
+        error.ExecutionFailed,
+        => .err_io,
+        error.InvalidModelSpec,
+        error.InvalidMagic,
+        error.UnexpectedEof,
+        error.UnsupportedVersion,
+        error.InvalidValueType,
+        error.MissingMetadata,
+        error.MissingTensor,
+        error.InvalidTensorShape,
+        => .err_invalid_arg,
+    };
+}
+
+/// Generate a neural embedding locally using LatticeDB's native GGUF BERT engine.
+/// Caller must free `*vector_out` with `lattice_hash_embed_free(*vector_out, *dims_out)`.
+pub export fn lattice_local_embed(
+    text: [*c]const u8,
+    text_len: usize,
+    model: [*c]const u8,
+    vector_out: ?*?[*]f32,
+    dims_out: ?*u32,
+) lattice_error {
+    const v_out = vector_out orelse return .err_invalid_arg;
+    const d_out = dims_out orelse return .err_invalid_arg;
+    v_out.* = null;
+    d_out.* = 0;
+
+    if (text == null and text_len > 0) return .err_invalid_arg;
+    const text_slice: []const u8 = if (text_len > 0)
+        text[0..text_len]
+    else if (text != null)
+        (cStrToSlice(text) orelse "")
+    else
+        "";
+
+    const model_opt: ?[]const u8 = cStrToSlice(model);
+    const vec = model_registry_mod.embedTextGlobal(global_allocator, text_slice, model_opt) catch |err| {
+        return mapModelRegistryError(err);
+    };
+
+    v_out.* = vec.ptr;
+    d_out.* = @intCast(vec.len);
+    return .ok;
+}
+
+/// Generate a batch of neural embeddings locally into a flat `[count * dims]` buffer.
+/// Caller must free `*vectors_flat_out` with `lattice_hash_embed_free(*vectors_flat_out, count * dims)`.
+pub export fn lattice_local_embed_batch(
+    texts: ?[*]const [*c]const u8,
+    text_lens: ?[*]const usize,
+    count: usize,
+    model: [*c]const u8,
+    vectors_flat_out: ?*?[*]f32,
+    dims_out: ?*u32,
+) lattice_error {
+    const v_out = vectors_flat_out orelse return .err_invalid_arg;
+    const d_out = dims_out orelse return .err_invalid_arg;
+    v_out.* = null;
+    d_out.* = 0;
+
+    const model_opt: ?[]const u8 = cStrToSlice(model);
+    if (count == 0) {
+        const acquired = model_registry_mod.acquireGlobalEngine(model_opt) catch |err| {
+            return mapModelRegistryError(err);
+        };
+        d_out.* = acquired.engine.dimensions();
+        return .ok;
+    }
+
+    const raw_texts = texts orelse return .err_invalid_arg;
+    const slices = global_allocator.alloc([]const u8, count) catch return .err_out_of_memory;
+    defer global_allocator.free(slices);
+
+    for (0..count) |i| {
+        const ptr = raw_texts[i];
+        if (text_lens) |lens| {
+            const l = lens[i];
+            if (l > 0 and ptr == null) return .err_invalid_arg;
+            slices[i] = if (l == 0) "" else ptr[0..l];
+        } else {
+            slices[i] = cStrToSlice(ptr) orelse "";
+        }
+    }
+
+    const res = model_registry_mod.embedBatchGlobal(global_allocator, slices, model_opt) catch |err| {
+        return mapModelRegistryError(err);
+    };
+
+    v_out.* = res.vectors.ptr;
+    d_out.* = res.dimensions;
+    return .ok;
+}
+
+/// Inspect or pre-pull a local GGUF embedding model.
+pub export fn lattice_local_embed_info(
+    model: [*c]const u8,
+    pull_if_missing: bool,
+    dims_out: ?*u32,
+    backend_out: ?*?[*c]u8,
+    path_out: ?*?[*c]u8,
+) lattice_error {
+    if (dims_out) |d| d.* = 0;
+    if (backend_out) |b| b.* = null;
+    if (path_out) |p| p.* = null;
+
+    const model_opt: ?[]const u8 = cStrToSlice(model);
+
+    if (pull_if_missing) {
+        const acquired = model_registry_mod.acquireGlobalEngine(model_opt) catch |err| {
+            return mapModelRegistryError(err);
+        };
+        if (dims_out) |d| d.* = acquired.engine.dimensions();
+        const b_copy: ?[:0]u8 = if (backend_out != null)
+            (global_allocator.dupeZ(u8, acquired.engine.backendName()) catch return .err_out_of_memory)
+        else
+            null;
+        errdefer if (b_copy) |s| global_allocator.free(s);
+
+        const p_copy: ?[:0]u8 = if (path_out != null)
+            (global_allocator.dupeZ(u8, acquired.resolved_path) catch return .err_out_of_memory)
+        else
+            null;
+
+        if (backend_out) |b| b.* = b_copy.?.ptr;
+        if (path_out) |p| p.* = p_copy.?.ptr;
+        return .ok;
+    }
+
+    const resolved = model_registry_mod.resolveModelPath(global_allocator, model_opt, false) catch |err| {
+        return mapModelRegistryError(err);
+    };
+    defer global_allocator.free(resolved);
+
+    const acquired = model_registry_mod.acquireGlobalEngine(resolved) catch |err| {
+        return mapModelRegistryError(err);
+    };
+    if (dims_out) |d| d.* = acquired.engine.dimensions();
+
+    const default_backend = if (apple_accel_mod.metalAvailable())
+        "apple_metal_amx"
+    else if (apple_accel_mod.is_apple)
+        "apple_accelerate_amx"
+    else
+        "simd_cpu";
+    const b_name = acquired.engine.backendName();
+    _ = default_backend;
+
+    const b_copy: ?[:0]u8 = if (backend_out != null)
+        (global_allocator.dupeZ(u8, b_name) catch return .err_out_of_memory)
+    else
+        null;
+    errdefer if (b_copy) |s| global_allocator.free(s);
+
+    const p_copy: ?[:0]u8 = if (path_out != null)
+        (global_allocator.dupeZ(u8, acquired.resolved_path) catch return .err_out_of_memory)
+    else
+        null;
+
+    if (backend_out) |b| b.* = b_copy.?.ptr;
+    if (path_out) |p| p.* = p_copy.?.ptr;
+    return .ok;
 }
 
 /// Create an HTTP embedding client.

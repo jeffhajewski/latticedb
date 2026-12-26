@@ -9,7 +9,9 @@ and an HTTP embedding client for services like Ollama and OpenAI.
 from __future__ import annotations
 
 import ctypes
-from ctypes import POINTER, byref, c_size_t, c_uint16, c_uint32, c_void_p
+import os
+from ctypes import POINTER, byref, c_bool, c_char_p, c_size_t, c_uint16, c_uint32, c_void_p
+from dataclasses import dataclass
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Sequence, Union, cast
 
@@ -18,10 +20,38 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
 from latticedb._bindings import (
+    LATTICE_ERROR_UNSUPPORTED,
     EmbeddingConfig,
+    LatticeUnsupportedError,
     check_error,
     get_lib,
 )
+
+_PRESET_384_ALIASES = frozenset(
+    {
+        "",
+        "default",
+        "bge-small",
+        "bge-small-en-v1.5",
+        "baai/bge-small-en-v1.5",
+        "bge-small-q8_0",
+        "bge-small-f16",
+        "bge-small-en-v1.5-f16",
+        "minilm",
+        "all-minilm-l6-v2",
+        "sentence-transformers/all-minilm-l6-v2",
+        "minilm-l6-v2",
+    }
+)
+
+
+@dataclass(frozen=True)
+class NativeEmbedModelInfo:
+    """Resolved metadata for a native GGUF embedding model."""
+
+    dimensions: int
+    backend: str
+    path: str
 
 SingleEmbedFn = Callable[[str], Union["NDArray[np.float32]", Sequence[float]]]
 BatchEmbedFn = Callable[
@@ -70,6 +100,134 @@ def hash_embed(text: str, dimensions: int = 128) -> np.ndarray:
         lib._lib.lattice_hash_embed_free(vector_out, dims_out)
 
     return cast(np.ndarray, result)
+
+
+def native_embed_info(
+    model: Optional[str] = None,
+    *,
+    pull: bool = True,
+) -> NativeEmbedModelInfo:
+    """Inspect or pre-pull a local GGUF embedding model via ``liblattice``."""
+    lib = get_lib()
+    if not lib._has_local_embed:
+        raise LatticeUnsupportedError(
+            "lattice_local_embed_info is not available in the loaded liblattice",
+            LATTICE_ERROR_UNSUPPORTED,
+        )
+
+    model_bytes = model.encode("utf-8") if model else None
+    dims_out = c_uint32()
+    backend_ptr = c_void_p()
+    path_ptr = c_void_p()
+
+    rc = lib._lib.lattice_local_embed_info(
+        model_bytes,
+        c_bool(pull),
+        byref(dims_out),
+        byref(backend_ptr),
+        byref(path_ptr),
+    )
+    check_error(rc)
+
+    backend_str = ""
+    path_str = ""
+    try:
+        if backend_ptr.value:
+            backend_str = ctypes.string_at(backend_ptr.value).decode("utf-8")
+        if path_ptr.value:
+            path_str = ctypes.string_at(path_ptr.value).decode("utf-8")
+    finally:
+        if backend_ptr.value:
+            lib._lib.lattice_free_string(ctypes.cast(backend_ptr, c_char_p))
+        if path_ptr.value:
+            lib._lib.lattice_free_string(ctypes.cast(path_ptr, c_char_p))
+
+    return NativeEmbedModelInfo(
+        dimensions=int(dims_out.value),
+        backend=backend_str,
+        path=path_str,
+    )
+
+
+def native_embed(text: str, model: Optional[str] = None) -> np.ndarray:
+    """Generate an embedding locally via LatticeDB's native GGUF BERT engine.
+
+    Runs directly inside ``liblattice`` using Apple Accelerate AMX, Apple Metal GPU,
+    or cross-platform SIMD with automatic SHA-256 verified model caching
+    (``"bge-small"`` by default).
+    """
+    lib = get_lib()
+    if not lib._has_local_embed:
+        raise LatticeUnsupportedError(
+            "lattice_local_embed is not available in the loaded liblattice",
+            LATTICE_ERROR_UNSUPPORTED,
+        )
+    import numpy as np
+
+    encoded = text.encode("utf-8")
+    model_bytes = model.encode("utf-8") if model else None
+    vector_out = POINTER(ctypes.c_float)()
+    dims_out = c_uint32()
+
+    rc = lib._lib.lattice_local_embed(
+        encoded,
+        c_size_t(len(encoded)),
+        model_bytes,
+        byref(vector_out),
+        byref(dims_out),
+    )
+    check_error(rc)
+
+    try:
+        result = np.ctypeslib.as_array(vector_out, shape=(dims_out.value,)).copy()
+    finally:
+        lib._lib.lattice_hash_embed_free(vector_out, dims_out)
+
+    return cast(np.ndarray, result)
+
+
+def native_embed_batch(
+    texts: Sequence[str],
+    model: Optional[str] = None,
+) -> List[np.ndarray]:
+    """Embed a batch of strings in one native GGUF forward pass."""
+    if not texts:
+        return []
+    lib = get_lib()
+    if not lib._has_local_embed:
+        raise LatticeUnsupportedError(
+            "lattice_local_embed_batch is not available in the loaded liblattice",
+            LATTICE_ERROR_UNSUPPORTED,
+        )
+    import numpy as np
+
+    count = len(texts)
+    encoded_list = [t.encode("utf-8") for t in texts]
+    c_ptrs = (c_char_p * count)(*encoded_list)
+    c_lens = (c_size_t * count)(*(len(b) for b in encoded_list))
+    model_bytes = model.encode("utf-8") if model else None
+
+    vectors_out = POINTER(ctypes.c_float)()
+    dims_out = c_uint32()
+
+    rc = lib._lib.lattice_local_embed_batch(
+        c_ptrs,
+        c_lens,
+        c_size_t(count),
+        model_bytes,
+        byref(vectors_out),
+        byref(dims_out),
+    )
+    check_error(rc)
+
+    dims = int(dims_out.value)
+    total = count * dims
+    try:
+        mat = np.ctypeslib.as_array(vectors_out, shape=(count, dims)).copy()
+    finally:
+        lib._lib.lattice_hash_embed_free(vectors_out, c_uint32(total))
+
+    return [cast(np.ndarray, np.ascontiguousarray(mat[i], dtype=np.float32)) for i in range(count)]
 
 
 class EmbeddingClient:
@@ -164,12 +322,16 @@ class EmbeddingClient:
 
 
 class LocalEmbedder:
-    """Zero-hard-dependency local embedding adapter for offline vector pipelines.
+    """Zero-dependency local embedding engine & adapter for offline vector pipelines.
 
-    Supports:
+    Defaults to ``backend="native"`` (LatticeDB's built-in GGUF BERT engine powered by
+    Apple Accelerate AMX, Apple Metal GPU, or cross-platform SIMD with automatic
+    ``bge-small`` downloading and SHA-256 caching — zero external Python ML packages required).
+
+    Also supports:
     - ``backend="fastembed"`` (lazy import of ``fastembed.TextEmbedding``)
     - ``backend="sentence-transformers"`` (lazy import of ``sentence_transformers``)
-    - ``backend="hash"`` (built-in native deterministic ``hash_embed``)
+    - ``backend="hash"`` (built-in deterministic ``hash_embed``)
     - Custom ``embed_fn`` (``str -> vector``) or ``batch_fn`` (``Sequence[str] -> vectors``)
     """
 
@@ -191,16 +353,40 @@ class LocalEmbedder:
                 raise ValueError("backend cannot be combined with embed_fn or batch_fn")
             self._backend = "custom"
         else:
-            self._backend = (backend or "fastembed").lower()
+            self._backend = (backend or "native").lower()
 
-        if self._backend not in ("custom", "fastembed", "sentence-transformers", "hash"):
+        if self._backend not in (
+            "custom",
+            "native",
+            "fastembed",
+            "sentence-transformers",
+            "hash",
+        ):
             raise ValueError(
                 f"Unsupported LocalEmbedder backend {self._backend!r}; expected "
-                "'fastembed', 'sentence-transformers', 'hash', or custom embed_fn/batch_fn"
+                "'native', 'fastembed', 'sentence-transformers', 'hash', "
+                "or custom embed_fn/batch_fn"
             )
 
         self._model_name = model
-        self._dimensions = dimensions if dimensions is not None else (128 if self._backend == "hash" else None)
+        resolved_dims = dimensions
+        if resolved_dims is None:
+            if self._backend == "hash":
+                resolved_dims = 128
+            elif self._backend == "native":
+                try:
+                    info = native_embed_info(self._model_name, pull=False)
+                    resolved_dims = info.dimensions
+                except Exception:
+                    effective = (
+                        self._model_name
+                        or os.environ.get("LATTICE_EMBED_MODEL", "")
+                        or "bge-small"
+                    ).strip().lower()
+                    if effective in _PRESET_384_ALIASES:
+                        resolved_dims = 384
+
+        self._dimensions = resolved_dims
         self._embed_fn = embed_fn
         self._batch_fn = batch_fn
         self._normalize = normalize
@@ -268,6 +454,10 @@ class LocalEmbedder:
         if self._backend == "hash":
             dims = self._dimensions or 128
             return [self._postprocess(hash_embed(t, dimensions=dims)) for t in texts]
+
+        if self._backend == "native":
+            raw_vecs = native_embed_batch(texts, model=self._model_name)
+            return [self._postprocess(v) for v in raw_vecs]
 
         if self._backend == "custom":
             if self._batch_fn is not None:

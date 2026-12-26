@@ -184,10 +184,12 @@ pub const VectorSearchWithInput = struct {
     input: Operator,
     /// Slot to output results to
     output_slot: u8,
-    /// Parameter name containing query vector (null for literal vectors)
+    /// Parameter name containing query vector (null for literal/expr vectors)
     param_name: ?[]const u8,
-    /// Literal query vector (null for parameter-based queries)
+    /// Literal query vector (null for parameter/expr queries)
     literal_query: ?[]const f32,
+    /// Row-independent query vector expression, e.g. `embed('...')` (evaluated once at open)
+    query_expr: ?*const ast.Expression = null,
     /// What bounds the answer
     bound: Bound,
     /// Database for txn-aware vector search
@@ -279,6 +281,20 @@ pub const VectorSearchWithInput = struct {
         return create(allocator, input, output_slot, null, query_vector, bound, database);
     }
 
+    /// Create a new VectorSearchWithInput operator with a row-independent query expression
+    pub fn initWithExpr(
+        allocator: Allocator,
+        input: Operator,
+        output_slot: u8,
+        query_expr: *const ast.Expression,
+        bound: Bound,
+        database: *Database,
+    ) !*Self {
+        const s = try create(allocator, input, output_slot, null, null, bound, database);
+        s.query_expr = query_expr;
+        return s;
+    }
+
     fn create(
         allocator: Allocator,
         input: Operator,
@@ -345,8 +361,9 @@ pub const VectorSearchWithInput = struct {
         self.nodes_returned = 0;
         self.scratch_row = ctx.allocRow() catch return OperatorError.OutOfMemory;
 
-        // Get query vector from literal or parameters
-        const query_vector = if (self.literal_query) |literal|
+        // Get query vector from literal, parameter, or row-independent expression
+        var empty = false;
+        const query_vector: []const f32 = if (self.literal_query) |literal|
             literal
         else if (self.param_name) |param_name| blk: {
             const param_value = ctx.getParameter(param_name) orelse
@@ -354,12 +371,39 @@ pub const VectorSearchWithInput = struct {
 
             break :blk extractVectorFromParam(param_value) orelse
                 return ctx.fail(OperatorError.TypeError, null, "Parameter ${s} must be a vector for <=>, but it is a {s}", .{ param_name, @tagName(param_value) });
+        } else if (self.query_expr) |q_expr| blk: {
+            var evaluator = ExpressionEvaluator.init(ctx.row_arena.allocator());
+            var empty_row = Row.init();
+            const val = evaluator.evaluate(q_expr, &empty_row, ctx) catch |err| return switch (err) {
+                error.OutOfMemory => OperatorError.OutOfMemory,
+                error.TypeError => OperatorError.TypeError,
+                error.UnboundVariable, error.ParameterNotFound => OperatorError.UnboundVariable,
+                else => OperatorError.EvaluationError,
+            };
+            switch (val) {
+                .null_val => {
+                    empty = true;
+                    break :blk &[_]f32{};
+                },
+                .vector_val => |v| break :blk v,
+                .list_val => |items| {
+                    const vec = ctx.row_arena.allocator().alloc(f32, items.len) catch return OperatorError.OutOfMemory;
+                    for (items, 0..) |item, idx| {
+                        vec[idx] = switch (item) {
+                            .float_val => |f| @floatCast(f),
+                            .int_val => |n| @floatFromInt(n),
+                            else => return ctx.fail(OperatorError.TypeError, q_expr.getLocation(), "Query expression for <=> must evaluate to a vector of numbers", .{}),
+                        };
+                    }
+                    break :blk vec;
+                },
+                else => return ctx.fail(OperatorError.TypeError, q_expr.getLocation(), "Query expression for <=> must evaluate to a vector, got {s}", .{@tagName(val)}),
+            }
         } else {
             return OperatorError.UnboundVariable;
         };
 
         // A null threshold compares as null, which no row satisfies.
-        var empty = false;
         self.threshold = null;
         if (self.bound.threshold) |threshold| {
             switch (threshold.value) {

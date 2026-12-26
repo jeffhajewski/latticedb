@@ -28,6 +28,7 @@ const quipu_repro_test = @import("quipu_longmemeval_repro.zig");
 const vector_test = @import("vector_test.zig");
 const lcf_btree_split_test = @import("lcf_btree_split_test.zig");
 const lcf_c_api_changefeed_test = @import("lcf_c_api_changefeed_test.zig");
+const local_embed_test = @import("local_embed_test.zig");
 
 // Re-export tests from all modules
 test {
@@ -40,8 +41,12 @@ test {
     _ = lattice.storage.page;
     _ = lattice.storage.btree;
 
-    // Vector search
+    // Vector search & local GGUF embedding engine
     _ = lattice.vector.hnsw;
+    _ = lattice.vector.gguf;
+    _ = lattice.vector.apple_accel;
+    _ = lattice.vector.local_embed;
+    _ = lattice.vector.model_registry;
 
     // Full-text search
     _ = lattice.fts.tokenizer;
@@ -91,6 +96,7 @@ test {
     _ = vector_test;
     _ = lcf_btree_split_test;
     _ = lcf_c_api_changefeed_test;
+    _ = local_embed_test;
 }
 
 test "lattice version" {

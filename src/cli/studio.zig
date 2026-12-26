@@ -31,6 +31,7 @@ pub const StudioOptions = struct {
     read_only: bool = false,
     open_browser: bool = false,
     db_path: []const u8 = ":memory:",
+    embed_model: ?[]const u8 = null,
 };
 
 pub const StudioState = struct {
@@ -38,6 +39,7 @@ pub const StudioState = struct {
     db: *Database,
     db_path: []const u8,
     read_only: bool,
+    embed_model: ?[]const u8 = null,
     owned_rwlock: compat.RwLock = .{},
     external_rwlock: ?*compat.RwLock = null,
     stop_requested: std.atomic.Value(bool) = .init(false),
@@ -105,6 +107,7 @@ pub fn serve(
 
     const bound_port = server.socket.address.getPort();
     var state = StudioState.init(allocator, db, options.db_path, options.read_only);
+    state.embed_model = options.embed_model;
 
     var url_buf: [256]u8 = undefined;
     const display_host = if (std.mem.indexOfScalar(u8, host_ip, ':') != null) "localhost" else host_ip;
@@ -195,6 +198,7 @@ pub const BackgroundStudio = struct {
         errdefer allocator.destroy(bg);
 
         var st = StudioState.init(allocator, db, options.db_path, options.read_only);
+        st.embed_model = options.embed_model;
         st.external_rwlock = shared_rwlock;
         st.close_after_request = true;
 
@@ -639,6 +643,9 @@ pub fn handleHttpRequest(
         if (std.mem.eql(u8, path, "/api/changes")) {
             return try handleGetChanges(allocator, state, query);
         }
+        if (std.mem.eql(u8, path, "/api/models")) {
+            return try handleGetModels(allocator, state);
+        }
         return jsonError(allocator, 404, "Not Found", "Unknown GET endpoint");
     }
 
@@ -648,6 +655,9 @@ pub fn handleHttpRequest(
         }
         if (std.mem.eql(u8, path, "/api/context")) {
             return try handlePostContext(allocator, state, body);
+        }
+        if (std.mem.eql(u8, path, "/api/embed")) {
+            return try handlePostEmbed(allocator, state, body);
         }
         if (std.mem.eql(u8, path, "/api/shortest-path")) {
             return try handlePostShortestPath(allocator, state, body);
@@ -686,6 +696,79 @@ fn jsonError(allocator: Allocator, code: u16, status_text: []const u8, msg: []co
         .status_text = status_text,
         .body = try out.toOwnedSlice(),
     };
+}
+
+fn handleGetModels(allocator: Allocator, state: *StudioState) !HttpResponse {
+    const registry = lattice.vector.model_registry;
+    const accel = lattice.vector.apple_accel;
+    const hw_backend = if (accel.metalAvailable())
+        "apple_metal_amx"
+    else if (accel.is_apple)
+        "apple_accelerate_amx"
+    else
+        "simd_cpu";
+    const cache_dir = registry.resolveCacheDir(allocator) catch "";
+    const active = registry.effectiveModelSpec(state.embed_model);
+
+    var out = mcp.JsonBuf.init(allocator);
+    const w = &out;
+    try w.writeAll("{\"backend\":");
+    try mcp.writeJsonString(w, hw_backend);
+    try w.writeAll(",\"cache_dir\":");
+    try mcp.writeJsonString(w, cache_dir);
+    try w.writeAll(",\"active_model\":");
+    try mcp.writeJsonString(w, active);
+    try w.writeAll(",\"models\":[");
+    for (registry.presets, 0..) |p, i| {
+        if (i > 0) try w.writeByte(',');
+        const cpath = registry.presetCachedPath(allocator, &p) catch "";
+        const cached = cpath.len > 0 and registry.fileExistsNonEmpty(cpath);
+        try w.writeAll("{\"name\":");
+        try mcp.writeJsonString(w, p.canonical_name);
+        try w.print(",\"dimensions\":{d},\"size_bytes\":{d},\"cached\":{},\"description\":", .{
+            p.dimensions,
+            p.approx_bytes,
+            cached,
+        });
+        try mcp.writeJsonString(w, p.description);
+        try w.writeByte('}');
+    }
+    try w.writeAll("]}");
+    return .{ .body = try out.toOwnedSlice() };
+}
+
+fn handlePostEmbed(allocator: Allocator, state: *StudioState, body: []const u8) !HttpResponse {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
+        return jsonError(allocator, 400, "Bad Request", "Invalid JSON body");
+    };
+    if (parsed.value != .object) return jsonError(allocator, 400, "Bad Request", "Body must be a JSON object");
+    const obj = parsed.value.object;
+    const text_val = obj.get("text") orelse return jsonError(allocator, 400, "Bad Request", "Missing required string: text");
+    if (text_val != .string) return jsonError(allocator, 400, "Bad Request", "text must be a string");
+
+    const model_spec = optNonEmptyString(obj, "model") orelse state.embed_model;
+    const start_ns = compat.nanoTimestamp();
+    const acquired = lattice.vector.model_registry.acquireGlobalEngine(model_spec) catch |err| {
+        return jsonError(allocator, 400, "Bad Request", @errorName(err));
+    };
+    const vec = acquired.engine.embed(allocator, text_val.string) catch |err| {
+        return jsonError(allocator, 500, "Internal Server Error", @errorName(err));
+    };
+    const duration_us: u64 = @intCast(@max(@as(i128, 0), @divTrunc(compat.nanoTimestamp() - start_ns, 1000)));
+
+    var out = mcp.JsonBuf.init(allocator);
+    const w = &out;
+    try w.writeAll("{\"backend\":");
+    try mcp.writeJsonString(w, acquired.engine.backendName());
+    try w.writeAll(",\"path\":");
+    try mcp.writeJsonString(w, acquired.resolved_path);
+    try w.print(",\"dimensions\":{d},\"duration_us\":{d},\"vector\":[", .{ vec.len, duration_us });
+    for (vec, 0..) |v, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.print("{d:.7}", .{v});
+    }
+    try w.writeAll("]}");
+    return .{ .body = try out.toOwnedSlice() };
 }
 
 fn handleGetInfo(allocator: Allocator, state: *StudioState) !HttpResponse {
@@ -1289,6 +1372,12 @@ fn handlePostContext(allocator: Allocator, state: *StudioState, body: []const u8
         }
     }
 
+    const req_embed_model = optNonEmptyString(obj, "embed_model") orelse state.embed_model;
+    const req_use_local = if (obj.get("use_local_embed")) |v|
+        (v == .bool and v.bool)
+    else
+        (req_embed_model != null);
+
     const opts = context_mod.ContextOptions{
         .query_text = optNonEmptyString(obj, "query_text"),
         .fts_label = optNonEmptyString(obj, "fts_label"),
@@ -1297,6 +1386,8 @@ fn handlePostContext(allocator: Allocator, state: *StudioState, body: []const u8
         .vector_label = optNonEmptyString(obj, "vector_label"),
         .vector_property = optNonEmptyString(obj, "vector_property"),
         .use_hash_embed = if (obj.get("use_hash_embed")) |v| (v == .bool and v.bool) else false,
+        .use_local_embed = req_use_local,
+        .embed_model = req_embed_model,
         .seed_node_ids = seeds.items,
         .damping = if (obj.get("damping")) |v| (jsonToF64(v) orelse 0.85) else 0.85,
         .epsilon = if (obj.get("epsilon")) |v| (jsonToF64(v) orelse 1e-4) else 1e-4,
@@ -1594,7 +1685,16 @@ fn handlePostSimilar(allocator: Allocator, state: *StudioState, body: []const u8
         } else {
             return jsonError(allocator, 400, "Bad Request", "Database has no global or scoped vector indexes");
         };
-        query_vec = try lattice.vector.hash_embed.hashEmbed(allocator, q_text, .{ .dimensions = dims });
+        const req_model = optNonEmptyString(obj, "embed_model") orelse state.embed_model;
+        const want_local = if (obj.get("use_local_embed")) |v| (v == .bool and v.bool) else (req_model != null);
+        if (want_local) {
+            if (lattice.vector.model_registry.embedTextGlobal(allocator, q_text, req_model) catch null) |lv| {
+                if (lv.len == dims) query_vec = lv;
+            }
+        }
+        if (query_vec.len == 0) {
+            query_vec = try lattice.vector.hash_embed.hashEmbed(allocator, q_text, .{ .dimensions = dims });
+        }
     } else {
         return jsonError(allocator, 400, "Bad Request", "Provide node_id, vector array, or query text");
     }

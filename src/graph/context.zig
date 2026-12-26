@@ -25,6 +25,7 @@ const DatabaseError = database_mod.DatabaseError;
 const Transaction = lattice.transaction.manager.Transaction;
 const fts_catalog_mod = lattice.fts.catalog;
 const hash_embed_mod = lattice.vector.hash_embed;
+const model_registry_mod = lattice.vector.model_registry;
 
 pub const PprSeed = struct {
     node_id: NodeId,
@@ -65,6 +66,8 @@ pub const ContextOptions = struct {
     vector_label: ?[]const u8 = null,
     vector_property: ?[]const u8 = null,
     use_hash_embed: bool = false,
+    use_local_embed: bool = false,
+    embed_model: ?[]const u8 = null,
     seed_node_ids: []const NodeId = &.{},
     damping: f64 = 0.85,
     epsilon: f64 = 1e-4,
@@ -639,17 +642,44 @@ pub fn retrieveContextInTxn(
         }
     }
 
-    // 3. HNSW Vector similarity seeds (scoped or global, with optional hashEmbed fallback)
+    // 3. HNSW Vector similarity seeds (scoped or global, with optional native local GGUF or hashEmbed fallback)
     const vec_k: u32 = @max(@as(u32, 16), max_nodes * 2);
+    var cached_local_vec: ?[]f32 = null;
+    var tried_local_vec = false;
+    const getLocalVec = struct {
+        fn get(
+            alloc: Allocator,
+            opts: ContextOptions,
+            cached: *?[]f32,
+            tried: *bool,
+        ) ?[]const f32 {
+            if (!opts.use_local_embed and opts.embed_model == null) return null;
+            if (!tried.*) {
+                tried.* = true;
+                if (opts.query_text) |qt| {
+                    if (qt.len > 0) {
+                        cached.* = model_registry_mod.embedTextGlobal(alloc, qt, opts.embed_model) catch null;
+                    }
+                }
+            }
+            return cached.*;
+        }
+    }.get;
+
     if (options.vector_label != null and options.vector_property != null) {
         var effective_vec: ?[]const f32 = options.query_vector;
-        if (effective_vec == null and options.use_hash_embed) {
-            if (options.query_text) |qt| {
-                if (qt.len > 0) {
-                    if (db.findScopedVectorIndex(options.vector_label.?, options.vector_property.?)) |inst| {
-                        if (hash_embed_mod.hashEmbed(a, qt, .{ .dimensions = inst.definition.dimensions })) |hv| {
-                            effective_vec = hv;
-                        } else |_| {}
+        if (effective_vec == null) {
+            if (db.findScopedVectorIndex(options.vector_label.?, options.vector_property.?)) |inst| {
+                if (getLocalVec(a, options, &cached_local_vec, &tried_local_vec)) |lv| {
+                    if (lv.len == inst.definition.dimensions) effective_vec = lv;
+                }
+                if (effective_vec == null and options.use_hash_embed) {
+                    if (options.query_text) |qt| {
+                        if (qt.len > 0) {
+                            if (hash_embed_mod.hashEmbed(a, qt, .{ .dimensions = inst.definition.dimensions })) |hv| {
+                                effective_vec = hv;
+                            } else |_| {}
+                        }
                     }
                 }
             }
@@ -676,12 +706,17 @@ pub fn retrieveContextInTxn(
             var sv_vec: ?[]const f32 = null;
             if (options.query_vector) |qv| {
                 if (qv.len == sv.definition.dimensions) sv_vec = qv;
-            } else if (options.use_hash_embed) {
-                if (options.query_text) |qt| {
-                    if (qt.len > 0) {
-                        if (hash_embed_mod.hashEmbed(a, qt, .{ .dimensions = sv.definition.dimensions })) |hv| {
-                            sv_vec = hv;
-                        } else |_| {}
+            } else {
+                if (getLocalVec(a, options, &cached_local_vec, &tried_local_vec)) |lv| {
+                    if (lv.len == sv.definition.dimensions) sv_vec = lv;
+                }
+                if (sv_vec == null and options.use_hash_embed) {
+                    if (options.query_text) |qt| {
+                        if (qt.len > 0) {
+                            if (hash_embed_mod.hashEmbed(a, qt, .{ .dimensions = sv.definition.dimensions })) |hv| {
+                                sv_vec = hv;
+                            } else |_| {}
+                        }
                     }
                 }
             }
@@ -699,13 +734,18 @@ pub fn retrieveContextInTxn(
 
         if (db.hasPersistedVectorIndex() or db.hnsw_index != null) {
             var global_vec: ?[]const f32 = options.query_vector;
-            if (global_vec == null and options.use_hash_embed) {
-                if (options.query_text) |qt| {
-                    if (qt.len > 0) {
-                        if (db.vectorConfig()) |cfg| {
-                            if (hash_embed_mod.hashEmbed(a, qt, .{ .dimensions = cfg.dimensions })) |hv| {
-                                global_vec = hv;
-                            } else |_| {}
+            if (global_vec == null) {
+                if (db.vectorConfig()) |cfg| {
+                    if (getLocalVec(a, options, &cached_local_vec, &tried_local_vec)) |lv| {
+                        if (lv.len == cfg.dimensions) global_vec = lv;
+                    }
+                    if (global_vec == null and options.use_hash_embed) {
+                        if (options.query_text) |qt| {
+                            if (qt.len > 0) {
+                                if (hash_embed_mod.hashEmbed(a, qt, .{ .dimensions = cfg.dimensions })) |hv| {
+                                    global_vec = hv;
+                                } else |_| {}
+                            }
                         }
                     }
                 }

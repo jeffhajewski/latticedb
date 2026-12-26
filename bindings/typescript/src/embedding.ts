@@ -23,6 +23,66 @@ export function hashEmbed(text: string, dimensions: number = 128): Float32Array 
   return getFFI().hashEmbed(text, dimensions);
 }
 
+export interface NativeEmbedModelInfo {
+  dimensions: number;
+  backend: string;
+  path: string;
+}
+
+const PRESET_384_ALIASES = new Set([
+  '',
+  'default',
+  'bge-small',
+  'bge-small-en-v1.5',
+  'baai/bge-small-en-v1.5',
+  'bge-small-q8_0',
+  'bge-small-f16',
+  'bge-small-en-v1.5-f16',
+  'minilm',
+  'all-minilm-l6-v2',
+  'sentence-transformers/all-minilm-l6-v2',
+  'minilm-l6-v2',
+]);
+
+function resolveModelArg(model?: string): string | undefined {
+  if (model !== undefined && model.trim().length > 0) {
+    return model;
+  }
+  const envModel = process.env.LATTICE_EMBED_MODEL;
+  if (envModel !== undefined && envModel.trim().length > 0) {
+    return envModel.trim();
+  }
+  return model;
+}
+
+/**
+ * Generate a neural embedding locally using LatticeDB's native GGUF BERT engine
+ * (Apple Accelerate AMX, Apple Metal GPU, or cross-platform SIMD).
+ *
+ * Automatically downloads and SHA-256 verifies built-in presets (`'bge-small'` by default).
+ */
+export function nativeEmbed(text: string, model?: string): Float32Array {
+  return getFFI().localEmbed(text, resolveModelArg(model));
+}
+
+/**
+ * Embed a batch of strings in one native GGUF forward pass (activating Metal GPU
+ * or multi-core SIMD batch execution).
+ */
+export function nativeEmbedBatch(texts: string[], model?: string): Float32Array[] {
+  return getFFI().localEmbedBatch(texts, resolveModelArg(model));
+}
+
+/**
+ * Inspect or pre-pull a local GGUF embedding model.
+ */
+export function nativeEmbedInfo(
+  model?: string,
+  options: { pull?: boolean } = {}
+): NativeEmbedModelInfo {
+  return getFFI().localEmbedInfo(resolveModelArg(model), options.pull ?? true);
+}
+
 /**
  * HTTP embedding client for services like Ollama and OpenAI.
  *
@@ -87,12 +147,14 @@ export type LocalBatchEmbedFn = (
 
 export interface LocalEmbedderOptions {
   /**
-   * Local embedding backend: `'transformers'` (`@huggingface/transformers` or
-   * `@xenova/transformers` loaded lazily) or `'hash'` (built-in deterministic hash).
+   * Local embedding backend:
+   * - `'native'` (default): LatticeDB's built-in GGUF BERT engine (Accelerate AMX / Metal GPU / SIMD)
+   * - `'transformers'`: `@huggingface/transformers` or `@xenova/transformers` loaded lazily
+   * - `'hash'`: built-in deterministic feature-hashed vector
    * Omit when providing `embedFn` or `batchFn`.
    */
-  backend?: 'transformers' | 'hash';
-  /** Model identifier for `'transformers'` (default: `'Xenova/all-MiniLM-L6-v2'`). */
+  backend?: 'native' | 'transformers' | 'hash';
+  /** Model identifier (default: `'bge-small'` for `'native'`, `'Xenova/all-MiniLM-L6-v2'` for `'transformers'`). */
   model?: string;
   /** Expected vector dimensionality (default: 128 for `'hash'`, auto-detected otherwise). */
   dimensions?: number;
@@ -110,14 +172,16 @@ type TransformersExtractor = (
 ) => Promise<{ tolist?: () => unknown; data?: Float32Array | number[]; dims?: number[] }>;
 
 /**
- * Zero-hard-dependency local embedding adapter for offline vector pipelines.
+ * Zero-dependency local embedding engine & adapter for offline vector pipelines.
  *
- * Supports custom single/batch callbacks, built-in `'hash'`, or lazy dynamic loading
- * of `@huggingface/transformers` / `@xenova/transformers`.
+ * Defaults to `'native'` (LatticeDB's built-in GGUF BERT engine with automatic
+ * `'bge-small'` download & SHA-256 caching). Also supports `'hash'`, custom single/batch
+ * callbacks, or lazy dynamic loading of `@huggingface/transformers`.
  */
 export class LocalEmbedder {
-  private readonly backend: 'custom' | 'transformers' | 'hash';
+  private readonly backend: 'custom' | 'native' | 'transformers' | 'hash';
   private readonly modelName: string;
+  private readonly rawModelOption: string | undefined;
   private dims: number | undefined;
   private readonly singleFn: LocalSingleEmbedFn | undefined;
   private readonly batchFn: LocalBatchEmbedFn | undefined;
@@ -134,16 +198,37 @@ export class LocalEmbedder {
       }
       this.backend = 'custom';
     } else {
-      this.backend = options.backend ?? 'transformers';
+      this.backend = options.backend ?? 'native';
     }
 
-    this.modelName = options.model ?? 'Xenova/all-MiniLM-L6-v2';
-    this.dims =
-      options.dimensions !== undefined
-        ? options.dimensions
-        : this.backend === 'hash'
-          ? 128
-          : undefined;
+    this.rawModelOption = options.model;
+    this.modelName =
+      options.model ??
+      (this.backend === 'transformers' ? 'Xenova/all-MiniLM-L6-v2' : 'bge-small');
+
+    let resolvedDims = options.dimensions;
+    if (resolvedDims === undefined) {
+      if (this.backend === 'hash') {
+        resolvedDims = 128;
+      } else if (this.backend === 'native') {
+        try {
+          const info = nativeEmbedInfo(this.rawModelOption, { pull: false });
+          resolvedDims = info.dimensions;
+        } catch {
+          const effective = (
+            this.rawModelOption ??
+            process.env.LATTICE_EMBED_MODEL ??
+            'bge-small'
+          )
+            .trim()
+            .toLowerCase();
+          if (PRESET_384_ALIASES.has(effective)) {
+            resolvedDims = 384;
+          }
+        }
+      }
+    }
+    this.dims = resolvedDims;
     this.singleFn = options.embedFn;
     this.batchFn = options.batchFn;
     this.normalizeFlag = options.normalize ?? false;
@@ -228,6 +313,11 @@ export class LocalEmbedder {
     if (this.backend === 'hash') {
       const dims = this.dims ?? 128;
       return texts.map((t) => this.postprocess(hashEmbed(t, dims)));
+    }
+
+    if (this.backend === 'native') {
+      const vecs = nativeEmbedBatch(texts, this.rawModelOption);
+      return vecs.map((v) => this.postprocess(v));
     }
 
     if (this.backend === 'custom') {

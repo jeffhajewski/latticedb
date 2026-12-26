@@ -274,6 +274,8 @@ fn runCommand(
         .dump => try cmdDump(allocator, stdout, stderr, parsed_args),
         .mcp => try cmdMcp(io, allocator, stdout, stderr, parsed_args),
         .studio => try cmdStudio(io, allocator, stdout, stderr, parsed_args),
+        .models => try cmdModels(allocator, stdout, stderr, parsed_args),
+        .embed => try cmdEmbed(allocator, stdout, stderr, parsed_args),
     }
 }
 
@@ -2621,6 +2623,7 @@ fn cmdMcp(
                 .read_only = effective_read_only,
                 .open_browser = parsed_args.open_browser,
                 .db_path = path,
+                .embed_model = parsed_args.embed_model,
             },
             &shared_rwlock,
         ) catch |err| {
@@ -2636,6 +2639,7 @@ fn cmdMcp(
     try mcp_mod.serve(allocator, db, &input, stdout, stderr, .{
         .read_only = effective_read_only,
         .rwlock = if (bg_studio != null) &shared_rwlock else null,
+        .embed_model = parsed_args.embed_model,
     });
 }
 
@@ -2668,7 +2672,210 @@ fn cmdStudio(
         .read_only = parsed_args.read_only or db.isReadOnly(),
         .open_browser = parsed_args.open_browser,
         .db_path = path,
+        .embed_model = parsed_args.embed_model,
     });
+}
+
+fn cmdModels(
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    stderr: anytype,
+    parsed_args: *const Args,
+) !void {
+    const registry = lattice.vector.model_registry;
+    const accel = lattice.vector.apple_accel;
+    const hw_backend = if (accel.metalAvailable())
+        "apple_metal_amx"
+    else if (accel.is_apple)
+        "apple_accelerate_amx"
+    else
+        "simd_cpu";
+
+    const sub = if (parsed_args.positional.len > 0) parsed_args.positional[0] else "list";
+
+    if (std.mem.eql(u8, sub, "list")) {
+        const cache_dir = registry.resolveCacheDir(allocator) catch |err| {
+            return failCommand(stderr, "Failed to resolve model cache directory: {s}", .{@errorName(err)});
+        };
+        defer allocator.free(cache_dir);
+        const active_default = registry.effectiveModelSpec(parsed_args.embed_model);
+
+        if (parsed_args.format == .json) {
+            var jbuf = mcp_mod.JsonBuf.init(allocator);
+            defer jbuf.deinit();
+            const w = &jbuf;
+            try w.writeAll("{\"backend\":");
+            try mcp_mod.writeJsonString(w, hw_backend);
+            try w.writeAll(",\"cache_dir\":");
+            try mcp_mod.writeJsonString(w, cache_dir);
+            try w.writeAll(",\"default_model\":");
+            try mcp_mod.writeJsonString(w, active_default);
+            try w.writeAll(",\"models\":[");
+            for (registry.presets, 0..) |p, idx| {
+                if (idx > 0) try w.writeByte(',');
+                const cpath = registry.presetCachedPath(allocator, &p) catch "";
+                defer if (cpath.len > 0) allocator.free(cpath);
+                const is_cached = cpath.len > 0 and registry.fileExistsNonEmpty(cpath);
+                try w.writeAll("{\"name\":");
+                try mcp_mod.writeJsonString(w, p.canonical_name);
+                try w.print(",\"dimensions\":{d},\"size_bytes\":{d},\"cached\":{},\"path\":", .{
+                    p.dimensions,
+                    p.approx_bytes,
+                    is_cached,
+                });
+                try mcp_mod.writeJsonString(w, cpath);
+                try w.writeAll(",\"hf_repo\":");
+                try mcp_mod.writeJsonString(w, p.hf_repo);
+                try w.writeAll(",\"filename\":");
+                try mcp_mod.writeJsonString(w, p.filename);
+                try w.writeAll(",\"description\":");
+                try mcp_mod.writeJsonString(w, p.description);
+                try w.writeByte('}');
+            }
+            try w.writeAll("]}\n");
+            try stdout.writeAll(jbuf.list.items);
+            return;
+        }
+
+        try stdout.print("Native Embedding Engine\n", .{});
+        try stdout.print("  Hardware backend: {s}\n", .{hw_backend});
+        try stdout.print("  Cache directory:  {s}\n", .{cache_dir});
+        try stdout.print("  Active default:   {s}\n\n", .{active_default});
+        try stdout.writeAll("Presets:\n");
+        for (registry.presets) |p| {
+            const cpath = registry.presetCachedPath(allocator, &p) catch "";
+            defer if (cpath.len > 0) allocator.free(cpath);
+            const is_cached = cpath.len > 0 and registry.fileExistsNonEmpty(cpath);
+            const mb: f64 = @as(f64, @floatFromInt(p.approx_bytes)) / (1024.0 * 1024.0);
+            try stdout.print("  {s:<15} {d:>4}-d  {d:>5.1} MB  {s:<10}  {s}\n", .{
+                p.canonical_name,
+                p.dimensions,
+                mb,
+                if (is_cached) "[cached]" else "[remote]",
+                p.description,
+            });
+        }
+        try stdout.writeAll("\nPull a model with: lattice models pull [bge-small | minilm | hf://org/repo/model.gguf]\n");
+        return;
+    }
+
+    if (std.mem.eql(u8, sub, "pull")) {
+        const spec: ?[]const u8 = if (parsed_args.positional.len > 1)
+            parsed_args.positional[1]
+        else
+            parsed_args.embed_model;
+        const effective = registry.effectiveModelSpec(spec);
+        if (parsed_args.format != .json) {
+            try stderr.print("Resolving and loading embedding model '{s}'...\n", .{effective});
+            stderr.flush() catch {};
+        }
+        const acquired = registry.acquireGlobalEngine(spec) catch |err| {
+            return failCommand(stderr, "Failed to pull/load model '{s}': {s}", .{ effective, @errorName(err) });
+        };
+
+        if (parsed_args.format == .json) {
+            var jbuf = mcp_mod.JsonBuf.init(allocator);
+            defer jbuf.deinit();
+            const w = &jbuf;
+            try w.writeAll("{\"model\":");
+            try mcp_mod.writeJsonString(w, effective);
+            try w.writeAll(",\"path\":");
+            try mcp_mod.writeJsonString(w, acquired.resolved_path);
+            try w.writeAll(",\"backend\":");
+            try mcp_mod.writeJsonString(w, acquired.engine.backendName());
+            try w.print(",\"dimensions\":{d},\"layers\":{d}}}\n", .{
+                acquired.engine.dimensions(),
+                acquired.engine.model.hparams.block_count,
+            });
+            try stdout.writeAll(jbuf.list.items);
+        } else {
+            try stdout.print("Model ready: {s}\n", .{effective});
+            try stdout.print("  Path:       {s}\n", .{acquired.resolved_path});
+            try stdout.print("  Dimensions: {d}\n", .{acquired.engine.dimensions()});
+            try stdout.print("  Layers:     {d}\n", .{acquired.engine.model.hparams.block_count});
+            try stdout.print("  Backend:    {s}\n", .{acquired.engine.backendName()});
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, sub, "path")) {
+        const spec: ?[]const u8 = if (parsed_args.positional.len > 1)
+            parsed_args.positional[1]
+        else
+            parsed_args.embed_model;
+        const resolved = registry.resolveModelPath(allocator, spec, false) catch |err| {
+            return failCommand(stderr, "Model not cached locally ({s}). Run 'lattice models pull' first.", .{@errorName(err)});
+        };
+        defer allocator.free(resolved);
+        try stdout.print("{s}\n", .{resolved});
+        return;
+    }
+
+    return failCommand(stderr, "Unknown models subcommand '{s}'. Use: list, pull, or path.", .{sub});
+}
+
+fn cmdEmbed(
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    stderr: anytype,
+    parsed_args: *const Args,
+) !void {
+    const text: []const u8 = if (parsed_args.positional.len > 0)
+        parsed_args.positional[0]
+    else if (parsed_args.query_string) |q|
+        q
+    else
+        return failCommand(stderr, "Missing text to embed. Usage: lattice embed \"<text>\" [--model=<spec>]", .{});
+
+    const registry = lattice.vector.model_registry;
+    const effective = registry.effectiveModelSpec(parsed_args.embed_model);
+    const acquired = registry.acquireGlobalEngine(parsed_args.embed_model) catch |err| {
+        return failCommand(stderr, "Failed to load embedding model '{s}': {s}", .{ effective, @errorName(err) });
+    };
+    const vec = acquired.engine.embed(allocator, text) catch |err| {
+        return failCommand(stderr, "Embedding inference failed: {s}", .{@errorName(err)});
+    };
+    defer allocator.free(vec);
+
+    switch (parsed_args.format) {
+        .json => {
+            var jbuf = mcp_mod.JsonBuf.init(allocator);
+            defer jbuf.deinit();
+            const w = &jbuf;
+            try w.writeAll("{\"model\":");
+            try mcp_mod.writeJsonString(w, effective);
+            try w.writeAll(",\"path\":");
+            try mcp_mod.writeJsonString(w, acquired.resolved_path);
+            try w.writeAll(",\"backend\":");
+            try mcp_mod.writeJsonString(w, acquired.engine.backendName());
+            try w.print(",\"dimensions\":{d},\"vector\":[", .{vec.len});
+            for (vec, 0..) |v, i| {
+                if (i > 0) try w.writeByte(',');
+                try w.print("{d:.7}", .{v});
+            }
+            try w.writeAll("]}\n");
+            try stdout.writeAll(jbuf.list.items);
+        },
+        .csv => {
+            for (vec, 0..) |v, i| {
+                if (i > 0) try stdout.writeByte(',');
+                try stdout.print("{d:.7}", .{v});
+            }
+            try stdout.writeByte('\n');
+        },
+        .table => {
+            try stdout.print("Model:      {s} ({s})\n", .{ effective, acquired.engine.backendName() });
+            try stdout.print("Dimensions: {d}\n", .{vec.len});
+            try stdout.writeAll("Preview:    [");
+            const show = @min(vec.len, 8);
+            for (vec[0..show], 0..) |v, i| {
+                if (i > 0) try stdout.writeAll(", ");
+                try stdout.print("{d:.5}", .{v});
+            }
+            if (vec.len > show) try stdout.print(", ... +{d} more", .{vec.len - show});
+            try stdout.writeAll("]\n");
+        },
+    }
 }
 
 // ============================================
@@ -2717,6 +2924,10 @@ fn printUsage(writer: anytype) void {
         \\  Agents & Studio:
         \\    mcp <path>          Run Model Context Protocol (MCP) server over stdio
         \\    studio <path>       Launch local visual inspector in your browser
+        \\
+        \\  Local Embeddings:
+        \\    models [list|pull]  List or pull native GGUF embedding models
+        \\    embed "<text>"      Generate a vector embedding locally (Accelerate/Metal/SIMD)
         \\
         \\  Utility:
         \\    update              Update the local LatticeDB installation
@@ -2804,6 +3015,9 @@ fn printCommandHelp(writer: anytype, command: Command) void {
             \\Creates <path> automatically if it does not exist yet (unless --read-only).
             \\
             \\Options:
+            \\  --embed-model=<spec>  Enable native local GGUF embeddings for memories,
+            \\                        recall, vector search, and entity resolution
+            \\                        (e.g. bge-small, minilm, or path/to/model.gguf)
             \\  --studio              Co-host Lattice Studio visual inspector in-process
             \\                        on the same open database (default port: 7474)
             \\  --studio-port=<n>     Co-host Lattice Studio on port <n> (0 for ephemeral)
@@ -2816,7 +3030,45 @@ fn printCommandHelp(writer: anytype, command: Command) void {
             \\  --no-lock             Skip the file lock, for filesystems without one
             \\
             \\Example Claude Code / Cursor config:
-            \\  {"command": "lattice", "args": ["mcp", "/path/to/memory.ltdb", "--studio"]}
+            \\  {"command": "lattice", "args": ["mcp", "/path/to/memory.ltdb", "--embed-model=bge-small", "--studio"]}
+            \\
+        ) catch {},
+        .models => writer.writeAll(
+            \\Usage: lattice models [list | pull [spec] | path [spec]] [options]
+            \\
+            \\Manage native GGUF BERT-family embedding models cached locally in
+            \\~/.cache/latticedb/models (or $LATTICE_MODEL_CACHE_DIR).
+            \\
+            \\Subcommands:
+            \\  list                  Show built-in presets, cache status, and GPU/SIMD backend
+            \\  pull [spec]           Download (if needed), SHA-256 verify, and warm-load a model
+            \\  path [spec]           Print the resolved local file path for a cached model
+            \\
+            \\Options:
+            \\  --model=<spec>        Model alias (bge-small, minilm, bge-small-f16),
+            \\                        hf://org/repo/file.gguf, https://..., or local .gguf path
+            \\  --format=<fmt>        Output format: table (default) or json
+            \\
+            \\Environment:
+            \\  LATTICE_EMBED_MODEL       Default model spec (default: bge-small)
+            \\  LATTICE_MODEL_CACHE_DIR   Custom local cache directory
+            \\  LATTICE_MODEL_BASE_URL    Custom self-hosted mirror tried before HuggingFace
+            \\  HF_ENDPOINT / HF_TOKEN    Custom HuggingFace mirror or bearer token
+            \\
+        ) catch {},
+        .embed => writer.writeAll(
+            \\Usage: lattice embed "<text>" [options]
+            \\
+            \\Generate an L2-normalized embedding vector locally using LatticeDB's
+            \\native GGUF execution engine (Apple Accelerate AMX, Metal GPU, or SIMD).
+            \\
+            \\Options:
+            \\  --model=<spec>        Model alias (default: bge-small), hf://..., or .gguf path
+            \\  --format=<fmt>        Output format: table (preview), json (full vector), or csv
+            \\
+            \\Examples:
+            \\  lattice embed "write-ahead log crash recovery"
+            \\  lattice embed "graph personalized pagerank" --model=minilm --format=json
             \\
         ) catch {},
         .studio => writer.writeAll(
@@ -3427,6 +3679,8 @@ fn runForTest(allocator: std.mem.Allocator, argv: []const []const u8, out: *std.
         .changefeed => try cmdChangefeed(allocator, &out.writer, &err_buf.writer, &parsed),
         .info => try cmdInfo(allocator, &out.writer, &err_buf.writer, &parsed),
         .metrics => try cmdMetrics(allocator, &out.writer, &err_buf.writer, &parsed),
+        .models => try cmdModels(allocator, &out.writer, &err_buf.writer, &parsed),
+        .embed => try cmdEmbed(allocator, &out.writer, &err_buf.writer, &parsed),
         else => unreachable,
     }
 }

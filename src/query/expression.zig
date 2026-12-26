@@ -9,6 +9,7 @@ const regex = @import("regex.zig");
 const Allocator = std.mem.Allocator;
 
 const ast = @import("ast.zig");
+const ast_util = @import("ast_util.zig");
 const executor = @import("executor.zig");
 
 const types = @import("../core/types.zig");
@@ -19,6 +20,8 @@ const SymbolId = @import("../graph/symbols.zig").SymbolId;
 const NodeRecordCache = @import("../graph/node.zig").RecordCache;
 
 const vector_distance = @import("../vector/distance.zig");
+const hash_embed_mod = @import("../vector/hash_embed.zig");
+const model_registry = @import("../vector/model_registry.zig");
 const fts_ops = @import("operators/fts.zig");
 const tokenizer = @import("../fts/tokenizer.zig");
 const fts_query = @import("../fts/query.zig");
@@ -127,6 +130,8 @@ pub const builtin_functions = [_]FunctionSpec{
     .{ .name = "relationships", .min_args = 1, .max_args = 1, .signature = "(path)" },
     .{ .name = "exists", .min_args = 1, .max_args = 1, .signature = "(any)" },
     .{ .name = "rrf", .min_args = 1, .max_args = FunctionSpec.ANY_COUNT, .signature = "(rank[, ...])" },
+    .{ .name = "embed", .min_args = 1, .max_args = 2, .signature = "(text[, model])" },
+    .{ .name = "hashEmbed", .min_args = 1, .max_args = 2, .signature = "(text[, dimensions])" },
 };
 
 /// The built-in scalar function called `name`, ignoring case.
@@ -1770,6 +1775,86 @@ pub const ExpressionEvaluator = struct {
             return .{ .float_val = sum };
         }
 
+        // embed(text[, model]): native local GGUF BERT-family embedding
+        // execution (Apple Accelerate AMX / Metal GPU / cross-platform SIMD).
+        if (std.ascii.eqlIgnoreCase(f.name, "embed")) {
+            if (f.arguments.len < 1 or f.arguments.len > 2) return EvalError.InvalidArgumentCount;
+            const text_val = try self.evaluate(f.arguments[0], row, ctx);
+            switch (text_val) {
+                .null_val => return .{ .null_val = {} },
+                .string_val => {},
+                else => return EvalError.TypeError,
+            }
+            var model_spec: ?[]const u8 = null;
+            if (f.arguments.len == 2) {
+                const m_val = try self.evaluate(f.arguments[1], row, ctx);
+                switch (m_val) {
+                    .null_val => {},
+                    .string_val => |s| model_spec = s,
+                    else => return EvalError.TypeError,
+                }
+            }
+            const vec = model_registry.embedTextGlobal(
+                self.allocator,
+                text_val.string_val,
+                model_spec,
+            ) catch |err| return switch (err) {
+                error.OutOfMemory => EvalError.OutOfMemory,
+                else => ctx.fail(
+                    EvalError.InvalidOperation,
+                    f.location,
+                    "embed() failed ({s}) for model '{s}'",
+                    .{ @errorName(err), model_registry.effectiveModelSpec(model_spec) },
+                ),
+            };
+            return .{ .vector_val = vec };
+        }
+
+        // hashEmbed(text[, dimensions]): deterministic zero-model feature-hashed
+        // embedding vector (defaults to the database's global vector dimensions,
+        // or 128 when none is configured).
+        if (std.ascii.eqlIgnoreCase(f.name, "hashEmbed")) {
+            if (f.arguments.len < 1 or f.arguments.len > 2) return EvalError.InvalidArgumentCount;
+            const text_val = try self.evaluate(f.arguments[0], row, ctx);
+            switch (text_val) {
+                .null_val => return .{ .null_val = {} },
+                .string_val => {},
+                else => return EvalError.TypeError,
+            }
+            var dims: u16 = if (ctx.database) |db|
+                (if (db.vectorConfig()) |cfg| cfg.dimensions else 128)
+            else
+                128;
+            if (f.arguments.len == 2) {
+                const d_val = try self.evaluate(f.arguments[1], row, ctx);
+                switch (d_val) {
+                    .null_val => {},
+                    .int_val => |n| {
+                        if (n < 1 or n > types.MAX_VECTOR_DIMENSIONS) {
+                            return ctx.fail(
+                                EvalError.InvalidOperation,
+                                f.location,
+                                "hashEmbed() dimensions must be between 1 and {d}, got {d}",
+                                .{ types.MAX_VECTOR_DIMENSIONS, n },
+                            );
+                        }
+                        dims = @intCast(n);
+                    },
+                    else => return EvalError.TypeError,
+                }
+            }
+            const vec = hash_embed_mod.hashEmbed(
+                self.allocator,
+                text_val.string_val,
+                .{ .dimensions = dims },
+            ) catch |err| return switch (err) {
+                error.OutOfMemory => EvalError.OutOfMemory,
+                error.EmptyInput => ctx.fail(EvalError.InvalidOperation, f.location, "hashEmbed() requires non-empty text", .{}),
+                error.InvalidDimensions => ctx.fail(EvalError.InvalidOperation, f.location, "hashEmbed() received invalid dimensions {d}", .{dims}),
+            };
+            return .{ .vector_val = vec };
+        }
+
         return EvalError.UnknownFunction;
     }
 
@@ -2431,6 +2516,10 @@ pub const ExpressionEvaluator = struct {
         const distance = row.searchDistance(slot) orelse return null;
         const search = (ctx.vector_queries orelse return null).get(slot) orelse return null;
         if (!std.mem.eql(u8, search.property, access.property)) return null;
+        if (search.expr) |q_expr| {
+            if (!ast_util.expressionsEqual(b.right, q_expr)) return null;
+            return distance;
+        }
         switch (b.right.*) {
             .parameter => |p| {
                 const name = search.param_name orelse return null;

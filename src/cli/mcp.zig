@@ -25,7 +25,36 @@ const Transaction = lattice.Transaction;
 pub const ServeOptions = struct {
     read_only: bool = false,
     rwlock: ?*compat.RwLock = null,
+    embed_model: ?[]const u8 = null,
 };
+
+fn effectiveEmbedModel(args_opt: ?std.json.ObjectMap, options: ServeOptions) ?[]const u8 {
+    if (args_opt) |a| {
+        if (a.get("embed_model")) |v| {
+            if (v == .string) {
+                const s = std.mem.trim(u8, v.string, " \t\r\n");
+                if (s.len == 0 or std.ascii.eqlIgnoreCase(s, "none") or std.ascii.eqlIgnoreCase(s, "off")) {
+                    return null;
+                }
+                return s;
+            }
+        }
+        if (a.get("use_local_embed")) |v| {
+            if (v == .bool and v.bool) {
+                return options.embed_model orelse "bge-small";
+            }
+        }
+    }
+    if (options.embed_model) |m| {
+        const s = std.mem.trim(u8, m, " \t\r\n");
+        if (s.len > 0) return s;
+    }
+    if (std.c.getenv("LATTICE_EMBED_MODEL")) |env_ptr| {
+        const env_s = std.mem.trim(u8, std.mem.span(env_ptr), " \t\r\n");
+        if (env_s.len > 0) return env_s;
+    }
+    return null;
+}
 
 inline fn lockShared(rwlock: ?*compat.RwLock) void {
     if (rwlock) |lk| lk.lockShared();
@@ -923,18 +952,18 @@ fn handleToolsCall(
     } else if (std.mem.eql(u8, tool_name, "lattice_search")) {
         lockShared(options.rwlock);
         defer unlockShared(options.rwlock);
-        return try toolSearch(allocator, db, id_val, args_val);
+        return try toolSearch(allocator, db, id_val, args_val, options);
     } else if (std.mem.eql(u8, tool_name, "lattice_recall")) {
         lockShared(options.rwlock);
         defer unlockShared(options.rwlock);
-        return try toolRecall(allocator, db, id_val, args_val);
+        return try toolRecall(allocator, db, id_val, args_val, options);
     } else if (std.mem.eql(u8, tool_name, "lattice_resolve_entity")) {
         return try toolResolveEntity(allocator, db, id_val, args_val, options);
     } else if (std.mem.eql(u8, tool_name, "lattice_remember")) {
         if (options.read_only) return try buildToolTextResult(allocator, id_val, "Database is opened read-only", true);
         lockExclusive(options.rwlock);
         defer unlockExclusive(options.rwlock);
-        return try toolRemember(allocator, db, id_val, args_val);
+        return try toolRemember(allocator, db, id_val, args_val, options);
     } else if (std.mem.eql(u8, tool_name, "lattice_link")) {
         if (options.read_only) return try buildToolTextResult(allocator, id_val, "Database is opened read-only", true);
         lockExclusive(options.rwlock);
@@ -1057,6 +1086,7 @@ fn toolSearch(
     db: *Database,
     id_val: std.json.Value,
     args_opt: ?std.json.ObjectMap,
+    options: ServeOptions,
 ) ![]u8 {
     const args = args_opt orelse return try buildToolTextResult(allocator, id_val, "Missing search arguments", true);
     const mode_val = args.get("mode") orelse return try buildToolTextResult(allocator, id_val, "Missing mode (fts, fuzzy, or vector)", true);
@@ -1111,7 +1141,7 @@ fn toolSearch(
                 vec_buf[idx] = jsonNumberToF32(item) orelse return try buildToolTextResult(allocator, id_val, "vector elements must be numbers", true);
             }
         } else if (query_opt) |q_text| {
-            // Determine target index dimensions so hashEmbed works seamlessly with text queries.
+            // Determine target index dimensions so native GGUF embed or hashEmbed works seamlessly with text queries.
             const target_dims: u16 = if (label_opt != null and prop_opt != null) blk: {
                 const inst = db.findScopedVectorIndex(label_opt.?, prop_opt.?) orelse
                     return try buildToolTextResult(allocator, id_val, "Scoped vector index not found for (label, property)", true);
@@ -1121,9 +1151,24 @@ fn toolSearch(
                     return try buildToolTextResult(allocator, id_val, "Database has no global vector index; provide label and property for a scoped index", true);
                 break :blk cfg.dimensions;
             };
-            vec_buf = lattice.vector.hash_embed.hashEmbed(allocator, q_text, .{ .dimensions = target_dims }) catch |err| {
-                return try buildToolTextResult(allocator, id_val, @errorName(err), true);
-            };
+            const explicit_embed_arg = args.get("embed_model") != null or args.get("use_local_embed") != null;
+            if (effectiveEmbedModel(args, options)) |model_spec| {
+                if (lattice.vector.model_registry.embedTextGlobal(allocator, q_text, model_spec)) |local_vec| {
+                    if (local_vec.len == target_dims) {
+                        vec_buf = local_vec;
+                    } else if (explicit_embed_arg) {
+                        return try buildToolTextResult(allocator, id_val, "Embedding model dimensions do not match target vector index dimensions", true);
+                    }
+                } else |err| {
+                    if (explicit_embed_arg) return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+                }
+            }
+
+            if (vec_buf.len == 0) {
+                vec_buf = lattice.vector.hash_embed.hashEmbed(allocator, q_text, .{ .dimensions = target_dims }) catch |err| {
+                    return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+                };
+            }
         } else {
             return try buildToolTextResult(allocator, id_val, "Provide either vector (float array) or query (text for hashEmbed)", true);
         }
@@ -1155,6 +1200,7 @@ fn toolRemember(
     db: *Database,
     id_val: std.json.Value,
     args_opt: ?std.json.ObjectMap,
+    options: ServeOptions,
 ) ![]u8 {
     const args = args_opt orelse return try buildToolTextResult(allocator, id_val, "Missing arguments: text is required", true);
     const text_val = args.get("text") orelse return try buildToolTextResult(allocator, id_val, "Missing required argument: text", true);
@@ -1170,7 +1216,7 @@ fn toolRemember(
     const now_ms: i64 = compat.milliTimestamp();
     const valid_from: i64 = if (args.get("valid_from")) |v| (jsonNumberToI64(v) orelse now_ms) else now_ms;
 
-    // Ensure FTS index on (label, "text") and property index on (label, "key") exist outside write txn.
+    // Ensure FTS index on (label, "text"), optional key index, and optional native embedding index exist outside write txn.
     if (!(db.hasNodeFtsIndex(label, "text") catch false)) {
         db.createNodeFtsIndex(label, "text") catch {};
     }
@@ -1178,6 +1224,24 @@ fn toolRemember(
         if (!(db.hasNodePropertyIndex(label, "key") catch false)) {
             db.createNodePropertyIndex(label, "key") catch {};
         }
+    }
+
+    var local_vec_opt: ?[]f32 = null;
+    if (effectiveEmbedModel(args, options)) |model_spec| {
+        if (lattice.vector.model_registry.acquireGlobalEngine(model_spec)) |acquired| {
+            const dims: u16 = @intCast(acquired.engine.dimensions());
+            if (db.findScopedVectorIndex(label, "embedding") == null) {
+                db.createNodeVectorIndex(label, "embedding", .{
+                    .dimensions = dims,
+                    .metric = .cosine,
+                }) catch {};
+            }
+            if (db.findScopedVectorIndex(label, "embedding")) |inst| {
+                if (inst.definition.dimensions == dims) {
+                    local_vec_opt = acquired.engine.embed(allocator, text) catch null;
+                }
+            }
+        } else |_| {}
     }
 
     var txn = db.beginTransaction(.read_write) catch |err| {
@@ -1215,6 +1279,9 @@ fn toolRemember(
     try db.setNodeProperty(&txn, new_id, "text", .{ .string_val = text });
     try db.setNodeProperty(&txn, new_id, "created_at", .{ .int_val = now_ms });
     try db.setNodeProperty(&txn, new_id, "valid_from", .{ .int_val = valid_from });
+    if (local_vec_opt) |vec| {
+        db.setNodeVectorByKeyInTxn(&txn, new_id, "embedding", vec) catch {};
+    }
 
     if (key_opt) |k| {
         try db.setNodeProperty(&txn, new_id, "key", .{ .string_val = k });
@@ -1320,6 +1387,7 @@ fn toolRecall(
     db: *Database,
     id_val: std.json.Value,
     args_opt: ?std.json.ObjectMap,
+    options: ServeOptions,
 ) ![]u8 {
     const query_opt: ?[]const u8 = if (args_opt) |a| (if (a.get("query")) |v| (if (v == .string and v.string.len > 0) v.string else null) else null) else null;
     const key_opt: ?[]const u8 = if (args_opt) |a| (if (a.get("key")) |v| (if (v == .string and v.string.len > 0) v.string else null) else null) else null;
@@ -1427,6 +1495,37 @@ fn toolRecall(
                         if (!gop.found_existing) {
                             gop.value_ptr.* = .{ .node_id = hit.doc_id, .score = @as(f64, hit.score) * 0.6, .hop = 0 };
                         }
+                    }
+                } else |_| {}
+            }
+        }
+
+        // 2b. Native GGUF Semantic Vector Fusion across matching scoped/global HNSW indexes
+        if (effectiveEmbedModel(args_opt, options)) |model_spec| {
+            if (lattice.vector.model_registry.embedTextGlobal(allocator, q_text, model_spec) catch null) |q_vec| {
+                if (db.listNodeVectorIndexes(allocator)) |scoped_vecs| {
+                    defer Database.freeNodeVectorIndexInfos(allocator, scoped_vecs);
+                    for (scoped_vecs) |sv| {
+                        if (label_opt) |wanted_lbl| {
+                            if (!std.mem.eql(u8, sv.label, wanted_lbl)) continue;
+                        }
+                        if (sv.dimensions != q_vec.len) continue;
+                        if (db.scopedVectorSearchInTxn(null, sv.label, sv.property, q_vec, @intCast(limit * 3), null)) |vhits| {
+                            defer db.freeVectorSearchResults(vhits);
+                            for (vhits, 0..) |vhit, rank| {
+                                if (!nodePassesTemporalFilter(db, vhit.node_id, active_only, as_of_opt)) continue;
+                                const sim = @max(@as(f64, 0.0), 1.0 - @as(f64, vhit.distance));
+                                const rrf_bonus = 1.0 / @as(f64, @floatFromInt(60 + rank + 1));
+                                const add_score = sim + rrf_bonus;
+                                const gop = try scores.getOrPut(vhit.node_id);
+                                if (gop.found_existing) {
+                                    gop.value_ptr.score += add_score;
+                                    gop.value_ptr.hop = 0;
+                                } else {
+                                    gop.value_ptr.* = .{ .node_id = vhit.node_id, .score = add_score, .hop = 0 };
+                                }
+                            }
+                        } else |_| {}
                     }
                 } else |_| {}
             }
@@ -1761,12 +1860,32 @@ fn toolResolveEntity(
     if (needs_write) lockExclusive(options.rwlock) else lockShared(options.rwlock);
     defer if (needs_write) unlockExclusive(options.rwlock) else unlockShared(options.rwlock);
 
+    const model_spec_opt = effectiveEmbedModel(args, options);
+    var effective_vec_prop = vec_prop;
     if (needs_write) {
         if (!(db.hasNodePropertyIndex(label, name_prop) catch false)) {
             db.createNodePropertyIndex(label, name_prop) catch {};
         }
         if (!(db.hasNodeFtsIndex(label, name_prop) catch false)) {
             db.createNodeFtsIndex(label, name_prop) catch {};
+        }
+        if (model_spec_opt) |ms| {
+            const target_vprop = effective_vec_prop orelse "embedding";
+            if (db.findScopedVectorIndex(label, target_vprop) == null and db.hnsw_index == null) {
+                if (lattice.vector.model_registry.acquireGlobalEngine(ms)) |acquired| {
+                    db.createNodeVectorIndex(label, target_vprop, .{
+                        .dimensions = @intCast(acquired.engine.dimensions()),
+                        .metric = .cosine,
+                    }) catch {};
+                } else |_| {}
+            }
+            if (effective_vec_prop == null and db.findScopedVectorIndex(label, target_vprop) != null) {
+                effective_vec_prop = target_vprop;
+            }
+        }
+    } else if (model_spec_opt != null and effective_vec_prop == null) {
+        if (db.findScopedVectorIndex(label, "embedding") != null) {
+            effective_vec_prop = "embedding";
         }
     }
 
@@ -1786,11 +1905,13 @@ fn toolResolveEntity(
         .name = name,
         .name_property = name_prop,
         .aliases_property = aliases_prop,
-        .vector_property = vec_prop,
+        .vector_property = effective_vec_prop,
         .query_vector = if (qvec.len > 0) qvec else null,
         .max_edit_distance = max_edits,
         .max_vector_distance = max_vec_dist,
         .use_hash_embed = use_hash_embed,
+        .use_local_embed = model_spec_opt != null,
+        .embed_model = model_spec_opt,
         .create_if_missing = create_if_missing,
         .record_alias = record_alias and needs_write,
     }) catch |err| {

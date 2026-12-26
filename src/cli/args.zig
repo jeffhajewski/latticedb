@@ -59,6 +59,10 @@ pub const Command = enum {
     mcp,
     studio,
 
+    // Local Neural Embeddings
+    models,
+    embed,
+
     // Utility
     update,
     version,
@@ -86,6 +90,8 @@ pub const Command = enum {
         if (std.mem.eql(u8, s, "metrics")) return .metrics;
         if (std.mem.eql(u8, s, "mcp")) return .mcp;
         if (std.mem.eql(u8, s, "studio")) return .studio;
+        if (std.mem.eql(u8, s, "models")) return .models;
+        if (std.mem.eql(u8, s, "embed")) return .embed;
         if (std.mem.eql(u8, s, "update")) return .update;
         if (std.mem.eql(u8, s, "version") or std.mem.eql(u8, s, "-v") or std.mem.eql(u8, s, "--version")) return .version;
         if (std.mem.eql(u8, s, "help") or std.mem.eql(u8, s, "-h") or std.mem.eql(u8, s, "--help")) return .help;
@@ -94,7 +100,7 @@ pub const Command = enum {
 
     pub fn requiresPath(self: Command) bool {
         return switch (self) {
-            .update, .version, .help => false,
+            .models, .embed, .update, .version, .help => false,
             else => true,
         };
     }
@@ -122,6 +128,8 @@ pub const Command = enum {
             .metrics => "Export engine observability metrics and consumer lag",
             .mcp => "Run Model Context Protocol (MCP) server over stdio",
             .studio => "Launch local visual graph and query inspector in a browser",
+            .models => "List or pull local GGUF embedding models",
+            .embed => "Generate an embedding vector with the native local engine",
             .update => "Update the local LatticeDB installation",
             .version => "Show version information",
             .help => "Show help message",
@@ -312,6 +320,7 @@ pub const Args = struct {
     studio_port: ?u16 = null,
     host: []const u8 = "127.0.0.1",
     open_browser: bool = false,
+    embed_model: ?[]const u8 = null,
 
     // Remaining positional args
     positional: []const []const u8 = &.{},
@@ -455,6 +464,18 @@ pub const Args = struct {
                     const value = arg["--host=".len..];
                     if (value.len == 0) return error.InvalidHost;
                     args.host = value;
+                } else if (std.mem.startsWith(u8, arg, "--model=")) {
+                    const value = arg["--model=".len..];
+                    if (value.len > 0) args.embed_model = value;
+                } else if (std.mem.eql(u8, arg, "--model") and i + 1 < argv.len) {
+                    i += 1;
+                    if (argv[i].len > 0) args.embed_model = argv[i];
+                } else if (std.mem.startsWith(u8, arg, "--embed-model=")) {
+                    const value = arg["--embed-model=".len..];
+                    if (value.len > 0) args.embed_model = value;
+                } else if (std.mem.eql(u8, arg, "--embed-model") and i + 1 < argv.len) {
+                    i += 1;
+                    if (argv[i].len > 0) args.embed_model = argv[i];
                 } else if (std.mem.startsWith(u8, arg, "--at=")) {
                     args.at_ms = parseTimestamp(arg["--at=".len..]) orelse {
                         return error.InvalidTimestamp;

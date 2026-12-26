@@ -49,6 +49,10 @@ pub const vector = struct {
     pub const embedding = @import("vector/embedding.zig");
     pub const distance = @import("vector/distance.zig");
     pub const hash_embed = @import("vector/hash_embed.zig");
+    pub const gguf = @import("vector/gguf.zig");
+    pub const apple_accel = @import("vector/apple_accel.zig");
+    pub const local_embed = @import("vector/local_embed.zig");
+    pub const model_registry = @import("vector/model_registry.zig");
 };
 
 // Full-text search
@@ -183,6 +187,9 @@ comptime {
     _ = &c_api.lattice_error_message;
     _ = &c_api.lattice_hash_embed;
     _ = &c_api.lattice_hash_embed_free;
+    _ = &c_api.lattice_local_embed;
+    _ = &c_api.lattice_local_embed_batch;
+    _ = &c_api.lattice_local_embed_info;
     _ = &c_api.lattice_embedding_client_create;
     _ = &c_api.lattice_embedding_client_embed;
     _ = &c_api.lattice_embedding_client_free;

@@ -528,6 +528,7 @@ pub const VectorQuery = struct {
     property: []const u8,
     param_name: ?[]const u8 = null,
     literal: ?[]const f32 = null,
+    expr: ?*const ast.Expression = null,
 };
 
 /// The vector search, if any, behind each slot. Only the slots in `mask`

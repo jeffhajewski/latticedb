@@ -3245,6 +3245,9 @@ pub const QueryPlanner = struct {
         if (info.param_name) |name| {
             return same.param_name != null and std.mem.eql(u8, same.param_name.?, name);
         }
+        if (info.query_expr) |q_expr| {
+            return same.query_expr != null and ast_util.expressionsEqual(q_expr, same.query_expr.?);
+        }
         const want = info.query_vector orelse return false;
         const got = same.query_vector orelse return false;
         return std.mem.eql(f32, want, got);
@@ -3260,6 +3263,8 @@ pub const QueryPlanner = struct {
         param_name: ?[]const u8,
         /// Literal query vector (if provided directly)
         query_vector: ?[]const f32,
+        /// Row-independent query vector expression (e.g., `embed("...")`)
+        query_expr: ?*const ast.Expression = null,
         /// Distance threshold (e.g., 0.5 from < 0.5, or $t)
         threshold: ?vector_ops.VectorSearchWithInput.Threshold,
         /// The property being searched
@@ -3513,19 +3518,65 @@ pub const QueryPlanner = struct {
             }
         }
 
-        // Right side should be parameter: $query
+        // Right side: parameter ($query), literal vector ([...]), or row-independent vector function (`embed(...)` / `hashEmbed(...)`)
         if (binary.right.* == .parameter) {
             info.param_name = binary.right.parameter.name;
         } else if (binary.right.* == .list) {
             info.query_vector = parseVectorLiteral(self.allocator, binary.right.list) orelse null;
+        } else if (isIndependentVectorQueryExpr(binary.right)) {
+            info.query_expr = binary.right;
         }
 
-        // Must have at least variable and parameter/literal vector
-        if (info.variable_slot != null and (info.param_name != null or info.query_vector != null)) {
+        // Must have at least variable and parameter/literal/expression vector
+        if (info.variable_slot != null and (info.param_name != null or info.query_vector != null or info.query_expr != null)) {
             return info;
         }
 
         return null;
+    }
+
+    fn isIndependentScalarArg(expr: *const ast.Expression) bool {
+        return switch (expr.*) {
+            .literal, .parameter => true,
+            .unary => |u| isIndependentScalarArg(u.operand),
+            .binary => |b| b.operator != .fts_match and b.operator != .vector_distance and
+                isIndependentScalarArg(b.left) and isIndependentScalarArg(b.right),
+            .function_call => |fc| blk: {
+                if (fc.star or fc.distinct) break :blk false;
+                if (std.ascii.eqlIgnoreCase(fc.name, "score") or
+                    std.ascii.eqlIgnoreCase(fc.name, "id") or
+                    std.ascii.eqlIgnoreCase(fc.name, "labels") or
+                    std.ascii.eqlIgnoreCase(fc.name, "type") or
+                    std.ascii.eqlIgnoreCase(fc.name, "properties") or
+                    aggregate_ops.containsAggregate(expr))
+                {
+                    break :blk false;
+                }
+                for (fc.arguments) |arg| {
+                    if (!isIndependentScalarArg(arg)) break :blk false;
+                }
+                break :blk true;
+            },
+            else => false,
+        };
+    }
+
+    fn isIndependentVectorQueryExpr(expr: *const ast.Expression) bool {
+        return switch (expr.*) {
+            .function_call => |fc| blk: {
+                if (fc.star or fc.distinct) break :blk false;
+                if (!std.ascii.eqlIgnoreCase(fc.name, "embed") and
+                    !std.ascii.eqlIgnoreCase(fc.name, "hashEmbed"))
+                {
+                    break :blk false;
+                }
+                for (fc.arguments) |arg| {
+                    if (!isIndependentScalarArg(arg)) break :blk false;
+                }
+                break :blk true;
+            },
+            else => false,
+        };
     }
 
     /// Plan a vector search operator
@@ -3563,6 +3614,7 @@ pub const QueryPlanner = struct {
             .property = prop,
             .param_name = info.param_name,
             .literal = info.query_vector,
+            .expr = info.query_expr,
         });
 
         const bound = vector_ops.VectorSearchWithInput.Bound{
@@ -3576,6 +3628,15 @@ pub const QueryPlanner = struct {
                 input,
                 output_slot,
                 query_vector,
+                bound,
+                database,
+            ) catch return PlannerError.OutOfMemory
+        else if (info.query_expr) |query_expr|
+            vector_ops.VectorSearchWithInput.initWithExpr(
+                self.allocator,
+                input,
+                output_slot,
+                query_expr,
                 bound,
                 database,
             ) catch return PlannerError.OutOfMemory

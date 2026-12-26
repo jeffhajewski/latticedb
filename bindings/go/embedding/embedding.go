@@ -27,6 +27,25 @@ func HashEmbed(text string, dimensions uint16) ([]float32, error) {
 	return latticedb.HashEmbed(text, dimensions)
 }
 
+type ModelInfo = latticedb.NativeEmbedModelInfo
+
+// Native generates an L2-normalized embedding locally using LatticeDB's built-in
+// GGUF BERT engine (Apple Accelerate AMX, Apple Metal GPU, or cross-platform SIMD).
+// Pass model == "" for the default preset ("bge-small" or $LATTICE_EMBED_MODEL).
+func Native(text string, model string) ([]float32, error) {
+	return latticedb.NativeEmbed(text, model)
+}
+
+// NativeBatch embeds multiple strings in one packed native GGUF forward pass.
+func NativeBatch(texts []string, model string) ([][]float32, error) {
+	return latticedb.NativeEmbedBatch(texts, model)
+}
+
+// NativeInfo inspects or pre-pulls a local GGUF embedding model.
+func NativeInfo(model string, pullIfMissing bool) (ModelInfo, error) {
+	return latticedb.NativeEmbedInfo(model, pullIfMissing)
+}
+
 func NewClient(config Config) (*Client, error) {
 	return latticedb.NewEmbeddingClient(config)
 }

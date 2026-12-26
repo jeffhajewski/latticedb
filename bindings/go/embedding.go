@@ -12,6 +12,34 @@ func HashEmbed(text string, dimensions uint16) ([]float32, error) {
 	return cgobridge.HashEmbed(text, dimensions)
 }
 
+type NativeEmbedModelInfo struct {
+	Dimensions uint32
+	Backend    string
+	Path       string
+}
+
+func NativeEmbed(text string, model string) ([]float32, error) {
+	vec, err := cgobridge.LocalEmbed(text, model)
+	return vec, wrapError(err)
+}
+
+func NativeEmbedBatch(texts []string, model string) ([][]float32, error) {
+	vecs, err := cgobridge.LocalEmbedBatch(texts, model)
+	return vecs, wrapError(err)
+}
+
+func NativeEmbedInfo(model string, pullIfMissing bool) (NativeEmbedModelInfo, error) {
+	raw, err := cgobridge.LocalEmbedInfo(model, pullIfMissing)
+	if err != nil {
+		return NativeEmbedModelInfo{}, wrapError(err)
+	}
+	return NativeEmbedModelInfo{
+		Dimensions: raw.Dimensions,
+		Backend:    raw.Backend,
+		Path:       raw.Path,
+	}, nil
+}
+
 // Deprecated: use package github.com/jeffhajewski/latticedb/bindings/go/embedding.
 func NewEmbeddingClient(config EmbeddingConfig) (*EmbeddingClient, error) {
 	raw, err := cgobridge.NewEmbeddingClient(cgobridge.EmbeddingConfig{

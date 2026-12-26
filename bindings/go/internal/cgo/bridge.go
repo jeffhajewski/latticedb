@@ -1829,6 +1829,146 @@ func HashEmbed(text string, dimensions uint16) ([]float32, error) {
 	return out, nil
 }
 
+type NativeEmbedModelInfo struct {
+	Dimensions uint32
+	Backend    string
+	Path       string
+}
+
+func LocalEmbed(text string, model string) ([]float32, error) {
+	var textPtr unsafe.Pointer
+	if len(text) > 0 {
+		textPtr = C.CBytes([]byte(text))
+		defer C.free(textPtr)
+	}
+	var modelPtr *C.char
+	if model != "" {
+		modelPtr = C.CString(model)
+		defer C.free(unsafe.Pointer(modelPtr))
+	}
+
+	var vectorOut *C.float
+	var dimsOut C.uint32_t
+	if err := errorFromCode(ErrorCode(C.lattice_local_embed(
+		(*C.char)(textPtr),
+		C.size_t(len(text)),
+		modelPtr,
+		&vectorOut,
+		&dimsOut,
+	))); err != nil {
+		return nil, err
+	}
+	defer C.lattice_hash_embed_free(vectorOut, dimsOut)
+
+	out := make([]float32, int(dimsOut))
+	if len(out) > 0 {
+		copy(out, unsafe.Slice((*float32)(unsafe.Pointer(vectorOut)), len(out)))
+	}
+	return out, nil
+}
+
+func LocalEmbedBatch(texts []string, model string) ([][]float32, error) {
+	if len(texts) == 0 {
+		return [][]float32{}, nil
+	}
+	alloc := &cAlloc{}
+	defer alloc.freeAll()
+
+	count := len(texts)
+	ptrArray := C.malloc(C.size_t(count) * C.size_t(unsafe.Sizeof((*C.char)(nil))))
+	if ptrArray == nil {
+		return nil, &Error{Code: ErrorOutOfMemory, Message: errorMessage(ErrorOutOfMemory)}
+	}
+	alloc.ptrs = append(alloc.ptrs, ptrArray)
+	lenArray := C.malloc(C.size_t(count) * C.size_t(unsafe.Sizeof(C.size_t(0))))
+	if lenArray == nil {
+		return nil, &Error{Code: ErrorOutOfMemory, Message: errorMessage(ErrorOutOfMemory)}
+	}
+	alloc.ptrs = append(alloc.ptrs, lenArray)
+
+	cPtrs := unsafe.Slice((**C.char)(ptrArray), count)
+	cLens := unsafe.Slice((*C.size_t)(lenArray), count)
+	for i, s := range texts {
+		cLens[i] = C.size_t(len(s))
+		if len(s) > 0 {
+			raw := C.CBytes([]byte(s))
+			alloc.ptrs = append(alloc.ptrs, raw)
+			cPtrs[i] = (*C.char)(raw)
+		} else {
+			cPtrs[i] = nil
+		}
+	}
+
+	var modelPtr *C.char
+	if model != "" {
+		mp, err := alloc.cString(model)
+		if err != nil {
+			return nil, err
+		}
+		modelPtr = mp
+	}
+
+	var vectorsOut *C.float
+	var dimsOut C.uint32_t
+	if err := errorFromCode(ErrorCode(C.lattice_local_embed_batch(
+		(**C.char)(ptrArray),
+		(*C.size_t)(lenArray),
+		C.size_t(count),
+		modelPtr,
+		&vectorsOut,
+		&dimsOut,
+	))); err != nil {
+		return nil, err
+	}
+	dims := int(dimsOut)
+	total := count * dims
+	defer C.lattice_hash_embed_free(vectorsOut, C.uint32_t(total))
+
+	flat := unsafe.Slice((*float32)(unsafe.Pointer(vectorsOut)), total)
+	out := make([][]float32, count)
+	for i := 0; i < count; i++ {
+		row := make([]float32, dims)
+		copy(row, flat[i*dims:(i+1)*dims])
+		out[i] = row
+	}
+	return out, nil
+}
+
+func LocalEmbedInfo(model string, pullIfMissing bool) (NativeEmbedModelInfo, error) {
+	var modelPtr *C.char
+	if model != "" {
+		modelPtr = C.CString(model)
+		defer C.free(unsafe.Pointer(modelPtr))
+	}
+	var dimsOut C.uint32_t
+	var backendPtr *C.char
+	var pathPtr *C.char
+	if err := errorFromCode(ErrorCode(C.lattice_local_embed_info(
+		modelPtr,
+		C.bool(pullIfMissing),
+		&dimsOut,
+		&backendPtr,
+		&pathPtr,
+	))); err != nil {
+		return NativeEmbedModelInfo{}, err
+	}
+	if backendPtr != nil {
+		defer C.lattice_free_string(backendPtr)
+	}
+	if pathPtr != nil {
+		defer C.lattice_free_string(pathPtr)
+	}
+
+	info := NativeEmbedModelInfo{Dimensions: uint32(dimsOut)}
+	if backendPtr != nil {
+		info.Backend = C.GoString(backendPtr)
+	}
+	if pathPtr != nil {
+		info.Path = C.GoString(pathPtr)
+	}
+	return info, nil
+}
+
 func NewEmbeddingClient(config EmbeddingConfig) (*EmbeddingClient, error) {
 	if config.Model == "" {
 		config.Model = "nomic-embed-text"

@@ -1,6 +1,13 @@
 const std = @import("std");
 const version = "0.21.0";
 
+fn linkPlatformAccel(mod: *std.Build.Module) void {
+    // Darwin Accelerate AMX & Metal GPU symbols are resolved dynamically at
+    // runtime via `dlopen`/`dlsym` from the macOS/iOS dyld shared cache, so
+    // static, shared, and cross-compiled targets require zero extra framework flags.
+    _ = mod;
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -23,6 +30,7 @@ pub fn build(b: *std.Build) void {
     lib_module.addImport("lattice", lib_module);
     lib_module.addImport("compat", compat_module);
     lib_module.link_libc = true;
+    linkPlatformAccel(lib_module);
 
     // Core static library
     const lib = b.addLibrary(.{
@@ -48,6 +56,7 @@ pub fn build(b: *std.Build) void {
     shared_lib_module.addImport("lattice", shared_lib_module);
     shared_lib_module.addImport("compat", compat_module);
     shared_lib_module.link_libc = true;
+    linkPlatformAccel(shared_lib_module);
 
     // Shared library — link libc for proper TLS and dlopen() compatibility on Linux
     const shared_lib = b.addLibrary(.{
@@ -66,6 +75,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     cli_module.addImport("compat", compat_module);
+    linkPlatformAccel(cli_module);
 
     // CLI executable
     const cli = b.addExecutable(.{
@@ -85,6 +95,7 @@ pub fn build(b: *std.Build) void {
     });
     unit_test_module.addImport("compat", compat_module);
     unit_test_module.link_libc = true;
+    linkPlatformAccel(unit_test_module);
 
     // Unit tests
     const unit_tests = b.addTest(.{
@@ -103,6 +114,7 @@ pub fn build(b: *std.Build) void {
     lib_test_module.addImport("lattice", lib_test_module);
     lib_test_module.addImport("compat", compat_module);
     lib_test_module.link_libc = true;
+    linkPlatformAccel(lib_test_module);
 
     // Library tests (tests within src/, including src/cli/ imported via src/main.zig)
     const lib_tests = b.addTest(.{
@@ -180,6 +192,7 @@ pub fn build(b: *std.Build) void {
     });
     integration_test_module.addImport("compat", compat_module);
     integration_test_module.link_libc = true;
+    linkPlatformAccel(integration_test_module);
 
     // The CLI tests run the built binary, so they are handed its path.
     const integration_options = b.addOptions();
@@ -230,6 +243,7 @@ pub fn build(b: *std.Build) void {
     });
     crash_test_module.addImport("compat", compat_module);
     crash_test_module.link_libc = true;
+    linkPlatformAccel(crash_test_module);
 
     // Crash tests
     const crash_tests = b.addTest(.{
@@ -258,6 +272,7 @@ pub fn build(b: *std.Build) void {
     bench_lib_module.addImport("lattice", bench_lib_module);
     bench_lib_module.addImport("compat", compat_module);
     bench_lib_module.link_libc = true;
+    linkPlatformAccel(bench_lib_module);
 
     // Benchmark module - imports the library module
     const bench_module = b.createModule(.{

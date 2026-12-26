@@ -10,7 +10,12 @@ import {
   isLibraryAvailable,
   syncSnapshot,
 } from '../src';
-import { LocalEmbedder } from '../src/embedding';
+import {
+  LocalEmbedder,
+  nativeEmbed,
+  nativeEmbedBatch,
+  nativeEmbedInfo,
+} from '../src/embedding';
 
 const describeIfLib = isLibraryAvailable() ? describe : describe.skip;
 
@@ -203,4 +208,202 @@ describeIfLib('LocalEmbedder, AgentMemoryToolkit, and SnapshotSession', () => {
       await finalDb.close();
     }
   });
+
+  it('runs native GGUF embeddings via nativeEmbed, default LocalEmbedder, and Cypher embed()', async () => {
+    const ggufPath = path.join(tmpDir, 'synthetic_bert.gguf');
+    writeSyntheticBertGguf(ggufPath);
+
+    const info = nativeEmbedInfo(ggufPath, { pull: false });
+    expect(info.dimensions).toBe(8);
+    expect(['apple_metal_amx', 'apple_accelerate_amx', 'simd_cpu']).toContain(info.backend);
+    expect(info.path).toBe(ggufPath);
+
+    const vHello = nativeEmbed('hello world', ggufPath);
+    expect(vHello.length).toBe(8);
+    const norm = Math.hypot(...Array.from(vHello));
+    expect(Math.abs(norm - 1.0)).toBeLessThan(1e-4);
+
+    const batch = nativeEmbedBatch(['hello world', 'graph vector'], ggufPath);
+    expect(batch.length).toBe(2);
+    for (let i = 0; i < 8; i++) {
+      expect(Math.abs((batch[0]?.[i] ?? 0) - (vHello[i] ?? 0))).toBeLessThan(1e-5);
+    }
+
+    const prevEnv = process.env.LATTICE_EMBED_MODEL;
+    process.env.LATTICE_EMBED_MODEL = ggufPath;
+    try {
+      const defaultEmbedder = new LocalEmbedder();
+      expect(defaultEmbedder.dimensions).toBe(8);
+      const vDefault = await defaultEmbedder.embed('hello world');
+      for (let i = 0; i < 8; i++) {
+        expect(Math.abs((vDefault[i] ?? 0) - (vHello[i] ?? 0))).toBeLessThan(1e-5);
+      }
+
+      const db = new Database(':memory:', { enableVectors: true, vectorDimensions: 8 });
+      await db.open();
+      try {
+        await db.query(
+          "CREATE (d:Doc {title: 'hello'}) SET d.embedding = embed('hello world', $model)",
+          { model: ggufPath }
+        );
+        await db.query(
+          "CREATE (d:Doc {title: 'graph'}) SET d.embedding = embed('graph vector', $model)",
+          { model: ggufPath }
+        );
+        const res = await db.query(
+          "MATCH (d:Doc) WHERE d.embedding <=> embed('hello world', $model) < 0.5 " +
+            "RETURN d.title AS t, d.embedding <=> embed('hello world', $model) AS dist " +
+            'ORDER BY dist LIMIT 1',
+          { model: ggufPath }
+        );
+        expect(res.rows.length).toBe(1);
+        expect(res.rows[0]?.t).toBe('hello');
+        expect(Number(res.rows[0]?.dist)).toBeLessThan(1e-4);
+      } finally {
+        await db.close();
+      }
+    } finally {
+      if (prevEnv === undefined) {
+        delete process.env.LATTICE_EMBED_MODEL;
+      } else {
+        process.env.LATTICE_EMBED_MODEL = prevEnv;
+      }
+    }
+  });
 });
+
+function writeSyntheticBertGguf(destPath: string): void {
+  const vocab = [
+    '[PAD]',
+    '[UNK]',
+    '[CLS]',
+    '[SEP]',
+    '\u2581hello',
+    '\u2581world',
+    '\u2581graph',
+    '\u2581vector',
+  ];
+  const specs: Array<[string, number[]]> = [
+    ['token_embd.weight', [8, vocab.length]],
+    ['position_embd.weight', [8, 16]],
+    ['token_types.weight', [8, 2]],
+    ['token_embd_norm.weight', [8]],
+    ['token_embd_norm.bias', [8]],
+    ['blk.0.attn_q.weight', [8, 8]],
+    ['blk.0.attn_q.bias', [8]],
+    ['blk.0.attn_k.weight', [8, 8]],
+    ['blk.0.attn_k.bias', [8]],
+    ['blk.0.attn_v.weight', [8, 8]],
+    ['blk.0.attn_v.bias', [8]],
+    ['blk.0.attn_output.weight', [8, 8]],
+    ['blk.0.attn_output.bias', [8]],
+    ['blk.0.attn_output_norm.weight', [8]],
+    ['blk.0.attn_output_norm.bias', [8]],
+    ['blk.0.ffn_up.weight', [8, 16]],
+    ['blk.0.ffn_up.bias', [16]],
+    ['blk.0.ffn_down.weight', [16, 8]],
+    ['blk.0.ffn_down.bias', [8]],
+    ['blk.0.layer_output_norm.weight', [8]],
+    ['blk.0.layer_output_norm.bias', [8]],
+  ];
+
+  const hdrChunks: Buffer[] = [];
+  const pushU32 = (v: number): void => {
+    const b = Buffer.alloc(4);
+    b.writeUInt32LE(v, 0);
+    hdrChunks.push(b);
+  };
+  const pushU64 = (v: number): void => {
+    const b = Buffer.alloc(8);
+    b.writeBigUInt64LE(BigInt(v), 0);
+    hdrChunks.push(b);
+  };
+  const pushF32 = (v: number): void => {
+    const b = Buffer.alloc(4);
+    b.writeFloatLE(v, 0);
+    hdrChunks.push(b);
+  };
+  const pushStr = (s: string): void => {
+    const raw = Buffer.from(s, 'utf8');
+    pushU64(raw.length);
+    hdrChunks.push(raw);
+  };
+  const kvStr = (k: string, v: string): void => {
+    pushStr(k);
+    pushU32(8);
+    pushStr(v);
+  };
+  const kvU32 = (k: string, v: number): void => {
+    pushStr(k);
+    pushU32(4);
+    pushU32(v);
+  };
+  const kvF32 = (k: string, v: number): void => {
+    pushStr(k);
+    pushU32(6);
+    pushF32(v);
+  };
+
+  hdrChunks.push(Buffer.from('GGUF', 'ascii'));
+  pushU32(3);
+  pushU64(specs.length);
+  pushU64(14);
+
+  kvStr('general.architecture', 'bert');
+  kvStr('general.name', 'ts-synthetic-bert');
+  kvU32('bert.block_count', 1);
+  kvU32('bert.context_length', 16);
+  kvU32('bert.embedding_length', 8);
+  kvU32('bert.feed_forward_length', 16);
+  kvU32('bert.attention.head_count', 2);
+  kvF32('bert.attention.layer_norm_epsilon', 1e-12);
+  kvU32('bert.pooling_type', 1);
+  kvU32('tokenizer.ggml.cls_token_id', 2);
+  kvU32('tokenizer.ggml.seperator_token_id', 3);
+  kvU32('tokenizer.ggml.unknown_token_id', 1);
+  kvU32('tokenizer.ggml.padding_token_id', 0);
+
+  pushStr('tokenizer.ggml.tokens');
+  pushU32(9);
+  pushU32(8);
+  pushU64(vocab.length);
+  for (const tok of vocab) {
+    pushStr(tok);
+  }
+
+  const dataChunks: Buffer[] = [];
+  let dataLen = 0;
+
+  specs.forEach(([name, dims], sIdx) => {
+    const pad = (32 - (dataLen % 32)) % 32;
+    if (pad > 0) {
+      dataChunks.push(Buffer.alloc(pad));
+      dataLen += pad;
+    }
+    const relOff = dataLen;
+    pushStr(name);
+    pushU32(dims.length);
+    let count = 1;
+    for (const d of dims) {
+      pushU64(d);
+      count *= d;
+    }
+    pushU32(0); // F32
+    pushU64(relOff);
+
+    const isNormW = name.endsWith('norm.weight');
+    const isBias = name.endsWith('.bias');
+    const tbuf = Buffer.alloc(count * 4);
+    for (let k = 0; k < count; k++) {
+      const val = isNormW ? 1.0 : isBias ? 0.0 : 0.05 * Math.sin(sIdx * 37 + k);
+      tbuf.writeFloatLE(val, k * 4);
+    }
+    dataChunks.push(tbuf);
+    dataLen += tbuf.length;
+  });
+
+  const hdr = Buffer.concat(hdrChunks);
+  const hdrPad = (32 - (hdr.length % 32)) % 32;
+  const full = Buffer.concat([hdr, Buffer.alloc(hdrPad), ...dataChunks]);
+  fs.writeFileSync(destPath, full);
+}

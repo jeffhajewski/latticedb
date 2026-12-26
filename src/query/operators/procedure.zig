@@ -836,6 +836,15 @@ pub const ProcedureCall = struct {
                 if (mapLookup(entries, "use_hash_embed", "useHashEmbed")) |v| {
                     if (v == .bool_val) opts.use_hash_embed = v.bool_val;
                 }
+                if (mapLookup(entries, "use_local_embed", "useLocalEmbed")) |v| {
+                    if (v == .bool_val) opts.use_local_embed = v.bool_val;
+                }
+                if (mapLookup(entries, "embed_model", "embedModel")) |v| {
+                    if (v == .string_val and v.string_val.len > 0) {
+                        opts.embed_model = v.string_val;
+                        opts.use_local_embed = true;
+                    }
+                }
                 if (mapLookup(entries, "active_only", "activeOnly")) |v| {
                     if (v == .bool_val) opts.active_only = v.bool_val;
                 }

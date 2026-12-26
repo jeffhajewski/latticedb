@@ -1377,6 +1377,53 @@ lattice_error lattice_hash_embed(
 /* Free a hash embedding vector */
 void lattice_hash_embed_free(float* vector, uint32_t dimensions);
 
+/* Generate a neural embedding locally using LatticeDB's built-in GGUF BERT-family
+ * execution engine (Apple Accelerate AMX / Apple Metal GPU / cross-platform SIMD).
+ *
+ * `model` may be NULL / "" / "default" (uses $LATTICE_EMBED_MODEL or "bge-small"),
+ * a built-in preset alias ("bge-small", "minilm", "bge-small-f16"), a local
+ * `.gguf` file path, an "hf://org/repo/file.gguf" spec, or an HTTPS URL.
+ * Missing remote/preset models are downloaded once into `~/.cache/latticedb/models/`
+ * (or $LATTICE_MODEL_CACHE_DIR) with SHA-256 verification and cached in-process.
+ * Caller must free `*vector_out` with lattice_hash_embed_free(*vector_out, *dims_out). */
+lattice_error lattice_local_embed(
+    const char* text,
+    size_t text_len,
+    const char* model,
+    float** vector_out,
+    uint32_t* dims_out
+);
+
+/* Embed `count` UTF-8 strings in one batched forward pass (activating Apple Metal
+ * GPU or multi-core SIMD dispatch on larger batches) and return a row-major flat
+ * float buffer of length `count * (*dims_out)`.
+ * Caller must free `*vectors_flat_out` with
+ * lattice_hash_embed_free(*vectors_flat_out, (uint32_t)(count * (*dims_out))). */
+lattice_error lattice_local_embed_batch(
+    const char* const* texts,
+    const size_t* text_lens,
+    size_t count,
+    const char* model,
+    float** vectors_flat_out,
+    uint32_t* dims_out
+);
+
+/* Inspect or pre-pull a local GGUF embedding model. When `pull_if_missing` is
+ * true, downloads (if needed) and loads the model into the process-wide engine
+ * cache and reports its dimensions, hardware backend ("apple_metal_amx",
+ * "apple_accelerate_amx", or "simd_cpu"), and resolved `.gguf` file path.
+ * When `pull_if_missing` is false, checks local files/cache without network I/O
+ * and returns LATTICE_ERROR_NOT_FOUND if not yet cached.
+ * Any output pointer may be NULL; non-NULL `*backend_out` and `*path_out` must
+ * be freed with lattice_free_string(). */
+lattice_error lattice_local_embed_info(
+    const char* model,
+    bool pull_if_missing,
+    uint32_t* dims_out,
+    char** backend_out,
+    char** path_out
+);
+
 /* Create an HTTP embedding client. The strings in `config` are copied; the
  * caller's buffers need not outlive this call. */
 lattice_error lattice_embedding_client_create(

@@ -2901,7 +2901,8 @@
       pairCounts.set(key, (pairCounts.get(key) || 0) + 1);
     }
 
-    const pulseT = reduceMotion ? 0.5 : ((now % 2200) / 2200);
+    const PULSE_SPEED = 90;    // Constant world-space velocity (px / sec) across all edges
+    const PULSE_SPACING = 220; // Uniform spatial interval (px) between consecutive pulses
     const placedLabelBoxes = [];
 
     // ── Draw Edges ───────────────────────────────────────────────
@@ -3007,22 +3008,63 @@
       ctx.closePath();
       ctx.fill();
 
-      // Animated Cobalt signal pulse along active/highlighted edges (inspired by experimental hero!)
+      // Constant-velocity arc-length parameterized Cobalt signal pulses
       if (activeEdge && !reduceMotion) {
-        const u = pulseT;
-        const iu = 1 - u;
-        let px, py;
-        if (c2x !== null) {
-          px = iu * iu * iu * p0.x + 3 * iu * iu * u * c1x + 3 * iu * u * u * c2x + u * u * u * p3.x;
-          py = iu * iu * iu * p0.y + 3 * iu * iu * u * c1y + 3 * iu * u * u * c2y + u * u * u * p3.y;
-        } else {
-          px = iu * iu * p0.x + 2 * iu * u * c1x + u * u * p3.x;
-          py = iu * iu * p0.y + 2 * iu * u * c1y + u * u * p3.y;
+        const ARC_STEPS = 20;
+        const sampleX = new Array(ARC_STEPS + 1);
+        const sampleY = new Array(ARC_STEPS + 1);
+        const cumDist = new Array(ARC_STEPS + 1);
+        sampleX[0] = p0.x;
+        sampleY[0] = p0.y;
+        cumDist[0] = 0;
+
+        for (let sIdx = 1; sIdx <= ARC_STEPS; sIdx++) {
+          const u = sIdx / ARC_STEPS;
+          const iu = 1 - u;
+          let sx, sy;
+          if (c2x !== null) {
+            sx = iu * iu * iu * p0.x + 3 * iu * iu * u * c1x + 3 * iu * u * u * c2x + u * u * u * p3.x;
+            sy = iu * iu * iu * p0.y + 3 * iu * iu * u * c1y + 3 * iu * u * u * c2y + u * u * u * p3.y;
+          } else {
+            sx = iu * iu * p0.x + 2 * iu * u * c1x + u * u * p3.x;
+            sy = iu * iu * p0.y + 2 * iu * u * c1y + u * u * p3.y;
+          }
+          sampleX[sIdx] = sx;
+          sampleY[sIdx] = sy;
+          cumDist[sIdx] = cumDist[sIdx - 1] + Math.hypot(sx - sampleX[sIdx - 1], sy - sampleY[sIdx - 1]);
         }
-        ctx.beginPath();
-        ctx.arc(px, py, 3.0, 0, Math.PI * 2);
-        ctx.fillStyle = colAccent;
-        ctx.fill();
+
+        const totalArc = cumDist[ARC_STEPS];
+        if (totalArc > 18) {
+          const phasePx = (Math.abs(e.id) * 67.3) % PULSE_SPACING;
+          const firstDist = ((now * 0.001 * PULSE_SPEED) + phasePx) % PULSE_SPACING;
+          let segCursor = 0;
+
+          ctx.fillStyle = colAccent;
+          for (let d = firstDist; d < totalArc; d += PULSE_SPACING) {
+            while (segCursor < ARC_STEPS - 1 && cumDist[segCursor + 1] < d) {
+              segCursor++;
+            }
+            const segLen = Math.max(0.0001, cumDist[segCursor + 1] - cumDist[segCursor]);
+            const frac = (d - cumDist[segCursor]) / segLen;
+            const px = sampleX[segCursor] + (sampleX[segCursor + 1] - sampleX[segCursor]) * frac;
+            const py = sampleY[segCursor] + (sampleY[segCursor + 1] - sampleY[segCursor]) * frac;
+            const fade = Math.max(0, Math.min(1, d / 16, (totalArc - d) / 16));
+
+            if (fade > 0.02) {
+              ctx.globalAlpha = 0.22 * fade;
+              ctx.beginPath();
+              ctx.arc(px, py, 4.6, 0, Math.PI * 2);
+              ctx.fill();
+
+              ctx.globalAlpha = 0.96 * fade;
+              ctx.beginPath();
+              ctx.arc(px, py, 2.5, 0, Math.PI * 2);
+              ctx.fill();
+            }
+          }
+          ctx.globalAlpha = 1.0;
+        }
       }
 
       // Smart Decluttered Relationship Pill

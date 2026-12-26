@@ -180,6 +180,10 @@ recover it on disk.
 - `serialize()` - Return the whole database as bytes
 - `backup(dest_path)` - Write a standalone online hot backup to `dest_path` without closing the database or blocking concurrent readers; returns `BackupStats`
 - `fork()` - Create an instant Copy-on-Write writable in-memory fork of the database without copying pages upfront
+- `diff(base)` - Compute a structured delta dictionary (`is_empty`, `summary`, added/modified/deleted nodes and edges) of this database relative to `base`
+- `merge_fork(fork)` - Atomically merge committed mutations from `fork` into this database inside a single ACID write transaction; returns `MergeStats`
+- `metrics()` / `metrics_prometheus()` / `reset_metrics()` - Export structured engine observability snapshots (storage, buffer pool, WAL, query cache, 20-bucket microsecond latency histograms, stream consumer lag, slow queries) or Prometheus/OpenMetrics text
+- `set_slow_query_threshold_us(threshold_us)` / `clear_slow_queries()` - Configure (`0` captures every query) or clear the 32-entry slow-query flight recorder
 - `personalized_pagerank(seeds, *, damping=0.85, epsilon=1e-4, max_hops=3, max_results=50, max_pushes=50_000, penalize_hubs=False, active_only=False, as_of_ms=None)` - Forward-Push Local Personalized PageRank returning `list[PprNode]` (also available on `Transaction`)
 - `retrieve_context(*, query=None, fts_label=None, fts_prop=None, query_vector=None, vector_label=None, vector_prop=None, use_hash_embed=False, seeds=None, damping=0.85, epsilon=1e-4, max_hops=2, max_nodes=25, max_tokens=2000, penalize_hubs=True, active_only=False, as_of_ms=None)` - One-call hybrid BM25 + HNSW vector + RRF + Local PPR token-budgeted GraphRAG context retrieval returning `ContextResult` (also available on `Transaction`)
 - `auto_embed(label, text_property, *, vector_property=None, dimensions=128, metric="cosine", embedder=None, ...)` - Build a reactive `AutoEmbedder` (`backfill()`, `step()`, `drain()`, `start()`/`stop()`) keeping a scoped vector index synchronized with text mutations over `__lattice_changes`

@@ -59,6 +59,10 @@ Requires JDK 21+. See [bindings/java/README.md](bindings/java/README.md) for the
 See [bindings/go/README.md](bindings/go/README.md) for the current cgo workflow. The default consumer path uses installed `pkg-config` metadata; in-repo development can use `-tags repolocal` against `zig-out/lib`.
 There is also a runnable graph/vector/text retrieval example in [examples/go](examples/go).
 
+**Swift (macOS & iOS)**
+
+Build a universal `LatticeDBCore.xcframework` with `./scripts/build_xcframework.sh` for consumption by the Swift 6 client (`latticedb-swift`).
+
 Version 0.5 moved embedding helpers into dedicated modules and subpackages. See [docs/client_api_migration.md](docs/client_api_migration.md) for the preferred imports and current compatibility aliases.
 
 ## Start Here
@@ -349,7 +353,12 @@ these measurements.
 - Single-file storage with write-ahead log for crash recovery, tested by cutting
   the power at every sync point of a simulated disk
 - Parallel multi-core in-process readers (`RwLock`) alongside a single serialized writer
-- Packed `LPR1` batch query FFI eliminating per-row/per-cell FFI round-trips across Python, TypeScript, Go, and Java, with non-blocking worker-thread query execution in Node.js
+- Packed `LPR1` batch query FFI eliminating per-row/per-cell FFI round-trips across Python, TypeScript, Go, Java, and Swift, with non-blocking worker-thread query execution in Node.js
+- Scoped per-`(Label, property)` two-tier `VSQ8` + exact `f32` HNSW vector indexes alongside declarative `AutoEmbedder` pipelines
+- Forward-Push Local Personalized PageRank and one-call token-budgeted GraphRAG `retrieveContext` (plus Cypher `CALL db.retrieveContext`, `CALL algo.ppr`, `CALL algo.shortestPath`, and `CALL db.metrics`)
+- Instant Copy-on-Write in-memory database branching (`db.fork()`), structural `diff()`, and atomic ACID `mergeFork()`
+- Embedded `lattice studio` visual graph & GraphRAG workbench (with Prometheus `GET /metrics` and Slow-Query Flight Recorder) and zero-dependency `lattice mcp` server
+- Built-in microsecond latency histograms, stream consumer-lag tracking, and `lattice metrics` CLI exporter
 - Reactive `ChangefeedWorker` in Python, TypeScript, Go, and Java with durable consumer offsets, atomic batch enrichment + checkpointing, and `ignore_properties` feedback-loop prevention
 - `lattice check` verifies page checksums plus two-tier `VSQ8`, `VOF1` overflow `f32`, and HNSW vector integrity; `lattice compact` upgrades older vector databases with a `VSQ8` hot tier online
 - Choose per database whether a commit waits for the disk (`sync_mode`), and on

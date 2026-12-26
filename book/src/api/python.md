@@ -470,14 +470,25 @@ ctx = db.retrieve_context(
 )
 print(ctx.rendered_text, ctx.estimated_tokens)
 
-# 2. Instant zero-page-copy writable database fork for speculative agent rollouts
+# 2. Instant zero-page-copy writable database fork, diff, and atomic merge
 with db.fork() as branch:
     branch.query("CREATE (:Experiment {status: 'candidate'})")
+    delta = branch.diff(db)
+    if not delta["is_empty"]:
+        merged = db.merge_fork(branch)
+        print(merged.nodes_added, merged.edges_added)
 
 # 3. Reactive AutoEmbedder pipeline over __lattice_changes
 embedder = db.auto_embed("Doc", "body", vector_property="body_vec", dimensions=64)
 embedder.backfill()
 embedder.drain()
+
+# 4. Built-in observability metrics, Prometheus export, and slow-query flight recorder
+db.set_slow_query_threshold_us(1_000)
+snap = db.metrics()
+prom = db.metrics_prometheus()
+db.clear_slow_queries()
+db.reset_metrics()
 ```
 
 ## Supported Property Types

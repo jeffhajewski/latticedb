@@ -28,6 +28,7 @@
 # Guides
 
 - [Building a RAG System](./guides/rag-system.md)
+- [GraphRAG, Branching, and Studio](./guides/branching-and-graphrag.md)
 - [Knowledge Graph Modeling](./guides/knowledge-graph.md)
 - [Working with Embeddings](./guides/embeddings.md)
 - [Full-Text Search](./guides/full-text-search.md)
@@ -35,6 +36,7 @@
 - [Upgrading to Format 5](./guides/upgrading-to-format-5.md)
 - [Durable Streams](./guides/durable-streams.md)
 - [The Changefeed](./guides/changefeed.md)
+- [Observability and Metrics](./guides/observability.md)
 - [Data Export](./guides/data-export.md)
 - [RDF: Turtle and N-Triples](./guides/rdf.md)
 - [Transactions and Durability](./guides/transactions.md)

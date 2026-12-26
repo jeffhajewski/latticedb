@@ -219,6 +219,10 @@ Node IDs, edge IDs and stream sequence numbers are `bigint`.
 - `await db.setAutoCheckpoint(maxWalFrames, minIntervalMs = 0)` - Set when commits checkpoint from now on; `0` frames switches automatic checkpoints off
 - `await db.backup(destPath)` - Write a standalone online hot backup asynchronously on a worker thread without closing the database or blocking concurrent readers; resolves to `BackupStats`
 - `await db.fork()` - Create an instant Copy-on-Write writable in-memory fork of the database without copying pages upfront
+- `await db.diff(base)` - Compute a structured `GraphDiff` of this database relative to `base`
+- `await db.mergeFork(fork)` - Atomically merge committed mutations from `fork` into this database; resolves to `MergeStats`
+- `await db.metrics()` / `await db.metricsPrometheus()` / `await db.resetMetrics()` - Export structured `DatabaseMetrics` snapshots (storage, buffer pool, WAL, microsecond latency histograms, stream consumer lag, slow queries) or Prometheus/OpenMetrics exposition text
+- `await db.setSlowQueryThresholdUs(thresholdUs)` / `await db.clearSlowQueries()` - Configure (`0` captures every query) or clear the bounded slow-query flight recorder
 - `await db.personalizedPageRank(seeds, options?)` - Forward-Push Local Personalized PageRank resolving to `PprNode[]` (also available on `Transaction`)
 - `await db.retrieveContext(options?)` - One-call hybrid BM25 + HNSW vector + RRF + Local PPR token-budgeted GraphRAG context retrieval resolving to `ContextResult` (also available on `Transaction`)
 - `db.autoEmbed(label, textProperty, options?)` - Build a reactive `AutoEmbedder` (`backfill()`, `step()`, `drain()`, `start()`/`stop()`) keeping a scoped vector index synchronized with text mutations over `__lattice_changes`

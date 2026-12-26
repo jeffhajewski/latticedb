@@ -1083,7 +1083,19 @@ lattice studio memory.ltdb --create --port=8080
 lattice studio snapshot.lattice --read-only
 ```
 
-Studio combines an interactive 60fps Canvas2D property-graph workbench (force-directed and radial layouts, double-click 1-hop neighborhood expansion, Shift+Click shortest path, k-NN vector similarity halos, and Personalized PageRank spreading-activation overlays), a Cypher editor with visual `EXPLAIN`/`PROFILE` operator pipelines, an Entity & Vector Waveform Sparkline Inspector, a GraphRAG Context Lab, a Schema & Index explorer, and a live `__lattice_changes` SSE event tape.
+Studio combines an interactive 60fps Canvas2D property-graph workbench (hierarchy, force-directed, and radial layouts, double-click 1-hop neighborhood expansion, Shift+Click shortest path, k-NN vector similarity halos, and Personalized PageRank spreading-activation overlays), a Cypher editor with visual `EXPLAIN`/`PROFILE` operator pipelines, an Entity & Vector Waveform Sparkline Inspector, a GraphRAG Context Lab, a Schema & Index explorer, a live `__lattice_changes` SSE event tape, and a real-time **Observability & Engine** console (rolling 1.5s latency/hit-ratio sparklines, stream consumer-lag monitor, Slow-Query Flight Recorder with 1-click **Profile in Workbench**, and a scrape-ready Prometheus/OpenMetrics endpoint at `GET /metrics`).
+
+### Engine Telemetry (`lattice metrics`)
+
+`lattice metrics <path>` prints a snapshot of graph counts, page/disk I/O, buffer pool hit ratio, WAL LSNs, query/index counters, stream consumer lag, and microsecond latency histograms:
+
+```bash
+lattice metrics social.lattice
+lattice metrics social.lattice --format=json
+lattice metrics social.lattice --format=prometheus
+```
+
+See [Observability and Metrics](../guides/observability.md) for Prometheus scraping and programmatic telemetry APIs.
 
 ## Every command at a glance
 
@@ -1107,8 +1119,9 @@ Studio combines an interactive 60fps Canvas2D property-graph workbench (force-di
 | `types <path>` | List edge types and their counts |
 | `schema <path>` | Show the shape of the data |
 | `count <path>` | Show node and edge totals |
+| `metrics <path>` | Export storage, buffer pool, WAL, stream lag, and latency metrics (`table`, `json`, `csv`, `prometheus`) |
 | `mcp <path>` | Run a zero-dependency Model Context Protocol (MCP) server over stdio |
-| `studio <path>` | Launch the embedded local visual graph, Cypher, and GraphRAG inspector |
+| `studio <path>` | Launch the embedded local visual graph, Cypher, GraphRAG, and Prometheus `/metrics` inspector |
 | `update` | Update your LatticeDB installation |
 | `version` | Print the version and file format version |
 | `help` | Show usage |

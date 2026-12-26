@@ -13,6 +13,7 @@ Use this path if you want the fastest route to a working example:
 | TypeScript | Node.js services and tooling | [../bindings/typescript/README.md](../bindings/typescript/README.md) |
 | Go | cgo-backed native client | [../bindings/go/README.md](../bindings/go/README.md) |
 | Java | JVM applications using JNI | [../bindings/java/README.md](../bindings/java/README.md) |
+| Swift | macOS & iOS apps via `LatticeDBCore.xcframework` | `./scripts/build_xcframework.sh` + `latticedb-swift` |
 
 For a larger graph/vector/text demo, see [../examples/README.md](../examples/README.md).
 
@@ -61,6 +62,13 @@ Verify page checksums and two-tier vector / HNSW index integrity:
 
 ```bash
 $LATTICE check /tmp/lattice-quickstart.lattice
+```
+
+Inspect engine metrics or launch the embedded visual workbench:
+
+```bash
+$LATTICE metrics /tmp/lattice-quickstart.lattice
+$LATTICE studio /tmp/lattice-quickstart.lattice --open
 ```
 
 ## Notes on Install Workflows

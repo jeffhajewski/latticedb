@@ -31,7 +31,7 @@ RETURN friend.name
 | UNION / UNION ALL | Combine the rows of queries with the same columns |
 | FOREACH | Run `CREATE`, `SET`, `MERGE`, `DELETE`, `REMOVE` or a nested `FOREACH` for each element of a list |
 | [CALL { }](./with.md#subqueries-call--) | Run a subquery once for each row |
-| CALL db.labels() | List the catalog: `db.labels()`, `db.relationshipTypes()`, `db.propertyKeys()`, `db.indexes()` |
+| CALL db.* / algo.* | Built-in catalog, observability, graph algorithm, and GraphRAG procedures (see below) |
 | ORDER BY | Sort results, with `NULLS FIRST` or `NULLS LAST` |
 | LIMIT | Limit number of results |
 | SKIP | Skip first N results |
@@ -56,7 +56,7 @@ MATCH (a:Person {name: "Alice"})
 FOREACH (tag IN ["admin", "owner"] | CREATE (a)-[:HAS]->(:Tag {name: tag}))
 ```
 
-A `CALL` of a catalog procedure that is the whole query returns its columns;
+A `CALL` of a built-in procedure that is the whole query returns its columns;
 inside a larger query it names them with `YIELD`:
 
 ```cypher
@@ -64,9 +64,20 @@ CALL db.labels() YIELD label
 RETURN label ORDER BY label
 ```
 
-`CALL db.indexes()` lists every declared property index, full-text index, and
-vector index (`type` is `"property"`, `"fulltext"`, or `"vector"`, with
-`encoding` set to `"hnsw_sq8_f32"` or `"hnsw_f32"` for vector indexes).
+### Built-in Procedures (`CALL`)
+
+| Procedure | Yielded Columns | Description |
+|-----------|-----------------|-------------|
+| `CALL db.labels()` | `label` | Every node label currently present in the graph |
+| `CALL db.relationshipTypes()` | `relationshipType` | Every relationship type currently present in the graph |
+| `CALL db.propertyKeys()` | `propertyKey` | Every distinct property key present on any node or relationship |
+| `CALL db.indexes()` | `type`, `entityType`, `labelOrType`, `property`, `encoding` | Every declared `property`, `fulltext`, and `vector` (`hnsw_sq8_f32` / `hnsw_f32`) index |
+| `CALL db.metrics()` | `name`, `category`, `value` | Live storage, buffer pool, WAL, transaction, query cache, stream, and microsecond latency metrics |
+| `CALL algo.ppr(seeds[, options])` | `node`, `nodeId`, `score`, `hop`, `isSeed` | Forward-Push Local Personalized PageRank from a seed node, node ID, or list (`{damping, epsilon, maxHops, maxResults, penalizeHubs}`) |
+| `CALL algo.shortestPath(source, target[, options])` | `step`, `node`, `nodeId`, `edge`, `edgeId`, `relationshipType` | Unweighted BFS shortest path (`{maxHops, direction: 'outgoing' \| 'incoming' \| 'both', relationshipType}`) |
+| `CALL db.retrieveContext(queryText[, options])` | `rank`, `node`, `nodeId`, `score`, `hop`, `isSeed`, `renderedText`, `estimatedTokens` | One-call hybrid BM25 + HNSW vector + RRF + Local PPR token-budgeted GraphRAG retrieval (`{maxHops, maxNodes, maxTokens, useHashEmbed, ftsLabel, ftsProperty, vectorLabel, vectorProperty, seeds, penalizeHubs, activeOnly, asOfMs}`) |
+
+Yielded `node` and `edge` variables bind as first-class graph entities, so downstream `WHERE` and `RETURN` expressions can project `node.title`, `labels(node)`, `id(node)`, and `type(edge)` directly.
 
 ### Plan Inspection (`EXPLAIN` and `PROFILE`)
 
@@ -115,8 +126,8 @@ with an error that names it:
   `WHERE NOT r:KNOWS`
 - `WHERE` inside a pattern, as in `(n WHERE n.age > 30)`
 - writing inside `EXISTS { }`, `COUNT { }` or `COLLECT { }`
-- `CALL { } IN TRANSACTIONS`, `OPTIONAL CALL`, and procedures other than the
-  four catalog procedures above
+- `CALL { } IN TRANSACTIONS`, `OPTIONAL CALL`, and user-defined procedures other
+  than the built-in `db.*` and `algo.*` procedures above
 - `LOAD CSV`; import files with `lattice import` or through the API
 - type predicates (`x IS :: INTEGER`) and `||` for concatenation (use `+`)
 - schema and administration statements: `CREATE INDEX`, `CREATE CONSTRAINT`,

@@ -214,16 +214,25 @@ ContextResult ctx = db.retrieveContext(ContextOptions.defaults()
         .maxHops(2)
         .maxTokens(1500));
 
-// 2. Instant Copy-on-Write writable fork
+// 2. Instant Copy-on-Write writable fork, diff, and atomic merge
 try (Database branch = db.fork()) {
     branch.query("CREATE (:Experiment {status: 'candidate'})", Map.of());
+    String deltaJson = branch.diffJson(db);
+    MergeStats merged = db.mergeFork(branch);
 }
 
 // 3. Reactive AutoEmbedder pipeline over __lattice_changes
-AutoEmbedder auto = db.autoEmbed("Doc", "body", "body_vec", 64,
-        text -> Embedding.hashEmbed(text, 64)).build();
-auto.backfill();
+AutoEmbedder auto = db.autoEmbed("Doc", "body", 64)
+        .vectorProperty("body_vec")
+        .build();
 auto.drain();
+
+// 4. Engine observability, Prometheus export, and slow-query flight recorder
+db.setSlowQueryThresholdMicros(1_000L);
+String metricsJson = db.metricsJson();
+String promText = db.metricsPrometheus();
+db.clearSlowQueries();
+db.resetMetrics();
 ```
 
 ## Values

@@ -1167,15 +1167,47 @@ lattice_fts_search_fuzzy_txn(txn, "Document", "text", "databse", 7, /* limit */ 
 
 Results are freed the same way as their non-transactional equivalents.
 
-## Copy-on-Write Database Forking
+## Copy-on-Write Database Forking, Diff, and Merge
 
-Create an isolated writable in-memory fork of any open database in microseconds without copying pages upfront:
+Create an isolated writable in-memory fork of any open database in microseconds without copying pages upfront, inspect its structured JSON delta relative to a base database, and merge committed mutations atomically inside a single ACID write transaction:
 
 ```c
 lattice_database* branch = NULL;
 lattice_database_fork(db, &branch);
-// Writes on `branch` never affect `db`, and later mutations/close on `db` preserve branch's snapshot
+// Mutate `branch` safely in isolation...
+
+char* diff_json = NULL;
+size_t diff_len = 0;
+if (lattice_database_diff_json(branch, db, &diff_json, &diff_len) == LATTICE_OK) {
+    lattice_free_string(diff_json);
+}
+
+lattice_merge_stats merge_stats;
+lattice_database_merge_fork(db, branch, &merge_stats);
 lattice_close(branch);
+```
+
+## Engine Observability, Prometheus Export & Slow-Query Flight Recorder
+
+Export structured JSON metrics, standard Prometheus/OpenMetrics (`0.0.4`) exposition text, and control the bounded 32-entry slow-query flight recorder:
+
+```c
+lattice_database_set_slow_query_threshold_us(db, 1000); // > 1 ms (0 captures all)
+
+char* metrics_json = NULL;
+size_t metrics_len = 0;
+if (lattice_database_metrics_json(db, &metrics_json, &metrics_len) == LATTICE_OK) {
+    lattice_free_string(metrics_json);
+}
+
+char* prom_text = NULL;
+size_t prom_len = 0;
+if (lattice_database_metrics_prometheus(db, &prom_text, &prom_len) == LATTICE_OK) {
+    lattice_free_string(prom_text);
+}
+
+lattice_database_clear_slow_queries(db);
+lattice_database_metrics_reset(db);
 ```
 
 ## Local Personalized PageRank & GraphRAG Context Retrieval

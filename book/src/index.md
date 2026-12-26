@@ -29,8 +29,8 @@ LIMIT 10
 - MERGE, WITH, UNWIND, aggregations (`count`, `sum`, `avg`, `min`, `max`, `collect`)
 
 **Vector Search**
-- HNSW approximate nearest neighbor, with `ef_search` tunable per query
-- Built-in hash embeddings or HTTP client for Ollama/OpenAI
+- Database-wide and scoped per-`(Label, property)` two-tier `VSQ8` + exact `f32` HNSW indexes with zero recall loss
+- Built-in hash embeddings, HTTP client for Ollama/OpenAI, and declarative `AutoEmbedder` pipelines
 - Batch insert for bulk loading
 
 **Full-Text Search**
@@ -38,20 +38,23 @@ LIMIT 10
 - One query language everywhere: `OR`, `-exclusions`, `"phrases"`, `prefix*` and `fuzzy~`
 - Fuzzy search with configurable Levenshtein distance
 
-**Cypher Query Language**
+**Cypher Query Language & GraphRAG**
 - MATCH, OPTIONAL MATCH, WHERE, RETURN, CREATE, DELETE, SET, REMOVE, FOREACH
-- ORDER BY, LIMIT, SKIP, DETACH DELETE, UNION, CASE, `CALL { }` subqueries
+- ORDER BY, LIMIT, SKIP, DETACH DELETE, UNION, CASE, `CALL { }` subqueries, `EXPLAIN` and `PROFILE`
+- Built-in procedures: `CALL db.labels()`, `db.relationshipTypes()`, `db.propertyKeys()`, `db.indexes()`, `db.metrics()`, `db.retrieveContext()`, `algo.ppr()`, and `algo.shortestPath()`
 - Named paths, `shortestPath`, list and pattern comprehensions, `EXISTS`, `COUNT` and `COLLECT` subqueries
-- Vector distance operator: `<=>`
-- Full-text search operator: `@@`
+- Vector distance operator (`<=>`), full-text search operator (`@@`), and Reciprocal Rank Fusion (`rrf()`)
 - Parameters: `$name`
 
-**Operations**
-- Single-file storage with write-ahead log for crash recovery
-- Durable streams and semantic graph changefeeds, with a retention policy for the changefeed
+**Operations, Branching & Tooling**
+- Single-file storage with write-ahead log for crash recovery and non-blocking online hot backups (`db.backup`)
+- Instant Copy-on-Write in-memory branching (`db.fork()`), structural `diff()`, and atomic ACID `mergeFork()`
+- Embedded `lattice studio` visual workbench (with Prometheus `GET /metrics`) and `lattice mcp` server
+- Built-in microsecond latency histograms, slow-query flight recorder, and stream consumer-lag telemetry
+- Durable streams and semantic graph changefeeds, with configurable retention policies and `ChangefeedWorker`
 - Import and export JSON, JSONL, CSV and RDF (Turtle, N-Triples)
 - Zero configuration — open a file and start working
-- Clean C API; Python, TypeScript, Go, and Java bindings wrap it
+- Clean C API and Apple `XCFramework`; Python, TypeScript, Go, Java, and Swift bindings wrap it
 
 ## Use Cases
 

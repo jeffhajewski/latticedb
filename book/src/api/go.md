@@ -477,6 +477,20 @@ auto, err := db.AutoEmbed(latticedb.AutoEmbedOptions{
 })
 _, err = auto.Backfill(0)
 _, err = auto.Drain(0)
+
+// 4. Fork diff / atomic merge & engine observability
+branch, err := db.Fork()
+defer branch.Close()
+_, _ = branch.Query("CREATE (:Experiment {status: 'candidate'})", nil)
+delta, err := branch.Diff(db)
+if !delta.IsEmpty {
+    stats, _ := db.MergeFork(branch)
+    _ = stats.NodesAdded
+}
+_ = db.SetSlowQueryThresholdMicros(1000)
+metricsSnap, err := db.Metrics()
+promText, err := db.MetricsPrometheus()
+_, _ = metricsSnap, promText
 ```
 
 ## Errors

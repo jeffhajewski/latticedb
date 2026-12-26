@@ -525,18 +525,31 @@ const ctx = await db.retrieveContext({
 });
 console.log(ctx.renderedText, ctx.estimatedTokens);
 
-// 2. Instant zero-page-copy writable database fork for speculative agent rollouts
+// 2. Instant zero-page-copy writable database fork, diff, and atomic merge
 const branch = await db.fork();
 await branch.query("CREATE (:Experiment {status: 'candidate'})");
+const delta = await branch.diff(db);
+if (!delta.is_empty) {
+  const merged = await db.mergeFork(branch);
+  console.log(merged.nodesAdded, merged.edgesAdded);
+}
 await branch.close();
 
 // 3. Reactive AutoEmbedder pipeline over __lattice_changes
-const embedder = db.autoEmbed("Doc", "body", {
+const embedder = await db.autoEmbed({
+  label: "Doc",
+  sourceProperty: "body",
   vectorProperty: "body_vec",
   dimensions: 64,
 });
-await embedder.backfill();
 await embedder.drain();
+
+// 4. Engine observability, Prometheus export, and slow-query flight recorder
+await db.setSlowQueryThresholdUs(1000);
+const snap = await db.metrics();
+const prom = await db.metricsPrometheus();
+await db.clearSlowQueries();
+await db.resetMetrics();
 ```
 
 ## Error Handling

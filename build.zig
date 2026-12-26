@@ -201,7 +201,9 @@ pub fn build(b: *std.Build) void {
 
     // Build steps
     const lib_step = b.step("lib", "Build static library only");
-    lib_step.dependOn(&lib.step);
+    const install_lib = b.addInstallArtifact(lib, .{});
+    lib_step.dependOn(&install_lib.step);
+    lib_step.dependOn(&install_header.step);
 
     const shared_step = b.step("shared", "Build shared library (for Python bindings)");
     const install_shared = b.addInstallArtifact(shared_lib, .{});

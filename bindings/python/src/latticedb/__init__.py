@@ -78,7 +78,7 @@ def version() -> str:
         return cast(str, result.decode("utf-8"))
     return __version__
 
-__version__ = "0.20.0"
+__version__ = "0.21.0"
 
 # Deprecated compatibility alias for latticedb.embedding.EmbeddingApiFormat.
 EmbeddingApiFormat = _EmbeddingApiFormat

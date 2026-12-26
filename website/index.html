@@ -724,40 +724,40 @@ footer .footer-links {
 <!-- Release Notes -->
 <section class="release-notes">
   <div class="container">
-    <h2>What's new in 0.20.0</h2>
-    <p class="caption">Two-tier quantized vector search with zero recall loss, a cost-based hybrid Cypher planner, parallel readers, and reactive changefeed workers.</p>
+    <h2>What's new in 0.21.0</h2>
+    <p class="caption">Embedded Lattice Studio &amp; MCP server, one-call hybrid GraphRAG with Personalized PageRank, Copy-on-Write fork/diff/merge, and Prometheus observability.</p>
     <div class="release-grid">
       <div class="release-card">
-        <h3>Two-Tier Vector Search</h3>
+        <h3>Studio, MCP &amp; Observability</h3>
         <ul>
-          <li>Hot <code>VSQ8</code> pages cut the HNSW working set ~4&times;</li>
-          <li>4-way SIMD integer traversal + exact <code>f32</code> rescoring</li>
-          <li>Analytical lower bounds keep recall loss at zero</li>
-          <li><code>lattice check</code> verifies both tiers; <code>compact</code> backfills</li>
+          <li><code>lattice studio</code> visual graph workbench &amp; Context Lab</li>
+          <li><code>lattice mcp</code> zero-dependency stdio agent memory server</li>
+          <li>Lock-free &micro;s latency histograms &amp; slow-query flight recorder</li>
+          <li><code>GET /metrics</code> Prometheus scrape &amp; <code>CALL db.metrics()</code></li>
         </ul>
       </div>
       <div class="release-card">
-        <h3>Hybrid Planner &amp; Profiling</h3>
+        <h3>GraphRAG &amp; Scoped Vectors</h3>
         <ul>
-          <li><code>EXPLAIN</code> and <code>PROFILE</code> inspect live operator plans</li>
-          <li>Built-in <code>rrf()</code> Reciprocal Rank Fusion for hybrid RAG</li>
-          <li>Cardinality-based anchor selection across <code>&lt;=&gt;</code>, <code>@@</code>, and indexes</li>
-          <li><code>O(V + E)</code> reachability fast path for <code>DISTINCT</code> variable-length hops</li>
+          <li>Sub-ms Forward-Push Local Personalized PageRank (<code>algo.ppr</code>)</li>
+          <li>One-call token-budgeted <code>retrieveContext</code> fusing BM25 + HNSW + RRF</li>
+          <li>Scoped per-<code>(Label, prop)</code> two-tier <code>VSQ8</code> + <code>f32</code> HNSW indexes</li>
+          <li>Declarative <code>AutoEmbedder</code> pipelines over <code>__lattice_changes</code></li>
         </ul>
       </div>
       <div class="release-card">
-        <h3>Parallel Readers &amp; Bindings</h3>
+        <h3>CoW Branching &amp; Apple Swift</h3>
         <ul>
-          <li>Multi-core concurrent readers via database-level <code>RwLock</code></li>
-          <li>Packed <code>LPR1</code> single-buffer batch query FFI in all bindings</li>
-          <li>Worker-thread non-blocking <code>query()</code> in TypeScript</li>
-          <li>Reactive <code>ChangefeedWorker</code> in Python, TypeScript, Go, and Java</li>
+          <li>Microsecond zero-page-copy <code>db.fork()</code> sandbox branching</li>
+          <li>Horizon-aware structural <code>diff()</code> &amp; atomic ACID <code>mergeFork()</code></li>
+          <li>Non-blocking online hot <code>db.backup()</code> while readers stay live</li>
+          <li>Universal <code>LatticeDBCore.xcframework</code> for Swift 6 on macOS &amp; iOS</li>
         </ul>
       </div>
     </div>
     <p class="release-meta">
-      0.20.0 follows 0.19.1. No file format change and no migration.
-      <a href="https://github.com/jeffhajewski/latticedb/blob/main/docs/release_notes_0.20.0.md">Read the 0.20.0 release notes</a>
+      0.21.0 follows 0.20.0. No file format change and no migration.
+      <a href="https://github.com/jeffhajewski/latticedb/blob/main/docs/release_notes_0.21.0.md">Read the 0.21.0 release notes</a>
     </p>
   </div>
 </section>

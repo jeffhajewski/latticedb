@@ -1167,6 +1167,37 @@ lattice_fts_search_fuzzy_txn(txn, "Document", "text", "databse", 7, /* limit */ 
 
 Results are freed the same way as their non-transactional equivalents.
 
+## Copy-on-Write Database Forking
+
+Create an isolated writable in-memory fork of any open database in microseconds without copying pages upfront:
+
+```c
+lattice_database* branch = NULL;
+lattice_database_fork(db, &branch);
+// Writes on `branch` never affect `db`, and later mutations/close on `db` preserve branch's snapshot
+lattice_close(branch);
+```
+
+## Local Personalized PageRank & GraphRAG Context Retrieval
+
+Run sub-millisecond Forward-Push Local Personalized PageRank (`lattice_ppr` / `lattice_ppr_txn`) or one-call hybrid BM25 + HNSW vector + RRF + Local PPR token-budgeted subgraph extraction (`lattice_retrieve_context` / `lattice_retrieve_context_txn`):
+
+```c
+lattice_context_options opts = LATTICE_CONTEXT_OPTIONS_DEFAULT;
+opts.query_text = "graph retrieval architecture";
+opts.use_hash_embed = true;
+opts.max_hops = 2;
+opts.max_tokens = 1500;
+
+lattice_context_result* ctx = NULL;
+if (lattice_retrieve_context(db, &opts, &ctx) == LATTICE_OK) {
+    size_t text_len = 0;
+    const char* prompt = lattice_context_result_text(ctx, &text_len);
+    uint32_t tokens = lattice_context_result_estimated_tokens(ctx);
+    lattice_context_result_free(ctx);
+}
+```
+
 ## Query Cache
 
 ```c

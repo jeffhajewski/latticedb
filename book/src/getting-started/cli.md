@@ -1054,6 +1054,37 @@ log of counts taken over time:
 lattice count social.lattice --format=csv >> counts.csv
 ```
 
+## Agents & Visual Inspection (`mcp` and `studio`)
+
+### Model Context Protocol Server (`lattice mcp`)
+
+`lattice mcp <path>` turns any single-file database into a zero-dependency MCP JSON-RPC 2.0 server over `stdio` (supporting both newline-delimited JSON and `Content-Length` framing). When opened in writable mode, `<path>` is created automatically if it does not exist yet:
+
+```json
+{
+  "mcpServers": {
+    "memory": {
+      "command": "lattice",
+      "args": ["mcp", "/Users/you/.agent/memory.ltdb"]
+    }
+  }
+}
+```
+
+Pass `--read-only` to expose only inspection and retrieval tools (`lattice_schema`, `lattice_query`, `lattice_search`, `lattice_recall`) while blocking mutations (`lattice_remember`, `lattice_link`, `lattice_forget`, and mutating Cypher statements).
+
+### Local Visual Workbench (`lattice studio`)
+
+`lattice studio <path>` launches an embedded HTTP + Server-Sent Events (SSE) visual inspector with zero external runtime dependencies:
+
+```bash
+lattice studio social.lattice --open
+lattice studio memory.ltdb --create --port=8080
+lattice studio snapshot.lattice --read-only
+```
+
+Studio combines an interactive 60fps Canvas2D property-graph workbench (force-directed and radial layouts, double-click 1-hop neighborhood expansion, Shift+Click shortest path, k-NN vector similarity halos, and Personalized PageRank spreading-activation overlays), a Cypher editor with visual `EXPLAIN`/`PROFILE` operator pipelines, an Entity & Vector Waveform Sparkline Inspector, a GraphRAG Context Lab, a Schema & Index explorer, and a live `__lattice_changes` SSE event tape.
+
 ## Every command at a glance
 
 | Command | What it does |
@@ -1076,6 +1107,8 @@ lattice count social.lattice --format=csv >> counts.csv
 | `types <path>` | List edge types and their counts |
 | `schema <path>` | Show the shape of the data |
 | `count <path>` | Show node and edge totals |
+| `mcp <path>` | Run a zero-dependency Model Context Protocol (MCP) server over stdio |
+| `studio <path>` | Launch the embedded local visual graph, Cypher, and GraphRAG inspector |
 | `update` | Update your LatticeDB installation |
 | `version` | Print the version and file format version |
 | `help` | Show usage |

@@ -16,6 +16,9 @@ This is a cgo-backed client built on the stable C ABI. The current API supports:
 - parallel multi-core read queries across goroutines via shared `RwLock`
 - database-wide and scoped per-`(Label, property)` two-tier `VSQ8` + exact `f32` HNSW vector indexes (`CreateNodeVectorIndex`, `VectorSearchIndex`)
 - non-blocking online hot backup (`DB.Backup` -> `BackupStats`)
+- instant Copy-on-Write writable database branching (`DB.Fork`)
+- Forward-Push Local Personalized PageRank (`DB.PersonalizedPageRank`, `Tx.PersonalizedPageRank`) and token-budgeted GraphRAG context retrieval (`DB.RetrieveContext`, `Tx.RetrieveContext`)
+- declarative reactive `AutoEmbedder` pipelines (`DB.AutoEmbed` / `NewAutoEmbedder`)
 - full-text search and fuzzy search
 - bulk insertion of vector-bearing nodes
 - durable streams, graph changefeeds, and reactive `ChangefeedWorker`

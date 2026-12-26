@@ -453,6 +453,32 @@ worker, err := latticedb.NewChangefeedWorker(db, latticedb.ChangefeedWorkerOptio
 _, err = worker.Drain(0)
 ```
 
+## GraphRAG Context Retrieval, Copy-on-Write Forking, and AutoEmbedder
+
+```go
+// 1. Hybrid BM25 + Vector + RRF + Forward-Push Local PPR context retrieval
+ctxRes, err := db.RetrieveContext(latticedb.ContextOptions{
+    QueryText:    "graph memory architecture",
+    UseHashEmbed: true,
+    MaxHops:      2,
+    MaxTokens:    1500,
+})
+
+// 2. Instant Copy-on-Write writable fork
+branch, err := db.Fork()
+defer branch.Close()
+
+// 3. Reactive AutoEmbedder pipeline over __lattice_changes
+auto, err := db.AutoEmbed(latticedb.AutoEmbedOptions{
+    Label:          "Doc",
+    TextProperty:   "body",
+    VectorProperty: "body_vec",
+    Dimensions:     64,
+})
+_, err = auto.Backfill(0)
+_, err = auto.Drain(0)
+```
+
 ## Errors
 
 ```go

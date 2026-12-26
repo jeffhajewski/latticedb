@@ -204,6 +204,28 @@ the node keeps its labels and properties, and vector search no longer returns it
 Removing a vector the node does not have does nothing. Both fail with
 `ErrorCode.NOT_FOUND` for a node that does not exist.
 
+## GraphRAG Context Retrieval, Copy-on-Write Forking, and AutoEmbedder
+
+```java
+// 1. Hybrid BM25 + Vector + RRF + Forward-Push Local PPR context retrieval
+ContextResult ctx = db.retrieveContext(ContextOptions.defaults()
+        .queryText("graph memory architecture")
+        .useHashEmbed(true)
+        .maxHops(2)
+        .maxTokens(1500));
+
+// 2. Instant Copy-on-Write writable fork
+try (Database branch = db.fork()) {
+    branch.query("CREATE (:Experiment {status: 'candidate'})", Map.of());
+}
+
+// 3. Reactive AutoEmbedder pipeline over __lattice_changes
+AutoEmbedder auto = db.autoEmbed("Doc", "body", "body_vec", 64,
+        text -> Embedding.hashEmbed(text, 64)).build();
+auto.backfill();
+auto.drain();
+```
+
 ## Values
 
 | LatticeDB | Java |

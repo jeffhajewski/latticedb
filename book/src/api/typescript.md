@@ -513,6 +513,32 @@ argument. Without the setter, the `LATTICE_AUTO_CHECKPOINT_FRAMES` environment v
 - Arrays of any of these values, nested to any depth
 - Plain objects with string keys, whose values are any of these, nested to any depth
 
+## GraphRAG Context Retrieval, Copy-on-Write Forking, and AutoEmbedder
+
+```typescript
+// 1. One-call hybrid BM25 + Vector + RRF + Forward-Push Local PPR context retrieval
+const ctx = await db.retrieveContext({
+  queryText: "graph memory architecture",
+  useHashEmbed: true,
+  maxHops: 2,
+  maxTokens: 1500,
+});
+console.log(ctx.renderedText, ctx.estimatedTokens);
+
+// 2. Instant zero-page-copy writable database fork for speculative agent rollouts
+const branch = await db.fork();
+await branch.query("CREATE (:Experiment {status: 'candidate'})");
+await branch.close();
+
+// 3. Reactive AutoEmbedder pipeline over __lattice_changes
+const embedder = db.autoEmbed("Doc", "body", {
+  vectorProperty: "body_vec",
+  dimensions: 64,
+});
+await embedder.backfill();
+await embedder.drain();
+```
+
 ## Error Handling
 
 ```typescript

@@ -458,6 +458,28 @@ page and leaves the log, and `"truncate"` (the default) also empties it.
 `wal_truncated`; `set_auto_checkpoint` takes `min_interval_ms` as well.
 Without the setter, the `LATTICE_AUTO_CHECKPOINT_FRAMES` environment variable sets the frame count; without either, the log may grow to an eighth of the page cache, from 1000 frames up to 64 MB (3,200 frames with the default 100 MB cache). A larger interval means fewer pauses, each longer, a longer `-wal` file and more to replay after a crash; see [Checkpointing](../configuration/durability.md#checkpointing).
 
+## GraphRAG Context Retrieval, Copy-on-Write Forking, and AutoEmbedder
+
+```python
+# 1. One-call hybrid BM25 + Vector + RRF + Forward-Push Local PPR context retrieval
+ctx = db.retrieve_context(
+    query="graph memory architecture",
+    use_hash_embed=True,
+    max_hops=2,
+    max_tokens=1500,
+)
+print(ctx.rendered_text, ctx.estimated_tokens)
+
+# 2. Instant zero-page-copy writable database fork for speculative agent rollouts
+with db.fork() as branch:
+    branch.query("CREATE (:Experiment {status: 'candidate'})")
+
+# 3. Reactive AutoEmbedder pipeline over __lattice_changes
+embedder = db.auto_embed("Doc", "body", vector_property="body_vec", dimensions=64)
+embedder.backfill()
+embedder.drain()
+```
+
 ## Supported Property Types
 
 - `None` - Null value. A property is never stored as `None`: writing one removes the property (see `set_property`). `None` inside a list or a map is kept

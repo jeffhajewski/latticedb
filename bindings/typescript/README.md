@@ -218,6 +218,10 @@ Node IDs, edge IDs and stream sequence numbers are `bigint`.
 - `await db.checkpoint(mode = 'truncate')` - Fold the log into the database file now; resolves to `CheckpointStats` (see [Checkpoints](#checkpoints))
 - `await db.setAutoCheckpoint(maxWalFrames, minIntervalMs = 0)` - Set when commits checkpoint from now on; `0` frames switches automatic checkpoints off
 - `await db.backup(destPath)` - Write a standalone online hot backup asynchronously on a worker thread without closing the database or blocking concurrent readers; resolves to `BackupStats`
+- `await db.fork()` - Create an instant Copy-on-Write writable in-memory fork of the database without copying pages upfront
+- `await db.personalizedPageRank(seeds, options?)` - Forward-Push Local Personalized PageRank resolving to `PprNode[]` (also available on `Transaction`)
+- `await db.retrieveContext(options?)` - One-call hybrid BM25 + HNSW vector + RRF + Local PPR token-budgeted GraphRAG context retrieval resolving to `ContextResult` (also available on `Transaction`)
+- `db.autoEmbed(label, textProperty, options?)` - Build a reactive `AutoEmbedder` (`backfill()`, `step()`, `drain()`, `start()`/`stop()`) keeping a scoped vector index synchronized with text mutations over `__lattice_changes`
 - `await db.cacheClear()` - Clear the query cache
 - `await db.cacheStats()` - Get cache hit/miss statistics
 - `db.isOpen()` - Check if database is open

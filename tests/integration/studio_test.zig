@@ -14,12 +14,12 @@ fn cleanupStudioDb(path: []const u8) void {
     } else |_| {}
 }
 
-fn readListeningPort(child: *std.process.Child) !u16 {
+fn readListeningPortFromFile(file: std.Io.File) !u16 {
     var line_buf: [512]u8 = undefined;
     var len: usize = 0;
     while (len < line_buf.len) {
         var one: [1]u8 = undefined;
-        const n = try child.stdout.?.readStreaming(io, &.{&one});
+        const n = try file.readStreaming(io, &.{&one});
         if (n == 0) return error.UnexpectedEof;
         if (one[0] == '\n') break;
         line_buf[len] = one[0];
@@ -31,6 +31,23 @@ fn readListeningPort(child: *std.process.Child) !u16 {
     var end_idx = start_idx;
     while (end_idx < line.len and std.ascii.isDigit(line[end_idx])) : (end_idx += 1) {}
     return try std.fmt.parseInt(u16, line[start_idx..end_idx], 10);
+}
+
+fn readListeningPort(child: *std.process.Child) !u16 {
+    return readListeningPortFromFile(child.stdout.?);
+}
+
+fn readLineAllocFromFile(allocator: std.mem.Allocator, file: std.Io.File) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    while (true) {
+        var one: [1]u8 = undefined;
+        const n = try file.readStreaming(io, &.{&one});
+        if (n == 0) return error.UnexpectedEof;
+        if (one[0] == '\n') break;
+        if (one[0] != '\r') try out.append(allocator, one[0]);
+    }
+    return try out.toOwnedSlice(allocator);
 }
 
 fn httpCall(
@@ -242,4 +259,72 @@ test "studio cli: serves embedded UI and HTTP API over loopback TCP in writable 
         defer allocator.free(blocked);
         try std.testing.expect(std.mem.startsWith(u8, blocked, "HTTP/1.1 403 Forbidden"));
     }
+}
+
+test "mcp --studio-port=0: co-hosts live Studio HTTP inspector alongside stdio MCP without stdout pollution" {
+    const allocator = std.testing.allocator;
+    const path = "/tmp/lattice_mcp_cohosted_studio.ltdb";
+    cleanupStudioDb(path);
+    defer cleanupStudioDb(path);
+
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ build_options.cli_path, "mcp", path, "--studio-port=0" },
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    var waited = false;
+    defer if (!waited) child.kill(io);
+
+    // Studio banner MUST arrive on stderr, leaving stdout pure JSON-RPC.
+    const port = try readListeningPortFromFile(child.stderr.?);
+    try std.testing.expect(port > 0);
+
+    var wbuf: [4096]u8 = undefined;
+    var stdin_writer = child.stdin.?.writerStreaming(io, &wbuf);
+    const mcp_in = &stdin_writer.interface;
+
+    // 1. Initialize MCP over stdio and remember an agent memory
+    try mcp_in.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}\n");
+    try mcp_in.writeAll("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"lattice_remember\",\"arguments\":{\"key\":\"arch.storage\",\"text\":\"Co-hosted MCP and Studio share one Database handle\",\"kind\":\"fact\"}}}\n");
+    try mcp_in.flush();
+
+    const init_resp = try readLineAllocFromFile(allocator, child.stdout.?);
+    defer allocator.free(init_resp);
+    try std.testing.expect(std.mem.startsWith(u8, init_resp, "{\"jsonrpc\":\"2.0\",\"id\":1,"));
+
+    const rem_resp = try readLineAllocFromFile(allocator, child.stdout.?);
+    defer allocator.free(rem_resp);
+    try std.testing.expect(std.mem.indexOf(u8, rem_resp, "Co-hosted MCP and Studio share one Database handle") != null);
+
+    // 2. Studio HTTP immediately sees the MCP write on the same live database without lock contention
+    const sub = try httpCall(allocator, port, "GET", "/api/subgraph?limit=50", "");
+    defer allocator.free(sub);
+    try std.testing.expect(std.mem.startsWith(u8, sub, "HTTP/1.1 200 OK"));
+    try std.testing.expect(std.mem.indexOf(u8, sub, "Co-hosted MCP and Studio share one Database handle") != null);
+
+    // 3. Mutate from Studio HTTP and verify MCP stdio sees it immediately
+    const studio_node = try httpCall(
+        allocator,
+        port,
+        "POST",
+        "/api/node",
+        "{\"action\":\"create\",\"labels\":[\"Topic\"],\"properties\":{\"name\":\"Live Agent Brain\"}}",
+    );
+    defer allocator.free(studio_node);
+    try std.testing.expect(std.mem.startsWith(u8, studio_node, "HTTP/1.1 200 OK"));
+
+    try mcp_in.writeAll("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"lattice_query\",\"arguments\":{\"cypher\":\"MATCH (t:Topic) RETURN t.name AS name\"}}}\n");
+    try mcp_in.flush();
+
+    const query_resp = try readLineAllocFromFile(allocator, child.stdout.?);
+    defer allocator.free(query_resp);
+    try std.testing.expect(std.mem.indexOf(u8, query_resp, "Live Agent Brain") != null);
+
+    // 4. Closing MCP stdin cleanly stops co-hosted Studio and checkpoints/closes the database
+    child.stdin.?.close(io);
+    child.stdin = null;
+    const term = try child.wait(io);
+    waited = true;
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
 }

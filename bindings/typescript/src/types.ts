@@ -164,8 +164,8 @@ export interface DeleteNodeOptions {
  * Options for creating an edge.
  */
 export interface CreateEdgeOptions {
-  /** Edge properties. A key whose value is null is left out. */
-  properties?: Record<string, PropertyValue>;
+  /** Edge properties. A key whose value is null or undefined is left out. */
+  properties?: Record<string, PropertyValue | undefined>;
 }
 
 /**
@@ -272,6 +272,70 @@ export interface ContextOptions {
   activeOnly?: boolean;
   /** Point-in-time temporal filter in epoch milliseconds */
   asOfMs?: number | bigint;
+  /** Ebbinghaus recency half-life in milliseconds (0 = disabled) */
+  recencyHalfLifeMs?: number | bigint;
+  /** Reference epoch timestamp in ms for recency decay (defaults to `asOfMs` or `now`) */
+  referenceTimeMs?: number | bigint;
+  /** Optional timestamp property name; falls back to `updated_at`, `valid_from`, `created_at`, `timestamp` */
+  recencyProperty?: string;
+  /** Optional numeric node property (`int` or `float`) for importance weighting */
+  importanceProperty?: string;
+  /** Multiplier weight applied as `1 + importanceWeight * max(0, propValue)` */
+  importanceWeight?: number;
+}
+
+/**
+ * Specification for batch relationship insertion via {@link Transaction.batchInsertEdges}.
+ */
+export interface BatchEdgeSpec {
+  sourceId: bigint;
+  targetId: bigint;
+  type: string;
+  properties?: Record<string, PropertyValue | undefined>;
+}
+
+/**
+ * Resolution tier matched by {@link Transaction.resolveEntity}.
+ */
+export type EntityMatchKind = 'none' | 'exact' | 'alias' | 'fuzzy' | 'semantic' | 'created';
+
+/**
+ * Options for semantic & lexical entity resolution ({@link Transaction.resolveEntity}).
+ */
+export interface ResolveEntityOptions {
+  /** Target entity label (e.g. `'Entity'`) */
+  label: string;
+  /** Candidate entity name or surface form */
+  name: string;
+  /** Canonical name property. Default: `'name'` */
+  nameProperty?: string;
+  /** Aliases list property (`null` or `''` disables). Default: `'aliases'` */
+  aliasesProperty?: string | null;
+  /** Optional scoped vector property name */
+  vectorProperty?: string;
+  /** Optional query embedding vector */
+  queryVector?: Float32Array | number[];
+  /** Maximum Levenshtein edit distance (0 disables fuzzy). Default: 2 */
+  maxEditDistance?: number;
+  /** Maximum vector distance threshold. Default: 0.15 */
+  maxVectorDistance?: number;
+  /** Use built-in hashEmbed for semantic fallback when `queryVector` is omitted */
+  useHashEmbed?: boolean;
+  /** Create canonical entity node when no match passes threshold. Default: true on writable txn */
+  createIfMissing?: boolean;
+  /** Append new surface form to `aliasesProperty` when matched via folded/fuzzy/semantic. Default: true */
+  recordAlias?: boolean;
+}
+
+/**
+ * Result of {@link Transaction.resolveEntity}.
+ */
+export interface ResolveEntityResult {
+  found: boolean;
+  created: boolean;
+  nodeId: bigint;
+  matchKind: EntityMatchKind;
+  confidence: number;
 }
 
 /**

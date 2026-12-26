@@ -308,6 +308,8 @@ pub const Args = struct {
     read_only: bool = false,
     create: bool = false,
     port: u16 = 7474,
+    studio_enabled: bool = false,
+    studio_port: ?u16 = null,
     host: []const u8 = "127.0.0.1",
     open_browser: bool = false,
 
@@ -428,6 +430,22 @@ pub const Args = struct {
                     args.create = true;
                 } else if (std.mem.eql(u8, arg, "--open")) {
                     args.open_browser = true;
+                } else if (std.mem.eql(u8, arg, "--studio")) {
+                    args.studio_enabled = true;
+                } else if (std.mem.startsWith(u8, arg, "--studio-port=")) {
+                    const value = arg["--studio-port=".len..];
+                    const parsed_port = std.fmt.parseInt(u16, value, 10) catch {
+                        return error.InvalidPort;
+                    };
+                    args.studio_enabled = true;
+                    args.studio_port = parsed_port;
+                } else if (std.mem.eql(u8, arg, "--studio-port") and i + 1 < argv.len) {
+                    i += 1;
+                    const parsed_port = std.fmt.parseInt(u16, argv[i], 10) catch {
+                        return error.InvalidPort;
+                    };
+                    args.studio_enabled = true;
+                    args.studio_port = parsed_port;
                 } else if (std.mem.startsWith(u8, arg, "--port=")) {
                     const value = arg["--port=".len..];
                     args.port = std.fmt.parseInt(u16, value, 10) catch {
@@ -733,4 +751,24 @@ test "a time that is not a time is refused" {
     for (bad) |text| {
         try std.testing.expectEqual(@as(?i64, null), parseTimestamp(text));
     }
+}
+
+test "parse co-hosted studio flags for mcp" {
+    const allocator = std.testing.allocator;
+
+    var plain = try Args.parse(allocator, &.{ "lattice", "mcp", "mem.ltdb", "--studio" });
+    defer plain.deinit(allocator);
+    try std.testing.expectEqual(Command.mcp, plain.command.?);
+    try std.testing.expect(plain.studio_enabled);
+    try std.testing.expectEqual(@as(?u16, null), plain.studio_port);
+
+    var with_eq = try Args.parse(allocator, &.{ "lattice", "mcp", "mem.ltdb", "--studio-port=0" });
+    defer with_eq.deinit(allocator);
+    try std.testing.expect(with_eq.studio_enabled);
+    try std.testing.expectEqual(@as(?u16, 0), with_eq.studio_port);
+
+    var with_space = try Args.parse(allocator, &.{ "lattice", "mcp", "mem.ltdb", "--studio-port", "8080" });
+    defer with_space.deinit(allocator);
+    try std.testing.expect(with_space.studio_enabled);
+    try std.testing.expectEqual(@as(?u16, 8080), with_space.studio_port);
 }

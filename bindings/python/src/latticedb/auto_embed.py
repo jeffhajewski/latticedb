@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Sequence, Set, Union
 
 from latticedb._bindings import LatticeNotFoundError, LatticeUnsupportedError
-from latticedb.embedding import EmbeddingClient, hash_embed
+from latticedb.embedding import EmbeddingClient, LocalEmbedder, hash_embed
 from latticedb.transaction import Transaction
 from latticedb.types import StreamRecord
 from latticedb.worker import ChangefeedWorker
@@ -33,8 +33,8 @@ class AutoEmbedder:
         source_property: Union[str, Sequence[str]],
         *,
         vector_property: str = "embedding",
-        dimensions: int = 128,
-        embedder: Optional[Union[EmbedCallable, EmbeddingClient]] = None,
+        dimensions: Optional[int] = None,
+        embedder: Optional[Union[EmbedCallable, EmbeddingClient, LocalEmbedder]] = None,
         metric: str = "cosine",
         m: Optional[int] = None,
         ef_construction: Optional[int] = None,
@@ -58,7 +58,12 @@ class AutoEmbedder:
                 raise ValueError("source_property sequence must contain at least one property")
         if not vector_property:
             raise ValueError("vector_property must be a non-empty string")
-        if dimensions <= 0:
+        resolved_dims = dimensions
+        if resolved_dims is None and isinstance(embedder, LocalEmbedder):
+            resolved_dims = embedder.dimensions
+        if resolved_dims is None:
+            resolved_dims = 128
+        if resolved_dims <= 0:
             raise ValueError("dimensions must be positive")
 
         self._db = db
@@ -66,15 +71,20 @@ class AutoEmbedder:
         self._source_properties: List[str] = sources
         self._source_set: Set[str] = set(sources)
         self._vector_property = vector_property
-        self._dimensions = dimensions
+        self._dimensions = resolved_dims
         self._separator = separator
         self._embed_count = 0
+        self._batch_embedder: Optional[LocalEmbedder] = None
 
         if embedder is None:
-            self._embed_fn: EmbedCallable = lambda text: hash_embed(text, dimensions=dimensions)
+            dims = resolved_dims
+            self._embed_fn: EmbedCallable = lambda text: hash_embed(text, dimensions=dims)
         elif isinstance(embedder, EmbeddingClient):
             client = embedder
             self._embed_fn = lambda text: client.embed(text)
+        elif isinstance(embedder, LocalEmbedder):
+            self._batch_embedder = embedder
+            self._embed_fn = embedder.embed
         else:
             self._embed_fn = embedder
 
@@ -82,7 +92,7 @@ class AutoEmbedder:
             db.create_node_vector_index(
                 label,
                 vector_property,
-                dimensions=dimensions,
+                dimensions=resolved_dims,
                 metric=metric,
                 m=m or 0,
                 ef_construction=ef_construction or 0,
@@ -131,6 +141,8 @@ class AutoEmbedder:
         updated = 0
         with self._db.write() as txn:
             node_ids = txn.get_nodes_by_label(self._label)
+            pending_ids: List[int] = []
+            pending_texts: List[str] = []
             for node_id in node_ids:
                 if not force:
                     existing = txn.get_vector(node_id, self._vector_property)
@@ -138,7 +150,11 @@ class AutoEmbedder:
                         continue
                 text = self._extract_text(txn, node_id)
                 if text:
-                    vec = self._compute_vector(text)
+                    pending_ids.append(node_id)
+                    pending_texts.append(text)
+            if pending_texts:
+                vectors = self._compute_vectors(pending_texts)
+                for node_id, vec in zip(pending_ids, vectors):
                     txn.set_vector(node_id, self._vector_property, vec)
                     updated += 1
             txn.commit()
@@ -175,6 +191,16 @@ class AutoEmbedder:
         self._embed_count += 1
         return arr
 
+    def _compute_vectors(self, texts: Sequence[str]) -> List["NDArray[np.float32]"]:
+        if self._batch_embedder is not None:
+            import numpy as np
+
+            raw_vecs = self._batch_embedder.embed_batch(texts)
+            out = [np.ascontiguousarray(v, dtype=np.float32) for v in raw_vecs]
+            self._embed_count += len(out)
+            return out
+        return [self._compute_vector(t) for t in texts]
+
     def _extract_text(self, txn: Transaction, node_id: int) -> str:
         parts: List[str] = []
         for prop in self._source_properties:
@@ -200,6 +226,8 @@ class AutoEmbedder:
                 seen.add(node_id)
                 candidate_ids.append(node_id)
 
+        pending_ids: List[int] = []
+        pending_texts: List[str] = []
         for node_id in candidate_ids:
             node = txn.get_node(node_id)
             if node is None:
@@ -213,10 +241,15 @@ class AutoEmbedder:
 
             text = self._extract_text(txn, node_id)
             if text:
-                vec = self._compute_vector(text)
-                txn.set_vector(node_id, self._vector_property, vec)
+                pending_ids.append(node_id)
+                pending_texts.append(text)
             else:
                 try:
                     txn.remove_vector(node_id, self._vector_property)
                 except (LatticeNotFoundError, LatticeUnsupportedError):
                     pass
+
+        if pending_texts:
+            vectors = self._compute_vectors(pending_texts)
+            for node_id, vec in zip(pending_ids, vectors):
+                txn.set_vector(node_id, self._vector_property, vec)

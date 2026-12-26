@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
     from latticedb.auto_embed import AutoEmbedder, EmbedCallable
-    from latticedb.embedding import EmbeddingClient
+    from latticedb.embedding import EmbeddingClient, LocalEmbedder
 
 from latticedb._bindings import (
     LATTICE_TXN_READ_ONLY,
@@ -1683,8 +1683,8 @@ class Database:
         source_property: Union[str, Sequence[str]],
         *,
         vector_property: str = "embedding",
-        dimensions: int = 128,
-        embedder: Optional[Union["EmbedCallable", "EmbeddingClient"]] = None,
+        dimensions: Optional[int] = None,
+        embedder: Optional[Union["EmbedCallable", "EmbeddingClient", "LocalEmbedder"]] = None,
         metric: str = "cosine",
         m: Optional[int] = None,
         ef_construction: Optional[int] = None,
@@ -1761,6 +1761,11 @@ class Database:
         penalize_hubs: bool = True,
         active_only: bool = False,
         as_of_ms: Optional[int] = None,
+        recency_half_life_ms: int = 0,
+        reference_time_ms: Optional[int] = None,
+        recency_property: Optional[str] = None,
+        importance_property: Optional[str] = None,
+        importance_weight: float = 0.0,
     ) -> ContextResult:
         """Retrieve token-budgeted GraphRAG context fusing BM25, HNSW vector search, and PPR."""
         if self._handle is None:
@@ -1784,6 +1789,11 @@ class Database:
             penalize_hubs=penalize_hubs,
             active_only=active_only,
             as_of_ms=as_of_ms,
+            recency_half_life_ms=recency_half_life_ms,
+            reference_time_ms=reference_time_ms,
+            recency_property=recency_property,
+            importance_property=importance_property,
+            importance_weight=importance_weight,
         )
 
 

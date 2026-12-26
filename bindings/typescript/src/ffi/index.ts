@@ -19,6 +19,7 @@ import {
 } from './types';
 import type {
   BackupStats,
+  BatchEdgeSpec,
   CheckpointStats,
   ContextEdge,
   ContextNode,
@@ -27,12 +28,15 @@ import type {
   CreateNodeOptions,
   DatabaseMetrics,
   Edge,
+  EntityMatchKind,
   GraphDiff,
   MergeStats,
   PprNode,
   PprOptions,
   PprSeed,
   PropertyValue,
+  ResolveEntityOptions,
+  ResolveEntityResult,
   StreamRecord,
 } from '../types';
 
@@ -1570,6 +1574,69 @@ export class LatticeFFI {
     return ids;
   }
 
+  hasBatchInsertEdges(): boolean {
+    return Boolean(this.bindings.lattice_batch_insert_edges);
+  }
+
+  /**
+   * Batch insert multiple typed, property-bearing relationships in one FFI call.
+   */
+  batchInsertEdges(
+    txn: TransactionHandle,
+    edges: BatchEdgeSpec[]
+  ): bigint[] {
+    if (!this.bindings.lattice_batch_insert_edges) {
+      throw new LatticeError(
+        'lattice_batch_insert_edges is not available in the native library',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    const count = edges.length;
+    if (count === 0) {
+      return [];
+    }
+
+    const specs = edges.map((e) => {
+      const propEntries = e.properties ? Object.entries(e.properties) : [];
+      const properties = propEntries.map(([key, value]) => ({
+        key,
+        value: this.jsToLatticeValue(value),
+      }));
+      return {
+        source: e.sourceId,
+        target: e.targetId,
+        edge_type: e.type,
+        properties: properties.length > 0 ? properties : null,
+        property_count: properties.length,
+      };
+    });
+
+    const edgeIdsOut = Buffer.alloc(count * 8);
+    const countOut = Buffer.alloc(4);
+    const err = this.bindings.lattice_batch_insert_edges(
+      txn,
+      specs,
+      count,
+      edgeIdsOut,
+      countOut
+    );
+    this.checkError(err);
+
+    const created = countOut.readUInt32LE();
+    if (created < count) {
+      throw new LatticeError(
+        `Batch edge insert partially failed: ${created}/${count} edges created. Transaction should be rolled back.`,
+        LatticeErrorCode.Error
+      );
+    }
+
+    const ids: bigint[] = new Array<bigint>(created);
+    for (let i = 0; i < created; i++) {
+      ids[i] = edgeIdsOut.readBigUInt64LE(i * 8);
+    }
+    return ids;
+  }
+
   // ============================================================
   // Property operations
   // ============================================================
@@ -3085,9 +3152,13 @@ export class LatticeFFI {
     isTxn: boolean,
     options: ContextOptions = {}
   ): ContextResult {
-    const fn = isTxn
+    const fnV2 = isTxn
+      ? this.bindings.lattice_retrieve_context_txn_v2
+      : this.bindings.lattice_retrieve_context_v2;
+    const fnV1 = isTxn
       ? this.bindings.lattice_retrieve_context_txn
       : this.bindings.lattice_retrieve_context;
+    const fn = fnV2 ?? fnV1;
     if (
       !fn ||
       !this.bindings.lattice_context_result_node_count ||
@@ -3122,8 +3193,12 @@ export class LatticeFFI {
 
     const hasAsOf = options.asOfMs !== undefined;
     const asOfVal = hasAsOf ? BigInt(options.asOfMs!) : 0n;
+    const hasRefTime = options.referenceTimeMs !== undefined;
+    const refTimeVal = hasRefTime ? BigInt(options.referenceTimeMs!) : 0n;
+    const halfLifeVal =
+      options.recencyHalfLifeMs !== undefined ? BigInt(options.recencyHalfLifeMs) : 0n;
 
-    const cOpts = {
+    const baseOpts = {
       query_text: queryBuf,
       query_text_len: queryBuf ? queryBuf.length : 0,
       fts_label: options.ftsLabel ?? null,
@@ -3145,6 +3220,19 @@ export class LatticeFFI {
       has_as_of_ms: hasAsOf,
       as_of_ms: asOfVal,
     };
+
+    const cOpts = fnV2
+      ? {
+          struct_size: koffi.sizeof('lattice_context_options_v2'),
+          ...baseOpts,
+          recency_half_life_ms: halfLifeVal < 0n ? 0n : halfLifeVal,
+          has_reference_time_ms: hasRefTime,
+          reference_time_ms: refTimeVal,
+          recency_property: options.recencyProperty ?? null,
+          importance_property: options.importanceProperty ?? null,
+          importance_weight: options.importanceWeight ?? 0.0,
+        }
+      : baseOpts;
 
     const resultOut: unknown[] = [null];
     this.checkError(fn(handle, cOpts, resultOut));
@@ -3240,6 +3328,86 @@ export class LatticeFFI {
         this.bindings.lattice_context_result_free(resHandle);
       }
     }
+  }
+
+  /**
+   * Execute the embedded native LatticeDB CLI with `argv` (including `argv[0]` program name).
+   */
+  runCli(argv: string[]): number {
+    if (!this.bindings.lattice_cli_run) {
+      throw new LatticeError(
+        'lattice_cli_run is not available in the native library',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    const fullArgv = argv.length > 0 ? argv : ['latticedb'];
+    return this.bindings.lattice_cli_run(fullArgv.length, fullArgv);
+  }
+
+  resolveEntity(
+    txn: TransactionHandle,
+    isReadOnly: boolean,
+    options: ResolveEntityOptions
+  ): ResolveEntityResult {
+    if (!this.bindings.lattice_resolve_entity) {
+      throw new LatticeError(
+        'the native library does not support resolveEntity',
+        LatticeErrorCode.Unsupported
+      );
+    }
+
+    const nameBuf = Buffer.from(options.name, 'utf8');
+    const vecArr =
+      options.queryVector !== undefined
+        ? options.queryVector instanceof Float32Array
+          ? options.queryVector
+          : new Float32Array(options.queryVector)
+        : null;
+
+    const maxEdits = options.maxEditDistance ?? 2;
+    const disableFuzzy = maxEdits <= 0;
+    const createIfMissing = options.createIfMissing ?? !isReadOnly;
+    const recordAlias = options.recordAlias ?? !isReadOnly;
+
+    const cOpts = {
+      struct_size: koffi.sizeof('lattice_resolve_entity_options'),
+      label: options.label,
+      name: nameBuf,
+      name_len: nameBuf.length,
+      name_property: options.nameProperty ?? 'name',
+      aliases_property:
+        options.aliasesProperty === null ? '' : (options.aliasesProperty ?? 'aliases'),
+      vector_property: options.vectorProperty ?? null,
+      query_vector: vecArr,
+      query_vector_dims: vecArr ? vecArr.length : 0,
+      max_edit_distance: disableFuzzy ? 0 : maxEdits,
+      max_vector_distance: options.maxVectorDistance ?? 0.15,
+      disable_fuzzy: disableFuzzy,
+      use_hash_embed: options.useHashEmbed ?? false,
+      create_if_missing: createIfMissing,
+      record_alias: recordAlias,
+    };
+
+    const rawOut: Record<string, unknown> = {};
+    this.checkError(this.bindings.lattice_resolve_entity(txn, cOpts, rawOut));
+
+    const matchCode = Number(rawOut.match_kind ?? 0);
+    const kindMap: Record<number, EntityMatchKind> = {
+      0: 'none',
+      1: 'exact',
+      2: 'alias',
+      3: 'fuzzy',
+      4: 'semantic',
+      5: 'created',
+    };
+
+    return {
+      found: Boolean(rawOut.found),
+      created: Boolean(rawOut.created),
+      nodeId: BigInt((rawOut.node_id as bigint | number | undefined) ?? 0n),
+      matchKind: kindMap[matchCode] ?? 'none',
+      confidence: Number(rawOut.confidence ?? 0),
+    };
   }
 }
 

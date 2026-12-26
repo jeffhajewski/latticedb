@@ -327,9 +327,56 @@ type ContextOptions struct {
 	MaxNodes          uint32
 	MaxTokens         uint32
 	PenalizeHubs      bool
-	DisableHubPenalty bool
-	ActiveOnly        bool
-	AsOfMS            *int64
+	DisableHubPenalty  bool
+	ActiveOnly         bool
+	AsOfMS             *int64
+	RecencyHalfLifeMS  uint64
+	ReferenceTimeMS    *int64
+	RecencyProperty    string
+	ImportanceProperty string
+	ImportanceWeight   float64
+}
+
+type BatchEdgeSpec struct {
+	SourceID   NodeID
+	TargetID   NodeID
+	Type       string
+	Properties map[string]Value
+}
+
+type EntityMatchKind string
+
+const (
+	EntityMatchNone     EntityMatchKind = "none"
+	EntityMatchExact    EntityMatchKind = "exact"
+	EntityMatchAlias    EntityMatchKind = "alias"
+	EntityMatchFuzzy    EntityMatchKind = "fuzzy"
+	EntityMatchSemantic EntityMatchKind = "semantic"
+	EntityMatchCreated  EntityMatchKind = "created"
+)
+
+type ResolveEntityOptions struct {
+	Label             string
+	Name              string
+	NameProperty      string
+	AliasesProperty   string
+	DisableAliases    bool
+	VectorProperty    string
+	QueryVector       []float32
+	MaxEditDistance   uint32
+	DisableFuzzy      bool
+	MaxVectorDistance float32
+	UseHashEmbed      bool
+	CreateIfMissing   *bool
+	RecordAlias       *bool
+}
+
+type ResolveEntityResult struct {
+	Found      bool
+	Created    bool
+	NodeID     NodeID
+	MatchKind  EntityMatchKind
+	Confidence float64
 }
 
 type ContextNode struct {

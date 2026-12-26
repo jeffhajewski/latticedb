@@ -913,6 +913,110 @@ func (tx *Tx) BatchInsertNodes(nodes []BatchNodeSpec) ([]uint64, error) {
 	return out, nil
 }
 
+type BatchEdgeSpec struct {
+	Source     uint64
+	Target     uint64
+	Type       string
+	Properties map[string]any
+}
+
+func (tx *Tx) BatchInsertEdges(edges []BatchEdgeSpec) ([]uint64, error) {
+	if len(edges) == 0 {
+		return []uint64{}, nil
+	}
+
+	alloc := &cAlloc{}
+	defer alloc.freeAll()
+
+	specSize := uintptr(C.lattice_go_edge_spec_size())
+	propEntrySize := uintptr(C.lattice_go_property_entry_size())
+
+	specsPtr, err := alloc.malloc(uintptr(len(edges)) * specSize)
+	if err != nil {
+		return nil, err
+	}
+
+	typeCache := make(map[string]*C.char)
+	keyCache := make(map[string]*C.char)
+
+	for i, edge := range edges {
+		specElem := (*C.lattice_edge_spec)(unsafe.Add(specsPtr, uintptr(i)*specSize))
+
+		cType, ok := typeCache[edge.Type]
+		if !ok {
+			var allocErr error
+			cType, allocErr = alloc.cString(edge.Type)
+			if allocErr != nil {
+				return nil, allocErr
+			}
+			typeCache[edge.Type] = cType
+		}
+
+		var cPropsPtr *C.lattice_property_entry
+		if len(edge.Properties) > 0 {
+			rawProps, allocErr := alloc.malloc(uintptr(len(edge.Properties)) * propEntrySize)
+			if allocErr != nil {
+				return nil, allocErr
+			}
+			pi := 0
+			for key, rawVal := range edge.Properties {
+				normalized, normErr := normalizeValue(rawVal)
+				if normErr != nil {
+					return nil, normErr
+				}
+				cKey, kOk := keyCache[key]
+				if !kOk {
+					cKey, allocErr = alloc.cString(key)
+					if allocErr != nil {
+						return nil, allocErr
+					}
+					keyCache[key] = cKey
+				}
+				entryElem := (*C.lattice_property_entry)(unsafe.Add(rawProps, uintptr(pi)*propEntrySize))
+				C.lattice_go_property_entry_set_key(entryElem, cKey)
+				if fillErr := fillValue(C.lattice_go_property_entry_value(entryElem), normalized, alloc); fillErr != nil {
+					return nil, fillErr
+				}
+				pi++
+			}
+			cPropsPtr = (*C.lattice_property_entry)(rawProps)
+		}
+
+		C.lattice_go_edge_spec_set(
+			specElem,
+			C.lattice_node_id(edge.Source),
+			C.lattice_node_id(edge.Target),
+			cType,
+			cPropsPtr,
+			C.uint32_t(len(edge.Properties)),
+		)
+	}
+
+	edgeIDs := make([]C.lattice_edge_id, len(edges))
+	var created C.uint32_t
+	if err := errorFromCode(ErrorCode(C.lattice_batch_insert_edges(
+		tx.ptr,
+		(*C.lattice_edge_spec)(specsPtr),
+		C.uint32_t(len(edges)),
+		(*C.lattice_edge_id)(unsafe.Pointer(&edgeIDs[0])),
+		&created,
+	))); err != nil {
+		return nil, err
+	}
+	if int(created) < len(edges) {
+		return nil, &Error{
+			Code:    ErrorGeneric,
+			Message: fmt.Sprintf("batch edge insert partially failed: %d/%d edges created; rollback the transaction", int(created), len(edges)),
+		}
+	}
+
+	out := make([]uint64, len(edges))
+	for i, edgeID := range edgeIDs {
+		out[i] = uint64(edgeID)
+	}
+	return out, nil
+}
+
 func (tx *Tx) PublishStream(stream, kind string, payload any) error {
 	_, err := tx.PublishStreamGetSequence(stream, kind, payload)
 	return err
@@ -2283,9 +2387,15 @@ type ContextOptions struct {
 	MaxNodes       uint32
 	MaxTokens      uint32
 	PenalizeHubs   bool
-	ActiveOnly     bool
-	HasAsOfMS      bool
-	AsOfMS         int64
+	ActiveOnly         bool
+	HasAsOfMS          bool
+	AsOfMS             int64
+	RecencyHalfLifeMS  uint64
+	HasReferenceTimeMS bool
+	ReferenceTimeMS    int64
+	RecencyProperty    string
+	ImportanceProperty string
+	ImportanceWeight   float64
 }
 
 type ContextNode struct {
@@ -2493,8 +2603,9 @@ func decodeContextResult(res *C.lattice_context_result) (ContextResult, error) {
 	}, nil
 }
 
-func buildCContextOptions(opts ContextOptions, alloc *cAlloc) (C.lattice_context_options, error) {
-	var cOpts C.lattice_context_options
+func buildCContextOptionsV2(opts ContextOptions, alloc *cAlloc) (C.lattice_context_options_v2, error) {
+	var cOpts C.lattice_context_options_v2
+	cOpts.struct_size = C.size_t(unsafe.Sizeof(cOpts))
 	if len(opts.Query) > 0 {
 		ptr := C.CBytes([]byte(opts.Query))
 		alloc.ptrs = append(alloc.ptrs, ptr)
@@ -2564,6 +2675,24 @@ func buildCContextOptions(opts ContextOptions, alloc *cAlloc) (C.lattice_context
 	cOpts.active_only = C.bool(opts.ActiveOnly)
 	cOpts.has_as_of_ms = C.bool(opts.HasAsOfMS)
 	cOpts.as_of_ms = C.int64_t(opts.AsOfMS)
+	cOpts.recency_half_life_ms = C.uint64_t(opts.RecencyHalfLifeMS)
+	cOpts.has_reference_time_ms = C.bool(opts.HasReferenceTimeMS)
+	cOpts.reference_time_ms = C.int64_t(opts.ReferenceTimeMS)
+	if opts.RecencyProperty != "" {
+		ptr, err := alloc.cString(opts.RecencyProperty)
+		if err != nil {
+			return cOpts, err
+		}
+		cOpts.recency_property = ptr
+	}
+	if opts.ImportanceProperty != "" {
+		ptr, err := alloc.cString(opts.ImportanceProperty)
+		if err != nil {
+			return cOpts, err
+		}
+		cOpts.importance_property = ptr
+	}
+	cOpts.importance_weight = C.double(opts.ImportanceWeight)
 	return cOpts, nil
 }
 
@@ -2574,13 +2703,13 @@ func (db *DB) RetrieveContext(opts ContextOptions) (ContextResult, error) {
 	alloc := &cAlloc{}
 	defer alloc.freeAll()
 
-	cOpts, err := buildCContextOptions(opts, alloc)
+	cOpts, err := buildCContextOptionsV2(opts, alloc)
 	if err != nil {
 		return ContextResult{}, err
 	}
 
 	var res *C.lattice_context_result
-	rc := C.lattice_retrieve_context(db.ptr, &cOpts, &res)
+	rc := C.lattice_retrieve_context_v2(db.ptr, &cOpts, &res)
 	if err := errorFromCode(ErrorCode(rc)); err != nil {
 		return ContextResult{}, err
 	}
@@ -2595,18 +2724,125 @@ func (tx *Tx) RetrieveContext(opts ContextOptions) (ContextResult, error) {
 	alloc := &cAlloc{}
 	defer alloc.freeAll()
 
-	cOpts, err := buildCContextOptions(opts, alloc)
+	cOpts, err := buildCContextOptionsV2(opts, alloc)
 	if err != nil {
 		return ContextResult{}, err
 	}
 
 	var res *C.lattice_context_result
-	rc := C.lattice_retrieve_context_txn(tx.ptr, &cOpts, &res)
+	rc := C.lattice_retrieve_context_txn_v2(tx.ptr, &cOpts, &res)
 	if err := errorFromCode(ErrorCode(rc)); err != nil {
 		return ContextResult{}, err
 	}
 	defer C.lattice_context_result_free(res)
 	return decodeContextResult(res)
+}
+
+type ResolveEntityOptions struct {
+	Label             string
+	Name              string
+	NameProperty      string
+	AliasesProperty   string
+	DisableAliases    bool
+	VectorProperty    string
+	QueryVector       []float32
+	MaxEditDistance   uint32
+	DisableFuzzy      bool
+	MaxVectorDistance float32
+	UseHashEmbed      bool
+	CreateIfMissing   bool
+	RecordAlias       bool
+}
+
+type ResolveEntityResult struct {
+	Found      bool
+	Created    bool
+	NodeID     uint64
+	MatchKind  int
+	Confidence float64
+}
+
+func (tx *Tx) ResolveEntity(opts ResolveEntityOptions) (ResolveEntityResult, error) {
+	if tx == nil || tx.ptr == nil {
+		return ResolveEntityResult{}, &Error{Code: ErrorInvalidArg, Message: "transaction is closed"}
+	}
+	alloc := &cAlloc{}
+	defer alloc.freeAll()
+
+	var cOpts C.lattice_resolve_entity_options
+	cOpts.struct_size = C.size_t(unsafe.Sizeof(cOpts))
+
+	cLabel, err := alloc.cString(opts.Label)
+	if err != nil {
+		return ResolveEntityResult{}, err
+	}
+	cOpts.label = cLabel
+
+	cName, err := alloc.cString(opts.Name)
+	if err != nil {
+		return ResolveEntityResult{}, err
+	}
+	cOpts.name = cName
+	cOpts.name_len = C.size_t(len(opts.Name))
+
+	if opts.NameProperty != "" {
+		cNameProp, allocErr := alloc.cString(opts.NameProperty)
+		if allocErr != nil {
+			return ResolveEntityResult{}, allocErr
+		}
+		cOpts.name_property = cNameProp
+	}
+	if opts.DisableAliases {
+		emptyStr, allocErr := alloc.cString("")
+		if allocErr != nil {
+			return ResolveEntityResult{}, allocErr
+		}
+		cOpts.aliases_property = emptyStr
+	} else if opts.AliasesProperty != "" {
+		cAliasesProp, allocErr := alloc.cString(opts.AliasesProperty)
+		if allocErr != nil {
+			return ResolveEntityResult{}, allocErr
+		}
+		cOpts.aliases_property = cAliasesProp
+	}
+	if opts.VectorProperty != "" {
+		cVecProp, allocErr := alloc.cString(opts.VectorProperty)
+		if allocErr != nil {
+			return ResolveEntityResult{}, allocErr
+		}
+		cOpts.vector_property = cVecProp
+	}
+	if len(opts.QueryVector) > 0 {
+		byteLen := len(opts.QueryVector) * 4
+		ptr := C.malloc(C.size_t(byteLen))
+		if ptr == nil {
+			return ResolveEntityResult{}, &Error{Code: ErrorOutOfMemory, Message: errorMessage(ErrorOutOfMemory)}
+		}
+		alloc.ptrs = append(alloc.ptrs, ptr)
+		copy(unsafe.Slice((*float32)(ptr), len(opts.QueryVector)), opts.QueryVector)
+		cOpts.query_vector = (*C.float)(ptr)
+		cOpts.query_vector_dims = C.uint32_t(len(opts.QueryVector))
+	}
+
+	cOpts.max_edit_distance = C.uint32_t(opts.MaxEditDistance)
+	cOpts.disable_fuzzy = C.bool(opts.DisableFuzzy)
+	cOpts.max_vector_distance = C.float(opts.MaxVectorDistance)
+	cOpts.use_hash_embed = C.bool(opts.UseHashEmbed)
+	cOpts.create_if_missing = C.bool(opts.CreateIfMissing)
+	cOpts.record_alias = C.bool(opts.RecordAlias)
+
+	var cOut C.lattice_resolve_entity_result
+	rc := C.lattice_resolve_entity(tx.ptr, &cOpts, &cOut)
+	if err := errorFromCode(ErrorCode(rc)); err != nil {
+		return ResolveEntityResult{}, err
+	}
+	return ResolveEntityResult{
+		Found:      bool(cOut.found),
+		Created:    bool(cOut.created),
+		NodeID:     uint64(cOut.node_id),
+		MatchKind:  int(cOut.match_kind),
+		Confidence: float64(cOut.confidence),
+	}, nil
 }
 
 func (db *DB) Fork() (*DB, error) {

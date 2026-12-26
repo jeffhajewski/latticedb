@@ -5293,3 +5293,204 @@ test "c_api: lattice_batch_insert_nodes creates multi-label property nodes and v
     try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_exists(verify_txn, abort_id, &exists));
     try std.testing.expect(!exists);
 }
+
+test "c_api: lattice_cli_run executes embedded CLI commands" {
+    if (@import("builtin").os.tag == .windows) {
+        const bad_argv = [_]?[*:0]const u8{ "lattice", "version", "--nonexistent-flag" };
+        try std.testing.expectEqual(@as(c_int, 1), c_api.lattice_cli_run(bad_argv.len, &bad_argv));
+        return;
+    }
+
+    const posix_dup = struct {
+        extern "c" fn dup(fd: c_int) c_int;
+        extern "c" fn dup2(oldfd: c_int, newfd: c_int) c_int;
+        extern "c" fn close(fd: c_int) c_int;
+    };
+
+    const path = "/tmp/lattice_capi_cli_run_test.ltdb";
+    const out_path = "/tmp/lattice_capi_cli_run_stdout.txt";
+    removeScratchDb(path);
+    defer removeScratchDb(path);
+    @import("compat").fs.cwd().deleteFile(out_path) catch {};
+    defer @import("compat").fs.cwd().deleteFile(out_path) catch {};
+
+    const out_file = try @import("compat").fs.cwd().createFile(out_path, .{ .read = true, .truncate = true });
+    defer out_file.close();
+
+    // Zig's `zig build test` runner uses fd 1 (stdout) for binary test IPC;
+    // redirect fd 1 & fd 2 to a scratch file while exercising lattice_cli_run.
+    const saved_stdout = posix_dup.dup(1);
+    try std.testing.expect(saved_stdout >= 0);
+    defer _ = posix_dup.close(saved_stdout);
+
+    const saved_stderr = posix_dup.dup(2);
+    try std.testing.expect(saved_stderr >= 0);
+    defer _ = posix_dup.close(saved_stderr);
+
+    try std.testing.expect(posix_dup.dup2(out_file.file.handle, 1) >= 0);
+    defer _ = posix_dup.dup2(saved_stdout, 1);
+    try std.testing.expect(posix_dup.dup2(out_file.file.handle, 2) >= 0);
+    defer _ = posix_dup.dup2(saved_stderr, 2);
+
+    const create_argv = [_]?[*:0]const u8{ "lattice", "create", path };
+    try std.testing.expectEqual(@as(c_int, 0), c_api.lattice_cli_run(create_argv.len, &create_argv));
+
+    const exec_argv = [_]?[*:0]const u8{
+        "lattice",
+        "exec",
+        path,
+        "--query=CREATE (a:Agent {name: 'EmbeddedCLI'})",
+        "--format=json",
+    };
+    try std.testing.expectEqual(@as(c_int, 0), c_api.lattice_cli_run(exec_argv.len, &exec_argv));
+
+    const check_argv = [_]?[*:0]const u8{ "lattice", "check", path, "--format=json" };
+    try std.testing.expectEqual(@as(c_int, 0), c_api.lattice_cli_run(check_argv.len, &check_argv));
+
+    // Verify invalid flag returns non-zero exit code instead of crashing
+    const bad_argv = [_]?[*:0]const u8{ "lattice", "version", "--nonexistent-flag" };
+    try std.testing.expectEqual(@as(c_int, 1), c_api.lattice_cli_run(bad_argv.len, &bad_argv));
+
+    var captured: [1024]u8 = undefined;
+    const n = try out_file.preadAll(&captured, 0);
+    try std.testing.expect(std.mem.indexOf(u8, captured[0..n], "pages_checked") != null);
+}
+
+test "c_api: lattice_batch_insert_edges, lattice_resolve_entity, and wave-parallel lattice_batch_insert" {
+    var db: ?*lattice_database = null;
+    const open_opts = lattice_open_options{
+        .create = true,
+        .enable_vector = true,
+        .vector_dimensions = 8,
+    };
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_open(":memory:", &open_opts, &db));
+    defer _ = c_api.lattice_close(db);
+
+    // 1. Entity resolution + batch edge insert
+    var txn: ?*lattice_txn = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_begin(db, .read_write, &txn));
+
+    var res_a = c_api.lattice_resolve_entity_result{};
+    const opts_a = c_api.lattice_resolve_entity_options{
+        .label = "Entity",
+        .name = "PostgreSQL",
+        .create_if_missing = true,
+        .record_alias = true,
+    };
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_resolve_entity(txn, &opts_a, &res_a));
+    try std.testing.expect(res_a.created);
+
+    var res_a2 = c_api.lattice_resolve_entity_result{};
+    const opts_a2 = c_api.lattice_resolve_entity_options{
+        .label = "Entity",
+        .name = "PostgrSQL",
+        .create_if_missing = true,
+        .record_alias = true,
+    };
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_resolve_entity(txn, &opts_a2, &res_a2));
+    try std.testing.expect(!res_a2.created);
+    try std.testing.expectEqual(res_a.node_id, res_a2.node_id);
+    try std.testing.expectEqual(c_api.lattice_entity_match_kind.fuzzy, res_a2.match_kind);
+
+    var res_b = c_api.lattice_resolve_entity_result{};
+    const opts_b = c_api.lattice_resolve_entity_options{
+        .label = "Entity",
+        .name = "LatticeDB",
+        .create_if_missing = true,
+        .record_alias = true,
+    };
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_resolve_entity(txn, &opts_b, &res_b));
+    try std.testing.expect(res_b.created);
+
+    const edge_props = [_]c_api.lattice_property_entry{
+        .{
+            .key = "weight",
+            .value = .{ .value_type = .float, .data = .{ .float_val = 0.95 } },
+        },
+        .{
+            .key = "omitted",
+            .value = .{ .value_type = .null, .data = .{ .bool_val = false } },
+        },
+    };
+    const edge_specs = [_]c_api.lattice_edge_spec{
+        .{
+            .source = res_b.node_id,
+            .target = res_a.node_id,
+            .edge_type = "OUTPERFORMS",
+            .properties = &edge_props,
+            .property_count = edge_props.len,
+        },
+    };
+    var edge_ids: [1]c_api.lattice_edge_id = undefined;
+    var edges_created: u32 = 0;
+    try std.testing.expectEqual(
+        lattice_error.ok,
+        c_api.lattice_batch_insert_edges(txn, &edge_specs, edge_specs.len, &edge_ids, &edges_created),
+    );
+    try std.testing.expectEqual(@as(u32, 1), edges_created);
+
+    // Missing endpoint is rejected before creating partial edges
+    const bad_edges = [_]c_api.lattice_edge_spec{
+        .{
+            .source = res_b.node_id,
+            .target = 999_999,
+            .edge_type = "BROKEN",
+            .properties = null,
+            .property_count = 0,
+        },
+    };
+    try std.testing.expectEqual(
+        lattice_error.err_not_found,
+        c_api.lattice_batch_insert_edges(txn, &bad_edges, bad_edges.len, &edge_ids, &edges_created),
+    );
+    try std.testing.expectEqual(@as(u32, 0), edges_created);
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_commit(txn));
+
+    // 2. Wave-parallel batch vector insert (220 vectors >= 128 seed + 64 wave threshold)
+    var vtxn: ?*lattice_txn = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_begin(db, .read_write, &vtxn));
+    const vec_count = 220;
+    var raw_vecs: [vec_count][8]f32 = undefined;
+    var vec_specs: [vec_count]c_api.lattice_node_with_vector = undefined;
+    var vec_ids: [vec_count]c_api.lattice_node_id = undefined;
+
+    for (0..vec_count) |idx| {
+        const fi: f32 = @floatFromInt(idx + 1);
+        raw_vecs[idx] = .{
+            @sin(fi * 0.13),
+            @cos(fi * 0.13),
+            @sin(fi * 0.29),
+            @cos(fi * 0.29),
+            @sin(fi * 0.47),
+            @cos(fi * 0.47),
+            @sin(fi * 0.71),
+            @cos(fi * 0.71),
+        };
+        vec_specs[idx] = .{
+            .label = "VecDoc",
+            .vector = &raw_vecs[idx],
+            .dimensions = 8,
+        };
+    }
+    var vec_created: u32 = 0;
+    try std.testing.expectEqual(
+        lattice_error.ok,
+        c_api.lattice_batch_insert(vtxn, &vec_specs, vec_count, &vec_ids, &vec_created),
+    );
+    try std.testing.expectEqual(@as(u32, vec_count), vec_created);
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_commit(vtxn));
+
+    // Exact self-query on a wave-inserted node (index 200) must find itself as top-1 hit!
+    var vres: ?*lattice_vector_result = null;
+    try std.testing.expectEqual(
+        lattice_error.ok,
+        c_api.lattice_vector_search(db, &raw_vecs[200], 8, 5, 64, &vres),
+    );
+    defer c_api.lattice_vector_result_free(vres);
+    try std.testing.expect(c_api.lattice_vector_result_count(vres) >= 1);
+    var top_id: c_api.lattice_node_id = 0;
+    var top_dist: f32 = 1.0;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_vector_result_get(vres, 0, &top_id, &top_dist));
+    try std.testing.expectEqual(vec_ids[200], top_id);
+    try std.testing.expect(top_dist < 1e-4);
+}

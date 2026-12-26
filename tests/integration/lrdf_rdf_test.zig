@@ -9,7 +9,8 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const compat = @import("compat");
-const import_export = @import("import_export");
+const lattice = @import("lattice");
+const import_export = lattice.cli.import_export;
 
 const rdf = import_export.rdf;
 const parser = rdf.parser;

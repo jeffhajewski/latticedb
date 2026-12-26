@@ -57,4 +57,14 @@ void lattice_go_node_spec_set(
     uint32_t property_count
 );
 
+size_t lattice_go_edge_spec_size(void);
+void lattice_go_edge_spec_set(
+    lattice_edge_spec* spec,
+    lattice_node_id source,
+    lattice_node_id target,
+    const char* edge_type,
+    const lattice_property_entry* properties,
+    uint32_t property_count
+);
+
 #endif

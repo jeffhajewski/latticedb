@@ -1373,13 +1373,24 @@ pub const HnswIndex = struct {
         max_neighbors: u16,
         out_buf: []u64,
     ) HnswError![]u64 {
+        return self.selectNeighborsHeuristicIntoWithAlloc(self.allocator, target_id, candidates, max_neighbors, out_buf);
+    }
+
+    fn selectNeighborsHeuristicIntoWithAlloc(
+        self: *Self,
+        scratch_alloc: Allocator,
+        target_id: u64,
+        candidates: []const SearchResult,
+        max_neighbors: u16,
+        out_buf: []u64,
+    ) HnswError![]u64 {
         const limit = @min(@as(usize, max_neighbors), out_buf.len);
         if (candidates.len == 0 or limit == 0) {
             return out_buf[0..0];
         }
 
         if (self.vector_storage.hasSq8()) {
-            return self.selectNeighborsHeuristicIntoSq8(target_id, candidates, limit, out_buf);
+            return self.selectNeighborsHeuristicIntoSq8WithAlloc(scratch_alloc, target_id, candidates, limit, out_buf);
         }
 
         const BorrowedVector = VectorStorage.BorrowedVector;
@@ -1398,8 +1409,8 @@ pub const HnswIndex = struct {
         const heap_used: ?[]bool = if (candidates.len <= stack_used.len)
             null
         else
-            (self.allocator.alloc(bool, candidates.len) catch return HnswError.OutOfMemory);
-        defer if (heap_used) |hu| self.allocator.free(hu);
+            (scratch_alloc.alloc(bool, candidates.len) catch return HnswError.OutOfMemory);
+        defer if (heap_used) |hu| scratch_alloc.free(hu);
         const used = if (heap_used) |hu| hu else stack_used[0..candidates.len];
         @memset(used, false);
 
@@ -1463,8 +1474,9 @@ pub const HnswIndex = struct {
         return out_buf[0..selected_len];
     }
 
-    fn selectNeighborsHeuristicIntoSq8(
+    fn selectNeighborsHeuristicIntoSq8WithAlloc(
         self: *Self,
+        scratch_alloc: Allocator,
         target_id: u64,
         candidates: []const SearchResult,
         limit: usize,
@@ -1482,8 +1494,8 @@ pub const HnswIndex = struct {
         const heap_used: ?[]bool = if (candidates.len <= stack_used.len)
             null
         else
-            (self.allocator.alloc(bool, candidates.len) catch return HnswError.OutOfMemory);
-        defer if (heap_used) |hu| self.allocator.free(hu);
+            (scratch_alloc.alloc(bool, candidates.len) catch return HnswError.OutOfMemory);
+        defer if (heap_used) |hu| scratch_alloc.free(hu);
         const used = if (heap_used) |hu| hu else stack_used[0..candidates.len];
         @memset(used, false);
 
@@ -2095,8 +2107,20 @@ pub const HnswIndex = struct {
         ef: u16,
         filter: ?Filter,
     ) HnswError![]const SearchResult {
+        return self.searchLayerIntoWithAlloc(self.allocator, scratch, query, entry, layer, ef, filter);
+    }
+
+    fn searchLayerIntoWithAlloc(
+        self: *Self,
+        allocator: Allocator,
+        scratch: *SearchScratch,
+        query: []const f32,
+        entry: u64,
+        layer: u8,
+        ef: u16,
+        filter: ?Filter,
+    ) HnswError![]const SearchResult {
         const entry_node = self.getNode(entry) orelse return HnswError.NotFound;
-        const allocator = self.allocator;
         scratch.reset();
         const candidates = &scratch.candidates;
         const results = &scratch.results;
@@ -2248,8 +2272,21 @@ pub const HnswIndex = struct {
         filter: ?Filter,
         sq8_eval_out: ?*u64,
     ) HnswError![]Sq8Candidate {
+        return self.searchLayerIntoSq8WithAlloc(self.allocator, scratch, pq, entry, layer, ef, filter, sq8_eval_out);
+    }
+
+    fn searchLayerIntoSq8WithAlloc(
+        self: *Self,
+        allocator: Allocator,
+        scratch: *SearchScratch,
+        pq: simd_distance.PreparedSq8Query,
+        entry: u64,
+        layer: u8,
+        ef: u16,
+        filter: ?Filter,
+        sq8_eval_out: ?*u64,
+    ) HnswError![]Sq8Candidate {
         _ = self.getNode(entry) orelse return HnswError.NotFound;
-        const allocator = self.allocator;
         scratch.reset();
         const candidates = &scratch.candidates;
         const results = &scratch.results;
@@ -2411,6 +2448,313 @@ pub const HnswIndex = struct {
             _ = self.nodes.remove(vector_id);
         }
         try self.insertGraph(vector_id, vector_loc, connections_loc, level, store_vector);
+    }
+
+    pub const BatchItem = struct {
+        vector_id: u64,
+        vector: []const f32,
+    };
+
+    const WAVE_MAX_LAYERS: usize = 32;
+
+    const WaveSlot = struct {
+        vector_id: u64,
+        raw_vector: []const f32,
+        norm_offset: usize,
+        level: u8,
+        top_search_layer: i16,
+        neighbor_counts: [WAVE_MAX_LAYERS]u8 = [_]u8{0} ** WAVE_MAX_LAYERS,
+        neighbors: [WAVE_MAX_LAYERS][MAX_NEIGHBORS]u64 = undefined,
+        err: ?HnswError = null,
+    };
+
+    const WaveWorkerCtx = struct {
+        hnsw: *Self,
+        slots: []WaveSlot,
+        norm_pool: []f32,
+        dims: usize,
+        snap_entry: u64,
+        snap_max_layer: u8,
+        use_sq8: bool,
+        next_idx: std.atomic.Value(usize),
+    };
+
+    fn waveSearchWorker(ctx: *WaveWorkerCtx) void {
+        const work_alloc = std.heap.c_allocator;
+        var scratch: SearchScratch = .{};
+        defer scratch.deinit(work_alloc);
+
+        var pq_norm_buf: [4096]f32 = undefined;
+        var stack_cands: [512]SearchResult = undefined;
+
+        while (true) {
+            const idx = ctx.next_idx.fetchAdd(1, .monotonic);
+            if (idx >= ctx.slots.len) break;
+
+            var slot = &ctx.slots[idx];
+            const search_vec = ctx.norm_pool[slot.norm_offset .. slot.norm_offset + ctx.dims];
+            @memcpy(search_vec, slot.raw_vector);
+            if (ctx.hnsw.config.metric == .cosine) {
+                simd_distance.normalize(search_vec);
+            }
+
+            const pq: simd_distance.PreparedSq8Query = if (ctx.use_sq8)
+                simd_distance.PreparedSq8Query.init(ctx.hnsw.sq8Metric(), search_vec, pq_norm_buf[0..ctx.dims])
+            else
+                undefined;
+
+            var current = ctx.snap_entry;
+            var cur_layer: i16 = @intCast(ctx.snap_max_layer);
+            while (cur_layer > slot.level) : (cur_layer -= 1) {
+                current = (if (ctx.use_sq8)
+                    ctx.hnsw.searchLayerGreedySq8(pq, current, @intCast(cur_layer), null)
+                else
+                    ctx.hnsw.searchLayerGreedy(search_vec, current, @intCast(cur_layer))) catch |err| {
+                    slot.err = err;
+                    break;
+                };
+            }
+            if (slot.err != null) continue;
+
+            var ins_layer: i16 = @min(@as(i16, slot.level), @as(i16, @intCast(ctx.snap_max_layer)));
+            slot.top_search_layer = ins_layer;
+            while (ins_layer >= 0) : (ins_layer -= 1) {
+                const layer_u8: u8 = @intCast(ins_layer);
+                const max_conn: u16 = if (layer_u8 == 0) ctx.hnsw.config.m_max0 else ctx.hnsw.config.m;
+
+                if (ctx.use_sq8) {
+                    const sq8_found = ctx.hnsw.searchLayerIntoSq8WithAlloc(
+                        work_alloc,
+                        &scratch,
+                        pq,
+                        current,
+                        layer_u8,
+                        ctx.hnsw.config.ef_construction,
+                        null,
+                        null,
+                    ) catch |err| {
+                        slot.err = err;
+                        break;
+                    };
+
+                    var heap_cands: ?[]SearchResult = null;
+                    defer if (heap_cands) |hc| work_alloc.free(hc);
+                    const cands: []SearchResult = if (sq8_found.len <= stack_cands.len)
+                        stack_cands[0..sq8_found.len]
+                    else blk: {
+                        const hc = work_alloc.alloc(SearchResult, sq8_found.len) catch {
+                            slot.err = HnswError.OutOfMemory;
+                            break;
+                        };
+                        heap_cands = hc;
+                        break :blk hc;
+                    };
+                    for (sq8_found, cands) |sc, *dst| {
+                        dst.* = .{ .node_id = sc.node_id, .distance = sc.distance };
+                    }
+                    if (cands.len > 0) current = cands[0].node_id;
+
+                    const selected = ctx.hnsw.selectNeighborsHeuristicIntoWithAlloc(
+                        work_alloc,
+                        slot.vector_id,
+                        cands,
+                        max_conn,
+                        &slot.neighbors[layer_u8],
+                    ) catch |err| {
+                        slot.err = err;
+                        break;
+                    };
+                    slot.neighbor_counts[layer_u8] = @intCast(selected.len);
+                } else {
+                    const found = ctx.hnsw.searchLayerIntoWithAlloc(
+                        work_alloc,
+                        &scratch,
+                        search_vec,
+                        current,
+                        layer_u8,
+                        ctx.hnsw.config.ef_construction,
+                        null,
+                    ) catch |err| {
+                        slot.err = err;
+                        break;
+                    };
+                    if (found.len > 0) current = found[0].node_id;
+
+                    const selected = ctx.hnsw.selectNeighborsHeuristicIntoWithAlloc(
+                        work_alloc,
+                        slot.vector_id,
+                        found,
+                        max_conn,
+                        &slot.neighbors[layer_u8],
+                    ) catch |err| {
+                        slot.err = err;
+                        break;
+                    };
+                    slot.neighbor_counts[layer_u8] = @intCast(selected.len);
+                }
+            }
+        }
+    }
+
+    /// Insert a batch of vectors, engaging multi-core wave-parallel beam search
+    /// once the graph skeleton has >= 128 nodes while keeping storage mutations
+    /// and PRNG level sampling deterministic on the calling thread.
+    pub fn insertBatch(self: *Self, items: []const BatchItem) HnswError!void {
+        if (items.len == 0) return;
+        const dims: usize = self.config.dimensions;
+        if (!types.isValidVectorDimensions(self.config.dimensions)) {
+            return HnswError.DimensionMismatch;
+        }
+        for (items) |it| {
+            if (it.vector.len != dims) return HnswError.DimensionMismatch;
+        }
+
+        const cpu_count = std.Thread.getCpuCount() catch 1;
+        const max_workers = @min(@max(cpu_count, 1), 8);
+        if (items.len < 64 or max_workers <= 1) {
+            for (items) |it| {
+                try self.insert(it.vector_id, it.vector);
+            }
+            return;
+        }
+
+        const wave_cap: usize = 64;
+        const work_alloc = std.heap.c_allocator;
+        const slots = work_alloc.alloc(WaveSlot, wave_cap) catch {
+            for (items) |it| try self.insert(it.vector_id, it.vector);
+            return;
+        };
+        defer work_alloc.free(slots);
+
+        const norm_pool = work_alloc.alloc(f32, wave_cap * dims) catch {
+            for (items) |it| try self.insert(it.vector_id, it.vector);
+            return;
+        };
+        defer work_alloc.free(norm_pool);
+
+        var idx: usize = 0;
+        while (idx < items.len) {
+            // Seed skeleton (< 128 nodes), ultra-tall layers, replacements, dangling IDs, and small tails run sequentially.
+            if (self.vector_count < 128 or
+                self.entry_point == null or
+                self.max_layer >= WAVE_MAX_LAYERS or
+                items.len - idx < 24 or
+                self.nodes.contains(items[idx].vector_id) or
+                self.dangling.contains(items[idx].vector_id))
+            {
+                try self.insert(items[idx].vector_id, items[idx].vector);
+                idx += 1;
+                continue;
+            }
+
+            var wave_len: usize = 0;
+            while (idx + wave_len < items.len and wave_len < wave_cap) {
+                const cand = items[idx + wave_len];
+                if (self.nodes.contains(cand.vector_id) or self.dangling.contains(cand.vector_id)) break;
+                var dup_in_wave = false;
+                for (slots[0..wave_len]) |prev| {
+                    if (prev.vector_id == cand.vector_id) {
+                        dup_in_wave = true;
+                        break;
+                    }
+                }
+                if (dup_in_wave) break;
+
+                const sampled_level = @min(self.randomLevel(), @as(u8, @intCast(WAVE_MAX_LAYERS - 1)));
+                slots[wave_len] = .{
+                    .vector_id = cand.vector_id,
+                    .raw_vector = cand.vector,
+                    .norm_offset = wave_len * dims,
+                    .level = sampled_level,
+                    .top_search_layer = -1,
+                };
+                wave_len += 1;
+            }
+
+            if (wave_len < 16) {
+                var s: usize = 0;
+                while (s < wave_len) : (s += 1) {
+                    try self.insert(items[idx + s].vector_id, items[idx + s].vector);
+                }
+                idx += wave_len;
+                continue;
+            }
+
+            // Phase 1: Parallel read-only layer descent, beam search, and heuristic neighbor selection.
+            var worker_ctx = WaveWorkerCtx{
+                .hnsw = self,
+                .slots = slots[0..wave_len],
+                .norm_pool = norm_pool,
+                .dims = dims,
+                .snap_entry = self.entry_point.?,
+                .snap_max_layer = self.max_layer,
+                .use_sq8 = self.vector_storage.hasSq8(),
+                .next_idx = .init(0),
+            };
+
+            const num_threads = @min(max_workers, (wave_len + 3) / 4);
+            var threads: [8]std.Thread = undefined;
+            var spawned: usize = 0;
+            while (spawned + 1 < num_threads) : (spawned += 1) {
+                threads[spawned] = std.Thread.spawn(.{}, waveSearchWorker, .{&worker_ctx}) catch break;
+            }
+            // Participating main thread avoids idle wait and guarantees progress even if spawn fails.
+            waveSearchWorker(&worker_ctx);
+            for (threads[0..spawned]) |t| t.join();
+
+            for (slots[0..wave_len]) |slot| {
+                if (slot.err) |err| return err;
+            }
+
+            // Phase 2: Sequential storage write & bidirectional graph stitch on main thread.
+            for (slots[0..wave_len]) |*slot| {
+                const store_vec = norm_pool[slot.norm_offset .. slot.norm_offset + dims];
+                const snapshot = self.beginMutation();
+                defer self.endMutation();
+
+                const vector_loc = self.vector_storage.store(slot.vector_id, store_vec) catch return HnswError.StorageError;
+                errdefer self.vector_storage.delete(vector_loc, slot.vector_id) catch {};
+
+                const connections_loc = try self.connection_pool.allocateSlot(slot.level);
+                errdefer self.connection_pool.freeSlot(connections_loc) catch {};
+
+                errdefer {
+                    self.rollback(snapshot);
+                    _ = self.nodes.remove(slot.vector_id);
+                }
+
+                const entry = HnswNodeEntry{
+                    .vector_id = slot.vector_id,
+                    .max_layer = slot.level,
+                    .vector_loc = vector_loc,
+                    .connections_loc = connections_loc,
+                };
+                self.nodes.put(slot.vector_id, entry) catch return HnswError.OutOfMemory;
+                self.markUnsaved(slot.vector_id);
+
+                var l: i16 = slot.top_search_layer;
+                while (l >= 0) : (l -= 1) {
+                    const layer_u8: u8 = @intCast(l);
+                    const max_conn: u16 = if (layer_u8 == 0) self.config.m_max0 else self.config.m;
+                    const chosen = slot.neighbors[layer_u8][0..slot.neighbor_counts[layer_u8]];
+                    try self.setConnections(connections_loc, slot.vector_id, layer_u8, chosen);
+
+                    for (chosen) |nb| {
+                        const nb_entry = self.getNode(nb) orelse continue;
+                        try self.addConnection(nb_entry.connections_loc, nb, layer_u8, slot.vector_id, max_conn);
+                    }
+                }
+
+                if (slot.level > self.max_layer) {
+                    self.max_layer = slot.level;
+                    self.entry_point = slot.vector_id;
+                }
+                self.vector_count += 1;
+                self.dirty = true;
+            }
+
+            idx += wave_len;
+        }
     }
 
     /// Replace the vector of an indexed id in place. It keeps its level and

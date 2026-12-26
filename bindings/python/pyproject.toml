@@ -48,6 +48,9 @@ Documentation = "https://docs.latticedb.org"
 Repository = "https://github.com/jeffhajewski/latticedb"
 Issues = "https://github.com/jeffhajewski/latticedb/issues"
 
+[project.scripts]
+latticedb = "latticedb._cli:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

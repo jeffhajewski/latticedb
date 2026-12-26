@@ -295,3 +295,14 @@ class ContextResult:
     text: str
     estimated_tokens: int
     truncated: bool
+
+
+@dataclass(frozen=True)
+class EntityResolutionResult:
+    """Outcome of semantic/lexical entity resolution (:meth:`Transaction.resolve_entity`)."""
+
+    found: bool
+    created: bool
+    node_id: int
+    match_kind: str
+    confidence: float

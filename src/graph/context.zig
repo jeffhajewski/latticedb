@@ -74,6 +74,17 @@ pub const ContextOptions = struct {
     penalize_hubs: bool = true,
     active_only: bool = false,
     as_of_ms: ?i64 = null,
+    /// Ebbinghaus half-life in milliseconds (0 = disabled). Multiplies PPR score
+    /// by 2^(-max(0, ref_ms - node_ts_ms) / recency_half_life_ms).
+    recency_half_life_ms: u64 = 0,
+    /// Reference epoch timestamp in ms for recency decay (defaults to `as_of_ms` or `now`).
+    reference_time_ms: ?i64 = null,
+    /// Optional timestamp property name; falls back to `updated_at`, `valid_from`, `created_at`, `timestamp`.
+    recency_property: ?[]const u8 = null,
+    /// Optional numeric property (`int` or `float`) for importance weighting.
+    importance_property: ?[]const u8 = null,
+    /// Multiplier weight applied as `max(0.0, 1.0 + importance_weight * max(0.0, prop_value))`.
+    importance_weight: f64 = 0.0,
 };
 
 pub const ContextResult = struct {
@@ -260,6 +271,44 @@ pub fn nodePassesTemporalFilterInTxn(
         }
     }
     return true;
+}
+
+pub fn readNodeNumericPropertyInTxn(
+    db: *Database,
+    txn: ?*Transaction,
+    node_id: NodeId,
+    key: []const u8,
+) ?f64 {
+    if (key.len == 0) return null;
+    const val_opt = db.getNodePropertyInTxn(txn, node_id, key) catch return null;
+    defer if (val_opt) |v| {
+        var owned = v;
+        owned.deinit(db.allocator);
+    };
+    const val = val_opt orelse return null;
+    return switch (val) {
+        .int_val => |i| @floatFromInt(i),
+        .float_val => |f| if (std.math.isFinite(f)) f else null,
+        else => null,
+    };
+}
+
+pub fn readNodeTimestampMsInTxn(
+    db: *Database,
+    txn: ?*Transaction,
+    node_id: NodeId,
+    preferred_key: ?[]const u8,
+) ?f64 {
+    if (preferred_key) |pk| {
+        if (pk.len > 0) {
+            if (readNodeNumericPropertyInTxn(db, txn, node_id, pk)) |ts| return ts;
+        }
+    }
+    const fallbacks = [_][]const u8{ "updated_at", "valid_from", "created_at", "timestamp" };
+    for (fallbacks) |k| {
+        if (readNodeNumericPropertyInTxn(db, txn, node_id, k)) |ts| return ts;
+    }
+    return null;
 }
 
 /// Forward-Push Local Personalized PageRank (Andersen-Chung-Lang).
@@ -680,15 +729,50 @@ pub fn retrieveContextInTxn(
         seeds_list.append(a, .{ .node_id = kv.key_ptr.*, .weight = kv.value_ptr.* }) catch return DatabaseError.OutOfMemory;
     }
 
+    const has_recency = options.recency_half_life_ms > 0;
+    const has_importance = options.importance_property != null and
+        options.importance_property.?.len > 0 and
+        options.importance_weight != 0.0 and
+        std.math.isFinite(options.importance_weight);
+    const ppr_pool: u32 = if (has_recency or has_importance) max_nodes * 4 else max_nodes * 2;
+
     const ppr_ranked = try personalizedPageRankInTxn(a, db, txn, seeds_list.items, .{
         .damping = options.damping,
         .epsilon = options.epsilon,
         .max_hops = options.max_hops,
-        .max_results = max_nodes * 2,
+        .max_results = ppr_pool,
         .penalize_hubs = options.penalize_hubs,
         .active_only = options.active_only,
         .as_of_ms = options.as_of_ms,
     });
+
+    if (has_recency or has_importance) {
+        const ref_ms: i64 = options.reference_time_ms orelse options.as_of_ms orelse @import("compat").milliTimestamp();
+        const half_life_f: f64 = if (has_recency) @floatFromInt(options.recency_half_life_ms) else 1.0;
+
+        for (ppr_ranked) |*cand| {
+            if (has_recency) {
+                if (readNodeTimestampMsInTxn(db, txn, cand.node_id, options.recency_property)) |ts_ms| {
+                    const age_ms: f64 = @max(@as(f64, 0.0), @as(f64, @floatFromInt(ref_ms)) - ts_ms);
+                    cand.score *= std.math.exp2(-age_ms / half_life_f);
+                }
+            }
+            if (has_importance) {
+                if (readNodeNumericPropertyInTxn(db, txn, cand.node_id, options.importance_property.?)) |imp_raw| {
+                    const imp_pos = @max(@as(f64, 0.0), imp_raw);
+                    cand.score *= @max(@as(f64, 0.0), 1.0 + options.importance_weight * imp_pos);
+                }
+            }
+        }
+
+        std.mem.sort(PprNode, ppr_ranked, {}, struct {
+            fn desc(_: void, lhs: PprNode, rhs: PprNode) bool {
+                if (lhs.score != rhs.score) return lhs.score > rhs.score;
+                if (lhs.hop != rhs.hop) return lhs.hop < rhs.hop;
+                return lhs.node_id < rhs.node_id;
+            }
+        }.desc);
+    }
 
     // 5. Pack top-ranked nodes within max_nodes and max_tokens, hydrating labels & properties
     var selected_nodes: std.ArrayList(PprNode) = .empty;

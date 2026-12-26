@@ -56,9 +56,9 @@ pub fn build(b: *std.Build) void {
         .linkage = .dynamic,
     });
 
-    // CLI module - imports the library module
+    // CLI module - thin executable wrapper calling lattice.cli.runWithInit
     const cli_module = b.createModule(.{
-        .root_source_file = b.path("src/cli/main.zig"),
+        .root_source_file = b.path("src/cli/entry.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
@@ -73,17 +73,6 @@ pub fn build(b: *std.Build) void {
         .root_module = cli_module,
     });
     cli_module.linkLibrary(lib);
-
-    const cli_main_test_module = b.createModule(.{
-        .root_source_file = b.path("src/cli/main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "lattice", .module = lib_module },
-        },
-    });
-    cli_main_test_module.addImport("compat", compat_module);
-    cli_main_test_module.link_libc = true;
 
     // Unit test module - imports the library module
     const unit_test_module = b.createModule(.{
@@ -115,50 +104,11 @@ pub fn build(b: *std.Build) void {
     lib_test_module.addImport("compat", compat_module);
     lib_test_module.link_libc = true;
 
-    // Library tests (tests within src/)
+    // Library tests (tests within src/, including src/cli/ imported via src/main.zig)
     const lib_tests = b.addTest(.{
         .root_module = lib_test_module,
     });
     const run_lib_tests = b.addRunArtifact(lib_tests);
-
-    // Command-line argument tests. These live outside src/ as far as the library
-    // tests are concerned, so they need a target of their own or they never run.
-    const cli_args_test_module = b.createModule(.{
-        .root_source_file = b.path("src/cli/args.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "lattice", .module = lib_module },
-        },
-    });
-    cli_args_test_module.addImport("compat", compat_module);
-    cli_args_test_module.link_libc = true;
-
-    const cli_args_tests = b.addTest(.{
-        .root_module = cli_args_test_module,
-    });
-    const run_cli_args_tests = b.addRunArtifact(cli_args_tests);
-
-    // The key decoder is pure: bytes in, keys out, no platform and no terminal.
-    // That is what lets it be tested from a byte slice, and what lets Windows
-    // reuse it unchanged.
-    const cli_key_test_module = b.createModule(.{
-        .root_source_file = b.path("src/cli/key.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    const cli_key_tests = b.addTest(.{
-        .root_module = cli_key_test_module,
-    });
-    const run_cli_key_tests = b.addRunArtifact(cli_key_tests);
-
-    // The rest of the CLI: main.zig and the files it pulls in. Importing the CLI
-    // into another test module does not run these, because a test binary only
-    // collects the tests of its own module.
-    const cli_main_tests = b.addTest(.{
-        .root_module = cli_main_test_module,
-    });
-    const run_cli_main_tests = b.addRunArtifact(cli_main_tests);
 
     // ReleaseSmall: strip symbols, disable unwind tables, omit frame pointers
     if (optimize == .ReleaseSmall) {
@@ -218,29 +168,14 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_lib_tests.step);
-    test_step.dependOn(&run_cli_args_tests.step);
-    test_step.dependOn(&run_cli_key_tests.step);
-    test_step.dependOn(&run_cli_main_tests.step);
 
     // Integration test module - imports the library module
-    const import_export_module = b.createModule(.{
-        .root_source_file = b.path("src/cli/import_export.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "lattice", .module = lib_module },
-        },
-    });
-    import_export_module.addImport("compat", compat_module);
-    import_export_module.link_libc = true;
-
     const integration_test_module = b.createModule(.{
         .root_source_file = b.path("tests/integration/main.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
             .{ .name = "lattice", .module = lib_module },
-            .{ .name = "import_export", .module = import_export_module },
         },
     });
     integration_test_module.addImport("compat", compat_module);

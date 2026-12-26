@@ -8,6 +8,7 @@ import {
   PropertyValue,
   CreateNodeOptions,
   CreateEdgeOptions,
+  BatchEdgeSpec,
   DeleteNodeOptions,
   QueryResult,
   VectorSearchOptions,
@@ -18,6 +19,8 @@ import {
   PprNode,
   ContextOptions,
   ContextResult,
+  ResolveEntityOptions,
+  ResolveEntityResult,
 } from './types';
 import {
   LatticeFFI,
@@ -338,6 +341,45 @@ export class Transaction {
   }
 
   /**
+   * Insert multiple typed, property-bearing relationships in a single FFI round-trip.
+   *
+   * @param edges - Array of edge specs (`sourceId`, `targetId`, `type`, `properties`)
+   * @returns Array of assigned edge IDs
+   */
+  async batchInsertEdges(edges: BatchEdgeSpec[]): Promise<bigint[]> {
+    this.ensureWritable();
+    if (edges.length === 0) {
+      return [];
+    }
+    if (this.ffi.hasBatchInsertEdges()) {
+      return this.ffi.batchInsertEdges(this.txnHandle!, edges);
+    }
+    const ids: bigint[] = [];
+    for (const spec of edges) {
+      const created = await this.createEdge(spec.sourceId, spec.targetId, spec.type, {
+        properties: spec.properties,
+      });
+      ids.push(created.id);
+    }
+    return ids;
+  }
+
+  /**
+   * Resolve an entity surface form against existing nodes (exact, alias, fuzzy Levenshtein,
+   * or HNSW vector similarity) and optionally create the canonical entity atomically.
+   */
+  async resolveEntity(options: ResolveEntityOptions): Promise<ResolveEntityResult> {
+    this.ensureActive();
+    if (this.readOnly && options.createIfMissing) {
+      throw new LatticeError(
+        'Cannot createIfMissing in a read-only transaction',
+        LatticeErrorCode.ReadOnly
+      );
+    }
+    return this.ffi.resolveEntity(this.txnHandle!, this.readOnly, options);
+  }
+
+  /**
    * Insert multiple vector-bearing nodes in a single call.
    *
    * @param label - Label for all nodes
@@ -388,7 +430,9 @@ export class Transaction {
 
     const properties = options.properties ?? {};
     for (const [key, value] of Object.entries(properties)) {
-      this.ffi.setEdgeProperty(this.txnHandle!, edgeId, key, value);
+      if (value !== undefined) {
+        this.ffi.setEdgeProperty(this.txnHandle!, edgeId, key, value);
+      }
     }
 
     return {

@@ -3,7 +3,7 @@
  */
 
 import { Database } from './database';
-import { EmbeddingClient, hashEmbed } from './embedding';
+import { EmbeddingClient, LocalEmbedder, hashEmbed } from './embedding';
 import { LatticeError, LatticeErrorCode } from './ffi';
 import { Transaction } from './transaction';
 import { StreamRecord, VectorIndexOptions } from './types';
@@ -22,8 +22,8 @@ export interface AutoEmbedderOptions {
   vectorProperty?: string;
   /** Embedding dimensionality (default: 128). */
   dimensions?: number;
-  /** Custom embedder callback or `EmbeddingClient`; defaults to built-in `hashEmbed`. */
-  embedder?: EmbedFunction | EmbeddingClient;
+  /** Custom embedder callback, `LocalEmbedder`, or `EmbeddingClient`; defaults to `hashEmbed`. */
+  embedder?: EmbedFunction | EmbeddingClient | LocalEmbedder;
   /** Scoped vector index options when `ensureIndex` creates the index. */
   indexOptions?: VectorIndexOptions;
   /** Auto-create the scoped `(label, vectorProperty)` vector index if missing (default: true). */
@@ -50,6 +50,7 @@ export class AutoEmbedder {
   private readonly vectorProperty: string;
   private readonly dimensions: number;
   private readonly embedFn: EmbedFunction;
+  private readonly batchEmbedder: LocalEmbedder | null;
   private readonly indexOptions: VectorIndexOptions | undefined;
   private readonly ensureIndexFlag: boolean;
   private readonly separator: string;
@@ -74,8 +75,11 @@ export class AutoEmbedder {
     if (!vectorProperty) {
       throw new Error('vectorProperty must be a non-empty string');
     }
-    const dimensions = options.dimensions ?? 128;
-    if (dimensions <= 0) {
+    const inferredDims =
+      options.dimensions ??
+      (options.embedder instanceof LocalEmbedder ? options.embedder.dimensions : undefined) ??
+      128;
+    if (inferredDims <= 0) {
       throw new Error('dimensions must be positive');
     }
 
@@ -84,16 +88,20 @@ export class AutoEmbedder {
     this.sourceProperties = sources;
     this.sourceSet = new Set(sources);
     this.vectorProperty = vectorProperty;
-    this.dimensions = dimensions;
+    this.dimensions = inferredDims;
     this.indexOptions = options.indexOptions;
     this.ensureIndexFlag = options.ensureIndex ?? true;
     this.separator = options.separator ?? '\n\n';
+    this.batchEmbedder = options.embedder instanceof LocalEmbedder ? options.embedder : null;
 
     if (!options.embedder) {
-      this.embedFn = (text: string) => hashEmbed(text, dimensions);
+      this.embedFn = (text: string) => hashEmbed(text, inferredDims);
     } else if (options.embedder instanceof EmbeddingClient) {
       const client = options.embedder;
       this.embedFn = (text: string) => client.embed(text);
+    } else if (options.embedder instanceof LocalEmbedder) {
+      const local = options.embedder;
+      this.embedFn = (text: string) => local.embed(text);
     } else {
       this.embedFn = options.embedder;
     }
@@ -159,6 +167,8 @@ export class AutoEmbedder {
     let updated = 0;
     await this.db.write(async (txn) => {
       const nodeIds = await txn.getNodesByLabel(this.label);
+      const pendingIds: bigint[] = [];
+      const pendingTexts: string[] = [];
       for (const nodeId of nodeIds) {
         if (!force) {
           const existing = await txn.getVector(nodeId, this.vectorProperty);
@@ -168,9 +178,19 @@ export class AutoEmbedder {
         }
         const text = await this.extractText(txn, nodeId);
         if (text.length > 0) {
-          const vec = await this.computeVector(text);
-          await txn.setVector(nodeId, this.vectorProperty, vec);
-          updated++;
+          pendingIds.push(nodeId);
+          pendingTexts.push(text);
+        }
+      }
+      if (pendingTexts.length > 0) {
+        const vectors = await this.computeVectors(pendingTexts);
+        for (let i = 0; i < pendingIds.length; i++) {
+          const nodeId = pendingIds[i];
+          const vec = vectors[i];
+          if (nodeId !== undefined && vec !== undefined) {
+            await txn.setVector(nodeId, this.vectorProperty, vec);
+            updated++;
+          }
         }
       }
     });
@@ -200,6 +220,19 @@ export class AutoEmbedder {
     const raw = await this.embedFn(text);
     this.count++;
     return raw instanceof Float32Array ? raw : new Float32Array(raw);
+  }
+
+  private async computeVectors(texts: string[]): Promise<Float32Array[]> {
+    if (this.batchEmbedder !== null) {
+      const vecs = await this.batchEmbedder.embedBatch(texts);
+      this.count += vecs.length;
+      return vecs;
+    }
+    const out: Float32Array[] = [];
+    for (const text of texts) {
+      out.push(await this.computeVector(text));
+    }
+    return out;
   }
 
   private async extractText(txn: Transaction, nodeId: bigint): Promise<string> {
@@ -240,6 +273,8 @@ export class AutoEmbedder {
       }
     }
 
+    const pendingIds: bigint[] = [];
+    const pendingTexts: string[] = [];
     for (const nodeId of candidateIds) {
       const node = await txn.getNode(nodeId);
       if (!node) {
@@ -261,8 +296,8 @@ export class AutoEmbedder {
 
       const text = await this.extractText(txn, nodeId);
       if (text.length > 0) {
-        const vec = await this.computeVector(text);
-        await txn.setVector(nodeId, this.vectorProperty, vec);
+        pendingIds.push(nodeId);
+        pendingTexts.push(text);
       } else {
         try {
           await txn.removeVector(nodeId, this.vectorProperty);
@@ -273,6 +308,17 @@ export class AutoEmbedder {
           ) {
             throw err;
           }
+        }
+      }
+    }
+
+    if (pendingTexts.length > 0) {
+      const vectors = await this.computeVectors(pendingTexts);
+      for (let i = 0; i < pendingIds.length; i++) {
+        const nodeId = pendingIds[i];
+        const vec = vectors[i];
+        if (nodeId !== undefined && vec !== undefined) {
+          await txn.setVector(nodeId, this.vectorProperty, vec);
         }
       }
     }

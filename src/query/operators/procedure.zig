@@ -842,6 +842,23 @@ pub const ProcedureCall = struct {
                 if (mapLookup(entries, "as_of_ms", "asOfMs")) |v| {
                     if (extractInt(v)) |i| opts.as_of_ms = i;
                 }
+                if (mapLookup(entries, "recency_half_life_ms", "recencyHalfLifeMs")) |v| {
+                    if (extractInt(v)) |i| {
+                        if (i > 0) opts.recency_half_life_ms = @intCast(i);
+                    }
+                }
+                if (mapLookup(entries, "reference_time_ms", "referenceTimeMs")) |v| {
+                    if (extractInt(v)) |i| opts.reference_time_ms = i;
+                }
+                if (mapLookup(entries, "recency_property", "recencyProperty")) |v| {
+                    if (v == .string_val and v.string_val.len > 0) opts.recency_property = v.string_val;
+                }
+                if (mapLookup(entries, "importance_property", "importanceProperty")) |v| {
+                    if (v == .string_val and v.string_val.len > 0) opts.importance_property = v.string_val;
+                }
+                if (mapLookup(entries, "importance_weight", "importanceWeight")) |v| {
+                    if (extractFloat(v)) |f| opts.importance_weight = f;
+                }
                 if (mapLookup(entries, "fts_label", "ftsLabel")) |v| {
                     if (v == .string_val) opts.fts_label = v.string_val;
                 }

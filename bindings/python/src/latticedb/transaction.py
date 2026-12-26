@@ -14,9 +14,13 @@ from latticedb._bindings import (
     LATTICE_TXN_READ_ONLY,
     LATTICE_TXN_READ_WRITE,
     LATTICE_VALUE_NULL,
+    LatticeEdgeId,
+    LatticeEdgeSpec,
     LatticeNodeId,
     LatticeNodeSpec,
     LatticePropertyEntry,
+    LatticeResolveEntityOptions,
+    LatticeResolveEntityResult,
     LatticeUnsupportedError,
     LatticeValue,
     NodeWithVector,
@@ -33,6 +37,7 @@ from latticedb._context import exec_personalized_pagerank, exec_retrieve_context
 from latticedb.types import (
     ContextResult,
     Edge,
+    EntityResolutionResult,
     FtsSearchResult,
     Node,
     PprNode,
@@ -961,6 +966,211 @@ class Transaction:
 
         return [int(node_ids[i]) for i in range(created)]
 
+    def batch_insert_edges(
+        self,
+        edges: Sequence[Mapping[str, Any]],
+    ) -> List[int]:
+        """Insert N typed, property-bearing relationships in a single FFI round-trip.
+
+        Each mapping in ``edges`` accepts:
+          - ``"source"`` or ``"source_id"``: integer source node ID
+          - ``"target"`` or ``"target_id"``: integer target node ID
+          - ``"edge_type"`` or ``"type"``: non-empty relationship type string
+          - optional ``"properties"``: mapping of property key to :data:`PropertyValue`
+            (keys with ``None`` values are skipped, matching :meth:`create_edge`).
+
+        Returns:
+            List of N assigned edge IDs.
+        """
+        if self._read_only:
+            raise RuntimeError("Cannot insert edges in read-only transaction")
+        if self._handle is None:
+            raise RuntimeError("Transaction not started")
+
+        n = len(edges)
+        if n == 0:
+            return []
+
+        lib = get_lib()
+        if not getattr(lib, "_has_batch_insert_edges", False):
+            fallback_ids: List[int] = []
+            for spec in edges:
+                src = int(spec["source_id"] if "source_id" in spec else spec["source"])
+                tgt = int(spec["target_id"] if "target_id" in spec else spec["target"])
+                etype = str(spec["edge_type"] if "edge_type" in spec else spec["type"])
+                raw_props = spec.get("properties")
+                created_edge = self.create_edge(
+                    src,
+                    tgt,
+                    etype,
+                    properties=dict(raw_props) if raw_props is not None else None,
+                )
+                fallback_ids.append(created_edge.id)
+            return fallback_ids
+
+        specs = (LatticeEdgeSpec * n)()
+        type_cache: Dict[str, bytes] = {}
+        key_cache: Dict[str, bytes] = {}
+        refs: List[Any] = [type_cache, key_cache]
+        prop_entry_ptr = ctypes.POINTER(LatticePropertyEntry)
+
+        for i, edge_spec in enumerate(edges):
+            src_raw = edge_spec.get("source_id", edge_spec.get("source"))
+            tgt_raw = edge_spec.get("target_id", edge_spec.get("target"))
+            etype_raw = edge_spec.get("edge_type", edge_spec.get("type"))
+            if src_raw is None or tgt_raw is None or not isinstance(etype_raw, str) or not etype_raw:
+                raise ValueError(
+                    "Each edge spec requires integer source/source_id, target/target_id, "
+                    "and non-empty string edge_type/type"
+                )
+            specs[i].source = int(src_raw)
+            specs[i].target = int(tgt_raw)
+
+            encoded_type = type_cache.get(etype_raw)
+            if encoded_type is None:
+                encoded_type = etype_raw.encode("utf-8")
+                type_cache[etype_raw] = encoded_type
+            specs[i].edge_type = encoded_type
+
+            raw_props = edge_spec.get("properties")
+            if raw_props:
+                prop_items = list(raw_props.items())
+                m = len(prop_items)
+                prop_arr = (LatticePropertyEntry * m)()
+                for pi, (pkey, pval) in enumerate(prop_items):
+                    if not isinstance(pkey, str):
+                        raise TypeError("Property keys must be strings")
+                    encoded_key = key_cache.get(pkey)
+                    if encoded_key is None:
+                        encoded_key = pkey.encode("utf-8")
+                        key_cache[pkey] = encoded_key
+                    prop_arr[pi].key = encoded_key
+                    _python_to_value(pval, prop_arr[pi].value, refs)
+                refs.append(prop_arr)
+                specs[i].properties = ctypes.cast(prop_arr, prop_entry_ptr)
+                specs[i].property_count = m
+            else:
+                specs[i].properties = prop_entry_ptr()
+                specs[i].property_count = 0
+
+        edge_ids = (LatticeEdgeId * n)()
+        count_out = ctypes.c_uint32(0)
+        code = lib._lib.lattice_batch_insert_edges(
+            self._handle,
+            specs,
+            n,
+            edge_ids,
+            ctypes.byref(count_out),
+        )
+        del refs
+        check_error(code)
+
+        created = count_out.value
+        if created < n:
+            raise RuntimeError(
+                f"Batch edge insert partially failed: {created}/{n} edges created. "
+                "Transaction should be rolled back."
+            )
+
+        return [int(edge_ids[i]) for i in range(created)]
+
+    def resolve_entity(
+        self,
+        label: str,
+        name: str,
+        *,
+        name_property: str = "name",
+        aliases_property: Optional[str] = "aliases",
+        vector_property: Optional[str] = None,
+        query_vector: Optional[Union["NDArray[np.float32]", Sequence[float]]] = None,
+        max_edit_distance: int = 2,
+        max_vector_distance: float = 0.15,
+        use_hash_embed: bool = False,
+        create_if_missing: Optional[bool] = None,
+        record_alias: Optional[bool] = None,
+    ) -> EntityResolutionResult:
+        """Resolve an entity surface form against existing nodes or create it atomically."""
+        if self._handle is None:
+            raise RuntimeError("Transaction not started")
+
+        lib = get_lib()
+        if not getattr(lib, "_has_resolve_entity", False):
+            raise LatticeUnsupportedError(
+                "the native library does not support resolve_entity",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+
+        eff_create = (not self._read_only) if create_if_missing is None else bool(create_if_missing)
+        eff_record = (not self._read_only) if record_alias is None else bool(record_alias)
+        if self._read_only and eff_create:
+            raise RuntimeError("Cannot create_if_missing=True in read-only transaction")
+
+        keepalive: List[Any] = []
+        opts = LatticeResolveEntityOptions()
+        opts.struct_size = ctypes.sizeof(LatticeResolveEntityOptions)
+
+        lbl_bytes = label.encode("utf-8")
+        name_bytes = name.encode("utf-8")
+        np_bytes = name_property.encode("utf-8")
+        keepalive.extend([lbl_bytes, name_bytes, np_bytes])
+        opts.label = lbl_bytes
+        opts.name = name_bytes
+        opts.name_len = len(name_bytes)
+        opts.name_property = np_bytes
+
+        if aliases_property is None:
+            ap_bytes = b""
+        else:
+            ap_bytes = aliases_property.encode("utf-8")
+        keepalive.append(ap_bytes)
+        opts.aliases_property = ap_bytes
+
+        if vector_property is not None:
+            vp_bytes = vector_property.encode("utf-8")
+            keepalive.append(vp_bytes)
+            opts.vector_property = vp_bytes
+
+        if query_vector is not None:
+            import numpy as np
+
+            vec_np = np.ascontiguousarray(query_vector, dtype=np.float32)
+            keepalive.append(vec_np)
+            opts.query_vector = vec_np.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            opts.query_vector_dims = int(len(vec_np))
+
+        if max_edit_distance <= 0:
+            opts.disable_fuzzy = True
+            opts.max_edit_distance = 0
+        else:
+            opts.disable_fuzzy = False
+            opts.max_edit_distance = int(max_edit_distance)
+
+        opts.max_vector_distance = float(max_vector_distance)
+        opts.use_hash_embed = bool(use_hash_embed)
+        opts.create_if_missing = eff_create
+        opts.record_alias = eff_record
+
+        out = LatticeResolveEntityResult()
+        code = lib._lib.lattice_resolve_entity(self._handle, byref(opts), byref(out))
+        del keepalive
+        check_error(code)
+
+        kind_names = {
+            0: "none",
+            1: "exact",
+            2: "alias",
+            3: "fuzzy",
+            4: "semantic",
+            5: "created",
+        }
+        return EntityResolutionResult(
+            found=bool(out.found),
+            created=bool(out.created),
+            node_id=int(out.node_id),
+            match_kind=kind_names.get(int(out.match_kind), "none"),
+            confidence=float(out.confidence),
+        )
+
     def batch_insert(
         self,
         label: str,
@@ -1549,6 +1759,11 @@ class Transaction:
         penalize_hubs: bool = True,
         active_only: bool = False,
         as_of_ms: Optional[int] = None,
+        recency_half_life_ms: int = 0,
+        reference_time_ms: Optional[int] = None,
+        recency_property: Optional[str] = None,
+        importance_property: Optional[str] = None,
+        importance_weight: float = 0.0,
     ) -> ContextResult:
         """Retrieve token-budgeted GraphRAG context inside this transaction snapshot."""
         if self._handle is None:
@@ -1572,6 +1787,11 @@ class Transaction:
             penalize_hubs=penalize_hubs,
             active_only=active_only,
             as_of_ms=as_of_ms,
+            recency_half_life_ms=recency_half_life_ms,
+            reference_time_ms=reference_time_ms,
+            recency_property=recency_property,
+            importance_property=importance_property,
+            importance_weight=importance_weight,
         )
 
     @property

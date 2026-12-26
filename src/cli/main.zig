@@ -8,15 +8,17 @@ const lattice = @import("lattice");
 const args_mod = @import("args.zig");
 const output = @import("output.zig");
 const repl_mod = @import("repl.zig");
-const import_export = @import("import_export.zig");
+pub const import_export = @import("import_export.zig");
 const rdf = import_export.rdf;
-const mcp_mod = @import("mcp.zig");
-const studio_mod = @import("studio.zig");
+pub const mcp_mod = @import("mcp.zig");
+pub const studio_mod = @import("studio.zig");
 
 // A file's tests reach the test binary only once something analyzes the file,
 // and much of the CLI is generic code no test instantiates, so the files are
-// named here. args.zig and key.zig are test roots of their own.
+// named here.
 test {
+    _ = args_mod;
+    _ = @import("key.zig");
     _ = output;
     _ = repl_mod;
     _ = import_export;
@@ -125,20 +127,23 @@ fn failCommand(stderr: anytype, comptime fmt: []const u8, args: anytype) CliErro
     return error.CommandFailed;
 }
 
-pub fn main(init: std.process.Init) !u8 {
+pub fn runWithInit(init: std.process.Init) !u8 {
     const allocator = init.gpa;
     const argv = try collectProcessArgs(allocator, init.minimal.args);
     defer freeProcessArgs(allocator, argv);
+    return runArgv(init.io, allocator, argv);
+}
 
+pub fn runArgv(io: std.Io, allocator: std.mem.Allocator, argv: []const []const u8) !u8 {
     // Streaming, not positional: output redirected with >> must append, and
     // output to a file opened at an offset must not start back at zero.
     var stdout_buffer: [4096]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writerStreaming(init.io, &stdout_buffer);
+    var stdout_writer = std.Io.File.stdout().writerStreaming(io, &stdout_buffer);
     const stdout = &stdout_writer.interface;
     defer stdout.flush() catch {};
 
     var stderr_buffer: [4096]u8 = undefined;
-    var stderr_writer = std.Io.File.stderr().writerStreaming(init.io, &stderr_buffer);
+    var stderr_writer = std.Io.File.stderr().writerStreaming(io, &stderr_buffer);
     const stderr = &stderr_writer.interface;
     defer stderr.flush() catch {};
 
@@ -197,7 +202,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     // Dispatch to command handler
-    runCommand(init.io, allocator, stdout, stderr, command, &parsed_args) catch |err| {
+    runCommand(io, allocator, stdout, stderr, command, &parsed_args) catch |err| {
         if (err != error.CommandFailed) {
             output.printError(stderr, "Command failed: {s}", .{@errorName(err)});
         }
@@ -2597,13 +2602,40 @@ fn cmdMcp(
     defer db.close();
     applyAutoCheckpoint(db, parsed_args);
 
+    const effective_read_only = parsed_args.read_only or db.isReadOnly();
+    var shared_rwlock: compat.RwLock = .{};
+    var bg_studio: ?*studio_mod.BackgroundStudio = null;
+    defer if (bg_studio) |bg| bg.stop();
+
+    if (parsed_args.studio_enabled) {
+        // Log Studio's listening URL to stderr so MCP JSON-RPC frames on stdout remain uncorrupted.
+        bg_studio = studio_mod.BackgroundStudio.start(
+            io,
+            allocator,
+            db,
+            stderr,
+            stderr,
+            .{
+                .host = parsed_args.host,
+                .port = parsed_args.studio_port orelse parsed_args.port,
+                .read_only = effective_read_only,
+                .open_browser = parsed_args.open_browser,
+                .db_path = path,
+            },
+            &shared_rwlock,
+        ) catch |err| {
+            return failCommand(stderr, "Failed to start co-hosted Lattice Studio: {s}", .{@errorName(err)});
+        };
+    }
+
     var file_ctx = mcp_mod.IoFileCtx{
         .io = io,
         .file = std.Io.File.stdin(),
     };
     var input = mcp_mod.InputStream.fromIoFile(&file_ctx);
     try mcp_mod.serve(allocator, db, &input, stdout, stderr, .{
-        .read_only = parsed_args.read_only or db.isReadOnly(),
+        .read_only = effective_read_only,
+        .rwlock = if (bg_studio != null) &shared_rwlock else null,
     });
 }
 
@@ -2632,7 +2664,7 @@ fn cmdStudio(
 
     try studio_mod.serve(io, allocator, db, stdout, stderr, .{
         .host = parsed_args.host,
-        .port = parsed_args.port,
+        .port = parsed_args.studio_port orelse parsed_args.port,
         .read_only = parsed_args.read_only or db.isReadOnly(),
         .open_browser = parsed_args.open_browser,
         .db_path = path,
@@ -2772,6 +2804,11 @@ fn printCommandHelp(writer: anytype, command: Command) void {
             \\Creates <path> automatically if it does not exist yet (unless --read-only).
             \\
             \\Options:
+            \\  --studio              Co-host Lattice Studio visual inspector in-process
+            \\                        on the same open database (default port: 7474)
+            \\  --studio-port=<n>     Co-host Lattice Studio on port <n> (0 for ephemeral)
+            \\  --host=<addr>         Studio bind address when co-hosted (default: 127.0.0.1)
+            \\  --open                Open co-hosted Studio in your default browser
             \\  --read-only           Serve read-only tools and reject write queries
             \\  --enable-vector       Create a global vector index if the database has none
             \\  --vector-dims=<n>     Dimensions for a new global vector index
@@ -2779,7 +2816,7 @@ fn printCommandHelp(writer: anytype, command: Command) void {
             \\  --no-lock             Skip the file lock, for filesystems without one
             \\
             \\Example Claude Code / Cursor config:
-            \\  {"command": "lattice", "args": ["mcp", "/path/to/memory.ltdb"]}
+            \\  {"command": "lattice", "args": ["mcp", "/path/to/memory.ltdb", "--studio"]}
             \\
         ) catch {},
         .studio => writer.writeAll(

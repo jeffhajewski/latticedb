@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, List, Mapping, Optional, Sequence, Union
 from latticedb._bindings import (
     LATTICE_ERROR_UNSUPPORTED,
     LatticeContextOptions,
+    LatticeContextOptionsV2,
     LatticeNodeId,
     LatticeUnsupportedError,
     check_error,
@@ -130,6 +131,11 @@ def exec_retrieve_context(
     penalize_hubs: bool = True,
     active_only: bool = False,
     as_of_ms: Optional[int] = None,
+    recency_half_life_ms: int = 0,
+    reference_time_ms: Optional[int] = None,
+    recency_property: Optional[str] = None,
+    importance_property: Optional[str] = None,
+    importance_weight: float = 0.0,
 ) -> ContextResult:
     lib = get_lib()
     if not getattr(lib, "_has_context_retrieval", False):
@@ -138,8 +144,11 @@ def exec_retrieve_context(
             LATTICE_ERROR_UNSUPPORTED,
         )
 
+    use_v2 = bool(getattr(lib, "_has_context_retrieval_v2", False))
     keepalive: List[Any] = []
-    opts = LatticeContextOptions()
+    opts: Any = LatticeContextOptionsV2() if use_v2 else LatticeContextOptions()
+    if use_v2:
+        opts.struct_size = ctypes.sizeof(LatticeContextOptionsV2)
 
     if query is not None:
         q_bytes = query.encode("utf-8")
@@ -193,8 +202,29 @@ def exec_retrieve_context(
     opts.has_as_of_ms = as_of_ms is not None
     opts.as_of_ms = int(as_of_ms) if as_of_ms is not None else 0
 
+    if use_v2:
+        opts.recency_half_life_ms = max(0, int(recency_half_life_ms))
+        opts.has_reference_time_ms = reference_time_ms is not None
+        opts.reference_time_ms = int(reference_time_ms) if reference_time_ms is not None else 0
+        if recency_property is not None:
+            rp_bytes = recency_property.encode("utf-8")
+            keepalive.append(rp_bytes)
+            opts.recency_property = rp_bytes
+        if importance_property is not None:
+            ip_bytes = importance_property.encode("utf-8")
+            keepalive.append(ip_bytes)
+            opts.importance_property = ip_bytes
+        opts.importance_weight = float(importance_weight)
+
     result_ptr = c_void_p()
-    fn = lib._lib.lattice_retrieve_context_txn if is_txn else lib._lib.lattice_retrieve_context
+    if use_v2:
+        fn = (
+            lib._lib.lattice_retrieve_context_txn_v2
+            if is_txn
+            else lib._lib.lattice_retrieve_context_v2
+        )
+    else:
+        fn = lib._lib.lattice_retrieve_context_txn if is_txn else lib._lib.lattice_retrieve_context
     code = fn(handle, byref(opts), byref(result_ptr))
     del keepalive
     check_error(code)

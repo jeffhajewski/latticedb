@@ -24,7 +24,32 @@ const Transaction = lattice.Transaction;
 
 pub const ServeOptions = struct {
     read_only: bool = false,
+    rwlock: ?*compat.RwLock = null,
 };
+
+inline fn lockShared(rwlock: ?*compat.RwLock) void {
+    if (rwlock) |lk| lk.lockShared();
+}
+
+inline fn unlockShared(rwlock: ?*compat.RwLock) void {
+    if (rwlock) |lk| lk.unlockShared();
+}
+
+inline fn lockExclusive(rwlock: ?*compat.RwLock) void {
+    if (rwlock) |lk| lk.lock();
+}
+
+inline fn unlockExclusive(rwlock: ?*compat.RwLock) void {
+    if (rwlock) |lk| lk.unlock();
+}
+
+fn startsWithWordIgnoreCase(text: []const u8, word: []const u8) bool {
+    const trimmed = std.mem.trimStart(u8, text, " \t\r\n");
+    if (trimmed.len < word.len) return false;
+    if (!std.ascii.eqlIgnoreCase(trimmed[0..word.len], word)) return false;
+    if (trimmed.len == word.len) return true;
+    return std.ascii.isWhitespace(trimmed[word.len]);
+}
 
 const Framing = enum {
     newline,
@@ -837,7 +862,12 @@ fn handleToolsList(
 
     // 4. lattice_recall
     try w.writeAll(
-        \\,{"name":"lattice_recall","description":"Retrieve relevant agent memories and connected graph neighborhood within a token budget. Supports BM25 + fuzzy text search, exact topic key lookup, temporal filtering (active_only or point-in-time as_of_ms), and degree-penalized multi-hop neighborhood expansion.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Natural-language or keyword search query"},"key":{"type":"string","description":"Optional canonical memory topic key"},"label":{"type":"string","description":"Optional label filter (e.g. Memory)"},"active_only":{"type":"boolean","description":"Exclude memories superseded by newer facts (default true)"},"as_of_ms":{"type":"integer","description":"Optional Unix timestamp in ms for point-in-time temporal recall"},"hops":{"type":"integer","description":"Neighborhood expansion hops 0..2 (default 1)"},"limit":{"type":"integer","description":"Max seed/ranked nodes (default 10)"},"max_tokens":{"type":"integer","description":"Approximate token budget for returned context (default 2000)"}}}}
+        \\,{"name":"lattice_recall","description":"Retrieve relevant agent memories and connected graph neighborhood within a token budget. Supports BM25 + fuzzy text search, exact topic key lookup, temporal filtering (active_only or point-in-time as_of_ms), Ebbinghaus recency time-decay, importance property boosting, and degree-penalized multi-hop neighborhood expansion.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Natural-language or keyword search query"},"key":{"type":"string","description":"Optional canonical memory topic key"},"label":{"type":"string","description":"Optional label filter (e.g. Memory)"},"active_only":{"type":"boolean","description":"Exclude memories superseded by newer facts (default true)"},"as_of_ms":{"type":"integer","description":"Optional Unix timestamp in ms for point-in-time temporal recall"},"recency_half_life_ms":{"type":"integer","description":"Optional Ebbinghaus recency half-life in ms (e.g. 604800000 for 7 days)"},"reference_time_ms":{"type":"integer","description":"Optional reference timestamp in ms for recency decay (default now)"},"importance_property":{"type":"string","description":"Optional numeric node property for importance boosting (default 'importance' when importance_weight != 0)"},"importance_weight":{"type":"number","description":"Optional importance boost weight (multiplier 1 + weight * importance)"},"hops":{"type":"integer","description":"Neighborhood expansion hops 0..2 (default 1)"},"limit":{"type":"integer","description":"Max seed/ranked nodes (default 10)"},"max_tokens":{"type":"integer","description":"Approximate token budget for returned context (default 2000)"}}}}
+    );
+
+    // 5. lattice_resolve_entity
+    try w.writeAll(
+        \\,{"name":"lattice_resolve_entity","description":"Resolve an entity name against existing graph nodes using exact/case/punctuation-folded match, alias list match, typo-tolerant Levenshtein edit distance, and optional HNSW semantic vector similarity. When writable and create_if_missing is true, atomically creates the canonical entity or records new aliases to eliminate duplicate entities.","inputSchema":{"type":"object","properties":{"label":{"type":"string","description":"Target entity label (default Entity)"},"name":{"type":"string","description":"Candidate entity name or surface form"},"name_property":{"type":"string","description":"Canonical name property (default name)"},"aliases_property":{"type":"string","description":"Aliases list property (default aliases, empty string disables)"},"vector_property":{"type":"string","description":"Optional scoped vector property name"},"vector":{"type":"array","items":{"type":"number"},"description":"Optional query embedding vector"},"max_edit_distance":{"type":"integer","description":"Maximum Levenshtein edit distance (default 2, 0 disables fuzzy)"},"max_vector_distance":{"type":"number","description":"Maximum vector distance threshold (default 0.15)"},"use_hash_embed":{"type":"boolean","description":"Use built-in hashEmbed for semantic fallback when vector is omitted"},"create_if_missing":{"type":"boolean","description":"Create canonical node when no match passes threshold (default true when writable, false when read-only)"},"record_alias":{"type":"boolean","description":"Append new surface form to aliases_property when matched via folded/fuzzy/semantic (default true)"}},"required":["name"]}}
     );
 
     if (!options.read_only) {
@@ -882,6 +912,8 @@ fn handleToolsCall(
     } else null;
 
     if (std.mem.eql(u8, tool_name, "lattice_schema")) {
+        lockShared(options.rwlock);
+        defer unlockShared(options.rwlock);
         const schema_json = buildSchemaJson(allocator, db, options.read_only) catch |err| {
             return try buildToolTextResult(allocator, id_val, @errorName(err), true);
         };
@@ -889,17 +921,29 @@ fn handleToolsCall(
     } else if (std.mem.eql(u8, tool_name, "lattice_query")) {
         return try toolQuery(allocator, db, id_val, args_val, options);
     } else if (std.mem.eql(u8, tool_name, "lattice_search")) {
+        lockShared(options.rwlock);
+        defer unlockShared(options.rwlock);
         return try toolSearch(allocator, db, id_val, args_val);
     } else if (std.mem.eql(u8, tool_name, "lattice_recall")) {
+        lockShared(options.rwlock);
+        defer unlockShared(options.rwlock);
         return try toolRecall(allocator, db, id_val, args_val);
+    } else if (std.mem.eql(u8, tool_name, "lattice_resolve_entity")) {
+        return try toolResolveEntity(allocator, db, id_val, args_val, options);
     } else if (std.mem.eql(u8, tool_name, "lattice_remember")) {
         if (options.read_only) return try buildToolTextResult(allocator, id_val, "Database is opened read-only", true);
+        lockExclusive(options.rwlock);
+        defer unlockExclusive(options.rwlock);
         return try toolRemember(allocator, db, id_val, args_val);
     } else if (std.mem.eql(u8, tool_name, "lattice_link")) {
         if (options.read_only) return try buildToolTextResult(allocator, id_val, "Database is opened read-only", true);
+        lockExclusive(options.rwlock);
+        defer unlockExclusive(options.rwlock);
         return try toolLink(allocator, db, id_val, args_val);
     } else if (std.mem.eql(u8, tool_name, "lattice_forget")) {
         if (options.read_only) return try buildToolTextResult(allocator, id_val, "Database is opened read-only", true);
+        lockExclusive(options.rwlock);
+        defer unlockExclusive(options.rwlock);
         return try toolForget(allocator, db, id_val, args_val);
     } else {
         return try buildJsonRpcError(allocator, id_val, -32602, "Unknown tool name");
@@ -919,8 +963,10 @@ fn toolQuery(
     const cypher = cypher_val.string;
 
     const include_vectors = if (args.get("include_vectors")) |iv| (iv == .bool and iv.bool) else false;
+    const is_explain_only = startsWithWordIgnoreCase(cypher, "EXPLAIN");
+    const will_write = !is_explain_only and db.queryWrites(cypher);
 
-    if (options.read_only and db.queryWrites(cypher)) {
+    if (options.read_only and will_write) {
         return try buildToolTextResult(allocator, id_val, "Refused mutating Cypher query: server is running in --read-only mode", true);
     }
 
@@ -945,6 +991,9 @@ fn toolQuery(
             }
         }
     }
+
+    if (will_write) lockExclusive(options.rwlock) else lockShared(options.rwlock);
+    defer if (will_write) unlockExclusive(options.rwlock) else unlockShared(options.rwlock);
 
     var detailed = (if (param_map.count() > 0)
         db.queryWithParamsDetailed(cypher, &param_map)
@@ -1446,11 +1495,45 @@ fn toolRecall(
         }
     }
 
+    // Apply optional Ebbinghaus recency decay and importance property weighting before sorting
+    const recency_half_life_i64 = if (args_opt) |a| (if (a.get("recency_half_life_ms")) |v| (jsonNumberToI64(v) orelse 0) else 0) else 0;
+    const recency_half_life_ms: u64 = if (recency_half_life_i64 > 0) @intCast(recency_half_life_i64) else 0;
+    const ref_time_ms: i64 = if (args_opt) |a|
+        (if (a.get("reference_time_ms")) |v| (jsonNumberToI64(v) orelse (as_of_opt orelse compat.milliTimestamp())) else (as_of_opt orelse compat.milliTimestamp()))
+    else
+        (as_of_opt orelse compat.milliTimestamp());
+    const imp_weight: f64 = if (args_opt) |a|
+        (if (a.get("importance_weight")) |v| (if (jsonNumberToF32(v)) |f| @as(f64, f) else 0.0) else 0.0)
+    else
+        0.0;
+    const imp_prop_opt: ?[]const u8 = if (args_opt) |a| blk: {
+        if (a.get("importance_property")) |v| {
+            if (v == .string and v.string.len > 0) break :blk v.string;
+        }
+        break :blk if (imp_weight != 0.0) "importance" else null;
+    } else null;
+
     // Sort candidates descending by score
     var ranked: std.ArrayList(ScoredNode) = .empty;
     {
         var sit = scores.valueIterator();
-        while (sit.next()) |sn| try ranked.append(allocator, sn.*);
+        while (sit.next()) |sn| {
+            var item = sn.*;
+            if (recency_half_life_ms > 0) {
+                if (lattice.graph.context.readNodeTimestampMsInTxn(db, null, item.node_id, null)) |ts_ms| {
+                    const age_ms = @max(@as(f64, 0.0), @as(f64, @floatFromInt(ref_time_ms)) - ts_ms);
+                    item.score *= std.math.exp2(-age_ms / @as(f64, @floatFromInt(recency_half_life_ms)));
+                }
+            }
+            if (imp_prop_opt) |imp_prop| {
+                if (imp_weight != 0.0 and std.math.isFinite(imp_weight)) {
+                    if (lattice.graph.context.readNodeNumericPropertyInTxn(db, null, item.node_id, imp_prop)) |imp_val| {
+                        item.score *= @max(@as(f64, 0.0), 1.0 + imp_weight * @max(@as(f64, 0.0), imp_val));
+                    }
+                }
+            }
+            try ranked.append(allocator, item);
+        }
     }
     std.mem.sort(ScoredNode, ranked.items, {}, struct {
         fn desc(_: void, a: ScoredNode, b: ScoredNode) bool {
@@ -1630,6 +1713,112 @@ fn toolForget(
     return try buildToolTextResult(allocator, id_val, out.list.items, false);
 }
 
+fn toolResolveEntity(
+    allocator: Allocator,
+    db: *Database,
+    id_val: std.json.Value,
+    args_opt: ?std.json.ObjectMap,
+    options: ServeOptions,
+) ![]u8 {
+    const args = args_opt orelse return try buildToolTextResult(allocator, id_val, "Missing arguments: name is required", true);
+    const name_val = args.get("name") orelse return try buildToolTextResult(allocator, id_val, "Missing required argument: name", true);
+    if (name_val != .string or std.mem.trim(u8, name_val.string, " \t\r\n").len == 0) {
+        return try buildToolTextResult(allocator, id_val, "name must be a non-empty string", true);
+    }
+    const name = name_val.string;
+    const label = if (args.get("label")) |v| (if (v == .string and v.string.len > 0) v.string else "Entity") else "Entity";
+    const name_prop = if (args.get("name_property")) |v| (if (v == .string and v.string.len > 0) v.string else "name") else "name";
+    const aliases_prop: ?[]const u8 = if (args.get("aliases_property")) |v|
+        (if (v == .string) (if (v.string.len > 0) v.string else null) else "aliases")
+    else
+        "aliases";
+    const vec_prop: ?[]const u8 = if (args.get("vector_property")) |v| (if (v == .string and v.string.len > 0) v.string else null) else null;
+
+    var qvec: []f32 = &.{};
+    if (args.get("vector")) |v_arr| {
+        if (v_arr != .array or v_arr.array.items.len == 0) {
+            return try buildToolTextResult(allocator, id_val, "vector must be a non-empty float array", true);
+        }
+        qvec = try allocator.alloc(f32, v_arr.array.items.len);
+        for (v_arr.array.items, 0..) |elem, idx| {
+            qvec[idx] = jsonNumberToF32(elem) orelse return try buildToolTextResult(allocator, id_val, "vector elements must be numbers", true);
+        }
+    }
+
+    const max_edit_i64 = if (args.get("max_edit_distance")) |v| (jsonNumberToI64(v) orelse 2) else 2;
+    const max_edits: u32 = if (max_edit_i64 <= 0) 0 else @intCast(@min(max_edit_i64, 8));
+    const max_vec_dist: f32 = if (args.get("max_vector_distance")) |v| (jsonNumberToF32(v) orelse 0.15) else 0.15;
+    const use_hash_embed = if (args.get("use_hash_embed")) |v| (v == .bool and v.bool) else false;
+    const default_create = !options.read_only;
+    const create_if_missing = if (args.get("create_if_missing")) |v| (if (v == .bool) v.bool else default_create) else default_create;
+    const record_alias = if (args.get("record_alias")) |v| (if (v == .bool) v.bool else !options.read_only) else !options.read_only;
+
+    if (options.read_only and create_if_missing) {
+        return try buildToolTextResult(allocator, id_val, "create_if_missing=true is not allowed in --read-only mode", true);
+    }
+
+    const needs_write = !options.read_only and (create_if_missing or record_alias);
+    if (needs_write) lockExclusive(options.rwlock) else lockShared(options.rwlock);
+    defer if (needs_write) unlockExclusive(options.rwlock) else unlockShared(options.rwlock);
+
+    if (needs_write) {
+        if (!(db.hasNodePropertyIndex(label, name_prop) catch false)) {
+            db.createNodePropertyIndex(label, name_prop) catch {};
+        }
+        if (!(db.hasNodeFtsIndex(label, name_prop) catch false)) {
+            db.createNodeFtsIndex(label, name_prop) catch {};
+        }
+    }
+
+    var txn_opt: ?Transaction = null;
+    var committed = false;
+    if (needs_write) {
+        txn_opt = db.beginTransaction(.read_write) catch |err| {
+            return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+        };
+    }
+    defer if (txn_opt) |*t| {
+        if (!committed) db.abortTransaction(t) catch {};
+    };
+
+    const res = db.resolveEntityInTxn(allocator, if (txn_opt) |*t| t else null, .{
+        .label = label,
+        .name = name,
+        .name_property = name_prop,
+        .aliases_property = aliases_prop,
+        .vector_property = vec_prop,
+        .query_vector = if (qvec.len > 0) qvec else null,
+        .max_edit_distance = max_edits,
+        .max_vector_distance = max_vec_dist,
+        .use_hash_embed = use_hash_embed,
+        .create_if_missing = create_if_missing,
+        .record_alias = record_alias and needs_write,
+    }) catch |err| {
+        return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+    };
+
+    if (txn_opt) |*t| {
+        db.commitTransaction(t) catch |err| {
+            return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+        };
+        committed = true;
+    }
+
+    var out = JsonBuf.init(allocator);
+    const w = &out;
+    try w.print(
+        "{{\"found\":{},\"created\":{},\"node_id\":{d},\"match_kind\":\"{s}\",\"confidence\":{d:.4},\"node\":",
+        .{ res.found, res.created, res.node_id, res.match_kind.name(), res.confidence },
+    );
+    if (res.found and res.node_id != 0) {
+        try writeHydratedNodeJson(w, db, null, res.node_id, false);
+    } else {
+        try w.writeAll("null");
+    }
+    try w.writeByte('}');
+    return try buildToolTextResult(allocator, id_val, out.list.items, false);
+}
+
 fn handleResourcesList(allocator: Allocator, id_val: std.json.Value) ![]u8 {
     return try buildJsonRpcResultRaw(
         allocator,
@@ -1652,6 +1841,8 @@ fn handleResourcesRead(
     if (uri_val != .string) return try buildJsonRpcError(allocator, id_val, -32602, "uri must be string");
 
     if (std.mem.eql(u8, uri_val.string, "lattice://schema")) {
+        lockShared(options.rwlock);
+        defer unlockShared(options.rwlock);
         const schema_json = try buildSchemaJson(allocator, db, options.read_only);
         var out = JsonBuf.init(allocator);
         const w = &out;

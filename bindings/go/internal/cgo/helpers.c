@@ -172,3 +172,22 @@ void lattice_go_node_spec_set(
     spec->properties = properties;
     spec->property_count = property_count;
 }
+
+size_t lattice_go_edge_spec_size(void) {
+    return sizeof(lattice_edge_spec);
+}
+
+void lattice_go_edge_spec_set(
+    lattice_edge_spec* spec,
+    lattice_node_id source,
+    lattice_node_id target,
+    const char* edge_type,
+    const lattice_property_entry* properties,
+    uint32_t property_count
+) {
+    spec->source = source;
+    spec->target = target;
+    spec->edge_type = edge_type;
+    spec->properties = properties;
+    spec->property_count = property_count;
+}

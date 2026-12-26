@@ -4,6 +4,9 @@
   "description": "TypeScript bindings for Lattice embedded property-graph database with vector and BM25 full-text search",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "bin": {
+    "latticedb": "./dist/cli.js"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -14,6 +17,11 @@
       "types": "./dist/embedding.d.ts",
       "require": "./dist/embedding.js",
       "default": "./dist/embedding.js"
+    },
+    "./integrations": {
+      "types": "./dist/integrations.d.ts",
+      "require": "./dist/integrations.js",
+      "default": "./dist/integrations.js"
     }
   },
   "scripts": {

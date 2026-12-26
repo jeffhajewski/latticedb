@@ -39,6 +39,18 @@ export {
 } from './worker';
 export { AutoEmbedder, AutoEmbedderOptions, EmbedFunction } from './auto_embed';
 export {
+  AgentMemoryToolkit,
+  AgentMemoryToolkitOptions,
+  AgentToolDefinition,
+  LinkEntitiesOptions,
+  RememberOptions,
+  SnapshotSession,
+  SyncSnapshotOptions,
+  ToolkitEmbedder,
+  createAgentMemoryToolkit,
+  syncSnapshot,
+} from './integrations';
+export {
   Node,
   Edge,
   Value,
@@ -56,6 +68,7 @@ export {
   PropertyValue,
   CreateNodeOptions,
   CreateEdgeOptions,
+  BatchEdgeSpec,
   DeleteNodeOptions,
   VectorIndexOptions,
   VectorSearchOptions,
@@ -67,6 +80,9 @@ export {
   ContextNode,
   ContextEdge,
   ContextResult,
+  EntityMatchKind,
+  ResolveEntityOptions,
+  ResolveEntityResult,
 } from './types';
 import {
   hashEmbed as embeddingHashEmbed,
@@ -124,4 +140,14 @@ export function version(): string {
   } catch {
     return '0.21.0';
   }
+}
+
+/**
+ * Invoke the embedded native LatticeDB CLI (`mcp`, `studio`, `query`, `info`, etc.)
+ * with arguments following the program name.
+ */
+export function runCli(args: string[] = process.argv.slice(2)): number {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { getFFI } = require('./ffi');
+  return getFFI().runCli(['latticedb', ...args]);
 }

@@ -88,6 +88,71 @@ const LatticeContextOptions = defineNamedType(
   })
 );
 
+const LatticeContextOptionsV2 = defineNamedType(
+  'lattice_context_options_v2',
+  () => koffi.struct('lattice_context_options_v2', {
+    struct_size: 'uintptr_t',
+    query_text: 'const uint8_t*',
+    query_text_len: 'uintptr_t',
+    fts_label: 'const char*',
+    fts_property: 'const char*',
+    query_vector: 'const float*',
+    query_vector_dims: 'uint32',
+    vector_label: 'const char*',
+    vector_property: 'const char*',
+    seed_node_ids: 'const uint64_t*',
+    seed_count: 'uintptr_t',
+    damping: 'double',
+    epsilon: 'double',
+    max_hops: 'uint16',
+    max_nodes: 'uint32',
+    max_tokens: 'uint32',
+    penalize_hubs: 'bool',
+    use_hash_embed: 'bool',
+    active_only: 'bool',
+    has_as_of_ms: 'bool',
+    as_of_ms: 'int64',
+    recency_half_life_ms: 'uint64',
+    has_reference_time_ms: 'bool',
+    reference_time_ms: 'int64',
+    recency_property: 'const char*',
+    importance_property: 'const char*',
+    importance_weight: 'double',
+  })
+);
+
+const LatticeResolveEntityOptions = defineNamedType(
+  'lattice_resolve_entity_options',
+  () => koffi.struct('lattice_resolve_entity_options', {
+    struct_size: 'uintptr_t',
+    label: 'const char*',
+    name: 'const uint8_t*',
+    name_len: 'uintptr_t',
+    name_property: 'const char*',
+    aliases_property: 'const char*',
+    vector_property: 'const char*',
+    query_vector: 'const float*',
+    query_vector_dims: 'uint32',
+    max_edit_distance: 'uint32',
+    max_vector_distance: 'float',
+    disable_fuzzy: 'bool',
+    use_hash_embed: 'bool',
+    create_if_missing: 'bool',
+    record_alias: 'bool',
+  })
+);
+
+const LatticeResolveEntityResult = defineNamedType(
+  'lattice_resolve_entity_result',
+  () => koffi.struct('lattice_resolve_entity_result', {
+    found: 'bool',
+    created: 'bool',
+    node_id: 'uint64',
+    match_kind: 'int',
+    confidence: 'double',
+  })
+);
+
 // Define struct for embedding config
 const LatticeEmbeddingConfig = defineNamedType('lattice_embedding_config', () => koffi.struct('lattice_embedding_config', {
   endpoint: 'const char*',
@@ -270,6 +335,16 @@ defineNamedType('lattice_node_spec', () =>
   koffi.struct('lattice_node_spec', {
     labels: koffi.pointer('const char*'),
     label_count: 'uint32',
+    properties: koffi.pointer(LatticePropertyEntry),
+    property_count: 'uint32',
+  })
+);
+
+defineNamedType('lattice_edge_spec', () =>
+  koffi.struct('lattice_edge_spec', {
+    source: 'uint64',
+    target: 'uint64',
+    edge_type: 'const char*',
     properties: koffi.pointer(LatticePropertyEntry),
     property_count: 'uint32',
   })
@@ -592,6 +667,13 @@ export interface LatticeBindings {
     nodes: unknown,
     count: number,
     node_ids_out: Buffer,
+    count_out: Buffer
+  ) => number;
+  lattice_batch_insert_edges?: (
+    txn: unknown,
+    edges: unknown,
+    count: number,
+    edge_ids_out: Buffer,
     count_out: Buffer
   ) => number;
 
@@ -957,6 +1039,21 @@ export interface LatticeBindings {
     options: unknown,
     result_out: unknown[]
   ) => number;
+  lattice_retrieve_context_v2?: (
+    db: unknown,
+    options: unknown,
+    result_out: unknown[]
+  ) => number;
+  lattice_retrieve_context_txn_v2?: (
+    txn: unknown,
+    options: unknown,
+    result_out: unknown[]
+  ) => number;
+  lattice_resolve_entity?: (
+    txn: unknown,
+    options: unknown,
+    result_out: Record<string, unknown>
+  ) => number;
   lattice_context_result_node_count?: (result: unknown) => number;
   lattice_context_result_get_node?: (
     result: unknown,
@@ -1008,6 +1105,7 @@ export interface LatticeBindings {
   // Utility
   lattice_version: () => string;
   lattice_error_message: (code: number) => string;
+  lattice_cli_run?: (argc: number, argv: string[] | null) => number;
 }
 
 let _bindings: LatticeBindings | null = null;
@@ -1079,6 +1177,9 @@ function createBindings(): LatticeBindings {
   const ContextResultPtr = koffi.pointer(LatticeContextResult);
   const ContextResultPtrPtr = koffi.pointer(ContextResultPtr);
   const ContextOptionsPtr = koffi.pointer(LatticeContextOptions);
+  const ContextOptionsV2Ptr = koffi.pointer(LatticeContextOptionsV2);
+  const ResolveEntityOptionsPtr = koffi.pointer(LatticeResolveEntityOptions);
+  const ResolveEntityResultPtr = koffi.pointer(LatticeResolveEntityResult);
 
   return {
     // Database operations
@@ -1436,6 +1537,13 @@ function createBindings(): LatticeBindings {
       'const lattice_node_spec*', // nodes array
       'uint32', // count
       koffi.out(koffi.pointer('uint64')), // node_ids_out
+      koffi.out(koffi.pointer('uint32')), // count_out
+    ]),
+    lattice_batch_insert_edges: tryOptionalFunc(lib, 'lattice_batch_insert_edges', 'int', [
+      TxnPtr,
+      'const lattice_edge_spec*', // edges array
+      'uint32', // count
+      koffi.out(koffi.pointer('uint64')), // edge_ids_out
       koffi.out(koffi.pointer('uint32')), // count_out
     ]),
 
@@ -1847,6 +1955,22 @@ function createBindings(): LatticeBindings {
       ContextOptionsPtr,
       koffi.out(ContextResultPtrPtr),
     ]),
+    lattice_retrieve_context_v2: tryOptionalFunc(lib, 'lattice_retrieve_context_v2', 'int', [
+      DatabasePtr,
+      ContextOptionsV2Ptr,
+      koffi.out(ContextResultPtrPtr),
+    ]),
+    lattice_retrieve_context_txn_v2: tryOptionalFunc(
+      lib,
+      'lattice_retrieve_context_txn_v2',
+      'int',
+      [TxnPtr, ContextOptionsV2Ptr, koffi.out(ContextResultPtrPtr)]
+    ),
+    lattice_resolve_entity: tryOptionalFunc(lib, 'lattice_resolve_entity', 'int', [
+      TxnPtr,
+      ResolveEntityOptionsPtr,
+      koffi.out(ResolveEntityResultPtr),
+    ]),
     lattice_context_result_node_count: tryOptionalFunc(
       lib,
       'lattice_context_result_node_count',
@@ -1925,6 +2049,10 @@ function createBindings(): LatticeBindings {
     // Utility
     lattice_version: lib.func('lattice_version', 'str', []),
     lattice_error_message: lib.func('lattice_error_message', 'str', ['int']),
+    lattice_cli_run: tryOptionalFunc(lib, 'lattice_cli_run', 'int', [
+      'int',
+      koffi.pointer('const char*'),
+    ]),
   };
 }
 

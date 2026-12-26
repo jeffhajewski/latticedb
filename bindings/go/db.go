@@ -926,24 +926,35 @@ func toCGOContextOptions(opts ContextOptions) cgobridge.ContextOptions {
 	if hasAsOf {
 		asOf = *opts.AsOfMS
 	}
+	hasRef := opts.ReferenceTimeMS != nil
+	var refTime int64
+	if hasRef {
+		refTime = *opts.ReferenceTimeMS
+	}
 	return cgobridge.ContextOptions{
-		Query:          opts.Query,
-		QueryVector:    opts.QueryVector,
-		Seeds:          seeds,
-		FTSLabel:       opts.FTSLabel,
-		FTSProperty:    opts.FTSProperty,
-		VectorLabel:    opts.VectorLabel,
-		VectorProperty: opts.VectorProperty,
-		UseHashEmbed:   opts.UseHashEmbed,
-		Damping:        opts.Damping,
-		Epsilon:        opts.Epsilon,
-		MaxHops:        opts.MaxHops,
-		MaxNodes:       opts.MaxNodes,
-		MaxTokens:      opts.MaxTokens,
-		PenalizeHubs:   penalize,
-		ActiveOnly:     opts.ActiveOnly,
-		HasAsOfMS:      hasAsOf,
-		AsOfMS:         asOf,
+		Query:              opts.Query,
+		QueryVector:        opts.QueryVector,
+		Seeds:              seeds,
+		FTSLabel:           opts.FTSLabel,
+		FTSProperty:        opts.FTSProperty,
+		VectorLabel:        opts.VectorLabel,
+		VectorProperty:     opts.VectorProperty,
+		UseHashEmbed:       opts.UseHashEmbed,
+		Damping:            opts.Damping,
+		Epsilon:            opts.Epsilon,
+		MaxHops:            opts.MaxHops,
+		MaxNodes:           opts.MaxNodes,
+		MaxTokens:          opts.MaxTokens,
+		PenalizeHubs:       penalize,
+		ActiveOnly:         opts.ActiveOnly,
+		HasAsOfMS:          hasAsOf,
+		AsOfMS:             asOf,
+		RecencyHalfLifeMS:  opts.RecencyHalfLifeMS,
+		HasReferenceTimeMS: hasRef,
+		ReferenceTimeMS:    refTime,
+		RecencyProperty:    opts.RecencyProperty,
+		ImportanceProperty: opts.ImportanceProperty,
+		ImportanceWeight:   opts.ImportanceWeight,
 	}
 }
 

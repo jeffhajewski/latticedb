@@ -14,7 +14,9 @@ if TYPE_CHECKING:
     import numpy as np
 
 from latticedb.auto_embed import AutoEmbedder
+from latticedb._cli import run_cli
 from latticedb.database import Database, deserialize
+from latticedb.integrations import AgentMemoryToolkit, SnapshotSession, sync_snapshot
 from latticedb.transaction import Transaction
 from latticedb.worker import ChangefeedWorker
 from latticedb.types import (
@@ -33,6 +35,7 @@ from latticedb.types import (
     ContextNode,
     ContextEdge,
     ContextResult,
+    EntityResolutionResult,
 )
 from latticedb.embedding import (
     hash_embed as _hash_embed,
@@ -112,6 +115,9 @@ __all__ = [
     "Transaction",
     "ChangefeedWorker",
     "AutoEmbedder",
+    "AgentMemoryToolkit",
+    "SnapshotSession",
+    "sync_snapshot",
     "Node",
     "Edge",
     "QueryResult",
@@ -127,6 +133,7 @@ __all__ = [
     "ContextNode",
     "ContextEdge",
     "ContextResult",
+    "EntityResolutionResult",
     # Exceptions
     "LatticeError",
     "LatticeIOError",
@@ -156,5 +163,6 @@ __all__ = [
     "EmbeddingApiFormat",
     # Utilities
     "library_available",
+    "run_cli",
     "version",
 ]

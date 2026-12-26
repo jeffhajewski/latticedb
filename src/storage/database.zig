@@ -68,6 +68,7 @@ pub const EdgeRefIterator = edge_mod.EdgeStore.EdgeRefIterator;
 pub const CompactStats = page_manager.TruncateStats;
 const context_mod = lattice.graph.context;
 const diff_mod = lattice.graph.diff;
+const entity_resolution_mod = lattice.graph.entity_resolution;
 
 /// What a backup did.
 pub const BackupStats = struct {
@@ -4190,15 +4191,49 @@ pub const Database = struct {
             self.edge_store.syncNextEdgeId() catch return DatabaseError.IoError;
         }
 
-        var vector_iter = overlay.vector_states.iterator();
-        while (vector_iter.next()) |entry| {
-            switch (entry.value_ptr.*) {
-                .absent => {
-                    if (self.hnsw_index) |*hnsw| {
-                        hnsw.remove(entry.key_ptr.*) catch |err| return mapHnswError(err);
+        if (overlay.vector_states.count() >= 64 and self.hnsw_index != null) {
+            if (sortedKeysAlloc(NodeId, self.allocator, &overlay.vector_states)) |vec_ids| {
+                defer self.allocator.free(vec_ids);
+                var batch_items: std.ArrayListUnmanaged(hnsw_mod.HnswIndex.BatchItem) = .empty;
+                defer batch_items.deinit(self.allocator);
+                batch_items.ensureTotalCapacity(self.allocator, vec_ids.len) catch return DatabaseError.OutOfMemory;
+
+                for (vec_ids) |nid| {
+                    switch (overlay.vector_states.get(nid).?) {
+                        .absent => {
+                            self.hnsw_index.?.remove(nid) catch |err| return mapHnswError(err);
+                        },
+                        .value => |vector| {
+                            if (!(try self.nodeExists(nid))) return DatabaseError.NotFound;
+                            batch_items.appendAssumeCapacity(.{ .vector_id = nid, .vector = vector });
+                        },
                     }
-                },
-                .value => |vector| try self.setNodeVector(entry.key_ptr.*, vector),
+                }
+                if (batch_items.items.len > 0) {
+                    self.hnsw_index.?.insertBatch(batch_items.items) catch |err| return mapHnswError(err);
+                }
+            } else {
+                var vector_iter = overlay.vector_states.iterator();
+                while (vector_iter.next()) |entry| {
+                    switch (entry.value_ptr.*) {
+                        .absent => {
+                            self.hnsw_index.?.remove(entry.key_ptr.*) catch |err| return mapHnswError(err);
+                        },
+                        .value => |vector| try self.setNodeVector(entry.key_ptr.*, vector),
+                    }
+                }
+            }
+        } else {
+            var vector_iter = overlay.vector_states.iterator();
+            while (vector_iter.next()) |entry| {
+                switch (entry.value_ptr.*) {
+                    .absent => {
+                        if (self.hnsw_index) |*hnsw| {
+                            hnsw.remove(entry.key_ptr.*) catch |err| return mapHnswError(err);
+                        }
+                    },
+                    .value => |vector| try self.setNodeVector(entry.key_ptr.*, vector),
+                }
             }
         }
 
@@ -8399,6 +8434,193 @@ pub const Database = struct {
         return created;
     }
 
+    pub const EdgeSpec = struct {
+        source: NodeId,
+        target: NodeId,
+        edge_type: []const u8,
+        properties: []const PropertySpec = &.{},
+    };
+
+    /// Create a batch of typed, property-bearing relationships in a single
+    /// arena-backed pass, returning how many edges were created.
+    pub fn batchCreateEdges(
+        self: *Self,
+        txn: ?*Transaction,
+        specs: []const EdgeSpec,
+        ids_out: []EdgeId,
+    ) !usize {
+        if (self.read_only) return DatabaseError.PermissionDenied;
+        if (ids_out.len < specs.len) return DatabaseError.InvalidArgument;
+        if (specs.len == 0) return 0;
+
+        if (txn) |t| {
+            if (!t.isActive()) return DatabaseError.TransactionNotActive;
+            if (t.mode == .read_only) return DatabaseError.TransactionReadOnly;
+            if (self.getTxnOverlay(t)) |overlay| {
+                // Pre-validate all endpoints and edge types before staging so an
+                // invalid spec or missing endpoint leaves zero partial edges.
+                var vis_a: NodeId = 0;
+                var vis_b: NodeId = 0;
+                var has_vis_a = false;
+                var has_vis_b = false;
+                for (specs) |spec| {
+                    if (spec.edge_type.len == 0) return DatabaseError.InvalidArgument;
+                    inline for (.{ spec.source, spec.target }) |ep| {
+                        const hit_a = has_vis_a and ep == vis_a;
+                        const hit_b = has_vis_b and ep == vis_b;
+                        if (!hit_a and !hit_b) {
+                            if (!(try self.nodeVisibleForEdge(txn, ep))) return DatabaseError.NotFound;
+                            vis_b = vis_a;
+                            has_vis_b = has_vis_a;
+                            vis_a = ep;
+                            has_vis_a = true;
+                        }
+                    }
+                }
+
+                overlay.edge_states.ensureUnusedCapacity(self.allocator, @intCast(specs.len)) catch return DatabaseError.OutOfMemory;
+                if (overlay.ascending_edges_only) {
+                    overlay.staged_edge_order.ensureUnusedCapacity(self.allocator, specs.len) catch {
+                        overlay.ascending_edges_only = false;
+                    };
+                }
+
+                var arena = overlay.arena_state.promote(self.allocator);
+                defer overlay.arena_state = arena.state;
+                const arena_alloc = arena.allocator();
+
+                const has_lookup = overlay.edge_lookup.covered.items.len > 0;
+
+                var last_type_slice: []const u8 = "";
+                var last_type_id: symbols_mod.SymbolId = 0;
+                var has_last_type = false;
+
+                var last_key_slice: []const u8 = "";
+                var last_key_id: symbols_mod.SymbolId = 0;
+                var has_last_key = false;
+
+                var created: usize = 0;
+                for (specs, 0..) |spec, idx| {
+                    const type_id = if (has_last_type and
+                        (spec.edge_type.ptr == last_type_slice.ptr and spec.edge_type.len == last_type_slice.len or
+                            std.mem.eql(u8, spec.edge_type, last_type_slice)))
+                        last_type_id
+                    else blk: {
+                        const interned = try self.internOverlaySymbol(overlay, spec.edge_type);
+                        last_type_slice = spec.edge_type;
+                        last_type_id = interned;
+                        has_last_type = true;
+                        break :blk interned;
+                    };
+
+                    var non_null_count: usize = 0;
+                    for (spec.properties) |p| {
+                        if (p.value != .null_val) non_null_count += 1;
+                    }
+                    if (non_null_count > std.math.maxInt(u16)) return DatabaseError.ValueTooLarge;
+
+                    const prop_cap: u16 = @intCast(non_null_count);
+                    var empty_props: [0]node_mod.Property = .{};
+                    const prop_buf: []node_mod.Property = if (non_null_count > 0)
+                        arena_alloc.alloc(node_mod.Property, non_null_count) catch return DatabaseError.OutOfMemory
+                    else
+                        &empty_props;
+
+                    var filled: usize = 0;
+                    var approx_bytes: usize = 32;
+                    for (spec.properties) |p| {
+                        if (p.value == .null_val) continue;
+                        const kid = if (has_last_key and
+                            (p.key.ptr == last_key_slice.ptr and p.key.len == last_key_slice.len or
+                                std.mem.eql(u8, p.key, last_key_slice)))
+                            last_key_id
+                        else blk: {
+                            const interned = try self.internOverlaySymbol(overlay, p.key);
+                            last_key_slice = p.key;
+                            last_key_id = interned;
+                            has_last_key = true;
+                            break :blk interned;
+                        };
+
+                        const cloned_val = p.value.clone(arena_alloc) catch return DatabaseError.OutOfMemory;
+                        approx_bytes += switch (cloned_val) {
+                            .string_val => |s| 8 + s.len,
+                            .bytes_val => |b| 8 + b.len,
+                            .vector_val => |v| 8 + v.len * 4,
+                            .list_val, .map_val => 2048,
+                            else => 12,
+                        };
+
+                        var dup_idx: ?usize = null;
+                        for (prop_buf[0..filled], 0..) |existing_prop, pi| {
+                            if (existing_prop.key_id == kid) {
+                                dup_idx = pi;
+                                break;
+                            }
+                        }
+                        if (dup_idx) |pi| {
+                            prop_buf[pi].value = cloned_val;
+                        } else {
+                            prop_buf[filled] = .{ .key_id = kid, .value = cloned_val };
+                            filled += 1;
+                        }
+                    }
+
+                    const final_props = prop_buf[0..filled];
+                    const candidate_edge_id = self.edge_store.next_edge_id;
+                    if (approx_bytes > 1500 and !self.edge_store.canFitEdge(candidate_edge_id, spec.source, spec.target, type_id, final_props)) {
+                        return DatabaseError.ValueTooLarge;
+                    }
+
+                    const edge_id = self.edge_store.reserveNextEdgeId();
+                    const state = TxnEdgeState{
+                        .exists = true,
+                        .created_in_txn = true,
+                        .arena_owned = true,
+                        .properties_cap = prop_cap,
+                        .source = spec.source,
+                        .target = spec.target,
+                        .edge_type = type_id,
+                        .properties = final_props,
+                    };
+
+                    indexOverlayEdge(self.allocator, overlay, edge_id, state) catch return DatabaseError.OutOfMemory;
+                    overlay.edge_states.putAssumeCapacityNoClobber(edge_id, state);
+                    if (overlay.ascending_edges_only) {
+                        if (overlay.staged_edge_order.items.len > 0 and edge_id <= overlay.last_staged_edge_id) {
+                            overlay.ascending_edges_only = false;
+                        } else {
+                            overlay.staged_edge_order.appendAssumeCapacity(edge_id);
+                            overlay.last_staged_edge_id = edge_id;
+                        }
+                    }
+                    if (has_lookup) {
+                        try noteOverlayEdge(overlay, self.allocator, edge_id, state);
+                    }
+
+                    ids_out[idx] = edge_id;
+                    created += 1;
+                }
+
+                overlay.markDirty();
+                return created;
+            }
+        }
+
+        var created: usize = 0;
+        for (specs, 0..) |spec, idx| {
+            if (spec.edge_type.len == 0) return DatabaseError.InvalidArgument;
+            const eid = try self.createEdgeAndGetId(txn, spec.source, spec.target, spec.edge_type);
+            for (spec.properties) |p| {
+                if (p.value == .null_val) continue;
+                try self.setEdgePropertyById(txn, eid, p.key, p.value);
+            }
+            ids_out[idx] = eid;
+            created += 1;
+        }
+        return created;
+    }
+
     pub fn createNode(self: *Self, txn: ?*Transaction, labels: []const []const u8) !NodeId {
         if (self.read_only) return DatabaseError.PermissionDenied;
         if (txn == null) self.relieveBufferPressure();
@@ -12521,6 +12743,18 @@ pub const Database = struct {
         options: context_mod.ContextOptions,
     ) DatabaseError!context_mod.ContextResult {
         return context_mod.retrieveContextInTxn(allocator, self, txn, options);
+    }
+
+    /// Resolve a candidate entity surface form against existing nodes (exact, alias,
+    /// length-guarded Levenshtein fuzzy, or HNSW semantic similarity) and optionally
+    /// create the canonical node when no match passes threshold.
+    pub fn resolveEntityInTxn(
+        self: *Self,
+        allocator: Allocator,
+        txn: ?*Transaction,
+        options: entity_resolution_mod.ResolveEntityOptions,
+    ) DatabaseError!entity_resolution_mod.ResolveEntityResult {
+        return entity_resolution_mod.resolveEntityInTxn(allocator, self, txn, options);
     }
 
     /// A query parsed and analysed once, held for repeated execution.

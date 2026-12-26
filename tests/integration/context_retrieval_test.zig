@@ -158,3 +158,51 @@ test "context_retrieval: hybrid FTS + scoped vector + RRF + PPR + token budget +
     try std.testing.expect(tight_res.truncated);
     try std.testing.expectEqual(@as(usize, 1), tight_res.nodes.len);
 }
+
+test "context_retrieval: Ebbinghaus recency half-life decay and importance weighting re-rank PPR candidates" {
+    const allocator = std.testing.allocator;
+    const db = try Database.open(allocator, ":memory:", .{ .create = true });
+    defer db.close();
+
+    try db.createNodeFtsIndex("Memory", "text");
+
+    var txn = try db.beginTransaction(.read_write);
+    errdefer db.abortTransaction(&txn) catch {};
+
+    const day_ms: i64 = 86_400_000;
+    const now_ms: i64 = 100 * day_ms;
+
+    // Stale memory (30 days old, low importance)
+    const stale_id = try db.createNode(&txn, &[_][]const u8{"Memory"});
+    try db.setNodeProperty(&txn, stale_id, "text", .{ .string_val = "Deployment architecture runbook" });
+    try db.setNodeProperty(&txn, stale_id, "valid_from", .{ .int_val = now_ms - 30 * day_ms });
+    try db.setNodeProperty(&txn, stale_id, "importance", .{ .float_val = 0.1 });
+
+    // Fresh critical memory (today, high importance)
+    const fresh_id = try db.createNode(&txn, &[_][]const u8{"Memory"});
+    try db.setNodeProperty(&txn, fresh_id, "text", .{ .string_val = "Deployment architecture runbook update" });
+    try db.setNodeProperty(&txn, fresh_id, "valid_from", .{ .int_val = now_ms });
+    try db.setNodeProperty(&txn, fresh_id, "importance", .{ .float_val = 2.0 });
+
+    try db.commitTransaction(&txn);
+
+    // With 3-day half-life + importance_weight=1.0, fresh_id outranks stale_id decisively
+    var res = try db.retrieveContext(allocator, .{
+        .query_text = "Deployment architecture runbook",
+        .recency_half_life_ms = @intCast(3 * day_ms),
+        .reference_time_ms = now_ms,
+        .importance_property = "importance",
+        .importance_weight = 1.0,
+    });
+    defer res.deinit();
+
+    try std.testing.expectEqual(@as(usize, 2), res.nodes.len);
+    try std.testing.expectEqual(fresh_id, res.nodes[0].node_id);
+    try std.testing.expect(res.nodes[0].score > res.nodes[1].score * 10.0);
+
+    // Also verify Cypher CALL db.retrieveContext passes recency & importance options
+    var cypher_res = try db.query("CALL db.retrieveContext('Deployment architecture runbook', {recency_half_life_ms: 259200000, reference_time_ms: 8640000000, importance_property: 'importance', importance_weight: 1.0}) YIELD nodeId, score RETURN nodeId, score");
+    defer cypher_res.deinit();
+    try std.testing.expectEqual(@as(usize, 2), cypher_res.rows.len);
+    try std.testing.expectEqual(@as(i64, @intCast(fresh_id)), cypher_res.rows[0].values[0].int_val);
+}

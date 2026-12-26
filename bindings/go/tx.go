@@ -385,6 +385,98 @@ func (tx *Tx) BatchInsertNodes(nodes []CreateNodeOptions) ([]NodeID, error) {
 	return out, nil
 }
 
+// BatchInsertEdges inserts multiple typed, property-bearing relationships in a
+// single FFI call and returns their assigned IDs. A property whose value is nil
+// is left out, matching CreateEdge and Cypher's CREATE.
+func (tx *Tx) BatchInsertEdges(edges []BatchEdgeSpec) ([]EdgeID, error) {
+	if err := tx.ensureWritable(); err != nil {
+		return nil, err
+	}
+	if len(edges) == 0 {
+		return []EdgeID{}, nil
+	}
+	specs := make([]cgobridge.BatchEdgeSpec, len(edges))
+	for i, e := range edges {
+		specs[i] = cgobridge.BatchEdgeSpec{
+			Source:     uint64(e.SourceID),
+			Target:     uint64(e.TargetID),
+			Type:       e.Type,
+			Properties: e.Properties,
+		}
+	}
+	edgeIDs, err := tx.raw.BatchInsertEdges(specs)
+	if err != nil {
+		return nil, wrapError(err)
+	}
+	out := make([]EdgeID, len(edgeIDs))
+	for i, edgeID := range edgeIDs {
+		out[i] = EdgeID(edgeID)
+	}
+	return out, nil
+}
+
+// ResolveEntity resolves an entity surface form against existing nodes (exact,
+// alias, length-guarded Levenshtein fuzzy, or HNSW semantic similarity) and
+// optionally creates the canonical entity atomically.
+func (tx *Tx) ResolveEntity(opts ResolveEntityOptions) (ResolveEntityResult, error) {
+	if err := tx.ensureActive(); err != nil {
+		return ResolveEntityResult{}, err
+	}
+	createIfMissing := !tx.readOnly
+	if opts.CreateIfMissing != nil {
+		createIfMissing = *opts.CreateIfMissing
+	}
+	recordAlias := !tx.readOnly
+	if opts.RecordAlias != nil {
+		recordAlias = *opts.RecordAlias
+	}
+	if createIfMissing {
+		if err := tx.ensureWritable(); err != nil {
+			return ResolveEntityResult{}, err
+		}
+	}
+	res, err := tx.raw.ResolveEntity(cgobridge.ResolveEntityOptions{
+		Label:             opts.Label,
+		Name:              opts.Name,
+		NameProperty:      opts.NameProperty,
+		AliasesProperty:   opts.AliasesProperty,
+		DisableAliases:    opts.DisableAliases,
+		VectorProperty:    opts.VectorProperty,
+		QueryVector:       opts.QueryVector,
+		MaxEditDistance:   opts.MaxEditDistance,
+		DisableFuzzy:      opts.DisableFuzzy,
+		MaxVectorDistance: opts.MaxVectorDistance,
+		UseHashEmbed:      opts.UseHashEmbed,
+		CreateIfMissing:   createIfMissing,
+		RecordAlias:       recordAlias,
+	})
+	if err != nil {
+		return ResolveEntityResult{}, wrapError(err)
+	}
+	var kind EntityMatchKind
+	switch res.MatchKind {
+	case 1:
+		kind = EntityMatchExact
+	case 2:
+		kind = EntityMatchAlias
+	case 3:
+		kind = EntityMatchFuzzy
+	case 4:
+		kind = EntityMatchSemantic
+	case 5:
+		kind = EntityMatchCreated
+	default:
+		kind = EntityMatchNone
+	}
+	return ResolveEntityResult{
+		Found:      res.Found,
+		Created:    res.Created,
+		NodeID:     NodeID(res.NodeID),
+		MatchKind:  kind,
+		Confidence: res.Confidence,
+	}, nil
+}
+
 // BatchInsertVectors inserts multiple vector-bearing nodes in a single call.
 // It returns ErrorUnsupported, and creates no node, when the database was
 // created without a vector index.

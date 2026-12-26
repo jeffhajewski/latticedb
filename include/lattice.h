@@ -1126,6 +1126,28 @@ lattice_error lattice_batch_insert_nodes(
     uint32_t* count_out             /* nodes successfully created */
 );
 
+/* General relationship specification for batch creation with zero or more
+ * properties. `edge_type` must be a non-empty NUL-terminated UTF-8 string,
+ * and both `source` and `target` must exist in `txn`. A NULL property value
+ * (`LATTICE_VALUE_NULL`) is skipped, matching Cypher `CREATE` semantics. */
+typedef struct {
+    lattice_node_id source;
+    lattice_node_id target;
+    const char* edge_type;
+    const lattice_property_entry* properties;
+    uint32_t property_count;
+} lattice_edge_spec;
+
+/* Create multiple typed, property-bearing edges in a single FFI round-trip.
+ * On success, edge_ids_out[0..*count_out] holds the assigned edge IDs. */
+lattice_error lattice_batch_insert_edges(
+    lattice_txn* txn,
+    const lattice_edge_spec* edges,
+    uint32_t count,
+    lattice_edge_id* edge_ids_out,  /* caller-allocated, size count */
+    uint32_t* count_out             /* edges successfully created */
+);
+
 /*
  * Vector search operations
  *
@@ -1763,6 +1785,39 @@ typedef struct {
     int64_t as_of_ms;
 } lattice_context_options;
 
+/* Extended GraphRAG context retrieval options adding continuous Ebbinghaus
+ * recency time-decay and numeric importance property weighting. Set
+ * `struct_size = sizeof(lattice_context_options_v2)`. */
+typedef struct {
+    size_t struct_size;
+    const char* query_text;
+    size_t query_text_len;
+    const char* fts_label;
+    const char* fts_property;
+    const float* query_vector;
+    uint32_t query_vector_dims;
+    const char* vector_label;
+    const char* vector_property;
+    const lattice_node_id* seed_node_ids;
+    size_t seed_count;
+    double damping;
+    double epsilon;
+    uint16_t max_hops;
+    uint32_t max_nodes;
+    uint32_t max_tokens;
+    bool penalize_hubs;
+    bool use_hash_embed;
+    bool active_only;
+    bool has_as_of_ms;
+    int64_t as_of_ms;
+    uint64_t recency_half_life_ms;
+    bool has_reference_time_ms;
+    int64_t reference_time_ms;
+    const char* recency_property;
+    const char* importance_property;
+    double importance_weight;
+} lattice_context_options_v2;
+
 /* Forward-Push Local Personalized PageRank (Andersen-Chung-Lang) */
 lattice_error lattice_graph_ppr(
     lattice_database* db,
@@ -1816,6 +1871,18 @@ lattice_error lattice_retrieve_context_txn(
     lattice_context_result** result_out
 );
 
+lattice_error lattice_retrieve_context_v2(
+    lattice_database* db,
+    const lattice_context_options_v2* options,
+    lattice_context_result** result_out
+);
+
+lattice_error lattice_retrieve_context_txn_v2(
+    lattice_txn* txn,
+    const lattice_context_options_v2* options,
+    lattice_context_result** result_out
+);
+
 uint32_t lattice_context_result_node_count(lattice_context_result* result);
 
 lattice_error lattice_context_result_get_node(
@@ -1858,6 +1925,51 @@ lattice_error lattice_context_result_stats(
 );
 
 void lattice_context_result_free(lattice_context_result* result);
+
+/*
+ * Semantic & lexical entity resolution (`lattice_resolve_entity`)
+ */
+
+typedef enum {
+    LATTICE_ENTITY_MATCH_NONE = 0,
+    LATTICE_ENTITY_MATCH_EXACT = 1,
+    LATTICE_ENTITY_MATCH_ALIAS = 2,
+    LATTICE_ENTITY_MATCH_FUZZY = 3,
+    LATTICE_ENTITY_MATCH_SEMANTIC = 4,
+    LATTICE_ENTITY_MATCH_CREATED = 5
+} lattice_entity_match_kind;
+
+typedef struct {
+    size_t struct_size;
+    const char* label;
+    const char* name;
+    size_t name_len;
+    const char* name_property;      /* NULL = "name" */
+    const char* aliases_property;   /* NULL = "aliases", "" = disabled */
+    const char* vector_property;    /* NULL = global index (if any) */
+    const float* query_vector;
+    uint32_t query_vector_dims;
+    uint32_t max_edit_distance;     /* 0 = default 2 (unless disable_fuzzy is true) */
+    float max_vector_distance;      /* 0.0f = default 0.15f */
+    bool disable_fuzzy;
+    bool use_hash_embed;
+    bool create_if_missing;
+    bool record_alias;
+} lattice_resolve_entity_options;
+
+typedef struct {
+    bool found;
+    bool created;
+    lattice_node_id node_id;
+    lattice_entity_match_kind match_kind;
+    double confidence;
+} lattice_resolve_entity_result;
+
+lattice_error lattice_resolve_entity(
+    lattice_txn* txn,
+    const lattice_resolve_entity_options* options,
+    lattice_resolve_entity_result* result_out
+);
 
 /*
  * Query cache operations
@@ -1920,6 +2032,12 @@ const char* lattice_version(void);
 
 /* Get last error message */
 const char* lattice_error_message(lattice_error code);
+
+/* Execute the embedded `lattice` CLI with `argv[0..argc]` (NUL-terminated UTF-8
+ * strings, with `argv[0]` as the program name). Returns the CLI exit code
+ * (0 on success, non-zero on error). Enables zero-install CLI / MCP / Studio
+ * entrypoints in Python (`uvx latticedb ...`) and Node (`npx @hajewski/latticedb ...`). */
+int lattice_cli_run(int argc, const char* const* argv);
 
 #ifdef __cplusplus
 }

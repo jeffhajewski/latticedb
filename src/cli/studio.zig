@@ -38,8 +38,11 @@ pub const StudioState = struct {
     db: *Database,
     db_path: []const u8,
     read_only: bool,
-    rwlock: compat.RwLock = .{},
+    owned_rwlock: compat.RwLock = .{},
+    external_rwlock: ?*compat.RwLock = null,
     stop_requested: std.atomic.Value(bool) = .init(false),
+    active_connections: std.atomic.Value(usize) = .init(0),
+    close_after_request: bool = false,
 
     pub fn init(allocator: Allocator, db: *Database, db_path: []const u8, read_only: bool) StudioState {
         return .{
@@ -48,6 +51,22 @@ pub const StudioState = struct {
             .db_path = db_path,
             .read_only = read_only or db.isReadOnly(),
         };
+    }
+
+    pub inline fn lockShared(self: *StudioState) void {
+        if (self.external_rwlock) |lk| lk.lockShared() else self.owned_rwlock.lockShared();
+    }
+
+    pub inline fn unlockShared(self: *StudioState) void {
+        if (self.external_rwlock) |lk| lk.unlockShared() else self.owned_rwlock.unlockShared();
+    }
+
+    pub inline fn lockExclusive(self: *StudioState) void {
+        if (self.external_rwlock) |lk| lk.lock() else self.owned_rwlock.lock();
+    }
+
+    pub inline fn unlockExclusive(self: *StudioState) void {
+        if (self.external_rwlock) |lk| lk.unlock() else self.owned_rwlock.unlock();
     }
 };
 
@@ -119,14 +138,157 @@ pub fn serve(
             .stream = stream,
         };
 
+        _ = state.active_connections.fetchAdd(1, .acq_rel);
         const thread = std.Thread.spawn(.{}, connectionWorker, .{conn_args}) catch {
             allocator.destroy(conn_args);
+            defer _ = state.active_connections.fetchSub(1, .acq_rel);
             handleConnection(io, &state, stream);
             continue;
         };
         thread.detach();
     }
 }
+
+pub const BackgroundStudio = struct {
+    io: std.Io,
+    allocator: Allocator,
+    server: std.Io.net.Server,
+    wake_ip: []u8,
+    bound_port: u16,
+    state: StudioState,
+    accept_thread: ?std.Thread = null,
+
+    pub fn start(
+        io: std.Io,
+        allocator: Allocator,
+        db: *Database,
+        log_writer: anytype,
+        err_writer: anytype,
+        options: StudioOptions,
+        shared_rwlock: ?*compat.RwLock,
+    ) !*BackgroundStudio {
+        const host_ip = if (std.mem.eql(u8, options.host, "localhost")) "127.0.0.1" else options.host;
+        const addr = std.Io.net.IpAddress.parse(host_ip, options.port) catch {
+            try err_writer.print("Error: Invalid bind address '{s}:{d}'\n", .{ options.host, options.port });
+            flushIfSupported(err_writer);
+            return error.InvalidAddress;
+        };
+
+        var server = addr.listen(io, .{ .reuse_address = true }) catch |err| {
+            try err_writer.print("Error: Failed to listen on {s}:{d}: {s}\n", .{ host_ip, options.port, @errorName(err) });
+            flushIfSupported(err_writer);
+            return err;
+        };
+        errdefer server.deinit(io);
+
+        const bound_port = server.socket.address.getPort();
+        const wake_host = if (std.mem.eql(u8, host_ip, "0.0.0.0"))
+            "127.0.0.1"
+        else if (std.mem.eql(u8, host_ip, "::"))
+            "::1"
+        else
+            host_ip;
+        const wake_ip = try allocator.dupe(u8, wake_host);
+        errdefer allocator.free(wake_ip);
+
+        const bg = try allocator.create(BackgroundStudio);
+        errdefer allocator.destroy(bg);
+
+        var st = StudioState.init(allocator, db, options.db_path, options.read_only);
+        st.external_rwlock = shared_rwlock;
+        st.close_after_request = true;
+
+        bg.* = .{
+            .io = io,
+            .allocator = allocator,
+            .server = server,
+            .wake_ip = wake_ip,
+            .bound_port = bound_port,
+            .state = st,
+            .accept_thread = null,
+        };
+
+        var url_buf: [256]u8 = undefined;
+        const display_host = if (std.mem.indexOfScalar(u8, host_ip, ':') != null) "localhost" else host_ip;
+        const url = try std.fmt.bufPrint(&url_buf, "http://{s}:{d}", .{ display_host, bound_port });
+
+        try log_writer.print("Lattice Studio listening on {s} ({s}{s})\n", .{
+            url,
+            options.db_path,
+            if (bg.state.read_only) ", read-only" else "",
+        });
+        flushIfSupported(log_writer);
+
+        if (options.open_browser) {
+            tryOpenBrowser(io, url);
+        }
+
+        bg.accept_thread = try std.Thread.spawn(.{}, backgroundAcceptLoop, .{bg});
+        return bg;
+    }
+
+    pub fn stop(self: *BackgroundStudio) void {
+        self.state.stop_requested.store(true, .release);
+
+        if (std.Io.net.IpAddress.parse(self.wake_ip, self.bound_port)) |wake_addr| {
+            if (wake_addr.connect(self.io, .{ .mode = .stream })) |wake_stream| {
+                wake_stream.close(self.io);
+            } else |_| {}
+        } else |_| {}
+
+        if (self.accept_thread) |thread| {
+            thread.join();
+            self.accept_thread = null;
+        }
+
+        var spins: usize = 0;
+        while (self.state.active_connections.load(.acquire) > 0 and spins < 400) : (spins += 1) {
+            compat.sleep(5 * std.time.ns_per_ms);
+        }
+
+        self.state.lockExclusive();
+        self.state.unlockExclusive();
+
+        self.server.deinit(self.io);
+        const alloc = self.allocator;
+        alloc.free(self.wake_ip);
+        alloc.destroy(self);
+    }
+
+    fn backgroundAcceptLoop(self: *BackgroundStudio) void {
+        while (!self.state.stop_requested.load(.acquire)) {
+            const stream = self.server.accept(self.io) catch |err| switch (err) {
+                error.ConnectionAborted => continue,
+                error.SocketNotListening => break,
+                else => break,
+            };
+
+            if (self.state.stop_requested.load(.acquire)) {
+                stream.close(self.io);
+                break;
+            }
+
+            const conn_args = self.allocator.create(ConnectionArgs) catch {
+                stream.close(self.io);
+                continue;
+            };
+            conn_args.* = .{
+                .io = self.io,
+                .state = &self.state,
+                .stream = stream,
+            };
+
+            _ = self.state.active_connections.fetchAdd(1, .acq_rel);
+            const thread = std.Thread.spawn(.{}, connectionWorker, .{conn_args}) catch {
+                self.allocator.destroy(conn_args);
+                defer _ = self.state.active_connections.fetchSub(1, .acq_rel);
+                handleConnection(self.io, &self.state, stream);
+                continue;
+            };
+            thread.detach();
+        }
+    }
+};
 
 fn flushIfSupported(writer: anytype) void {
     const T = @TypeOf(writer);
@@ -163,6 +325,7 @@ fn connectionWorker(args: *ConnectionArgs) void {
     const state = args.state;
     const stream = args.stream;
     state.allocator.destroy(args);
+    defer _ = state.active_connections.fetchSub(1, .acq_rel);
     handleConnection(io, state, stream);
 }
 
@@ -249,7 +412,7 @@ fn handleConnection(io: std.Io, state: *StudioState, stream: std.Io.net.Stream) 
         const target = parts.next() orelse return;
 
         var content_len: usize = 0;
-        var close_conn = false;
+        var close_conn = state.close_after_request or state.stop_requested.load(.acquire);
 
         while (true) {
             const hdr = (reader.readLineAlloc(req_alloc, 16384) catch return) orelse return;
@@ -357,8 +520,8 @@ fn serveSseEvents(
         var emitted = false;
 
         {
-            state.rwlock.lockShared();
-            defer state.rwlock.unlockShared();
+            state.lockShared();
+            defer state.unlockShared();
 
             if (state.db.readChanges(cursor, 64, 0)) |*batch_val| {
                 var batch = batch_val.*;
@@ -391,7 +554,11 @@ fn serveSseEvents(
             continue;
         }
 
-        compat.sleep(250 * std.time.ns_per_ms);
+        var tick: usize = 0;
+        while (tick < 5) : (tick += 1) {
+            if (state.stop_requested.load(.acquire)) return;
+            compat.sleep(50 * std.time.ns_per_ms);
+        }
         idle_ticks += 1;
         if (idle_ticks >= 16) {
             idle_ticks = 0;
@@ -438,8 +605,8 @@ pub fn handleHttpRequest(
             };
         }
         if (std.mem.eql(u8, path, "/metrics")) {
-            state.rwlock.lockShared();
-            defer state.rwlock.unlockShared();
+            state.lockShared();
+            defer state.unlockShared();
             const prom = try state.db.formatMetricsPrometheus(allocator);
             return .{
                 .status_code = 200,
@@ -449,8 +616,8 @@ pub fn handleHttpRequest(
             };
         }
         if (std.mem.eql(u8, path, "/api/metrics")) {
-            state.rwlock.lockShared();
-            defer state.rwlock.unlockShared();
+            state.lockShared();
+            defer state.unlockShared();
             const json = try state.db.formatMetricsJson(allocator);
             return .{ .body = json };
         }
@@ -458,8 +625,8 @@ pub fn handleHttpRequest(
             return try handleGetInfo(allocator, state);
         }
         if (std.mem.eql(u8, path, "/api/schema")) {
-            state.rwlock.lockShared();
-            defer state.rwlock.unlockShared();
+            state.lockShared();
+            defer state.unlockShared();
             const json = try mcp.buildSchemaJson(allocator, state.db, state.read_only);
             return .{ .body = json };
         }
@@ -522,8 +689,8 @@ fn jsonError(allocator: Allocator, code: u16, status_text: []const u8, msg: []co
 }
 
 fn handleGetInfo(allocator: Allocator, state: *StudioState) !HttpResponse {
-    state.rwlock.lockShared();
-    defer state.rwlock.unlockShared();
+    state.lockShared();
+    defer state.unlockShared();
 
     const db = state.db;
     const hdr = db.page_manager.getHeader();
@@ -584,8 +751,8 @@ fn handleGetInfo(allocator: Allocator, state: *StudioState) !HttpResponse {
 }
 
 fn handleGetSubgraph(allocator: Allocator, state: *StudioState, query: []const u8) !HttpResponse {
-    state.rwlock.lockShared();
-    defer state.rwlock.unlockShared();
+    state.lockShared();
+    defer state.unlockShared();
 
     const db = state.db;
     const node_id_opt = parseQueryU64(allocator, query, "node_id");
@@ -721,8 +888,8 @@ fn handleGetNodeDetail(allocator: Allocator, state: *StudioState, query: []const
         return jsonError(allocator, 400, "Bad Request", "Node id must be positive");
     }
 
-    state.rwlock.lockShared();
-    defer state.rwlock.unlockShared();
+    state.lockShared();
+    defer state.unlockShared();
 
     const db = state.db;
     if (!(db.nodeExists(node_id) catch false)) {
@@ -844,8 +1011,8 @@ fn handleGetChanges(allocator: Allocator, state: *StudioState, query: []const u8
     const limit_raw = parseQueryU64(allocator, query, "limit") orelse 60;
     const limit: usize = @intCast(@max(@as(u64, 1), @min(limit_raw, 250)));
 
-    state.rwlock.lockShared();
-    defer state.rwlock.unlockShared();
+    state.lockShared();
+    defer state.unlockShared();
 
     const feed = try state.db.changefeedStatus();
     var out = mcp.JsonBuf.init(allocator);
@@ -980,8 +1147,8 @@ fn handlePostQuery(allocator: Allocator, state: *StudioState, body: []const u8) 
         }
     }
 
-    if (will_write) state.rwlock.lock() else state.rwlock.lockShared();
-    defer if (will_write) state.rwlock.unlock() else state.rwlock.unlockShared();
+    if (will_write) state.lockExclusive() else state.lockShared();
+    defer if (will_write) state.unlockExclusive() else state.unlockShared();
 
     const start_ns = compat.nanoTimestamp();
     var detailed = (if (param_map.count() > 0)
@@ -1139,10 +1306,18 @@ fn handlePostContext(allocator: Allocator, state: *StudioState, body: []const u8
         .penalize_hubs = if (obj.get("penalize_hubs")) |v| (if (v == .bool) v.bool else true) else true,
         .active_only = if (obj.get("active_only")) |v| (v == .bool and v.bool) else false,
         .as_of_ms = if (obj.get("as_of_ms")) |v| jsonToI64(v) else null,
+        .recency_half_life_ms = if (obj.get("recency_half_life_ms")) |v| blk: {
+            const hl = jsonToI64(v) orelse 0;
+            break :blk if (hl > 0) @intCast(hl) else 0;
+        } else 0,
+        .reference_time_ms = if (obj.get("reference_time_ms")) |v| jsonToI64(v) else null,
+        .recency_property = optNonEmptyString(obj, "recency_property"),
+        .importance_property = optNonEmptyString(obj, "importance_property"),
+        .importance_weight = if (obj.get("importance_weight")) |v| (jsonToF64(v) orelse 0.0) else 0.0,
     };
 
-    state.rwlock.lockShared();
-    defer state.rwlock.unlockShared();
+    state.lockShared();
+    defer state.unlockShared();
 
     const start_ns = compat.nanoTimestamp();
     var ctx_res = state.db.retrieveContext(allocator, opts) catch |err| {
@@ -1193,8 +1368,8 @@ fn handlePostShortestPath(allocator: Allocator, state: *StudioState, body: []con
     const max_hops: u16 = @intCast(@max(@as(i64, 1), @min(if (obj.get("max_hops")) |v| (jsonToI64(v) orelse 8) else 8, 16)));
     const undirected = if (obj.get("undirected")) |v| (if (v == .bool) v.bool else false) else false;
 
-    state.rwlock.lockShared();
-    defer state.rwlock.unlockShared();
+    state.lockShared();
+    defer state.unlockShared();
 
     const db = state.db;
     const start_ns = compat.nanoTimestamp();
@@ -1314,8 +1489,8 @@ fn handlePostSimilar(allocator: Allocator, state: *StudioState, body: []const u8
     const query_opt = optNonEmptyString(obj, "query");
     const limit: u32 = @intCast(@max(@as(i64, 1), @min(if (obj.get("limit")) |v| (jsonToI64(v) orelse 10) else 10, 200)));
 
-    state.rwlock.lockShared();
-    defer state.rwlock.unlockShared();
+    state.lockShared();
+    defer state.unlockShared();
 
     const db = state.db;
     const start_ns = compat.nanoTimestamp();
@@ -1456,8 +1631,8 @@ fn handlePostNode(allocator: Allocator, state: *StudioState, body: []const u8) !
     const obj = parsed.value.object;
     const action = optNonEmptyString(obj, "action") orelse "create";
 
-    state.rwlock.lock();
-    defer state.rwlock.unlock();
+    state.lockExclusive();
+    defer state.unlockExclusive();
 
     const db = state.db;
 
@@ -1599,8 +1774,8 @@ fn handlePostEdge(allocator: Allocator, state: *StudioState, body: []const u8) !
     const obj = parsed.value.object;
     const action = optNonEmptyString(obj, "action") orelse "create";
 
-    state.rwlock.lock();
-    defer state.rwlock.unlock();
+    state.lockExclusive();
+    defer state.unlockExclusive();
 
     const db = state.db;
 
@@ -1681,8 +1856,8 @@ fn handlePostIndex(allocator: Allocator, state: *StudioState, body: []const u8) 
     const label = optNonEmptyString(obj, "label") orelse return jsonError(allocator, 400, "Bad Request", "Missing label");
     const property = optNonEmptyString(obj, "property") orelse return jsonError(allocator, 400, "Bad Request", "Missing property");
 
-    state.rwlock.lock();
-    defer state.rwlock.unlock();
+    state.lockExclusive();
+    defer state.unlockExclusive();
 
     const db = state.db;
 
@@ -1735,8 +1910,8 @@ fn handlePostMaintenance(allocator: Allocator, state: *StudioState, body: []cons
     const action = optNonEmptyString(obj, "action") orelse return jsonError(allocator, 400, "Bad Request", "Missing maintenance action");
 
     if (std.mem.eql(u8, action, "clear_cache")) {
-        state.rwlock.lock();
-        defer state.rwlock.unlock();
+        state.lockExclusive();
+        defer state.unlockExclusive();
         state.db.clearQueryCache();
         return .{ .body = "{\"ok\":true,\"action\":\"clear_cache\"}" };
     }
@@ -1745,8 +1920,8 @@ fn handlePostMaintenance(allocator: Allocator, state: *StudioState, body: []cons
         return jsonError(allocator, 403, "Forbidden", "Storage maintenance operations require writable mode");
     }
 
-    state.rwlock.lock();
-    defer state.rwlock.unlock();
+    state.lockExclusive();
+    defer state.unlockExclusive();
 
     if (std.mem.eql(u8, action, "checkpoint")) {
         const stats_opt = state.db.checkpoint(.truncate) catch |err| return jsonError(allocator, 400, "Bad Request", @errorName(err));
@@ -1791,8 +1966,8 @@ fn handlePostMetrics(allocator: Allocator, state: *StudioState, body: []const u8
     const obj = parsed.value.object;
     const action = optNonEmptyString(obj, "action") orelse return jsonError(allocator, 400, "Bad Request", "Missing metrics action");
 
-    state.rwlock.lockShared();
-    defer state.rwlock.unlockShared();
+    state.lockShared();
+    defer state.unlockShared();
 
     if (std.mem.eql(u8, action, "reset")) {
         state.db.resetMetrics();

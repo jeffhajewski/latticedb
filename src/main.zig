@@ -117,7 +117,11 @@ pub const graph = struct {
     pub const adjacency_cache = @import("graph/adjacency_cache.zig");
     pub const context = @import("graph/context.zig");
     pub const diff = @import("graph/diff.zig");
+    pub const entity_resolution = @import("graph/entity_resolution.zig");
 };
+
+// Embedded CLI runner (also exported via lattice_cli_run for package CLIs)
+pub const cli = @import("cli/main.zig");
 
 // C API - explicitly export all C API functions for shared library
 pub const c_api = @import("api/c_api.zig");
@@ -145,6 +149,9 @@ comptime {
     _ = &c_api.lattice_node_get_vector;
     _ = &c_api.lattice_node_remove_vector;
     _ = &c_api.lattice_free_vector;
+    _ = &c_api.lattice_batch_insert;
+    _ = &c_api.lattice_batch_insert_nodes;
+    _ = &c_api.lattice_batch_insert_edges;
     _ = &c_api.lattice_edge_create;
     _ = &c_api.lattice_edge_delete;
     _ = &c_api.lattice_edge_set_property;
@@ -207,6 +214,9 @@ comptime {
     _ = &c_api.lattice_ppr_result_free;
     _ = &c_api.lattice_retrieve_context;
     _ = &c_api.lattice_retrieve_context_txn;
+    _ = &c_api.lattice_retrieve_context_v2;
+    _ = &c_api.lattice_retrieve_context_txn_v2;
+    _ = &c_api.lattice_resolve_entity;
     _ = &c_api.lattice_context_result_node_count;
     _ = &c_api.lattice_context_result_get_node;
     _ = &c_api.lattice_context_result_edge_count;
@@ -215,6 +225,7 @@ comptime {
     _ = &c_api.lattice_context_result_json;
     _ = &c_api.lattice_context_result_stats;
     _ = &c_api.lattice_context_result_free;
+    _ = &c_api.lattice_cli_run;
 }
 
 // Re-export common types at top level

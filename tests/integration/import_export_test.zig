@@ -7,7 +7,7 @@ const lattice = @import("lattice");
 
 const Database = lattice.storage.database.Database;
 const PropertyValue = lattice.core.types.PropertyValue;
-const import_export = @import("import_export");
+const import_export = lattice.cli.import_export;
 
 const database_key_size = @sizeOf(u64);
 const small_export_buffer_size = 4096;

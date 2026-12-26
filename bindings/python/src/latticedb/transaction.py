@@ -15,9 +15,12 @@ from latticedb._bindings import (
     LATTICE_TXN_READ_WRITE,
     LATTICE_VALUE_NULL,
     LatticeNodeId,
+    LatticeNodeSpec,
+    LatticePropertyEntry,
     LatticeUnsupportedError,
     LatticeValue,
     NodeWithVector,
+    _python_to_value,
     check_error,
     check_query_error,
     check_vector_error,
@@ -848,6 +851,115 @@ class Transaction:
             )
 
         return [node_ids[i] for i in range(created)]
+
+    def batch_insert_nodes(
+        self,
+        nodes: Sequence[Mapping[str, Any]],
+    ) -> List[int]:
+        """Insert N labeled, property-bearing nodes in a single FFI round-trip.
+
+        Each mapping in ``nodes`` accepts optional ``"labels"`` (sequence of
+        label strings) and ``"properties"`` (mapping of property key to
+        :data:`PropertyValue`; keys with ``None`` values are skipped, matching
+        :meth:`create_node` and Cypher ``CREATE``).
+
+        Args:
+            nodes: Sequence of node specification dicts.
+
+        Returns:
+            List of N assigned node IDs.
+        """
+        if self._read_only:
+            raise RuntimeError("Cannot insert in read-only transaction")
+        if self._handle is None:
+            raise RuntimeError("Transaction not started")
+
+        n = len(nodes)
+        if n == 0:
+            return []
+
+        lib = get_lib()
+        if not getattr(lib, "_has_batch_insert_nodes", False):
+            out_ids: List[int] = []
+            for spec in nodes:
+                raw_labels = spec.get("labels")
+                raw_props = spec.get("properties")
+                created_node = self.create_node(
+                    labels=list(raw_labels) if raw_labels is not None else None,
+                    properties=dict(raw_props) if raw_props is not None else None,
+                )
+                out_ids.append(created_node.id)
+            return out_ids
+
+        specs = (LatticeNodeSpec * n)()
+        label_cache: Dict[str, bytes] = {}
+        key_cache: Dict[str, bytes] = {}
+        refs: List[Any] = [label_cache, key_cache]
+        c_char_p_ptr = ctypes.POINTER(ctypes.c_char_p)
+        prop_entry_ptr = ctypes.POINTER(LatticePropertyEntry)
+
+        for i, node_spec in enumerate(nodes):
+            raw_labels = node_spec.get("labels")
+            if raw_labels:
+                label_list = list(raw_labels)
+                k = len(label_list)
+                label_arr = (ctypes.c_char_p * k)()
+                for li, lbl in enumerate(label_list):
+                    if not isinstance(lbl, str):
+                        raise TypeError("Node labels must be strings")
+                    encoded_lbl = label_cache.get(lbl)
+                    if encoded_lbl is None:
+                        encoded_lbl = lbl.encode("utf-8")
+                        label_cache[lbl] = encoded_lbl
+                    label_arr[li] = encoded_lbl
+                refs.append(label_arr)
+                specs[i].labels = ctypes.cast(label_arr, c_char_p_ptr)
+                specs[i].label_count = k
+            else:
+                specs[i].labels = c_char_p_ptr()
+                specs[i].label_count = 0
+
+            raw_props = node_spec.get("properties")
+            if raw_props:
+                prop_items = list(raw_props.items())
+                m = len(prop_items)
+                prop_arr = (LatticePropertyEntry * m)()
+                for pi, (pkey, pval) in enumerate(prop_items):
+                    if not isinstance(pkey, str):
+                        raise TypeError("Property keys must be strings")
+                    encoded_key = key_cache.get(pkey)
+                    if encoded_key is None:
+                        encoded_key = pkey.encode("utf-8")
+                        key_cache[pkey] = encoded_key
+                    prop_arr[pi].key = encoded_key
+                    _python_to_value(pval, prop_arr[pi].value, refs)
+                refs.append(prop_arr)
+                specs[i].properties = ctypes.cast(prop_arr, prop_entry_ptr)
+                specs[i].property_count = m
+            else:
+                specs[i].properties = prop_entry_ptr()
+                specs[i].property_count = 0
+
+        node_ids = (LatticeNodeId * n)()
+        count_out = ctypes.c_uint32(0)
+        code = lib._lib.lattice_batch_insert_nodes(
+            self._handle,
+            specs,
+            n,
+            node_ids,
+            ctypes.byref(count_out),
+        )
+        del refs
+        check_error(code)
+
+        created = count_out.value
+        if created < n:
+            raise RuntimeError(
+                f"Batch node insert partially failed: {created}/{n} nodes created. "
+                "Transaction should be rolled back."
+            )
+
+        return [int(node_ids[i]) for i in range(created)]
 
     def batch_insert(
         self,

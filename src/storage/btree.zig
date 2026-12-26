@@ -245,6 +245,8 @@ pub const InternalNode = struct {
     }
 };
 
+pub const SearchSlotResult = struct { slot: u16, found: bool };
+
 /// Leaf node helper functions
 pub const LeafNode = struct {
     /// Get number of entries
@@ -382,7 +384,7 @@ pub const LeafNode = struct {
     }
 
     /// Binary search for key, returns slot where key is or should be inserted
-    fn searchSlot(buf: []const u8, key: []const u8, cmp: KeyComparator) struct { slot: u16, found: bool } {
+    fn searchSlot(buf: []const u8, key: []const u8, cmp: KeyComparator) SearchSlotResult {
         const num_entries = getNumEntries(buf);
         if (num_entries == 0) return .{ .slot = 0, .found = false };
 
@@ -921,7 +923,7 @@ pub const BTree = struct {
         try self.descendForInsert(key, &path);
 
         const leaf = path.frames[path.len - 1];
-        const search = LeafNode.searchSlot(leaf.data, key, self.comparator);
+        const search = searchInsertSlot(leaf.data, key, self.comparator);
         if (search.found) return BTreeError.DuplicateKey;
 
         var prepared = try self.prepareStoredValue(key, value);
@@ -1065,9 +1067,132 @@ pub const BTree = struct {
             var i = self.len;
             while (i > 0) {
                 i -= 1;
-                bp.unpinPage(self.frames[i], self.dirty[i]);
+                const was_dirty = self.dirty[i];
+                self.dirty[i] = false;
+                bp.unpinPage(self.frames[i], was_dirty);
             }
             self.len = 0;
+        }
+    };
+
+    fn searchInsertSlot(buf: []const u8, key: []const u8, cmp: KeyComparator) SearchSlotResult {
+        const num_entries = LeafNode.getNumEntries(buf);
+        if (num_entries == 0) return .{ .slot = 0, .found = false };
+        const last_key = LeafNode.getKey(buf, num_entries - 1);
+        return switch (cmp(last_key, key)) {
+            .lt => .{ .slot = num_entries, .found = false },
+            .eq => .{ .slot = num_entries - 1, .found = true },
+            .gt => LeafNode.searchSlot(buf, key, cmp),
+        };
+    }
+
+    /// Cursor that keeps a root-to-leaf path pinned across a run of inserts,
+    /// avoiding repeated root-to-leaf descents, buffer-pool latch traffic, and
+    /// O(K) `leafHeapTop` slot scans on every entry.
+    pub const BatchInsertCursor = struct {
+        tree: *Self,
+        path: InsertPath = .{},
+        heap_top: usize = 0,
+        lower_bound: ?[]const u8 = null,
+        upper_bound: ?[]const u8 = null,
+
+        pub fn init(tree: *Self) BatchInsertCursor {
+            return .{ .tree = tree };
+        }
+
+        pub fn release(self: *BatchInsertCursor) void {
+            self.path.release(self.tree.bp);
+            self.lower_bound = null;
+            self.upper_bound = null;
+            self.heap_top = 0;
+        }
+
+        fn keyInPinnedLeaf(self: *const BatchInsertCursor, key: []const u8) bool {
+            if (self.path.len == 0) return false;
+            const cmp = self.tree.comparator;
+            if (self.lower_bound) |lo| {
+                if (cmp(key, lo) == .lt) return false;
+            }
+            if (self.upper_bound) |hi| {
+                if (cmp(key, hi) != .lt) return false;
+            }
+            return true;
+        }
+
+        fn pinForKey(self: *BatchInsertCursor, key: []const u8) BTreeError!void {
+            self.release();
+            errdefer self.release();
+
+            var page_id = self.tree.root_page;
+            while (true) {
+                if (self.path.len == MAX_TREE_HEIGHT) return BTreeError.InvalidPage;
+                const frame = self.tree.bp.fetchPage(page_id, .exclusive) catch return BTreeError.BufferPoolFull;
+                self.path.frames[self.path.len] = frame;
+                self.path.dirty[self.path.len] = false;
+                self.path.len += 1;
+
+                const header: *const PageHeader = @ptrCast(@alignCast(frame.data.ptr));
+                switch (header.page_type) {
+                    .btree_leaf => {
+                        self.heap_top = leafHeapTop(frame.data, self.tree.page_size);
+                        return;
+                    },
+                    .btree_internal => {
+                        const num_keys = InternalNode.getNumKeys(frame.data);
+                        const index = self.tree.findChildIndex(frame.data, key);
+                        self.path.child_index[self.path.len - 1] = index;
+                        if (index > 0) {
+                            self.lower_bound = InternalNode.getKey(frame.data, index - 1);
+                        }
+                        if (index < num_keys) {
+                            self.upper_bound = InternalNode.getKey(frame.data, index);
+                        }
+                        page_id = internalChildAt(frame.data, index);
+                    },
+                    else => return BTreeError.InvalidPage,
+                }
+            }
+        }
+
+        pub fn insert(self: *BatchInsertCursor, key: []const u8, value: []const u8) BTreeError!void {
+            if (key.len > maxKeySize(self.tree.page_size)) return BTreeError.PageFull;
+
+            if (!self.keyInPinnedLeaf(key)) {
+                try self.pinForKey(key);
+            }
+
+            const leaf_depth = self.path.len - 1;
+            const leaf = self.path.frames[leaf_depth];
+            const search = searchInsertSlot(leaf.data, key, self.tree.comparator);
+            if (search.found) return BTreeError.DuplicateKey;
+
+            var prepared = try self.tree.prepareStoredValue(key, value);
+            defer prepared.deinit(self.tree);
+            var overflow_published = false;
+            errdefer if (!overflow_published) prepared.rollback(self.tree);
+
+            const entry_size = storedLeafEntrySize(key, prepared.value) orelse return BTreeError.PageFull;
+            if (entry_size > maxLeafEntrySize(self.tree.page_size)) return BTreeError.PageFull;
+
+            if (writeLeafEntryBelow(leaf.data, self.heap_top, search.slot, key, prepared.value, prepared.overflow)) |new_heap_top| {
+                self.heap_top = new_heap_top;
+                overflow_published = true;
+                self.path.dirty[leaf_depth] = true;
+                self.tree.noteInsert(leaf.page_id, search.slot);
+                return;
+            } else |err| switch (err) {
+                BTreeError.PageFull => {},
+                else => return err,
+            }
+
+            defer self.release();
+            try self.tree.splitAndInsert(
+                &self.path,
+                search.slot,
+                false,
+                .{ .key = key, .value = prepared.value, .overflow = prepared.overflow },
+                &overflow_published,
+            );
         }
     };
 
@@ -1109,11 +1234,23 @@ pub const BTree = struct {
 
         // ---- Plan. Nothing below modifies a page until "Apply". ----
 
-        var leaf_image = try self.leafImageInserting(leaf.data, slot, replacing, new_entry);
-        defer leaf_image.deinit(self.allocator);
-        const choice = try self.chooseInsertSplit(leaf, slot, replacing, leaf_image.entries);
+        const fast_append = self.canFastAppendSplit(leaf, slot, replacing, new_entry);
+        var maybe_leaf_image: ?LeafImage = if (fast_append)
+            null
+        else
+            try self.leafImageInserting(leaf.data, slot, replacing, new_entry);
+        defer if (maybe_leaf_image) |*img| img.deinit(self.allocator);
+
+        const choice: InsertSplit = if (fast_append)
+            .{ .split = slot, .edge = .append }
+        else
+            try self.chooseInsertSplit(leaf, slot, replacing, maybe_leaf_image.?.entries);
         const leaf_split = choice.split;
         const edge = choice.edge;
+        const leaf_separator: []const u8 = if (fast_append)
+            new_entry.key
+        else
+            maybe_leaf_image.?.entries[leaf_split].key;
 
         // Walk up while the separator does not fit its parent, choosing each
         // ancestor's split by bytes. images[s] is the s-th ancestor above the
@@ -1123,7 +1260,7 @@ pub const BTree = struct {
         var split_count: usize = 0;
         defer for (images[0..split_count]) |*image| image.deinit(self.allocator);
 
-        var separator: []const u8 = leaf_image.entries[leaf_split].key;
+        var separator: []const u8 = leaf_separator;
         var depth = leaf_depth; // depth of the node whose split produced `separator`
         var absorbed = false;
         while (depth > 0) {
@@ -1187,23 +1324,36 @@ pub const BTree = struct {
         applied = true;
 
         const new_leaf = new_frames[0];
-        const old_prev = LeafNode.getPrevLeaf(leaf.data);
-        LeafNode.init(new_leaf.data);
-        LeafNode.init(leaf.data);
-        path.dirty[leaf_depth] = true;
-        try self.appendLeafEntries(leaf.data, leaf_image.entries[0..leaf_split]);
-        try self.appendLeafEntries(new_leaf.data, leaf_image.entries[leaf_split..]);
-        overflow_published.* = true;
+        if (fast_append) {
+            LeafNode.init(new_leaf.data);
+            _ = try writeLeafEntryBelow(new_leaf.data, self.page_size, 0, new_entry.key, new_entry.value, new_entry.overflow);
+            path.dirty[leaf_depth] = true;
+            overflow_published.* = true;
 
-        LeafNode.setPrevLeaf(leaf.data, old_prev);
-        LeafNode.setNextLeaf(leaf.data, new_leaf.page_id);
-        LeafNode.setPrevLeaf(new_leaf.data, leaf.page_id);
-        LeafNode.setNextLeaf(new_leaf.data, old_next);
-        if (!replacing) {
-            if (slot < leaf_split) {
-                self.noteInsert(leaf.page_id, slot);
-            } else {
-                self.noteInsert(new_leaf.page_id, slot - leaf_split);
+            LeafNode.setNextLeaf(leaf.data, new_leaf.page_id);
+            LeafNode.setPrevLeaf(new_leaf.data, leaf.page_id);
+            LeafNode.setNextLeaf(new_leaf.data, old_next);
+            self.noteInsert(new_leaf.page_id, 0);
+        } else {
+            const leaf_image = &maybe_leaf_image.?;
+            const old_prev = LeafNode.getPrevLeaf(leaf.data);
+            LeafNode.init(new_leaf.data);
+            LeafNode.init(leaf.data);
+            path.dirty[leaf_depth] = true;
+            try self.appendLeafEntries(leaf.data, leaf_image.entries[0..leaf_split]);
+            try self.appendLeafEntries(new_leaf.data, leaf_image.entries[leaf_split..]);
+            overflow_published.* = true;
+
+            LeafNode.setPrevLeaf(leaf.data, old_prev);
+            LeafNode.setNextLeaf(leaf.data, new_leaf.page_id);
+            LeafNode.setPrevLeaf(new_leaf.data, leaf.page_id);
+            LeafNode.setNextLeaf(new_leaf.data, old_next);
+            if (!replacing) {
+                if (slot < leaf_split) {
+                    self.noteInsert(leaf.page_id, slot);
+                } else {
+                    self.noteInsert(new_leaf.page_id, slot - leaf_split);
+                }
             }
         }
         if (next_frame) |frame| {
@@ -1212,7 +1362,7 @@ pub const BTree = struct {
         }
 
         var right_page = new_leaf.page_id;
-        separator = leaf_image.entries[leaf_split].key;
+        separator = leaf_separator;
         depth = leaf_depth;
         for (images[0..split_count], promotions[0..split_count], 1..) |*image, promotion, frame_index| {
             const parent = path.frames[depth - 1];
@@ -1477,6 +1627,27 @@ pub const BTree = struct {
     /// inserts, and a leaf so split splits by bytes the next time. A side
     /// that would not fit a page falls back to the other side of the new
     /// entry, then to a split by bytes.
+    fn canFastAppendSplit(
+        self: *const Self,
+        leaf: *const BufferFrame,
+        slot: u16,
+        replacing: bool,
+        new_entry: StoredEntry,
+    ) bool {
+        const rule = edge_split_rule;
+        if (replacing or rule == .never) return false;
+        const num_entries = LeafNode.getNumEntries(leaf.data);
+        if (num_entries == 0 or slot != num_entries) return false;
+
+        const last: ?u16 = if (rule == .last_insert) self.lastInsertSlot(leaf.page_id) else null;
+        const ascending = (rule == .leaf_ends or LeafNode.getNextLeaf(leaf.data) == NULL_PAGE) or
+            (last != null and slot == last.? + 1);
+        if (!ascending) return false;
+
+        const right_space = storedLeafEntrySpace(new_entry.key, new_entry.value) orelse return false;
+        return right_space <= leafPagePayloadCapacity(self.page_size);
+    }
+
     fn chooseInsertSplit(
         self: *Self,
         leaf: *const BufferFrame,

@@ -144,8 +144,8 @@ export interface VectorSearchResult {
 export interface CreateNodeOptions {
   /** Node labels */
   labels?: string[];
-  /** Node properties. A key whose value is null is left out, as in Cypher's CREATE. */
-  properties?: Record<string, PropertyValue>;
+  /** Node properties. A key whose value is null or undefined is left out, as in Cypher's CREATE. */
+  properties?: Record<string, PropertyValue | undefined>;
 }
 
 /**

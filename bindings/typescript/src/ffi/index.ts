@@ -24,6 +24,7 @@ import type {
   ContextNode,
   ContextOptions,
   ContextResult,
+  CreateNodeOptions,
   DatabaseMetrics,
   Edge,
   GraphDiff,
@@ -1502,6 +1503,69 @@ export class LatticeFFI {
     const ids: bigint[] = [];
     for (let i = 0; i < created; i++) {
       ids.push(nodeIdsOut.readBigUInt64LE(i * 8));
+    }
+    return ids;
+  }
+
+  hasBatchInsertNodes(): boolean {
+    return Boolean(this.bindings.lattice_batch_insert_nodes);
+  }
+
+  /**
+   * Batch insert multiple labeled, property-bearing nodes in one FFI call.
+   */
+  batchInsertNodes(
+    txn: TransactionHandle,
+    nodes: CreateNodeOptions[]
+  ): bigint[] {
+    if (!this.bindings.lattice_batch_insert_nodes) {
+      throw new LatticeError(
+        'lattice_batch_insert_nodes is not available in the native library',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    const count = nodes.length;
+    if (count === 0) {
+      return [];
+    }
+
+    const specs = nodes.map((n) => {
+      const labels = n.labels ?? [];
+      const propEntries = n.properties ? Object.entries(n.properties) : [];
+      const properties = propEntries.map(([key, value]) => ({
+        key,
+        value: this.jsToLatticeValue(value),
+      }));
+      return {
+        labels: labels.length > 0 ? labels : null,
+        label_count: labels.length,
+        properties: properties.length > 0 ? properties : null,
+        property_count: properties.length,
+      };
+    });
+
+    const nodeIdsOut = Buffer.alloc(count * 8);
+    const countOut = Buffer.alloc(4);
+    const err = this.bindings.lattice_batch_insert_nodes(
+      txn,
+      specs,
+      count,
+      nodeIdsOut,
+      countOut
+    );
+    this.checkError(err);
+
+    const created = countOut.readUInt32LE();
+    if (created < count) {
+      throw new LatticeError(
+        `Batch node insert partially failed: ${created}/${count} nodes created. Transaction should be rolled back.`,
+        LatticeErrorCode.Error
+      );
+    }
+
+    const ids: bigint[] = new Array<bigint>(created);
+    for (let i = 0; i < created; i++) {
+      ids[i] = nodeIdsOut.readBigUInt64LE(i * 8);
     }
     return ids;
   }

@@ -31,7 +31,9 @@ import {
  * The properties a create call stores: a null (or undefined) value stores
  * nothing, as in Cypher, so the returned node or edge leaves it out too.
  */
-function withoutNulls(properties: Record<string, PropertyValue>): Record<string, PropertyValue> {
+function withoutNulls(
+  properties: Record<string, PropertyValue | undefined>
+): Record<string, PropertyValue> {
   const stored: Record<string, PropertyValue> = {};
   for (const [key, value] of Object.entries(properties)) {
     if (value !== null && value !== undefined) stored[key] = value;
@@ -311,6 +313,28 @@ export class Transaction {
   async removeVector(nodeId: bigint, key: string = 'embedding'): Promise<void> {
     this.ensureWritable();
     this.ffi.removeVector(this.txnHandle!, nodeId, key);
+  }
+
+  /**
+   * Insert multiple labeled, property-bearing nodes in a single FFI round-trip.
+   *
+   * @param nodes - Array of node creation specs (`labels` and `properties`)
+   * @returns Array of assigned node IDs
+   */
+  async batchInsertNodes(nodes: CreateNodeOptions[]): Promise<bigint[]> {
+    this.ensureWritable();
+    if (nodes.length === 0) {
+      return [];
+    }
+    if (this.ffi.hasBatchInsertNodes()) {
+      return this.ffi.batchInsertNodes(this.txnHandle!, nodes);
+    }
+    const ids: bigint[] = [];
+    for (const spec of nodes) {
+      const created = await this.createNode(spec);
+      ids.push(created.id);
+    }
+    return ids;
   }
 
   /**

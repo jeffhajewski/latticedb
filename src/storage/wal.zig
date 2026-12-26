@@ -661,12 +661,16 @@ pub const WalManager = struct {
         @memset(self.current_frame_data[0..self.frameDataSize()], 0);
     }
 
-    /// Append a record to the WAL
-    /// Returns the assigned LSN
-    pub fn appendRecord(self: *Self, record_type: WalRecordType, txn_id: u64, prev_lsn: u64, payload: []const u8) WalError!u64 {
+    pub fn lock(self: *Self) void {
         self.mutex.lock();
-        defer self.mutex.unlock();
+    }
 
+    pub fn unlock(self: *Self) void {
+        self.mutex.unlock();
+    }
+
+    /// Append a record to the WAL while `self.mutex` is already held by the caller.
+    pub fn appendRecordLocked(self: *Self, record_type: WalRecordType, txn_id: u64, prev_lsn: u64, payload: []const u8) WalError!u64 {
         if (record_type == .large_fragment) return WalError.CorruptedFrame;
 
         const lsn = if (payload.len <= self.maxRecordPayloadSize())
@@ -676,6 +680,14 @@ pub const WalManager = struct {
 
         _ = self.records_appended.fetchAdd(1, .monotonic);
         return lsn;
+    }
+
+    /// Append a record to the WAL
+    /// Returns the assigned LSN
+    pub fn appendRecord(self: *Self, record_type: WalRecordType, txn_id: u64, prev_lsn: u64, payload: []const u8) WalError!u64 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.appendRecordLocked(record_type, txn_id, prev_lsn, payload);
     }
 
     fn appendPhysicalRecordLocked(

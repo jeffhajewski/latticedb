@@ -58,6 +58,9 @@ pub const CreateNode = struct {
     created: bool,
     /// Output row
     current_row: ?*Row,
+    /// Reusable scratch lists across rows to avoid per-row allocations in UNWIND ... CREATE
+    evaluated_scratch: std.ArrayList(EvaluatedProperty) = .empty,
+    prop_specs_scratch: std.ArrayListUnmanaged(Database.PropertySpec) = .empty,
     /// Allocator
     allocator: Allocator,
 
@@ -160,27 +163,48 @@ pub const CreateNode = struct {
         var dummy_row = Row.init();
         const eval_row: *const Row = if (row) |r| r else &dummy_row;
 
-        // Evaluate and type-check all properties before creating a node to avoid
-        // silent skips and reduce partial writes.
-        var evaluated: std.ArrayList(EvaluatedProperty) = .empty;
-        defer evaluated.deinit(self.allocator);
+        self.evaluated_scratch.clearRetainingCapacity();
         try evaluatePropertyExprList(
             self.allocator,
             &self.evaluator,
             self.properties,
             eval_row,
             ctx,
-            &evaluated,
+            &self.evaluated_scratch,
         );
 
-        try checkVectorItems(self.database, ctx, evaluated.items);
-        try checkScopedVectorItemsForLabels(self.database, ctx, self.labels, evaluated.items);
+        const items = self.evaluated_scratch.items;
+        try checkVectorItems(self.database, ctx, items);
+        try checkScopedVectorItemsForLabels(self.database, ctx, self.labels, items);
 
-        // Create node with labels
+        var has_legacy_vector_key = false;
+        for (items) |item| {
+            if (isVectorKey(self.database, item.key)) {
+                has_legacy_vector_key = true;
+                break;
+            }
+        }
+
+        if (!has_legacy_vector_key) {
+            self.prop_specs_scratch.clearRetainingCapacity();
+            self.prop_specs_scratch.ensureTotalCapacity(self.allocator, items.len) catch return OperatorError.OutOfMemory;
+            for (items) |item| {
+                if (item.value == .null_val) continue;
+                self.prop_specs_scratch.appendAssumeCapacity(.{
+                    .key = item.key,
+                    .value = item.value,
+                });
+            }
+            return self.database.createNodeWithProperties(ctx.txn, self.labels, self.prop_specs_scratch.items) catch |err| switch (err) {
+                error.InvalidArgument => ctx.fail(OperatorError.TypeError, null, "Invalid vector property value on node creation", .{}),
+                else => ctx.storageFailure(err, "creating a node", .{}),
+            };
+        }
+
         const node_id = self.database.createNode(ctx.txn, self.labels) catch |err|
             return ctx.storageFailure(err, "creating a node", .{});
 
-        try applyEvaluatedNodeProperties(self.database, ctx, node_id, evaluated.items, .skip);
+        try applyEvaluatedNodeProperties(self.database, ctx, node_id, items, .skip);
         return node_id;
     }
 
@@ -201,6 +225,8 @@ pub const CreateNode = struct {
         if (self.input) |input| {
             input.deinit(allocator);
         }
+        self.evaluated_scratch.deinit(allocator);
+        self.prop_specs_scratch.deinit(allocator);
 
         allocator.destroy(self);
     }

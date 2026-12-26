@@ -488,6 +488,13 @@ pub const EdgeStore = struct {
         };
     }
 
+    pub fn insertTraversalKeyUsingCursor(cursor: *BTree.BatchInsertCursor, key: *const [EdgeKey.SIZE]u8) EdgeError!void {
+        cursor.insert(key, &[_]u8{}) catch |err| return switch (err) {
+            BTreeError.DuplicateKey => EdgeError.AlreadyExists,
+            else => mapBTreeError(err),
+        };
+    }
+
     /// Write the record of an edge whose two traversal keys
     /// `insertTraversalKey` has put in the tree: `createWithId` without them.
     pub fn createRecordWithId(
@@ -500,8 +507,10 @@ pub const EdgeStore = struct {
     ) EdgeError!void {
         if (edge_id == EDGE_ID_META_KEY) return EdgeError.InvalidData;
 
-        const serialized = try self.serializeEdgeAlloc(source, target, edge_type, properties);
-        defer self.allocator.free(serialized);
+        var stack_buf: [4096]u8 = undefined;
+        var heap_buf: ?[]u8 = null;
+        defer if (heap_buf) |b| self.allocator.free(b);
+        const serialized = try self.serializeEdgeScratch(source, target, edge_type, properties, &stack_buf, &heap_buf);
 
         const id_key = self.edgeIdToKey(edge_id);
         if (!self.edge_id_index.canFitLeafEntry(&id_key, serialized.len)) {
@@ -516,6 +525,38 @@ pub const EdgeStore = struct {
             const new_next = edge_id + 1;
             try self.persistNextEdgeId(new_next);
             self.next_edge_id = new_next;
+        }
+    }
+
+    /// Write the record of an edge through a pinned `BatchInsertCursor`, deferring
+    /// `syncNextEdgeId()` to the caller at the end of the batch.
+    pub fn createRecordWithIdUsingCursor(
+        self: *Self,
+        cursor: *BTree.BatchInsertCursor,
+        edge_id: EdgeId,
+        source: NodeId,
+        target: NodeId,
+        edge_type: SymbolId,
+        properties: []const Property,
+    ) EdgeError!void {
+        if (edge_id == EDGE_ID_META_KEY) return EdgeError.InvalidData;
+
+        var stack_buf: [4096]u8 = undefined;
+        var heap_buf: ?[]u8 = null;
+        defer if (heap_buf) |b| self.allocator.free(b);
+        const serialized = try self.serializeEdgeScratch(source, target, edge_type, properties, &stack_buf, &heap_buf);
+
+        const id_key = self.edgeIdToKey(edge_id);
+        if (!self.edge_id_index.canFitLeafEntry(&id_key, serialized.len)) {
+            return EdgeError.BufferTooSmall;
+        }
+        cursor.insert(&id_key, serialized) catch |err| return switch (err) {
+            BTreeError.DuplicateKey => EdgeError.AlreadyExists,
+            else => mapBTreeError(err),
+        };
+
+        if (edge_id >= self.next_edge_id) {
+            self.next_edge_id = edge_id + 1;
         }
     }
 
@@ -1473,6 +1514,31 @@ pub const EdgeStore = struct {
     }
 
     /// Heap-allocate and serialize an edge's identity + properties.
+    fn serializeEdgeScratch(
+        self: *Self,
+        source: NodeId,
+        target: NodeId,
+        edge_type: SymbolId,
+        properties: []const Property,
+        stack_buf: []u8,
+        heap_out: *?[]u8,
+    ) EdgeError![]const u8 {
+        if (properties.len > std.math.maxInt(u16)) return EdgeError.BufferTooSmall;
+        const size = serializedEdgeSize(source, target, edge_type, properties);
+        const target_buf = if (size <= stack_buf.len)
+            stack_buf[0..size]
+        else blk: {
+            const buf = self.allocator.alloc(u8, size) catch return EdgeError.OutOfMemory;
+            heap_out.* = buf;
+            break :blk buf;
+        };
+        const written = serializeEdge(source, target, edge_type, properties, target_buf) catch {
+            return EdgeError.BufferTooSmall;
+        };
+        if (written.len != size) return EdgeError.InvalidData;
+        return written;
+    }
+
     fn serializeEdgeAlloc(
         self: *Self,
         source: NodeId,

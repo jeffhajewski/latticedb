@@ -1099,6 +1099,33 @@ lattice_error lattice_batch_insert(
     uint32_t* count_out             /* nodes successfully created */
 );
 
+/* Key-value property entry for lattice_batch_insert_nodes. */
+typedef struct {
+    const char* key;
+    lattice_value value;
+} lattice_property_entry;
+
+/* General node specification for batch creation with zero or more labels and
+ * zero or more properties. If label_count > 0, each entry in `labels` must be a
+ * non-empty NUL-terminated UTF-8 string. A NULL `value` (`LATTICE_VALUE_NULL`)
+ * is skipped, matching Cypher `CREATE` semantics. */
+typedef struct {
+    const char* const* labels;
+    uint32_t label_count;
+    const lattice_property_entry* properties;
+    uint32_t property_count;
+} lattice_node_spec;
+
+/* Create multiple labeled, property-bearing nodes in a single FFI round-trip.
+ * On success, node_ids_out[0..*count_out] holds the assigned node IDs. */
+lattice_error lattice_batch_insert_nodes(
+    lattice_txn* txn,
+    const lattice_node_spec* nodes,
+    uint32_t count,
+    lattice_node_id* node_ids_out,  /* caller-allocated, size count */
+    uint32_t* count_out             /* nodes successfully created */
+);
+
 /*
  * Vector search operations
  *

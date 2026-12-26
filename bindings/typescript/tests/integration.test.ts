@@ -1744,5 +1744,79 @@ describeIfNative('Database Integration', () => {
       }
       expect(timerTicks).toBeGreaterThanOrEqual(0);
     });
+
+    test('batchInsertNodes creates multi-label property nodes and respects rollback', async () => {
+      await db.read(async (roTxn) => {
+        await expect(roTxn.batchInsertNodes([{ labels: ['Person'] }])).rejects.toThrow(
+          /read-only/i
+        );
+      });
+
+      let ids: bigint[] = [];
+      await db.write(async (txn) => {
+        expect(await txn.batchInsertNodes([])).toEqual([]);
+
+        const specs = [
+          {
+            labels: ['Person', 'Admin'],
+            properties: {
+              uid: 1,
+              name: 'Alice',
+              tags: ['core', 'ops'],
+              meta: { tier: 1 },
+              omitted: null,
+            },
+          },
+          {
+            labels: ['Person'],
+            properties: { uid: 2, name: 'Bob', active: true },
+          },
+          {},
+          ...Array.from({ length: 100 }, (_, idx) => ({
+            labels: ['Person'],
+            properties: { uid: idx + 3, name: `user_${idx + 3}` },
+          })),
+        ];
+
+        ids = await txn.batchInsertNodes(specs);
+        expect(ids).toHaveLength(103);
+      });
+
+      await db.read(async (txn) => {
+        const alice = await txn.getNode(ids[0]!);
+        expect(alice).not.toBeNull();
+        expect(alice!.labels).toEqual(['Person', 'Admin']);
+        expect(alice!.properties).toEqual({
+          uid: BigInt(1),
+          name: 'Alice',
+          tags: ['core', 'ops'],
+          meta: { tier: BigInt(1) },
+        });
+
+        const unlabeled = await txn.getNode(ids[2]!);
+        expect(unlabeled).not.toBeNull();
+        expect(unlabeled!.labels).toEqual([]);
+        expect(unlabeled!.properties).toEqual({});
+
+        const persons = await txn.getNodesByLabel('Person');
+        expect(persons).toHaveLength(102);
+      });
+
+      let abortedId!: bigint;
+      await expect(
+        db.write(async (txn) => {
+          const created = await txn.batchInsertNodes([
+            { labels: ['Person'], properties: { uid: 999 } },
+          ]);
+          abortedId = created[0]!;
+          throw new Error('force rollback');
+        })
+      ).rejects.toThrow('force rollback');
+
+      await db.read(async (txn) => {
+        expect(await txn.nodeExists(abortedId)).toBe(false);
+        expect(await txn.getNodesByLabel('Person')).toHaveLength(102);
+      });
+    });
   });
 });

@@ -89,6 +89,15 @@ pub const LabelIndex = struct {
         };
     }
 
+    /// Add a label to a node through a pinned `BatchInsertCursor`.
+    pub fn addUsingCursor(cursor: *BTree.BatchInsertCursor, label_id: SymbolId, node_id: NodeId) LabelIndexError!void {
+        const key = LabelKey{ .label_id = label_id, .node_id = node_id };
+        const key_bytes = key.toBytes();
+        cursor.insert(&key_bytes, &[_]u8{}) catch |err| {
+            return mapBTreeError(err);
+        };
+    }
+
     /// Remove a label from a node
     pub fn remove(self: *Self, label_id: SymbolId, node_id: NodeId) LabelIndexError!void {
         const key = LabelKey{ .label_id = label_id, .node_id = node_id };

@@ -259,6 +259,22 @@ defineNamedType('lattice_query_param', () => koffi.struct('lattice_query_param',
   value: LatticeValue,
 }));
 
+const LatticePropertyEntry = defineNamedType('lattice_property_entry', () =>
+  koffi.struct('lattice_property_entry', {
+    key: 'const char*',
+    value: LatticeValue,
+  })
+);
+
+defineNamedType('lattice_node_spec', () =>
+  koffi.struct('lattice_node_spec', {
+    labels: koffi.pointer('const char*'),
+    label_count: 'uint32',
+    properties: koffi.pointer(LatticePropertyEntry),
+    property_count: 'uint32',
+  })
+);
+
 export interface LatticeBindings {
   // Database operations
   lattice_open: (
@@ -565,6 +581,13 @@ export interface LatticeBindings {
   lattice_free_vector?: (vector: unknown, dimensions: number) => void;
   lattice_node_remove_vector?: (txn: unknown, node_id: bigint, key: string) => number;
   lattice_batch_insert: (
+    txn: unknown,
+    nodes: unknown,
+    count: number,
+    node_ids_out: Buffer,
+    count_out: Buffer
+  ) => number;
+  lattice_batch_insert_nodes?: (
     txn: unknown,
     nodes: unknown,
     count: number,
@@ -1404,6 +1427,13 @@ function createBindings(): LatticeBindings {
     lattice_batch_insert: lib.func('lattice_batch_insert', 'int', [
       TxnPtr,
       NodeWithVectorPtr, // nodes array
+      'uint32', // count
+      koffi.out(koffi.pointer('uint64')), // node_ids_out
+      koffi.out(koffi.pointer('uint32')), // count_out
+    ]),
+    lattice_batch_insert_nodes: tryOptionalFunc(lib, 'lattice_batch_insert_nodes', 'int', [
+      TxnPtr,
+      'const lattice_node_spec*', // nodes array
       'uint32', // count
       koffi.out(koffi.pointer('uint64')), // node_ids_out
       koffi.out(koffi.pointer('uint32')), // count_out

@@ -1837,3 +1837,72 @@ class TestPackedQueryAndParallelReaders:
                 th.join()
 
             assert errors == []
+
+    def test_batch_insert_nodes_roundtrip_and_rollback(self, tmp_path):
+        db_path = tmp_path / "batch_nodes.db"
+        with Database(db_path, create=True) as db:
+            with db.read() as ro_txn:
+                with pytest.raises(RuntimeError, match="read-only"):
+                    ro_txn.batch_insert_nodes([{"labels": ["Person"]}])
+
+            with db.write() as txn:
+                assert txn.batch_insert_nodes([]) == []
+
+                specs = [
+                    {
+                        "labels": ["Person", "Admin"],
+                        "properties": {
+                            "uid": 1,
+                            "name": "Alice",
+                            "tags": ["core", "ops"],
+                            "meta": {"tier": 1},
+                            "omitted": None,
+                        },
+                    },
+                    {
+                        "labels": ["Person"],
+                        "properties": {"uid": 2, "name": "Bob", "active": True},
+                    },
+                    {},
+                ]
+                for idx in range(3, 103):
+                    specs.append(
+                        {
+                            "labels": ["Person"],
+                            "properties": {"uid": idx, "name": f"user_{idx}"},
+                        }
+                    )
+
+                ids = txn.batch_insert_nodes(specs)
+                assert len(ids) == 103
+                assert ids == sorted(ids)
+                txn.commit()
+
+            with db.read() as txn:
+                alice = txn.get_node(ids[0])
+                assert alice is not None
+                assert alice.labels == ["Person", "Admin"]
+                assert alice.properties == {
+                    "uid": 1,
+                    "name": "Alice",
+                    "tags": ["core", "ops"],
+                    "meta": {"tier": 1},
+                }
+
+                unlabeled = txn.get_node(ids[2])
+                assert unlabeled is not None
+                assert unlabeled.labels == []
+                assert unlabeled.properties == {}
+
+                persons = txn.get_nodes_by_label("Person")
+                assert len(persons) == 102
+
+            with db.write() as abort_txn:
+                rolled_ids = abort_txn.batch_insert_nodes(
+                    [{"labels": ["Person"], "properties": {"uid": 999}}]
+                )
+                abort_txn.rollback()
+
+            with db.read() as txn:
+                assert txn.get_node(rolled_ids[0]) is None
+                assert len(txn.get_nodes_by_label("Person")) == 102

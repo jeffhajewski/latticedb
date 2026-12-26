@@ -709,7 +709,8 @@ pub const Batch = struct {
         if (start + len > std.math.maxInt(u32)) return Error.ValueTooLarge;
         self.ends.ensureUnusedCapacity(allocator, 1) catch return Error.OutOfMemory;
         self.symbols.ensureUnusedCapacity(allocator, 1) catch return Error.OutOfMemory;
-        self.bytes.resize(allocator, start + len) catch return Error.OutOfMemory;
+        self.bytes.ensureUnusedCapacity(allocator, len) catch return Error.OutOfMemory;
+        self.bytes.items.len = start + len;
         encodeInto(e, self.bytes.items[start..]);
         self.ends.appendAssumeCapacity(@intCast(start + len));
         self.symbols.appendAssumeCapacity(symbol);
@@ -720,14 +721,17 @@ pub const Batch = struct {
 /// sequence on.
 pub fn applyBatch(trees: store.TreeSet, batch: *const Batch) Error!void {
     if (batch.count() == 0) return;
+    var cursor = BTree.BatchInsertCursor.init(trees.events);
+    defer cursor.release();
     var key_buf: [MAX_KEY_LEN]u8 = undefined;
     for (0..batch.count()) |i| {
         const key = encodeKey(&key_buf, batch.first_sequence + i);
-        trees.events.insert(key, batch.event(i)) catch |err| switch (err) {
+        cursor.insert(key, batch.event(i)) catch |err| switch (err) {
             BTreeError.DuplicateKey => {},
             else => return mapBTreeError(err),
         };
     }
+    cursor.release();
     const last = batch.first_sequence + batch.count() - 1;
     if (last > try lastSequence(trees)) try setLastSequence(trees, last);
 }
@@ -761,6 +765,46 @@ pub const SymbolNames = struct {
 ///     type 0x23, version 1, first sequence varint, event count varint,
 ///     symbol count varint, then per symbol: id varint, name length varint,
 ///     name; then per event: length varint, the event as stored.
+pub fn encodeLogRecordInto(
+    allocator: Allocator,
+    batch: *const Batch,
+    from: usize,
+    to: usize,
+    resolver: Resolver,
+    names: *SymbolNames,
+    symbol_bytes: *std.ArrayListUnmanaged(u8),
+    out: *std.ArrayListUnmanaged(u8),
+) Error![]const u8 {
+    names.ids.clearRetainingCapacity();
+    symbol_bytes.clearRetainingCapacity();
+    for (batch.symbols.items[from..to]) |id| {
+        if (id == 0 or !try names.note(allocator, id)) continue;
+        const name = try resolver.resolve(resolver.context, id);
+        defer resolver.free(resolver.context, name);
+        try appendVarint(symbol_bytes, allocator, id);
+        try appendVarint(symbol_bytes, allocator, name.len);
+        symbol_bytes.appendSlice(allocator, name) catch return Error.OutOfMemory;
+    }
+
+    const start_byte_offset: usize = if (from == 0) 0 else batch.ends.items[from - 1];
+    const events_byte_span: usize = if (to > from) batch.ends.items[to - 1] - start_byte_offset else 0;
+
+    out.clearRetainingCapacity();
+    out.ensureTotalCapacity(allocator, 32 + symbol_bytes.items.len + events_byte_span + (to - from) * 2) catch return Error.OutOfMemory;
+    out.appendAssumeCapacity(@intFromEnum(wal_payload.PayloadType.changefeed_events));
+    out.appendAssumeCapacity(LOG_VERSION);
+    try appendVarint(out, allocator, batch.first_sequence + from);
+    try appendVarint(out, allocator, to - from);
+    try appendVarint(out, allocator, names.ids.items.len);
+    out.appendSlice(allocator, symbol_bytes.items) catch return Error.OutOfMemory;
+    for (from..to) |i| {
+        const bytes = batch.event(i);
+        try appendVarint(out, allocator, bytes.len);
+        out.appendSlice(allocator, bytes) catch return Error.OutOfMemory;
+    }
+    return out.items;
+}
+
 pub fn encodeLogRecord(
     allocator: Allocator,
     batch: *const Batch,
@@ -772,28 +816,9 @@ pub fn encodeLogRecord(
     defer names.deinit(allocator);
     var symbol_bytes: std.ArrayListUnmanaged(u8) = .empty;
     defer symbol_bytes.deinit(allocator);
-    for (batch.symbols.items[from..to]) |id| {
-        if (id == 0 or !try names.note(allocator, id)) continue;
-        const name = try resolver.resolve(resolver.context, id);
-        defer resolver.free(resolver.context, name);
-        try appendVarint(&symbol_bytes, allocator, id);
-        try appendVarint(&symbol_bytes, allocator, name.len);
-        symbol_bytes.appendSlice(allocator, name) catch return Error.OutOfMemory;
-    }
-
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(allocator);
-    out.append(allocator, @intFromEnum(wal_payload.PayloadType.changefeed_events)) catch return Error.OutOfMemory;
-    out.append(allocator, LOG_VERSION) catch return Error.OutOfMemory;
-    try appendVarint(&out, allocator, batch.first_sequence + from);
-    try appendVarint(&out, allocator, to - from);
-    try appendVarint(&out, allocator, names.ids.items.len);
-    out.appendSlice(allocator, symbol_bytes.items) catch return Error.OutOfMemory;
-    for (from..to) |i| {
-        const bytes = batch.event(i);
-        try appendVarint(&out, allocator, bytes.len);
-        out.appendSlice(allocator, bytes) catch return Error.OutOfMemory;
-    }
+    _ = try encodeLogRecordInto(allocator, batch, from, to, resolver, &names, &symbol_bytes, &out);
     return out.toOwnedSlice(allocator) catch Error.OutOfMemory;
 }
 

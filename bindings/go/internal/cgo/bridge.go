@@ -800,6 +800,119 @@ func (tx *Tx) BatchInsert(label string, vectors [][]float32) ([]uint64, error) {
 	return out, nil
 }
 
+type BatchNodeSpec struct {
+	Labels     []string
+	Properties map[string]any
+}
+
+func (tx *Tx) BatchInsertNodes(nodes []BatchNodeSpec) ([]uint64, error) {
+	if len(nodes) == 0 {
+		return []uint64{}, nil
+	}
+
+	alloc := &cAlloc{}
+	defer alloc.freeAll()
+
+	specSize := uintptr(C.lattice_go_node_spec_size())
+	propEntrySize := uintptr(C.lattice_go_property_entry_size())
+	ptrSize := unsafe.Sizeof((*C.char)(nil))
+
+	specsPtr, err := alloc.malloc(uintptr(len(nodes)) * specSize)
+	if err != nil {
+		return nil, err
+	}
+
+	labelCache := make(map[string]*C.char)
+	keyCache := make(map[string]*C.char)
+
+	for i, node := range nodes {
+		specElem := (*C.lattice_node_spec)(unsafe.Add(specsPtr, uintptr(i)*specSize))
+
+		var cLabelsPtr **C.char
+		if len(node.Labels) > 0 {
+			rawLabels, allocErr := alloc.malloc(uintptr(len(node.Labels)) * ptrSize)
+			if allocErr != nil {
+				return nil, allocErr
+			}
+			labelSlice := unsafe.Slice((**C.char)(rawLabels), len(node.Labels))
+			for li, lbl := range node.Labels {
+				cStr, ok := labelCache[lbl]
+				if !ok {
+					cStr, allocErr = alloc.cString(lbl)
+					if allocErr != nil {
+						return nil, allocErr
+					}
+					labelCache[lbl] = cStr
+				}
+				labelSlice[li] = cStr
+			}
+			cLabelsPtr = (**C.char)(rawLabels)
+		}
+
+		var cPropsPtr *C.lattice_property_entry
+		if len(node.Properties) > 0 {
+			rawProps, allocErr := alloc.malloc(uintptr(len(node.Properties)) * propEntrySize)
+			if allocErr != nil {
+				return nil, allocErr
+			}
+			pi := 0
+			for key, rawVal := range node.Properties {
+				normalized, normErr := normalizeValue(rawVal)
+				if normErr != nil {
+					return nil, normErr
+				}
+				cKey, ok := keyCache[key]
+				if !ok {
+					cKey, allocErr = alloc.cString(key)
+					if allocErr != nil {
+						return nil, allocErr
+					}
+					keyCache[key] = cKey
+				}
+				entryElem := (*C.lattice_property_entry)(unsafe.Add(rawProps, uintptr(pi)*propEntrySize))
+				C.lattice_go_property_entry_set_key(entryElem, cKey)
+				if fillErr := fillValue(C.lattice_go_property_entry_value(entryElem), normalized, alloc); fillErr != nil {
+					return nil, fillErr
+				}
+				pi++
+			}
+			cPropsPtr = (*C.lattice_property_entry)(rawProps)
+		}
+
+		C.lattice_go_node_spec_set(
+			specElem,
+			cLabelsPtr,
+			C.uint32_t(len(node.Labels)),
+			cPropsPtr,
+			C.uint32_t(len(node.Properties)),
+		)
+	}
+
+	nodeIDs := make([]C.lattice_node_id, len(nodes))
+	var created C.uint32_t
+	if err := errorFromCode(ErrorCode(C.lattice_batch_insert_nodes(
+		tx.ptr,
+		(*C.lattice_node_spec)(specsPtr),
+		C.uint32_t(len(nodes)),
+		(*C.lattice_node_id)(unsafe.Pointer(&nodeIDs[0])),
+		&created,
+	))); err != nil {
+		return nil, err
+	}
+	if int(created) < len(nodes) {
+		return nil, &Error{
+			Code:    ErrorGeneric,
+			Message: fmt.Sprintf("batch node insert partially failed: %d/%d nodes created; rollback the transaction", int(created), len(nodes)),
+		}
+	}
+
+	out := make([]uint64, len(nodes))
+	for i, nodeID := range nodeIDs {
+		out[i] = uint64(nodeID)
+	}
+	return out, nil
+}
+
 func (tx *Tx) PublishStream(stream, kind string, payload any) error {
 	_, err := tx.PublishStreamGetSequence(stream, kind, payload)
 	return err

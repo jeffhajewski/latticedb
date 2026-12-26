@@ -29,6 +29,8 @@ pub const PayloadType = enum(u8) {
     edge_property_update = 0x08,
     vector_set = 0x09,
     vector_remove = 0x0a,
+    node_batch_insert = 0x0b,
+    edge_batch_insert = 0x0c,
     stream_append = 0x20,
     stream_offset_set = 0x21,
     stream_trim = 0x22,
@@ -42,6 +44,47 @@ pub const PayloadError = error{
     InvalidPayload,
     UnexpectedPayloadType,
 };
+
+// ============================================================================
+// Batched Node & Edge Insert Payloads (Commit-Time Frame Packing)
+// ============================================================================
+
+pub const BATCH_INSERT_LOG_VERSION: u8 = 1;
+pub const BATCH_LOG_CHUNK_TARGET: usize = 3800;
+
+pub fn writeUleb128(list: *std.ArrayListUnmanaged(u8), allocator: Allocator, value: u64) Allocator.Error!void {
+    var v = value;
+    var tmp: [10]u8 = undefined;
+    var n: usize = 0;
+    while (v >= 0x80) : (v >>= 7) {
+        tmp[n] = @as(u8, @truncate(v)) | 0x80;
+        n += 1;
+    }
+    tmp[n] = @truncate(v);
+    try list.appendSlice(allocator, tmp[0 .. n + 1]);
+}
+
+pub fn readUleb128(bytes: []const u8, pos: *usize) PayloadError!u64 {
+    var result: u64 = 0;
+    var shift: u7 = 0;
+    while (true) {
+        if (pos.* >= bytes.len or shift > 63) return PayloadError.InvalidPayload;
+        const b = bytes[pos.*];
+        pos.* += 1;
+        const part: u64 = b & 0x7f;
+        if (shift == 63 and part > 1) return PayloadError.InvalidPayload;
+        result |= part << @intCast(shift);
+        if ((b & 0x80) == 0) return result;
+        shift += 7;
+    }
+}
+
+pub fn readU16Le(bytes: []const u8, pos: *usize) PayloadError!u16 {
+    if (pos.* + 2 > bytes.len) return PayloadError.InvalidPayload;
+    const v = std.mem.readInt(u16, bytes[pos.*..][0..2], .little);
+    pos.* += 2;
+    return v;
+}
 
 // ============================================================================
 // Node Insert Payload

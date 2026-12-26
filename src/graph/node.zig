@@ -148,8 +148,10 @@ pub const NodeStore = struct {
         const node_id = self.next_id;
         self.next_id += 1;
 
-        const serialized = try self.serializeNodeAlloc(labels, properties);
-        defer self.allocator.free(serialized);
+        var stack_buf: [4096]u8 = undefined;
+        var heap_buf: ?[]u8 = null;
+        defer if (heap_buf) |b| self.allocator.free(b);
+        const serialized = try self.serializeNodeScratch(labels, properties, &stack_buf, &heap_buf);
 
         // Create key from node_id
         const key_buf = self.id_keys.encode(node_id);
@@ -175,8 +177,10 @@ pub const NodeStore = struct {
             self.next_id = node_id + 1;
         }
 
-        const serialized = try self.serializeNodeAlloc(labels, properties);
-        defer self.allocator.free(serialized);
+        var stack_buf: [4096]u8 = undefined;
+        var heap_buf: ?[]u8 = null;
+        defer if (heap_buf) |b| self.allocator.free(b);
+        const serialized = try self.serializeNodeScratch(labels, properties, &stack_buf, &heap_buf);
 
         // Create key from node_id
         const key_buf = self.id_keys.encode(node_id);
@@ -187,24 +191,51 @@ pub const NodeStore = struct {
         };
     }
 
-    /// Heap-allocate and serialize a node's labels + properties.
-    /// Replaces the previous fixed 4 KiB stack buffer, which capped the
-    /// total serialized node size (and therefore also limited how much
-    /// content a single STRING/BYTES property could carry). Caller owns
-    /// the returned slice.
-    fn serializeNodeAlloc(
+    /// Create a node with a specific ID through a pinned `BatchInsertCursor`.
+    pub fn createWithIdUsingCursor(
+        self: *Self,
+        cursor: *BTree.BatchInsertCursor,
+        node_id: NodeId,
+        labels: []const SymbolId,
+        properties: []const Property,
+    ) NodeError!void {
+        if (node_id >= self.next_id) {
+            self.next_id = node_id + 1;
+        }
+
+        var stack_buf: [4096]u8 = undefined;
+        var heap_buf: ?[]u8 = null;
+        defer if (heap_buf) |b| self.allocator.free(b);
+        const serialized = try self.serializeNodeScratch(labels, properties, &stack_buf, &heap_buf);
+
+        const key_buf = self.id_keys.encode(node_id);
+        cursor.insert(&key_buf, serialized) catch |err| {
+            return mapBTreeError(err);
+        };
+    }
+
+    /// Serialize a node into `stack_buf` when it fits (common case, zero heap
+    /// traffic), falling back to a heap allocation stored in `heap_out`.
+    fn serializeNodeScratch(
         self: *Self,
         labels: []const SymbolId,
         properties: []const Property,
-    ) NodeError![]u8 {
+        stack_buf: []u8,
+        heap_out: *?[]u8,
+    ) NodeError![]const u8 {
         const size = serializedNodeSize(labels, properties);
-        const buf = self.allocator.alloc(u8, size) catch return NodeError.OutOfMemory;
-        errdefer self.allocator.free(buf);
-        const written = serializeNode(labels, properties, buf) catch {
+        const target = if (size <= stack_buf.len)
+            stack_buf[0..size]
+        else blk: {
+            const buf = self.allocator.alloc(u8, size) catch return NodeError.OutOfMemory;
+            heap_out.* = buf;
+            break :blk buf;
+        };
+        const written = serializeNode(labels, properties, target) catch {
             return NodeError.BufferTooSmall;
         };
         if (written.len != size) return NodeError.InvalidData;
-        return buf;
+        return written;
     }
 
     /// Get a node by ID
@@ -288,8 +319,10 @@ pub const NodeStore = struct {
     pub fn update(self: *Self, node_id: NodeId, labels: []const SymbolId, properties: []const Property) NodeError!void {
         const key_buf = self.id_keys.encode(node_id);
 
-        const serialized = try self.serializeNodeAlloc(labels, properties);
-        defer self.allocator.free(serialized);
+        var stack_buf: [4096]u8 = undefined;
+        var heap_buf: ?[]u8 = null;
+        defer if (heap_buf) |b| self.allocator.free(b);
+        const serialized = try self.serializeNodeScratch(labels, properties, &stack_buf, &heap_buf);
 
         // One descent, and all or nothing: a missing node is NotFound, an
         // oversized value is BufferTooSmall, and any failure leaves the old

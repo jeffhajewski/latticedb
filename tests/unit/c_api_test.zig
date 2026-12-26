@@ -5110,3 +5110,186 @@ test "c_api: observability metrics exporters slow-query recorder and fork diff/m
     try std.testing.expectEqual(lattice_error.ok, c_api.lattice_database_clear_slow_queries(db));
     try std.testing.expectEqual(lattice_error.ok, c_api.lattice_database_metrics_reset(db));
 }
+
+test "c_api: lattice_batch_insert_nodes creates multi-label property nodes and validates arguments" {
+    var db: ?*lattice_database = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_open(":memory:", null, &db));
+    defer _ = c_api.lattice_close(db);
+
+    var ro_txn: ?*lattice_txn = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_begin(db, .read_only, &ro_txn));
+    defer _ = c_api.lattice_rollback(ro_txn);
+
+    var created_out: u32 = 99;
+    var dummy_id: c_api.lattice_node_id = 0;
+
+    // Empty batch is a valid no-op.
+    try std.testing.expectEqual(
+        lattice_error.ok,
+        c_api.lattice_batch_insert_nodes(ro_txn, null, 0, null, &created_out),
+    );
+    try std.testing.expectEqual(@as(u32, 0), created_out);
+
+    // Null txn / count_out / nodes validation.
+    const lbl_person: [*c]const u8 = "Person";
+    const lbl_admin: [*c]const u8 = "Admin";
+    const two_labels = [_][*c]const u8{ lbl_person, lbl_admin };
+    const one_label = [_][*c]const u8{lbl_person};
+
+    const minimal_spec = [_]c_api.lattice_node_spec{.{
+        .labels = &one_label,
+        .label_count = 1,
+        .properties = null,
+        .property_count = 0,
+    }};
+
+    try std.testing.expectEqual(
+        lattice_error.err_invalid_arg,
+        c_api.lattice_batch_insert_nodes(null, &minimal_spec, 1, &dummy_id, &created_out),
+    );
+    try std.testing.expectEqual(
+        lattice_error.err_invalid_arg,
+        c_api.lattice_batch_insert_nodes(ro_txn, &minimal_spec, 1, &dummy_id, null),
+    );
+    try std.testing.expectEqual(
+        lattice_error.err_invalid_arg,
+        c_api.lattice_batch_insert_nodes(ro_txn, null, 1, &dummy_id, &created_out),
+    );
+    try std.testing.expectEqual(
+        lattice_error.err_read_only,
+        c_api.lattice_batch_insert_nodes(ro_txn, &minimal_spec, 1, &dummy_id, &created_out),
+    );
+
+    var rw_txn: ?*lattice_txn = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_begin(db, .read_write, &rw_txn));
+
+    // Empty label string in spec is rejected before mutating state.
+    const empty_lbl: [*c]const u8 = "";
+    const bad_labels = [_][*c]const u8{empty_lbl};
+    const bad_spec = [_]c_api.lattice_node_spec{.{
+        .labels = &bad_labels,
+        .label_count = 1,
+        .properties = null,
+        .property_count = 0,
+    }};
+    try std.testing.expectEqual(
+        lattice_error.err_invalid_arg,
+        c_api.lattice_batch_insert_nodes(rw_txn, &bad_spec, 1, &dummy_id, &created_out),
+    );
+
+    // Prepare nested list + null (skipped) + scalar properties.
+    var list_items = [_]c_api.lattice_value{
+        .{ .value_type = .int, .data = .{ .int_val = 10 } },
+        .{ .value_type = .int, .data = .{ .int_val = 20 } },
+    };
+    var c_list = c_api.lattice_list{
+        .items = &list_items,
+        .len = list_items.len,
+    };
+
+    const name_alice = "Alice";
+    const props_0 = [_]c_api.lattice_property_entry{
+        .{
+            .key = "uid",
+            .value = .{ .value_type = .int, .data = .{ .int_val = 100 } },
+        },
+        .{
+            .key = "name",
+            .value = .{
+                .value_type = .string,
+                .data = .{ .string_val = .{ .ptr = name_alice.ptr, .len = name_alice.len } },
+            },
+        },
+        .{
+            .key = "tags",
+            .value = .{ .value_type = .list, .data = .{ .list_val = &c_list } },
+        },
+        .{
+            .key = "skipped_null",
+            .value = .{ .value_type = .null, .data = .{ .int_val = 0 } },
+        },
+    };
+
+    const props_1 = [_]c_api.lattice_property_entry{
+        .{
+            .key = "uid",
+            .value = .{ .value_type = .int, .data = .{ .int_val = 101 } },
+        },
+        .{
+            .key = "active",
+            .value = .{ .value_type = .bool, .data = .{ .bool_val = true } },
+        },
+    };
+
+    const batch_specs = [_]c_api.lattice_node_spec{
+        .{
+            .labels = &two_labels,
+            .label_count = 2,
+            .properties = &props_0,
+            .property_count = props_0.len,
+        },
+        .{
+            .labels = &one_label,
+            .label_count = 1,
+            .properties = &props_1,
+            .property_count = props_1.len,
+        },
+        .{
+            .labels = null,
+            .label_count = 0,
+            .properties = null,
+            .property_count = 0,
+        },
+    };
+
+    var out_ids: [3]c_api.lattice_node_id = undefined;
+    try std.testing.expectEqual(
+        lattice_error.ok,
+        c_api.lattice_batch_insert_nodes(rw_txn, &batch_specs, batch_specs.len, &out_ids, &created_out),
+    );
+    try std.testing.expectEqual(@as(u32, 3), created_out);
+    try std.testing.expect(out_ids[0] < out_ids[1] and out_ids[1] < out_ids[2]);
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_commit(rw_txn));
+
+    // Verify stored labels, properties (null omitted), and Cypher visibility.
+    var check_txn: ?*lattice_txn = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_begin(db, .read_only, &check_txn));
+    defer _ = c_api.lattice_rollback(check_txn);
+
+    var labels_str: [*c]u8 = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_get_labels(check_txn, out_ids[0], &labels_str));
+    defer c_api.lattice_free_string(labels_str);
+    try std.testing.expectEqualStrings("Person,Admin", std.mem.span(labels_str));
+
+    var null_check: c_api.lattice_value = undefined;
+    try std.testing.expectEqual(
+        lattice_error.err_not_found,
+        c_api.lattice_node_get_property(check_txn, out_ids[0], "skipped_null", &null_check),
+    );
+
+    var name_val: c_api.lattice_value = undefined;
+    try std.testing.expectEqual(
+        lattice_error.ok,
+        c_api.lattice_node_get_property(check_txn, out_ids[0], "name", &name_val),
+    );
+    defer c_api.lattice_value_free(&name_val);
+    try std.testing.expectEqual(c_api.lattice_value_type.string, name_val.value_type);
+    try std.testing.expectEqualStrings("Alice", name_val.data.string_val.ptr[0..name_val.data.string_val.len]);
+
+    // Rollback of a subsequent batch leaves zero persisted nodes.
+    var abort_txn: ?*lattice_txn = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_begin(db, .read_write, &abort_txn));
+    var abort_id: c_api.lattice_node_id = 0;
+    try std.testing.expectEqual(
+        lattice_error.ok,
+        c_api.lattice_batch_insert_nodes(abort_txn, &minimal_spec, 1, &abort_id, &created_out),
+    );
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_rollback(abort_txn));
+
+    var verify_txn: ?*lattice_txn = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_begin(db, .read_only, &verify_txn));
+    defer _ = c_api.lattice_rollback(verify_txn);
+    var exists = true;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_exists(verify_txn, abort_id, &exists));
+    try std.testing.expect(!exists);
+}

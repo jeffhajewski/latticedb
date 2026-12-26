@@ -769,6 +769,8 @@ fn shouldResetWalForNewDatabase(err: WalError) bool {
 const TxnNodeState = struct {
     exists: bool,
     created_in_txn: bool = false,
+    arena_owned: bool = false,
+    properties_cap: u16 = 0,
     labels: []symbols_mod.SymbolId,
     properties: []node_mod.Property,
 
@@ -794,8 +796,10 @@ const TxnNodeState = struct {
     }
 
     fn deinit(self: *TxnNodeState, allocator: Allocator) void {
-        allocator.free(self.labels);
-        freeProperties(allocator, self.properties);
+        if (!self.arena_owned) {
+            allocator.free(self.labels);
+            freeProperties(allocator, self.properties);
+        }
         self.* = undefined;
     }
 };
@@ -803,6 +807,8 @@ const TxnNodeState = struct {
 const TxnEdgeState = struct {
     exists: bool,
     created_in_txn: bool = false,
+    arena_owned: bool = false,
+    properties_cap: u16 = 0,
     source: NodeId,
     target: NodeId,
     edge_type: symbols_mod.SymbolId,
@@ -830,7 +836,9 @@ const TxnEdgeState = struct {
     }
 
     fn deinit(self: *TxnEdgeState, allocator: Allocator) void {
-        freeProperties(allocator, self.properties);
+        if (!self.arena_owned) {
+            freeProperties(allocator, self.properties);
+        }
         self.* = undefined;
     }
 };
@@ -891,6 +899,12 @@ const TxnStreamTrim = struct {
     }
 };
 
+const RecentSymbol = struct {
+    buf: [32]u8 = undefined,
+    len: u8 = 0,
+    id: symbols_mod.SymbolId = 0,
+};
+
 const TxnOverlay = struct {
     node_states: std.AutoHashMapUnmanaged(NodeId, TxnNodeState) = .{},
     edge_states: std.AutoHashMapUnmanaged(EdgeId, TxnEdgeState) = .{},
@@ -917,6 +931,17 @@ const TxnOverlay = struct {
     /// stage the changefeed and to apply.
     sorted_node_ids: ?[]NodeId = null,
     sorted_edge_ids: ?[]EdgeId = null,
+    arena_state: std.heap.ArenaAllocator.State = .{},
+    has_non_arena_nodes: bool = false,
+    has_non_arena_edges: bool = false,
+    ascending_nodes_only: bool = true,
+    last_staged_node_id: NodeId = 0,
+    staged_node_order: std.ArrayListUnmanaged(NodeId) = .empty,
+    ascending_edges_only: bool = true,
+    last_staged_edge_id: EdgeId = 0,
+    staged_edge_order: std.ArrayListUnmanaged(EdgeId) = .empty,
+    recent_symbols: [8]RecentSymbol = [_]RecentSymbol{.{}} ** 8,
+    recent_symbol_cursor: u8 = 0,
     has_staged_writes: bool = false,
     /// Staged nodes by indexed value, for index lookups in the transaction.
     node_lookup: OverlayLookup = .{},
@@ -937,6 +962,32 @@ const TxnOverlay = struct {
         self.has_staged_writes = true;
     }
 
+    fn noteNewStagedNodeId(self: *TxnOverlay, allocator: Allocator, node_id: NodeId) void {
+        if (!self.ascending_nodes_only) return;
+        if (self.staged_node_order.items.len > 0 and node_id <= self.last_staged_node_id) {
+            self.ascending_nodes_only = false;
+            return;
+        }
+        self.staged_node_order.append(allocator, node_id) catch {
+            self.ascending_nodes_only = false;
+            return;
+        };
+        self.last_staged_node_id = node_id;
+    }
+
+    fn noteNewStagedEdgeId(self: *TxnOverlay, allocator: Allocator, edge_id: EdgeId) void {
+        if (!self.ascending_edges_only) return;
+        if (self.staged_edge_order.items.len > 0 and edge_id <= self.last_staged_edge_id) {
+            self.ascending_edges_only = false;
+            return;
+        }
+        self.staged_edge_order.append(allocator, edge_id) catch {
+            self.ascending_edges_only = false;
+            return;
+        };
+        self.last_staged_edge_id = edge_id;
+    }
+
     fn clearSortedIds(self: *TxnOverlay, allocator: Allocator) void {
         if (self.sorted_node_ids) |ids| allocator.free(ids);
         if (self.sorted_edge_ids) |ids| allocator.free(ids);
@@ -946,28 +997,47 @@ const TxnOverlay = struct {
 
     /// The sorted node ids, if they were sorted for the overlay as it is.
     fn sortedNodeIds(self: *const TxnOverlay) ?[]const NodeId {
-        const ids = self.sorted_node_ids orelse return null;
-        return if (ids.len == self.node_states.count()) ids else null;
+        if (self.sorted_node_ids) |ids| {
+            if (ids.len == self.node_states.count()) return ids;
+        }
+        if (self.ascending_nodes_only and self.staged_node_order.items.len == self.node_states.count()) {
+            return self.staged_node_order.items;
+        }
+        return null;
     }
 
     /// The sorted edge ids, if they were sorted for the overlay as it is.
     fn sortedEdgeIds(self: *const TxnOverlay) ?[]const EdgeId {
-        const ids = self.sorted_edge_ids orelse return null;
-        return if (ids.len == self.edge_states.count()) ids else null;
+        if (self.sorted_edge_ids) |ids| {
+            if (ids.len == self.edge_states.count()) return ids;
+        }
+        if (self.ascending_edges_only and self.staged_edge_order.items.len == self.edge_states.count()) {
+            return self.staged_edge_order.items;
+        }
+        return null;
     }
 
     fn deinit(self: *TxnOverlay, allocator: Allocator) void {
-        var node_iter = self.node_states.iterator();
-        while (node_iter.next()) |entry| {
-            entry.value_ptr.deinit(allocator);
+        if (self.has_non_arena_nodes) {
+            var node_iter = self.node_states.iterator();
+            while (node_iter.next()) |entry| {
+                entry.value_ptr.deinit(allocator);
+            }
         }
         self.node_states.deinit(allocator);
 
-        var edge_iter = self.edge_states.iterator();
-        while (edge_iter.next()) |entry| {
-            entry.value_ptr.deinit(allocator);
+        if (self.has_non_arena_edges) {
+            var edge_iter = self.edge_states.iterator();
+            while (edge_iter.next()) |entry| {
+                entry.value_ptr.deinit(allocator);
+            }
         }
         self.edge_states.deinit(allocator);
+
+        self.staged_node_order.deinit(allocator);
+        self.staged_edge_order.deinit(allocator);
+        var arena = self.arena_state.promote(allocator);
+        arena.deinit();
 
         var by_node_iter = self.edges_by_node.valueIterator();
         while (by_node_iter.next()) |list| list.deinit(allocator);
@@ -3061,12 +3131,22 @@ pub const Database = struct {
         overlay.clearStored(self.allocator);
         overlay.clearSortedIds(self.allocator);
 
-        const node_ids = sortedIdsAlloc(NodeId, self.allocator, &overlay.node_states) catch
-            return DatabaseError.OutOfMemory;
-        overlay.sorted_node_ids = node_ids;
-        const edge_ids = sortedIdsAlloc(EdgeId, self.allocator, &overlay.edge_states) catch
-            return DatabaseError.OutOfMemory;
-        overlay.sorted_edge_ids = edge_ids;
+        const node_ids: []const NodeId = if (overlay.ascending_nodes_only and overlay.staged_node_order.items.len == overlay.node_states.count())
+            overlay.staged_node_order.items
+        else blk: {
+            const ids = sortedIdsAlloc(NodeId, self.allocator, &overlay.node_states) catch
+                return DatabaseError.OutOfMemory;
+            overlay.sorted_node_ids = ids;
+            break :blk ids;
+        };
+        const edge_ids: []const EdgeId = if (overlay.ascending_edges_only and overlay.staged_edge_order.items.len == overlay.edge_states.count())
+            overlay.staged_edge_order.items
+        else blk: {
+            const ids = sortedIdsAlloc(EdgeId, self.allocator, &overlay.edge_states) catch
+                return DatabaseError.OutOfMemory;
+            overlay.sorted_edge_ids = ids;
+            break :blk ids;
+        };
 
         for (node_ids) |node_id| {
             if (overlay.node_states.get(node_id)) |state| {
@@ -3216,49 +3296,250 @@ pub const Database = struct {
         }
     };
 
+    const WalBatchChunkPacker = struct {
+        payload_type: wal_payload.PayloadType,
+        entries: std.ArrayListUnmanaged(u8) = .empty,
+        item_buf: std.ArrayListUnmanaged(u8) = .empty,
+        val_buf: std.ArrayListUnmanaged(u8) = .empty,
+        sym_ids: std.ArrayListUnmanaged(u16) = .empty,
+        sym_bytes: std.ArrayListUnmanaged(u8) = .empty,
+        out_buf: std.ArrayListUnmanaged(u8) = .empty,
+        item_count: usize = 0,
+
+        fn deinit(self: *WalBatchChunkPacker, allocator: Allocator) void {
+            self.entries.deinit(allocator);
+            self.item_buf.deinit(allocator);
+            self.val_buf.deinit(allocator);
+            self.sym_ids.deinit(allocator);
+            self.sym_bytes.deinit(allocator);
+            self.out_buf.deinit(allocator);
+        }
+
+        fn resetChunk(self: *WalBatchChunkPacker) void {
+            self.entries.clearRetainingCapacity();
+            self.sym_ids.clearRetainingCapacity();
+            self.sym_bytes.clearRetainingCapacity();
+            self.item_count = 0;
+        }
+
+        fn ensureSym(
+            self: *WalBatchChunkPacker,
+            db: *Self,
+            scratch: *WalCommitScratch,
+            id: symbols_mod.SymbolId,
+        ) DatabaseError!void {
+            if (std.mem.indexOfScalar(u16, self.sym_ids.items, id) != null) return;
+            const name = try scratch.resolveSymbol(db, id);
+            self.sym_ids.append(db.allocator, id) catch return DatabaseError.OutOfMemory;
+            var hdr: [4]u8 = undefined;
+            std.mem.writeInt(u16, hdr[0..2], id, .little);
+            std.mem.writeInt(u16, hdr[2..4], @intCast(name.len), .little);
+            self.sym_bytes.appendSlice(db.allocator, &hdr) catch return DatabaseError.OutOfMemory;
+            self.sym_bytes.appendSlice(db.allocator, name) catch return DatabaseError.OutOfMemory;
+        }
+
+        fn flush(
+            self: *WalBatchChunkPacker,
+            allocator: Allocator,
+            logger: *TxnManager.BatchLogger,
+        ) DatabaseError!void {
+            if (self.item_count == 0) return;
+            self.out_buf.clearRetainingCapacity();
+            self.out_buf.ensureTotalCapacity(
+                allocator,
+                32 + self.sym_bytes.items.len + self.entries.items.len,
+            ) catch return DatabaseError.OutOfMemory;
+            self.out_buf.appendAssumeCapacity(@intFromEnum(self.payload_type));
+            self.out_buf.appendAssumeCapacity(wal_payload.BATCH_INSERT_LOG_VERSION);
+            wal_payload.writeUleb128(&self.out_buf, allocator, self.item_count) catch return DatabaseError.OutOfMemory;
+            wal_payload.writeUleb128(&self.out_buf, allocator, self.sym_ids.items.len) catch return DatabaseError.OutOfMemory;
+            self.out_buf.appendSlice(allocator, self.sym_bytes.items) catch return DatabaseError.OutOfMemory;
+            self.out_buf.appendSlice(allocator, self.entries.items) catch return DatabaseError.OutOfMemory;
+
+            _ = logger.logOperation(.insert, self.out_buf.items) catch |err| return mapTxnError(err);
+            self.resetChunk();
+        }
+
+        fn appendNode(
+            self: *WalBatchChunkPacker,
+            db: *Self,
+            logger: *TxnManager.BatchLogger,
+            scratch: *WalCommitScratch,
+            node_id: NodeId,
+            state: TxnNodeState,
+        ) DatabaseError!bool {
+            self.item_buf.clearRetainingCapacity();
+            wal_payload.writeUleb128(&self.item_buf, db.allocator, node_id) catch return DatabaseError.OutOfMemory;
+            wal_payload.writeUleb128(&self.item_buf, db.allocator, state.labels.len) catch return DatabaseError.OutOfMemory;
+            for (state.labels) |lid| {
+                var lb: [2]u8 = undefined;
+                std.mem.writeInt(u16, &lb, lid, .little);
+                self.item_buf.appendSlice(db.allocator, &lb) catch return DatabaseError.OutOfMemory;
+            }
+            wal_payload.writeUleb128(&self.item_buf, db.allocator, state.properties.len) catch return DatabaseError.OutOfMemory;
+            for (state.properties) |prop| {
+                var kb: [2]u8 = undefined;
+                std.mem.writeInt(u16, &kb, prop.key_id, .little);
+                self.item_buf.appendSlice(db.allocator, &kb) catch return DatabaseError.OutOfMemory;
+                const val_bytes = (try WalCommitScratch.serializePropertyValue(db.allocator, &self.val_buf, prop.value)) orelse &[_]u8{};
+                wal_payload.writeUleb128(&self.item_buf, db.allocator, val_bytes.len) catch return DatabaseError.OutOfMemory;
+                self.item_buf.appendSlice(db.allocator, val_bytes) catch return DatabaseError.OutOfMemory;
+            }
+
+            if (self.item_buf.items.len > 3200) return false;
+
+            if (self.item_count > 0 and
+                32 + self.sym_bytes.items.len + self.entries.items.len + self.item_buf.items.len + 64 > wal_payload.BATCH_LOG_CHUNK_TARGET)
+            {
+                try self.flush(db.allocator, logger);
+            }
+
+            for (state.labels) |lid| try self.ensureSym(db, scratch, lid);
+            for (state.properties) |prop| try self.ensureSym(db, scratch, prop.key_id);
+            self.entries.appendSlice(db.allocator, self.item_buf.items) catch return DatabaseError.OutOfMemory;
+            self.item_count += 1;
+            return true;
+        }
+
+        fn appendEdge(
+            self: *WalBatchChunkPacker,
+            db: *Self,
+            logger: *TxnManager.BatchLogger,
+            scratch: *WalCommitScratch,
+            edge_id: EdgeId,
+            state: TxnEdgeState,
+        ) DatabaseError!bool {
+            self.item_buf.clearRetainingCapacity();
+            wal_payload.writeUleb128(&self.item_buf, db.allocator, edge_id) catch return DatabaseError.OutOfMemory;
+            wal_payload.writeUleb128(&self.item_buf, db.allocator, state.source) catch return DatabaseError.OutOfMemory;
+            wal_payload.writeUleb128(&self.item_buf, db.allocator, state.target) catch return DatabaseError.OutOfMemory;
+            var tb: [2]u8 = undefined;
+            std.mem.writeInt(u16, &tb, state.edge_type, .little);
+            self.item_buf.appendSlice(db.allocator, &tb) catch return DatabaseError.OutOfMemory;
+            wal_payload.writeUleb128(&self.item_buf, db.allocator, state.properties.len) catch return DatabaseError.OutOfMemory;
+            for (state.properties) |prop| {
+                var kb: [2]u8 = undefined;
+                std.mem.writeInt(u16, &kb, prop.key_id, .little);
+                self.item_buf.appendSlice(db.allocator, &kb) catch return DatabaseError.OutOfMemory;
+                const val_bytes = (try WalCommitScratch.serializePropertyValue(db.allocator, &self.val_buf, prop.value)) orelse &[_]u8{};
+                wal_payload.writeUleb128(&self.item_buf, db.allocator, val_bytes.len) catch return DatabaseError.OutOfMemory;
+                self.item_buf.appendSlice(db.allocator, val_bytes) catch return DatabaseError.OutOfMemory;
+            }
+
+            if (self.item_buf.items.len > 3200) return false;
+
+            if (self.item_count > 0 and
+                32 + self.sym_bytes.items.len + self.entries.items.len + self.item_buf.items.len + 64 > wal_payload.BATCH_LOG_CHUNK_TARGET)
+            {
+                try self.flush(db.allocator, logger);
+            }
+
+            try self.ensureSym(db, scratch, state.edge_type);
+            for (state.properties) |prop| try self.ensureSym(db, scratch, prop.key_id);
+            self.entries.appendSlice(db.allocator, self.item_buf.items) catch return DatabaseError.OutOfMemory;
+            self.item_count += 1;
+            return true;
+        }
+    };
+
     fn logTxnOverlayForCommit(
         self: *Self,
         txn: *Transaction,
         overlay: *const TxnOverlay,
     ) DatabaseError!void {
+        const tm = &(self.txn_manager orelse return DatabaseError.TransactionsNotEnabled);
         var scratch: WalCommitScratch = .{};
         defer scratch.deinit(self.allocator);
 
+        var bounded_trims: std.ArrayListUnmanaged(TxnStreamTrim) = .empty;
+        defer bounded_trims.deinit(self.allocator);
+        if (overlay.stream_trims.items.len > 0) {
+            bounded_trims.ensureTotalCapacity(self.allocator, overlay.stream_trims.items.len) catch return DatabaseError.OutOfMemory;
+            for (overlay.stream_trims.items) |trim_op| {
+                bounded_trims.appendAssumeCapacity(try self.boundChangefeedTrim(overlay, trim_op));
+            }
+        }
+
+        var logger = tm.beginBatchLog(txn) catch |err| return mapTxnError(err);
+        defer logger.finish();
+
+        const pack_nodes = overlay.node_states.count() >= 2;
+        var node_packer = WalBatchChunkPacker{ .payload_type = .node_batch_insert };
+        defer node_packer.deinit(self.allocator);
+
         if (overlay.sortedNodeIds()) |node_ids| {
             for (node_ids) |node_id| {
-                try self.logCommittedNodeState(txn, node_id, overlay.node_states.get(node_id).?, overlay.stored_nodes.get(node_id), &scratch);
+                const state = overlay.node_states.get(node_id).?;
+                const stored = if (state.created_in_txn) null else overlay.stored_nodes.get(node_id);
+                if (pack_nodes and state.exists and stored == null) {
+                    if (try node_packer.appendNode(self, &logger, &scratch, node_id, state)) {
+                        scratch.clearOwnedNames(self.allocator);
+                        continue;
+                    }
+                }
+                try node_packer.flush(self.allocator, &logger);
+                try self.logCommittedNodeStateBatch(&logger, node_id, state, stored, &scratch);
                 scratch.clearOwnedNames(self.allocator);
             }
         } else {
             var node_iter = overlay.node_states.iterator();
             while (node_iter.next()) |entry| {
                 const node_id = entry.key_ptr.*;
-                try self.logCommittedNodeState(txn, node_id, entry.value_ptr.*, overlay.stored_nodes.get(node_id), &scratch);
+                const state = entry.value_ptr.*;
+                const stored = if (state.created_in_txn) null else overlay.stored_nodes.get(node_id);
+                if (pack_nodes and state.exists and stored == null) {
+                    if (try node_packer.appendNode(self, &logger, &scratch, node_id, state)) {
+                        scratch.clearOwnedNames(self.allocator);
+                        continue;
+                    }
+                }
+                try node_packer.flush(self.allocator, &logger);
+                try self.logCommittedNodeStateBatch(&logger, node_id, state, stored, &scratch);
                 scratch.clearOwnedNames(self.allocator);
             }
         }
+        try node_packer.flush(self.allocator, &logger);
+
+        const pack_edges = overlay.edge_states.count() >= 2;
+        var edge_packer = WalBatchChunkPacker{ .payload_type = .edge_batch_insert };
+        defer edge_packer.deinit(self.allocator);
 
         if (overlay.sortedEdgeIds()) |edge_ids| {
             for (edge_ids) |edge_id| {
-                try self.logCommittedEdgeState(txn, edge_id, overlay.edge_states.get(edge_id).?, overlay.stored_edges.get(edge_id), &scratch);
+                const state = overlay.edge_states.get(edge_id).?;
+                const stored = if (state.created_in_txn) null else overlay.stored_edges.get(edge_id);
+                if (pack_edges and state.exists and stored == null) {
+                    if (try edge_packer.appendEdge(self, &logger, &scratch, edge_id, state)) {
+                        scratch.clearOwnedNames(self.allocator);
+                        continue;
+                    }
+                }
+                try edge_packer.flush(self.allocator, &logger);
+                try self.logCommittedEdgeStateBatch(&logger, edge_id, state, stored, &scratch);
                 scratch.clearOwnedNames(self.allocator);
             }
         } else {
             var edge_iter = overlay.edge_states.iterator();
             while (edge_iter.next()) |entry| {
                 const edge_id = entry.key_ptr.*;
-                try self.logCommittedEdgeState(txn, edge_id, entry.value_ptr.*, overlay.stored_edges.get(edge_id), &scratch);
+                const state = entry.value_ptr.*;
+                const stored = if (state.created_in_txn) null else overlay.stored_edges.get(edge_id);
+                if (pack_edges and state.exists and stored == null) {
+                    if (try edge_packer.appendEdge(self, &logger, &scratch, edge_id, state)) {
+                        scratch.clearOwnedNames(self.allocator);
+                        continue;
+                    }
+                }
+                try edge_packer.flush(self.allocator, &logger);
+                try self.logCommittedEdgeStateBatch(&logger, edge_id, state, stored, &scratch);
                 scratch.clearOwnedNames(self.allocator);
             }
         }
+        try edge_packer.flush(self.allocator, &logger);
 
         var vector_iter = overlay.vector_states.iterator();
         while (vector_iter.next()) |entry| {
             const vector: ?[]const f32 = switch (entry.value_ptr.*) {
-                // Nothing to take back out. Logging a removal anyway put a
-                // vector record into the log of databases that have never
-                // held a vector, and recovery refuses those without a
-                // vector index to apply them to.
                 .absent => if (self.baseHasVector(entry.key_ptr.*)) null else continue,
                 .value => |value| value,
             };
@@ -3271,19 +3552,40 @@ pub const Database = struct {
                 entry.key_ptr.*,
                 vector,
             ) catch return DatabaseError.IoError;
-            const tm = &(self.txn_manager orelse return DatabaseError.TransactionsNotEnabled);
-            _ = tm.logOperation(txn, .update, payload) catch |err| return mapTxnError(err);
+            _ = logger.logOperation(.update, payload) catch |err| return mapTxnError(err);
         }
 
         for (overlay.stream_appends.items) |append| {
-            try self.logWalStreamAppend(txn, append);
+            const sequence = append.sequence orelse return DatabaseError.IoError;
+            const payload = stream_store_mod.serializeAppendWalAlloc(
+                self.allocator,
+                append.stream,
+                sequence,
+                append.kind,
+                append.payload,
+            ) catch |err| return self.mapStreamError(err);
+            defer self.allocator.free(payload);
+            _ = logger.logOperation(.insert, payload) catch |err| return mapTxnError(err);
         }
-        try self.logChangefeed(txn, &overlay.changefeed);
+        try self.logChangefeedBatch(&logger, &overlay.changefeed);
         for (overlay.stream_offsets.items) |offset| {
-            try self.logWalStreamOffset(txn, offset);
+            const payload = stream_store_mod.serializeOffsetWalAlloc(
+                self.allocator,
+                offset.stream,
+                offset.consumer,
+                offset.sequence,
+            ) catch |err| return self.mapStreamError(err);
+            defer self.allocator.free(payload);
+            _ = logger.logOperation(.update, payload) catch |err| return mapTxnError(err);
         }
-        for (overlay.stream_trims.items) |trim_op| {
-            try self.logWalStreamTrim(txn, try self.boundChangefeedTrim(overlay, trim_op));
+        for (bounded_trims.items) |trim_op| {
+            const payload = stream_store_mod.serializeTrimWalAlloc(
+                self.allocator,
+                trim_op.stream,
+                trim_op.through_sequence,
+            ) catch |err| return self.mapStreamError(err);
+            defer self.allocator.free(payload);
+            _ = logger.logOperation(.delete, payload) catch |err| return mapTxnError(err);
         }
     }
 
@@ -3300,6 +3602,185 @@ pub const Database = struct {
             last = @max(last, overlay.changefeed.first_sequence + overlay.changefeed.count() - 1);
         }
         return .{ .stream = trim_op.stream, .through_sequence = @min(trim_op.through_sequence, last) };
+    }
+
+    fn logCommittedNodeStateBatch(
+        self: *Self,
+        logger: *TxnManager.BatchLogger,
+        node_id: NodeId,
+        state: TxnNodeState,
+        current: ?TxnNodeState,
+        scratch: *WalCommitScratch,
+    ) DatabaseError!void {
+        if (!state.exists) {
+            if (current) |existing| {
+                const payload_buf = try scratch.payloadBuf(self.allocator, wal_payload.nodeDeleteSize(existing.labels.len, 0));
+                const payload = wal_payload.serializeNodeDelete(payload_buf, node_id, existing.labels, &[_]u8{}) catch return DatabaseError.IoError;
+                _ = logger.logOperation(.delete, payload) catch |err| return mapTxnError(err);
+            }
+            return;
+        }
+
+        if (current) |existing| {
+            for (existing.labels) |label_id| {
+                if (!containsSymbolId(state.labels, label_id)) {
+                    const label = try scratch.resolveSymbol(self, label_id);
+                    const payload_buf = try scratch.payloadBuf(self.allocator, 1 + 8 + 2 + label.len);
+                    const payload = wal_payload.serializeLabelRemove(payload_buf, node_id, label) catch return DatabaseError.IoError;
+                    _ = logger.logOperation(.update, payload) catch |err| return mapTxnError(err);
+                }
+            }
+            for (state.labels) |label_id| {
+                if (!containsSymbolId(existing.labels, label_id)) {
+                    const label = try scratch.resolveSymbol(self, label_id);
+                    const payload_buf = try scratch.payloadBuf(self.allocator, 1 + 8 + 2 + label.len);
+                    const payload = wal_payload.serializeLabelAdd(payload_buf, node_id, label) catch return DatabaseError.IoError;
+                    _ = logger.logOperation(.update, payload) catch |err| return mapTxnError(err);
+                }
+            }
+
+            for (existing.properties) |prop| {
+                if (findPropertyById(state.properties, prop.key_id) == null) {
+                    try self.logWalNodePropertyMutationBatch(logger, node_id, prop.key_id, null, null, scratch);
+                }
+            }
+            for (state.properties) |prop| {
+                const old_prop = findPropertyById(existing.properties, prop.key_id);
+                if (old_prop) |old| {
+                    if (propertyValueEqual(old.value, prop.value)) continue;
+                }
+                try self.logWalNodePropertyMutationBatch(logger, node_id, prop.key_id, null, prop.value, scratch);
+            }
+            return;
+        }
+
+        scratch.label_names.clearRetainingCapacity();
+        for (state.labels) |label_id| {
+            const label_name = try scratch.resolveSymbol(self, label_id);
+            scratch.label_names.append(self.allocator, label_name) catch return DatabaseError.OutOfMemory;
+        }
+        const payload_buf = try scratch.payloadBuf(self.allocator, wal_payload.nodeInsertSize(scratch.label_names.items));
+        const payload = wal_payload.serializeNodeInsert(payload_buf, node_id, scratch.label_names.items) catch return DatabaseError.IoError;
+        _ = logger.logOperation(.insert, payload) catch |err| return mapTxnError(err);
+
+        for (state.properties) |prop| {
+            try self.logWalNodePropertyMutationBatch(logger, node_id, prop.key_id, null, prop.value, scratch);
+        }
+    }
+
+    fn logWalNodePropertyMutationBatch(
+        self: *Self,
+        logger: *TxnManager.BatchLogger,
+        node_id: NodeId,
+        key_id: symbols_mod.SymbolId,
+        old_value: ?PropertyValue,
+        new_value: ?PropertyValue,
+        scratch: *WalCommitScratch,
+    ) DatabaseError!void {
+        const key = try scratch.resolveSymbol(self, key_id);
+        const old_value_bytes = try WalCommitScratch.serializePropertyValue(self.allocator, &scratch.old_val, old_value);
+        const new_value_bytes = try WalCommitScratch.serializePropertyValue(self.allocator, &scratch.new_val, new_value);
+        const old_len = if (old_value_bytes) |bytes| bytes.len else 0;
+        const new_slice = new_value_bytes orelse &[_]u8{};
+        const payload_buf = try scratch.payloadBuf(self.allocator, wal_payload.propertyUpdateSize(key.len, old_len, new_slice.len));
+        const payload = wal_payload.serializePropertyUpdate(payload_buf, node_id, key, old_value_bytes, new_slice) catch return DatabaseError.IoError;
+        _ = logger.logOperation(.update, payload) catch |err| return mapTxnError(err);
+    }
+
+    fn logCommittedEdgeStateBatch(
+        self: *Self,
+        logger: *TxnManager.BatchLogger,
+        edge_id: EdgeId,
+        state: TxnEdgeState,
+        current: ?TxnEdgeState,
+        scratch: *WalCommitScratch,
+    ) DatabaseError!void {
+        if (!state.exists) {
+            if (current) |existing| {
+                try self.logWalEdgeSnapshotBatch(logger, edge_id, existing, .delete, scratch);
+            } else if (state.source != 0 or state.target != 0 or state.edge_type != 0) {
+                try self.logWalEdgeInsertBatch(logger, edge_id, state.source, state.target, state.edge_type, scratch);
+                try self.logWalEdgeSnapshotBatch(logger, edge_id, state, .delete, scratch);
+            }
+            return;
+        }
+
+        if (current == null) {
+            try self.logWalEdgeInsertBatch(logger, edge_id, state.source, state.target, state.edge_type, scratch);
+            for (state.properties) |prop| {
+                try self.logWalEdgePropertyMutationBatch(logger, edge_id, prop.key_id, null, prop.value, scratch);
+            }
+            return;
+        }
+
+        const existing = current.?;
+        for (existing.properties) |prop| {
+            if (findPropertyById(state.properties, prop.key_id) == null) {
+                try self.logWalEdgePropertyMutationBatch(logger, edge_id, prop.key_id, null, null, scratch);
+            }
+        }
+        for (state.properties) |prop| {
+            const old_prop = findPropertyById(existing.properties, prop.key_id);
+            if (old_prop) |old| {
+                if (propertyValueEqual(old.value, prop.value)) continue;
+            }
+            try self.logWalEdgePropertyMutationBatch(logger, edge_id, prop.key_id, null, prop.value, scratch);
+        }
+    }
+
+    fn logWalEdgeInsertBatch(
+        self: *Self,
+        logger: *TxnManager.BatchLogger,
+        edge_id: EdgeId,
+        source: NodeId,
+        target: NodeId,
+        edge_type_id: symbols_mod.SymbolId,
+        scratch: *WalCommitScratch,
+    ) DatabaseError!void {
+        const edge_type = try scratch.resolveSymbol(self, edge_type_id);
+        const payload_buf = try scratch.payloadBuf(self.allocator, wal_payload.edgeInsertSize(edge_type));
+        const payload = wal_payload.serializeEdgeInsert(payload_buf, edge_id, source, target, edge_type) catch return DatabaseError.IoError;
+        _ = logger.logOperation(.insert, payload) catch |err| return mapTxnError(err);
+    }
+
+    fn logWalEdgeSnapshotBatch(
+        self: *Self,
+        logger: *TxnManager.BatchLogger,
+        edge_id: EdgeId,
+        state: TxnEdgeState,
+        record_type: WalRecordType,
+        scratch: *WalCommitScratch,
+    ) DatabaseError!void {
+        var prop_bytes: []u8 = &[_]u8{};
+        var owns_prop_bytes = false;
+        if (record_type != .delete and state.properties.len > 0) {
+            prop_bytes = wal_payload.serializeProperties(self.allocator, @ptrCast(state.properties)) catch return DatabaseError.OutOfMemory;
+            owns_prop_bytes = true;
+        }
+        defer if (owns_prop_bytes) self.allocator.free(prop_bytes);
+
+        const payload_buf = try scratch.payloadBuf(self.allocator, wal_payload.edgeDeleteSize(prop_bytes.len));
+        const payload = wal_payload.serializeEdgeDelete(payload_buf, edge_id, state.source, state.target, state.edge_type, prop_bytes) catch return DatabaseError.IoError;
+        _ = logger.logOperation(record_type, payload) catch |err| return mapTxnError(err);
+    }
+
+    fn logWalEdgePropertyMutationBatch(
+        self: *Self,
+        logger: *TxnManager.BatchLogger,
+        edge_id: EdgeId,
+        key_id: symbols_mod.SymbolId,
+        old_value: ?PropertyValue,
+        new_value: ?PropertyValue,
+        scratch: *WalCommitScratch,
+    ) DatabaseError!void {
+        const key = try scratch.resolveSymbol(self, key_id);
+        const old_value_bytes = try WalCommitScratch.serializePropertyValue(self.allocator, &scratch.old_val, old_value);
+        const new_value_bytes = try WalCommitScratch.serializePropertyValue(self.allocator, &scratch.new_val, new_value);
+        const old_len = if (old_value_bytes) |bytes| bytes.len else 0;
+        const new_slice = new_value_bytes orelse &[_]u8{};
+        const payload_buf = try scratch.payloadBuf(self.allocator, wal_payload.edgePropertyUpdateSize(key.len, old_len, new_slice.len));
+        const payload = wal_payload.serializeEdgePropertyUpdate(payload_buf, edge_id, key, old_value_bytes, new_slice) catch return DatabaseError.IoError;
+        _ = logger.logOperation(.update, payload) catch |err| return mapTxnError(err);
     }
 
     fn logCommittedNodeState(
@@ -3675,14 +4156,16 @@ pub const Database = struct {
         // Order does not change the outcome: each state is applied on its own.
         // Reading the stored states has sorted them already.
         if (overlay.sortedNodeIds()) |ids| {
-            for (ids) |node_id| try self.applyNodeState(node_id, overlay.node_states.get(node_id).?, overlay.stored_nodes.get(node_id));
+            try self.applyCommittedNodesSorted(ids, overlay);
         } else if (sortedKeysAlloc(NodeId, self.allocator, &overlay.node_states)) |ids| {
             defer self.allocator.free(ids);
-            for (ids) |node_id| try self.applyNodeState(node_id, overlay.node_states.get(node_id).?, overlay.stored_nodes.get(node_id));
+            try self.applyCommittedNodesSorted(ids, overlay);
         } else {
             var node_iter = overlay.node_states.iterator();
             while (node_iter.next()) |entry| {
-                try self.applyNodeState(entry.key_ptr.*, entry.value_ptr.*, overlay.stored_nodes.get(entry.key_ptr.*));
+                const state = entry.value_ptr.*;
+                const stored = if (state.created_in_txn) null else overlay.stored_nodes.get(entry.key_ptr.*);
+                try self.applyNodeState(entry.key_ptr.*, state, stored);
             }
         }
 
@@ -3691,14 +4174,16 @@ pub const Database = struct {
         // records and applies every other edge as it always has.
         const keys_first = try self.applyNewEdgeKeysSorted(overlay);
         if (overlay.sortedEdgeIds()) |ids| {
-            for (ids) |edge_id| try self.applyEdgeState(edge_id, overlay.edge_states.get(edge_id).?, overlay.stored_edges.get(edge_id), keys_first);
+            try self.applyCommittedEdgesSorted(ids, overlay, keys_first);
         } else if (sortedKeysAlloc(EdgeId, self.allocator, &overlay.edge_states)) |ids| {
             defer self.allocator.free(ids);
-            for (ids) |edge_id| try self.applyEdgeState(edge_id, overlay.edge_states.get(edge_id).?, overlay.stored_edges.get(edge_id), keys_first);
+            try self.applyCommittedEdgesSorted(ids, overlay, keys_first);
         } else {
             var edge_iter = overlay.edge_states.iterator();
             while (edge_iter.next()) |entry| {
-                try self.applyEdgeState(entry.key_ptr.*, entry.value_ptr.*, overlay.stored_edges.get(entry.key_ptr.*), keys_first);
+                const state = entry.value_ptr.*;
+                const stored = if (state.created_in_txn) null else overlay.stored_edges.get(entry.key_ptr.*);
+                try self.applyEdgeState(entry.key_ptr.*, state, stored, keys_first);
             }
         }
         if (overlay.edge_states.count() > 0) {
@@ -3775,6 +4260,181 @@ pub const Database = struct {
     /// stay in memory, and the buffer pool grows past its size if it must,
     /// until the transaction is applied; the flush that the end of the
     /// commit offers then writes it whole.
+    fn needsApplyPressureRelief(self: *const Self) bool {
+        return self.wal != null and !self.read_only and !self.failed and
+            self.buffer_pool.dirtyCount() * 2 >= self.buffer_pool.frame_count;
+    }
+
+    fn applyCommittedNodesSorted(self: *Self, ids: []const NodeId, overlay: *const TxnOverlay) DatabaseError!void {
+        if (ids.len == 0) return;
+
+        const has_prop_idx = if (self.property_index) |*index|
+            index.anyDeclared(.node) catch |err| return mapPropertyIndexError(err)
+        else
+            false;
+        const has_secondary = has_prop_idx or self.fts_declared or self.scoped_vector_indexes.items.len > 0;
+
+        const LabelNodePair = struct {
+            label_id: symbols_mod.SymbolId,
+            node_id: NodeId,
+        };
+        var multi_label_pairs: std.ArrayListUnmanaged(LabelNodePair) = .empty;
+        defer multi_label_pairs.deinit(self.allocator);
+        var single_label_id: ?symbols_mod.SymbolId = null;
+        var has_multiple_distinct_labels = false;
+        var total_new_label_entries: usize = 0;
+
+        // Pass 1: NodeStore records (and direct handling of updates/deletes on pre-existing nodes).
+        {
+            var node_cursor = BTree.BatchInsertCursor.init(self.node_store.tree);
+            defer node_cursor.release();
+
+            for (ids) |node_id| {
+                if (self.needsApplyPressureRelief()) {
+                    node_cursor.release();
+                    self.relieveBufferPressure();
+                }
+                const state = overlay.node_states.get(node_id).?;
+                const current = if (state.created_in_txn) null else overlay.stored_nodes.get(node_id);
+                if (state.exists and current == null) {
+                    self.node_store.createWithIdUsingCursor(&node_cursor, node_id, state.labels, state.properties) catch |err| {
+                        return mapNodeStoreError(err);
+                    };
+                    total_new_label_entries += state.labels.len;
+                    for (state.labels) |lid| {
+                        if (single_label_id) |first_lid| {
+                            if (first_lid != lid) has_multiple_distinct_labels = true;
+                        } else {
+                            single_label_id = lid;
+                        }
+                    }
+                } else {
+                    node_cursor.release();
+                    try self.applyNodeState(node_id, state, current);
+                }
+            }
+        }
+
+        // Pass 2: LabelIndex records in `(label_id, node_id)` key order through a single cursor.
+        if (total_new_label_entries > 0) {
+            var label_cursor = BTree.BatchInsertCursor.init(self.label_index.tree);
+            defer label_cursor.release();
+
+            var sorted_multi = false;
+            if (has_multiple_distinct_labels and total_new_label_entries >= 16) {
+                if (multi_label_pairs.ensureTotalCapacity(self.allocator, total_new_label_entries)) {
+                    for (ids) |node_id| {
+                        const state = overlay.node_states.get(node_id).?;
+                        const current = if (state.created_in_txn) null else overlay.stored_nodes.get(node_id);
+                        if (!state.exists or current != null) continue;
+                        for (state.labels) |lid| {
+                            multi_label_pairs.appendAssumeCapacity(.{ .label_id = lid, .node_id = node_id });
+                        }
+                    }
+                    std.mem.sortUnstable(LabelNodePair, multi_label_pairs.items, {}, struct {
+                        fn lessThan(_: void, a: LabelNodePair, b: LabelNodePair) bool {
+                            if (a.label_id != b.label_id) return a.label_id < b.label_id;
+                            return a.node_id < b.node_id;
+                        }
+                    }.lessThan);
+                    for (multi_label_pairs.items) |pair| {
+                        if (self.needsApplyPressureRelief()) {
+                            label_cursor.release();
+                            self.relieveBufferPressure();
+                        }
+                        label_index_mod.LabelIndex.addUsingCursor(&label_cursor, pair.label_id, pair.node_id) catch return DatabaseError.IoError;
+                    }
+                    sorted_multi = true;
+                } else |_| {}
+            }
+
+            if (!sorted_multi) {
+                for (ids) |node_id| {
+                    const state = overlay.node_states.get(node_id).?;
+                    const current = if (state.created_in_txn) null else overlay.stored_nodes.get(node_id);
+                    if (!state.exists or current != null) continue;
+                    if (self.needsApplyPressureRelief()) {
+                        label_cursor.release();
+                        self.relieveBufferPressure();
+                    }
+                    for (state.labels) |lid| {
+                        label_index_mod.LabelIndex.addUsingCursor(&label_cursor, lid, node_id) catch return DatabaseError.IoError;
+                    }
+                }
+            }
+        }
+
+        // Pass 3: Secondary node indexes (skipped entirely in O(1) when none are declared).
+        if (has_secondary) {
+            for (ids) |node_id| {
+                const state = overlay.node_states.get(node_id).?;
+                const current = if (state.created_in_txn) null else overlay.stored_nodes.get(node_id);
+                if (!state.exists or current != null) continue;
+                self.relieveApplyPressure();
+                if (has_prop_idx) {
+                    self.property_index.?.indexNode(node_id, state.labels, state.properties) catch |err| return mapPropertyIndexError(err);
+                }
+                if (self.fts_declared) {
+                    try self.ftsReplaceNode(node_id, &.{}, &.{}, state.labels, state.properties);
+                }
+                if (self.scoped_vector_indexes.items.len > 0) {
+                    try self.scopedVectorReplaceNode(node_id, &.{}, &.{}, state.labels, state.properties);
+                }
+            }
+        }
+    }
+
+    fn applyCommittedEdgesSorted(
+        self: *Self,
+        ids: []const EdgeId,
+        overlay: *const TxnOverlay,
+        keys_first: bool,
+    ) DatabaseError!void {
+        if (ids.len == 0) return;
+        const has_prop_idx = if (self.property_index) |*index|
+            index.anyDeclared(.edge) catch |err| return mapPropertyIndexError(err)
+        else
+            false;
+
+        var rec_cursor = BTree.BatchInsertCursor.init(self.edge_store.edge_id_index);
+        defer rec_cursor.release();
+
+        for (ids) |edge_id| {
+            if (self.needsApplyPressureRelief()) {
+                rec_cursor.release();
+                self.relieveBufferPressure();
+            }
+            const state = overlay.edge_states.get(edge_id).?;
+            const current = if (state.created_in_txn) null else overlay.stored_edges.get(edge_id);
+            if (keys_first and state.exists and current == null) {
+                if (!self.edge_store.canFitEdge(edge_id, state.source, state.target, state.edge_type, state.properties)) {
+                    return DatabaseError.ValueTooLarge;
+                }
+                self.edge_store.createRecordWithIdUsingCursor(
+                    &rec_cursor,
+                    edge_id,
+                    state.source,
+                    state.target,
+                    state.edge_type,
+                    state.properties,
+                ) catch |err| return mapEdgeStoreError(err);
+                self.forgetCachedAdjacency(state.source);
+                if (has_prop_idx or self.fts_declared) {
+                    rec_cursor.release();
+                    if (has_prop_idx) {
+                        self.property_index.?.replaceEdge(edge_id, null, &.{}, state.edge_type, state.properties) catch |err| return mapPropertyIndexError(err);
+                    }
+                    if (self.fts_declared) {
+                        try self.ftsReplaceEdge(edge_id, 0, &.{}, state.edge_type, state.properties, false, true);
+                    }
+                }
+            } else {
+                rec_cursor.release();
+                try self.applyEdgeState(edge_id, state, current, keys_first);
+            }
+        }
+    }
+
     fn relieveApplyPressure(self: *Self) void {
         if (self.wal != null) self.relieveBufferPressure();
     }
@@ -3924,18 +4584,24 @@ pub const Database = struct {
             }
         }.lessThan);
 
+        var key_cursor = BTree.BatchInsertCursor.init(self.edge_store.tree);
+        defer key_cursor.release();
         for (keys, 0..) |*key, done| {
             if (self.fail_apply_after_edge_keys_for_testing) |limit| {
                 if (done == limit) {
                     self.fail_apply_after_edge_keys_for_testing = null;
+                    key_cursor.release();
                     // What a full buffer pool does at this point on its own:
                     // write the keys inserted so far to the file.
                     if (self.wal != null) self.flushForBufferPressure();
                     return DatabaseError.IoError;
                 }
             }
-            self.relieveApplyPressure();
-            self.edge_store.insertTraversalKey(key) catch |err| return mapEdgeStoreError(err);
+            if (self.needsApplyPressureRelief()) {
+                key_cursor.release();
+                self.relieveBufferPressure();
+            }
+            edge_mod.EdgeStore.insertTraversalKeyUsingCursor(&key_cursor, key) catch |err| return mapEdgeStoreError(err);
         }
         return true;
     }
@@ -6297,6 +6963,66 @@ pub const Database = struct {
         self.allocator.free(name);
     }
 
+    fn resolveBorrowedSymbolForChangefeed(context: *anyopaque, id: u16) changefeed_mod.Error![]const u8 {
+        const self: *Self = @ptrCast(@alignCast(context));
+        if (self.symbol_table.resolveBorrowed(id) catch return changefeed_mod.Error.InvalidRecord) |borrowed| {
+            return borrowed;
+        }
+        return changefeed_mod.Error.InvalidRecord;
+    }
+
+    fn noopFreeSymbolForChangefeed(_: *anyopaque, _: []const u8) void {}
+
+    fn borrowedChangefeedResolver(self: *Self) changefeed_mod.Resolver {
+        return .{
+            .context = self,
+            .resolve = resolveBorrowedSymbolForChangefeed,
+            .free = noopFreeSymbolForChangefeed,
+        };
+    }
+
+    fn logChangefeedBatch(
+        self: *Self,
+        logger: *TxnManager.BatchLogger,
+        batch: *const changefeed_mod.Batch,
+    ) DatabaseError!void {
+        const count = batch.count();
+        if (count == 0) return;
+        const resolver = if (self.symbol_table.cache_complete)
+            self.borrowedChangefeedResolver()
+        else
+            self.changefeedResolver();
+        var names: changefeed_mod.SymbolNames = .{};
+        defer names.deinit(self.allocator);
+        var symbol_bytes: std.ArrayListUnmanaged(u8) = .empty;
+        defer symbol_bytes.deinit(self.allocator);
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        defer out.deinit(self.allocator);
+
+        var from: usize = 0;
+        while (from < count) {
+            var to = from + 1;
+            var bytes: usize = batch.event(from).len;
+            while (to < count) : (to += 1) {
+                const next = batch.event(to).len;
+                if (bytes + next > changefeed_mod.LOG_CHUNK_BYTES) break;
+                bytes += next;
+            }
+            const payload = changefeed_mod.encodeLogRecordInto(
+                self.allocator,
+                batch,
+                from,
+                to,
+                resolver,
+                &names,
+                &symbol_bytes,
+                &out,
+            ) catch |err| return mapChangefeedError(err);
+            _ = logger.logOperation(.insert, payload) catch |err| return mapTxnError(err);
+            from = to;
+        }
+    }
+
     fn changefeedResolver(self: *Self) changefeed_mod.Resolver {
         return .{
             .context = self,
@@ -6597,6 +7323,8 @@ pub const Database = struct {
         var new_summary: [3]PropertyValue.MapEntry = undefined;
         var key_name: ?[]const u8 = null;
         defer if (key_name) |name| self.allocator.free(name);
+        var old_len = old_size;
+        var new_len = new_size;
         if (old_size > changefeed_inline_value_limit or new_size > changefeed_inline_value_limit) {
             key_name = self.symbol_table.resolve(key_id) catch return DatabaseError.IoError;
             const entity: []const u8 = if (op.isEdge()) "edge" else "node";
@@ -6611,20 +7339,26 @@ pub const Database = struct {
             try fitPropertyChangePayload(op.kind(), &entries, &old_summary, &new_summary, old_value, new_value);
             old_recorded = entries[4].value;
             new_recorded = entries[5].value;
+            old_len = wal_payload.propertyValueSize(old_recorded);
+            new_len = wal_payload.propertyValueSize(new_recorded);
         }
 
-        const old_len = wal_payload.propertyValueSize(old_recorded);
-        const new_len = wal_payload.propertyValueSize(new_recorded);
-        const scratch = &self.changefeed_scratch;
-        scratch.resize(self.allocator, old_len + new_len) catch return DatabaseError.OutOfMemory;
-        _ = wal_payload.serializePropertyValueToBuf(scratch.items[0..old_len], old_recorded) catch return DatabaseError.IoError;
-        _ = wal_payload.serializePropertyValueToBuf(scratch.items[old_len..], new_recorded) catch return DatabaseError.IoError;
+        var stack_buf: [256]u8 = undefined;
+        const buf: []u8 = if (old_len + new_len <= stack_buf.len)
+            stack_buf[0 .. old_len + new_len]
+        else blk: {
+            const scratch = &self.changefeed_scratch;
+            scratch.resize(self.allocator, old_len + new_len) catch return DatabaseError.OutOfMemory;
+            break :blk scratch.items;
+        };
+        _ = wal_payload.serializePropertyValueToBuf(buf[0..old_len], old_recorded) catch return DatabaseError.IoError;
+        _ = wal_payload.serializePropertyValueToBuf(buf[old_len..], new_recorded) catch return DatabaseError.IoError;
         try self.stageChangefeedEvent(overlay, .{
             .op = op,
             .id = id,
             .symbol = .{ .id = key_id },
-            .old_value = scratch.items[0..old_len],
-            .new_value = scratch.items[old_len..],
+            .old_value = buf[0..old_len],
+            .new_value = buf[old_len..],
         }, commit_ms);
     }
 
@@ -6658,6 +7392,11 @@ pub const Database = struct {
         const node_ids = overlay.sortedNodeIds() orelse return DatabaseError.IoError;
         const edge_ids = overlay.sortedEdgeIds() orelse return DatabaseError.IoError;
 
+        const est_events = node_ids.len * 3 + edge_ids.len;
+        overlay.changefeed.ends.ensureTotalCapacity(self.allocator, est_events) catch {};
+        overlay.changefeed.symbols.ensureTotalCapacity(self.allocator, est_events) catch {};
+        overlay.changefeed.bytes.ensureTotalCapacity(self.allocator, est_events * 16) catch {};
+
         for (edge_ids) |id| {
             const state = overlay.edge_states.get(id).?;
             if (!state.exists) try self.stageEdgeChangefeed(overlay, id, state, commit_ms);
@@ -6683,7 +7422,7 @@ pub const Database = struct {
     /// The events for one node: the difference between its committed state
     /// and `state`.
     fn stageNodeChangefeed(self: *Self, overlay: *TxnOverlay, node_id: NodeId, state: TxnNodeState, commit_ms: u64) DatabaseError!void {
-        const current = overlay.stored_nodes.get(node_id);
+        const current = if (state.created_in_txn) null else overlay.stored_nodes.get(node_id);
 
         if (!state.exists) {
             if (current != null) {
@@ -6738,7 +7477,7 @@ pub const Database = struct {
     /// The events for one edge: the difference between its committed state
     /// and `state`.
     fn stageEdgeChangefeed(self: *Self, overlay: *TxnOverlay, edge_id: EdgeId, state: TxnEdgeState, commit_ms: u64) DatabaseError!void {
-        const current = overlay.stored_edges.get(edge_id);
+        const current = if (state.created_in_txn) null else overlay.stored_edges.get(edge_id);
 
         if (!state.exists) {
             if (current) |existing| {
@@ -6832,17 +7571,21 @@ pub const Database = struct {
             return DatabaseError.ValueTooLarge;
         }
 
+        if (!state.arena_owned) overlay.has_non_arena_nodes = true;
+
         var next_state = state;
-        if (overlay.node_states.getPtr(node_id)) |existing| {
-            next_state.created_in_txn = next_state.created_in_txn or existing.created_in_txn;
-            existing.deinit(self.allocator);
-            existing.* = next_state;
+        const gop = overlay.node_states.getOrPut(self.allocator, node_id) catch {
+            var owned_state = next_state;
+            owned_state.deinit(self.allocator);
+            return DatabaseError.OutOfMemory;
+        };
+        if (gop.found_existing) {
+            next_state.created_in_txn = next_state.created_in_txn or gop.value_ptr.created_in_txn;
+            gop.value_ptr.deinit(self.allocator);
+            gop.value_ptr.* = next_state;
         } else {
-            overlay.node_states.put(self.allocator, node_id, next_state) catch {
-                var owned_state = next_state;
-                owned_state.deinit(self.allocator);
-                return DatabaseError.OutOfMemory;
-            };
+            overlay.noteNewStagedNodeId(self.allocator, node_id);
+            gop.value_ptr.* = next_state;
         }
         try noteOverlayNode(overlay, self.allocator, node_id, next_state);
     }
@@ -6941,6 +7684,8 @@ pub const Database = struct {
             return DatabaseError.ValueTooLarge;
         }
 
+        if (!state.arena_owned) overlay.has_non_arena_edges = true;
+
         var next_state = state;
         if (overlay.edge_states.getPtr(edge_id)) |existing| {
             next_state.created_in_txn = next_state.created_in_txn or existing.created_in_txn;
@@ -6966,6 +7711,7 @@ pub const Database = struct {
                 owned_state.deinit(self.allocator);
                 return DatabaseError.OutOfMemory;
             };
+            overlay.noteNewStagedEdgeId(self.allocator, edge_id);
         }
         try noteOverlayEdge(overlay, self.allocator, edge_id, next_state);
     }
@@ -7447,6 +8193,212 @@ pub const Database = struct {
     /// it as unassigned if the commit fails or the process dies first, as it
     /// would for a rollback; if the process died during the commit call, read
     /// the node back to learn whether the commit happened.
+    pub const PropertySpec = struct {
+        key: []const u8,
+        value: PropertyValue,
+    };
+
+    pub const NodeSpec = struct {
+        labels: []const []const u8,
+        properties: []const PropertySpec,
+    };
+
+    fn internOverlaySymbol(self: *Self, overlay: *TxnOverlay, name: []const u8) DatabaseError!symbols_mod.SymbolId {
+        if (name.len > 0 and name.len <= 32) {
+            for (&overlay.recent_symbols) |*entry| {
+                if (entry.len == name.len and std.mem.eql(u8, entry.buf[0..entry.len], name)) {
+                    return entry.id;
+                }
+            }
+            const id = self.symbol_table.intern(name) catch return DatabaseError.IoError;
+            const slot = overlay.recent_symbol_cursor & 7;
+            overlay.recent_symbol_cursor +%= 1;
+            @memcpy(overlay.recent_symbols[slot].buf[0..name.len], name);
+            overlay.recent_symbols[slot].len = @intCast(name.len);
+            overlay.recent_symbols[slot].id = id;
+            return id;
+        }
+        return self.symbol_table.intern(name) catch DatabaseError.IoError;
+    }
+
+    /// Create a single node together with its initial properties in one pass.
+    pub fn createNodeWithProperties(
+        self: *Self,
+        txn: ?*Transaction,
+        labels: []const []const u8,
+        properties: []const PropertySpec,
+    ) !NodeId {
+        var ids: [1]NodeId = undefined;
+        const specs = [_]NodeSpec{.{
+            .labels = labels,
+            .properties = properties,
+        }};
+        _ = try self.batchCreateNodes(txn, &specs, &ids);
+        return ids[0];
+    }
+
+    /// Create a batch of nodes (each with labels and arbitrary properties) in a
+    /// single arena-backed pass, returning how many nodes were created.
+    pub fn batchCreateNodes(
+        self: *Self,
+        txn: ?*Transaction,
+        specs: []const NodeSpec,
+        ids_out: []NodeId,
+    ) !usize {
+        if (self.read_only) return DatabaseError.PermissionDenied;
+        if (ids_out.len < specs.len) return DatabaseError.InvalidArgument;
+        if (specs.len == 0) return 0;
+
+        if (txn) |t| {
+            if (!t.isActive()) return DatabaseError.TransactionNotActive;
+            if (t.mode == .read_only) return DatabaseError.TransactionReadOnly;
+            if (self.getTxnOverlay(t)) |overlay| {
+                overlay.node_states.ensureUnusedCapacity(self.allocator, @intCast(specs.len)) catch return DatabaseError.OutOfMemory;
+                if (overlay.ascending_nodes_only) {
+                    overlay.staged_node_order.ensureUnusedCapacity(self.allocator, specs.len) catch {
+                        overlay.ascending_nodes_only = false;
+                    };
+                }
+
+                var arena = overlay.arena_state.promote(self.allocator);
+                defer overlay.arena_state = arena.state;
+                const arena_alloc = arena.allocator();
+
+                const has_scoped_vec = self.scoped_vector_indexes.items.len > 0;
+                const has_lookup = overlay.node_lookup.covered.items.len > 0;
+
+                // Fast pointer-equality memo for homogeneous batches (e.g. C/binding specs sharing key string pointers).
+                var last_sym_ptr: [*]const u8 = undefined;
+                var last_sym_len: usize = 0;
+                var last_sym_id: symbols_mod.SymbolId = 0;
+                var has_last_sym = false;
+
+                var created: usize = 0;
+                for (specs, 0..) |spec, idx| {
+                    const label_ids = arena_alloc.alloc(symbols_mod.SymbolId, spec.labels.len) catch return DatabaseError.OutOfMemory;
+                    for (spec.labels, 0..) |label, li| {
+                        if (has_last_sym and label.ptr == last_sym_ptr and label.len == last_sym_len) {
+                            label_ids[li] = last_sym_id;
+                        } else {
+                            const lid = try self.internOverlaySymbol(overlay, label);
+                            label_ids[li] = lid;
+                            last_sym_ptr = label.ptr;
+                            last_sym_len = label.len;
+                            last_sym_id = lid;
+                            has_last_sym = true;
+                        }
+                    }
+
+                    var non_null_count: usize = 0;
+                    for (spec.properties) |p| {
+                        if (p.value != .null_val) non_null_count += 1;
+                    }
+                    if (non_null_count > std.math.maxInt(u16)) return DatabaseError.ValueTooLarge;
+
+                    const prop_cap: u16 = @intCast(non_null_count);
+                    var empty_props: [0]node_mod.Property = .{};
+                    const prop_buf: []node_mod.Property = if (non_null_count > 0)
+                        arena_alloc.alloc(node_mod.Property, non_null_count) catch return DatabaseError.OutOfMemory
+                    else
+                        &empty_props;
+
+                    var filled: usize = 0;
+                    var approx_bytes: usize = 4 + label_ids.len * 2;
+                    for (spec.properties) |p| {
+                        if (p.value == .null_val) continue;
+                        const kid = if (has_last_sym and p.key.ptr == last_sym_ptr and p.key.len == last_sym_len)
+                            last_sym_id
+                        else blk: {
+                            const interned = try self.internOverlaySymbol(overlay, p.key);
+                            last_sym_ptr = p.key.ptr;
+                            last_sym_len = p.key.len;
+                            last_sym_id = interned;
+                            has_last_sym = true;
+                            break :blk interned;
+                        };
+
+                        var coerced_vec: ?[]f32 = null;
+                        if (has_scoped_vec) {
+                            coerced_vec = try self.validateAndCoerceScopedVector(label_ids, kid, p.value);
+                        }
+                        defer if (coerced_vec) |cv| self.allocator.free(cv);
+                        const store_val: PropertyValue = if (coerced_vec) |cv| .{ .vector_val = cv } else p.value;
+                        const cloned_val = store_val.clone(arena_alloc) catch return DatabaseError.OutOfMemory;
+                        approx_bytes += switch (cloned_val) {
+                            .string_val => |s| 8 + s.len,
+                            .bytes_val => |b| 8 + b.len,
+                            .vector_val => |v| 8 + v.len * 4,
+                            .list_val, .map_val => 2048,
+                            else => 12,
+                        };
+
+                        // Deduplicate repeated keys in the same spec (last wins, matching Cypher/map semantics).
+                        var dup_idx: ?usize = null;
+                        for (prop_buf[0..filled], 0..) |existing_prop, pi| {
+                            if (existing_prop.key_id == kid) {
+                                dup_idx = pi;
+                                break;
+                            }
+                        }
+                        if (dup_idx) |pi| {
+                            prop_buf[pi].value = cloned_val;
+                        } else {
+                            prop_buf[filled] = .{ .key_id = kid, .value = cloned_val };
+                            filled += 1;
+                        }
+                    }
+
+                    const final_props = prop_buf[0..filled];
+                    const candidate_id = self.node_store.next_id;
+                    if (approx_bytes > 1500 and !self.node_store.canFitNode(candidate_id, label_ids, final_props)) {
+                        return DatabaseError.ValueTooLarge;
+                    }
+
+                    self.node_store.next_id = candidate_id + 1;
+                    const state = TxnNodeState{
+                        .exists = true,
+                        .created_in_txn = true,
+                        .arena_owned = true,
+                        .properties_cap = prop_cap,
+                        .labels = label_ids,
+                        .properties = final_props,
+                    };
+                    overlay.node_states.putAssumeCapacityNoClobber(candidate_id, state);
+                    if (overlay.ascending_nodes_only) {
+                        if (overlay.staged_node_order.items.len > 0 and candidate_id <= overlay.last_staged_node_id) {
+                            overlay.ascending_nodes_only = false;
+                        } else {
+                            overlay.staged_node_order.appendAssumeCapacity(candidate_id);
+                            overlay.last_staged_node_id = candidate_id;
+                        }
+                    }
+                    if (has_lookup) {
+                        try noteOverlayNode(overlay, self.allocator, candidate_id, state);
+                    }
+
+                    ids_out[idx] = candidate_id;
+                    created += 1;
+                }
+
+                overlay.markDirty();
+                return created;
+            }
+        }
+
+        // Auto-commit / non-overlay fallback
+        var created: usize = 0;
+        for (specs, 0..) |spec, idx| {
+            const nid = try self.createNode(txn, spec.labels);
+            for (spec.properties) |p| {
+                if (p.value == .null_val) continue;
+                try self.setNodeProperty(txn, nid, p.key, p.value);
+            }
+            ids_out[idx] = nid;
+            created += 1;
+        }
+        return created;
+    }
+
     pub fn createNode(self: *Self, txn: ?*Transaction, labels: []const []const u8) !NodeId {
         if (self.read_only) return DatabaseError.PermissionDenied;
         if (txn == null) self.relieveBufferPressure();
@@ -7456,16 +8408,22 @@ pub const Database = struct {
             if (!t.isActive()) return DatabaseError.TransactionNotActive;
             if (t.mode == .read_only) return DatabaseError.TransactionReadOnly;
             if (self.getTxnOverlay(t)) |overlay| {
-                var label_ids = self.allocator.alloc(symbols_mod.SymbolId, labels.len) catch {
+                var arena = overlay.arena_state.promote(self.allocator);
+                defer overlay.arena_state = arena.state;
+                const arena_alloc = arena.allocator();
+
+                const label_ids = arena_alloc.alloc(symbols_mod.SymbolId, labels.len) catch {
                     return DatabaseError.OutOfMemory;
                 };
-                errdefer self.allocator.free(label_ids);
 
                 for (labels, 0..) |label, i| {
-                    label_ids[i] = self.symbol_table.intern(label) catch {
-                        return DatabaseError.IoError;
-                    };
+                    label_ids[i] = try self.internOverlaySymbol(overlay, label);
                 }
+
+                const init_prop_cap: u16 = 4;
+                const prop_buf = arena_alloc.alloc(node_mod.Property, init_prop_cap) catch {
+                    return DatabaseError.OutOfMemory;
+                };
 
                 const node_id = self.node_store.next_id;
                 self.node_store.next_id += 1;
@@ -7473,8 +8431,10 @@ pub const Database = struct {
                 try self.storeNodeOverlayState(overlay, node_id, .{
                     .exists = true,
                     .created_in_txn = true,
+                    .arena_owned = true,
+                    .properties_cap = init_prop_cap,
                     .labels = label_ids,
-                    .properties = self.allocator.alloc(node_mod.Property, 0) catch return DatabaseError.OutOfMemory,
+                    .properties = prop_buf[0..0],
                 });
                 overlay.markDirty();
 
@@ -7786,6 +8746,60 @@ pub const Database = struct {
             if (!t.isActive()) return DatabaseError.TransactionNotActive;
             if (t.mode == .read_only) return DatabaseError.TransactionReadOnly;
             if (self.getTxnOverlay(t)) |overlay| {
+                if (overlay.node_states.getPtr(node_id)) |existing_ptr| {
+                    if (existing_ptr.arena_owned) {
+                        if (!existing_ptr.exists) return DatabaseError.NotFound;
+                        const key_id = try self.internOverlaySymbol(overlay, key);
+                        const coerced_vec = try self.validateAndCoerceScopedVector(existing_ptr.labels, key_id, value);
+                        defer if (coerced_vec) |cv| self.allocator.free(cv);
+                        const store_val: PropertyValue = if (coerced_vec) |cv| .{ .vector_val = cv } else value;
+
+                        var arena = overlay.arena_state.promote(self.allocator);
+                        defer overlay.arena_state = arena.state;
+                        const arena_alloc = arena.allocator();
+
+                        const cloned_val = store_val.clone(arena_alloc) catch return DatabaseError.OutOfMemory;
+                        const found_idx: ?usize = for (existing_ptr.properties, 0..) |prop, i| {
+                            if (prop.key_id == key_id) break i;
+                        } else null;
+
+                        if (found_idx) |idx| {
+                            const prev_val = existing_ptr.properties[idx].value;
+                            existing_ptr.properties[idx].value = cloned_val;
+                            if (!self.node_store.canFitNode(node_id, existing_ptr.labels, existing_ptr.properties)) {
+                                existing_ptr.properties[idx].value = prev_val;
+                                return DatabaseError.ValueTooLarge;
+                            }
+                        } else {
+                            const len = existing_ptr.properties.len;
+                            if (len < existing_ptr.properties_cap) {
+                                const buf = existing_ptr.properties.ptr[0..existing_ptr.properties_cap];
+                                buf[len] = .{ .key_id = key_id, .value = cloned_val };
+                                if (!self.node_store.canFitNode(node_id, existing_ptr.labels, buf[0 .. len + 1])) {
+                                    return DatabaseError.ValueTooLarge;
+                                }
+                                existing_ptr.properties = buf[0 .. len + 1];
+                            } else {
+                                const new_cap_usize = @min(@as(usize, std.math.maxInt(u16)), @max(len * 2, 4));
+                                if (len + 1 > new_cap_usize) return DatabaseError.ValueTooLarge;
+                                const new_cap: u16 = @intCast(new_cap_usize);
+                                const new_buf = arena_alloc.alloc(node_mod.Property, new_cap) catch return DatabaseError.OutOfMemory;
+                                @memcpy(new_buf[0..len], existing_ptr.properties);
+                                new_buf[len] = .{ .key_id = key_id, .value = cloned_val };
+                                if (!self.node_store.canFitNode(node_id, existing_ptr.labels, new_buf[0 .. len + 1])) {
+                                    return DatabaseError.ValueTooLarge;
+                                }
+                                existing_ptr.properties = new_buf[0 .. len + 1];
+                                existing_ptr.properties_cap = new_cap;
+                            }
+                        }
+                        if (overlay.node_lookup.covered.items.len > 0) {
+                            try noteOverlayNode(overlay, self.allocator, node_id, existing_ptr.*);
+                        }
+                        overlay.markDirty();
+                        return;
+                    }
+                }
                 var state = (try self.readVisibleNodeState(txn, node_id)) orelse return DatabaseError.NotFound;
                 if (!state.exists) {
                     state.deinit(self.allocator);
@@ -9967,15 +10981,17 @@ pub const Database = struct {
 
         if (txn) |t| {
             if (self.getTxnOverlay(t)) |overlay| {
-                const type_id = self.symbol_table.intern(edge_type) catch return DatabaseError.IoError;
+                const type_id = try self.internOverlaySymbol(overlay, edge_type);
                 const edge_id = self.edge_store.reserveNextEdgeId();
                 try self.storeEdgeOverlayState(overlay, edge_id, .{
                     .exists = true,
                     .created_in_txn = true,
+                    .arena_owned = true,
+                    .properties_cap = 0,
                     .source = source,
                     .target = target,
                     .edge_type = type_id,
-                    .properties = emptyProperties(self.allocator) catch return DatabaseError.OutOfMemory,
+                    .properties = &[_]node_mod.Property{},
                 });
                 overlay.markDirty();
                 return edge_id;
@@ -10232,6 +11248,57 @@ pub const Database = struct {
             if (!t.isActive()) return DatabaseError.TransactionNotActive;
             if (t.mode == .read_only) return DatabaseError.TransactionReadOnly;
             if (self.getTxnOverlay(t)) |overlay| {
+                if (overlay.edge_states.getPtr(edge_id)) |existing_ptr| {
+                    if (existing_ptr.arena_owned) {
+                        if (!existing_ptr.exists) return DatabaseError.NotFound;
+                        const key_id = self.symbol_table.intern(key) catch return DatabaseError.IoError;
+
+                        var arena = overlay.arena_state.promote(self.allocator);
+                        defer overlay.arena_state = arena.state;
+                        const arena_alloc = arena.allocator();
+
+                        const cloned_val = value.clone(arena_alloc) catch return DatabaseError.OutOfMemory;
+                        const found_idx: ?usize = for (existing_ptr.properties, 0..) |prop, i| {
+                            if (prop.key_id == key_id) break i;
+                        } else null;
+
+                        if (found_idx) |idx| {
+                            const prev_val = existing_ptr.properties[idx].value;
+                            existing_ptr.properties[idx].value = cloned_val;
+                            if (!self.edge_store.canFitEdge(edge_id, existing_ptr.source, existing_ptr.target, existing_ptr.edge_type, existing_ptr.properties)) {
+                                existing_ptr.properties[idx].value = prev_val;
+                                return DatabaseError.ValueTooLarge;
+                            }
+                        } else {
+                            const len = existing_ptr.properties.len;
+                            if (len < existing_ptr.properties_cap) {
+                                const buf = existing_ptr.properties.ptr[0..existing_ptr.properties_cap];
+                                buf[len] = .{ .key_id = key_id, .value = cloned_val };
+                                if (!self.edge_store.canFitEdge(edge_id, existing_ptr.source, existing_ptr.target, existing_ptr.edge_type, buf[0 .. len + 1])) {
+                                    return DatabaseError.ValueTooLarge;
+                                }
+                                existing_ptr.properties = buf[0 .. len + 1];
+                            } else {
+                                const new_cap_usize = @min(@as(usize, std.math.maxInt(u16)), @max(len * 2, 2));
+                                if (len + 1 > new_cap_usize) return DatabaseError.ValueTooLarge;
+                                const new_cap: u16 = @intCast(new_cap_usize);
+                                const new_buf = arena_alloc.alloc(node_mod.Property, new_cap) catch return DatabaseError.OutOfMemory;
+                                if (len > 0) @memcpy(new_buf[0..len], existing_ptr.properties);
+                                new_buf[len] = .{ .key_id = key_id, .value = cloned_val };
+                                if (!self.edge_store.canFitEdge(edge_id, existing_ptr.source, existing_ptr.target, existing_ptr.edge_type, new_buf[0 .. len + 1])) {
+                                    return DatabaseError.ValueTooLarge;
+                                }
+                                existing_ptr.properties = new_buf[0 .. len + 1];
+                                existing_ptr.properties_cap = new_cap;
+                            }
+                        }
+                        if (overlay.edge_lookup.covered.items.len > 0) {
+                            try noteOverlayEdge(overlay, self.allocator, edge_id, existing_ptr.*);
+                        }
+                        overlay.markDirty();
+                        return;
+                    }
+                }
                 var state = (try self.readVisibleEdgeState(txn, edge_id)) orelse return DatabaseError.NotFound;
                 if (!state.exists) {
                     state.deinit(self.allocator);

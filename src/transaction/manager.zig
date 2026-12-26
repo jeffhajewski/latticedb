@@ -476,6 +476,57 @@ pub const TxnManager = struct {
         entry.savepoints.shrinkRetainingCapacity(idx + 1);
     }
 
+    /// Hold `self.mutex` and `wal.mutex` across a transaction's commit-time
+    /// WAL burst so thousands of records do not re-lock two mutexes and probe
+    /// `active_txns` per record.
+    pub const BatchLogger = struct {
+        tm: *Self,
+        wal: ?*WalManager,
+        entry: *TxnEntry,
+        txn_id: u64,
+
+        pub fn finish(self: *BatchLogger) void {
+            if (self.wal) |w| w.unlock();
+            self.tm.mutex.unlock();
+        }
+
+        pub fn logOperation(self: *BatchLogger, record_type: WalRecordType, payload: []const u8) TxnError!u64 {
+            const wal = self.wal orelse return 0;
+            if (!self.entry.wal_started) {
+                const begin_lsn = wal.appendRecordLocked(.txn_begin, self.txn_id, 0, &[_]u8{}) catch |err| {
+                    return mapWalError(err);
+                };
+                self.entry.begin_lsn = begin_lsn;
+                self.entry.last_lsn = begin_lsn;
+                self.entry.wal_started = true;
+            }
+            const lsn = wal.appendRecordLocked(record_type, self.txn_id, self.entry.last_lsn, payload) catch |err| {
+                return mapWalError(err);
+            };
+            self.entry.last_lsn = lsn;
+            return lsn;
+        }
+    };
+
+    pub fn beginBatchLog(self: *Self, txn: *Transaction) TxnError!BatchLogger {
+        self.mutex.lock();
+        errdefer self.mutex.unlock();
+
+        if (!txn.canWrite()) {
+            if (txn.mode == .read_only) return TxnError.ReadOnly;
+            return TxnError.NotActive;
+        }
+
+        const entry = self.active_txns.getPtr(txn.id) orelse return TxnError.NotFound;
+        if (self.wal) |w| w.lock();
+        return .{
+            .tm = self,
+            .wal = self.wal,
+            .entry = entry,
+            .txn_id = txn.id,
+        };
+    }
+
     /// Log an operation for a transaction (updates prev_lsn chain)
     pub fn logOperation(
         self: *Self,

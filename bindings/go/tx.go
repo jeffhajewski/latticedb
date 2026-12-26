@@ -357,6 +357,34 @@ func (tx *Tx) GetIncomingEdgesByType(nodeID NodeID, edgeType string, limit uint)
 	return tx.edgesWithProperties(records)
 }
 
+// BatchInsertNodes inserts multiple labeled, property-bearing nodes in a single
+// FFI call and returns their assigned IDs. A property whose value is nil is
+// left out, matching CreateNode and Cypher's CREATE.
+func (tx *Tx) BatchInsertNodes(nodes []CreateNodeOptions) ([]NodeID, error) {
+	if err := tx.ensureWritable(); err != nil {
+		return nil, err
+	}
+	if len(nodes) == 0 {
+		return []NodeID{}, nil
+	}
+	specs := make([]cgobridge.BatchNodeSpec, len(nodes))
+	for i, n := range nodes {
+		specs[i] = cgobridge.BatchNodeSpec{
+			Labels:     n.Labels,
+			Properties: n.Properties,
+		}
+	}
+	nodeIDs, err := tx.raw.BatchInsertNodes(specs)
+	if err != nil {
+		return nil, wrapError(err)
+	}
+	out := make([]NodeID, len(nodeIDs))
+	for i, nodeID := range nodeIDs {
+		out[i] = NodeID(nodeID)
+	}
+	return out, nil
+}
+
 // BatchInsertVectors inserts multiple vector-bearing nodes in a single call.
 // It returns ErrorUnsupported, and creates no node, when the database was
 // created without a vector index.

@@ -301,3 +301,135 @@ test "a transaction cut off while its large value was being logged does not bloc
     try std.testing.expect(try db.nodeExists(after));
     try std.testing.expectEqual(@as(u64, 2), db.nodeCount());
 }
+
+test "replay of batched node and edge inserts recovers multi-chunk WAL payloads and stays idempotent" {
+    const allocator = std.testing.allocator;
+
+    // Case 1: Pure WAL redo (pages not flushed to main DB file before crash).
+    {
+        var fs = FaultVfs.init(allocator);
+        defer fs.deinit();
+
+        var created_ids: [320]NodeId = undefined;
+        var image = blk: {
+            var db = try open(allocator, &fs, true);
+            defer db.close();
+
+            var specs: [320]Database.NodeSpec = undefined;
+            var props_storage: [320][2]Database.PropertySpec = undefined;
+            var name_storage: [320][24]u8 = undefined;
+            const dual_labels = [_][]const u8{ "Person", "Batch" };
+            const single_label = [_][]const u8{"Person"};
+
+            for (0..specs.len) |i| {
+                const name = try std.fmt.bufPrint(&name_storage[i], "user_{d}", .{i});
+                props_storage[i] = .{
+                    .{ .key = "uid", .value = .{ .int_val = @intCast(i) } },
+                    .{ .key = "name", .value = .{ .string_val = name } },
+                };
+                specs[i] = .{
+                    .labels = if (i % 2 == 0) &dual_labels else &single_label,
+                    .properties = &props_storage[i],
+                };
+            }
+
+            var txn = try db.beginTransaction(.read_write);
+            const count = try db.batchCreateNodes(&txn, &specs, &created_ids);
+            try std.testing.expectEqual(@as(usize, 320), count);
+
+            for (0..319) |i| {
+                const eid = try db.createEdgeAndGetId(&txn, created_ids[i], created_ids[i + 1], "NEXT");
+                try db.setEdgePropertyById(&txn, eid, "step", .{ .int_val = @intCast(i) });
+            }
+            try db.commitTransaction(&txn);
+            break :blk try killImage(allocator, &fs);
+        };
+        defer image.deinit(allocator);
+
+        var reopened = try FaultVfs.initFromImage(allocator, &image);
+        defer reopened.deinit();
+        var db = try open(allocator, &reopened, false);
+        defer db.close();
+
+        try std.testing.expectEqual(@as(u64, 320), db.nodeCount());
+        try std.testing.expectEqual(@as(u64, 319), db.edgeCount());
+
+        const batch_nodes = try labelled(allocator, db, "Batch");
+        defer allocator.free(batch_nodes);
+        try std.testing.expectEqual(@as(usize, 160), batch_nodes.len);
+
+        const last_prop = (try db.getNodeProperty(created_ids[319], "name")).?;
+        defer {
+            var owned = last_prop;
+            owned.deinit(allocator);
+        }
+        try std.testing.expectEqualStrings("user_319", last_prop.string_val);
+    }
+
+    // Case 2: Idempotent WAL replay when main file already holds flushed pages plus later mutations.
+    {
+        var fs = FaultVfs.init(allocator);
+        defer fs.deinit();
+
+        var ids: [64]NodeId = undefined;
+        var image = blk: {
+            var db = try open(allocator, &fs, true);
+            defer db.close();
+
+            var specs: [64]Database.NodeSpec = undefined;
+            var props: [64][1]Database.PropertySpec = undefined;
+            const labels = [_][]const u8{ "A", "B" };
+            for (0..specs.len) |i| {
+                props[i] = .{.{ .key = "v", .value = .{ .int_val = @intCast(i) } }};
+                specs[i] = .{ .labels = &labels, .properties = &props[i] };
+            }
+
+            var txn = try db.beginTransaction(.read_write);
+            _ = try db.batchCreateNodes(&txn, &specs, &ids);
+            const e0 = try db.createEdgeAndGetId(&txn, ids[0], ids[1], "LINK");
+            try db.setEdgePropertyById(&txn, e0, "w", .{ .int_val = 10 });
+            try db.commitTransaction(&txn);
+
+            // Second txn modifies ids[0] and deletes ids[1] + edge e0, then flushes pages to main file.
+            txn = try db.beginTransaction(.read_write);
+            try db.removeNodeLabel(&txn, ids[0], "B");
+            try db.setNodeProperty(&txn, ids[0], "v", .{ .int_val = 999 });
+            try db.deleteEdgeById(&txn, e0);
+            try db.deleteNode(&txn, ids[1]);
+            try db.commitTransaction(&txn);
+
+            try db.sync();
+            break :blk try killImage(allocator, &fs);
+        };
+        defer image.deinit(allocator);
+
+        var reopened = try FaultVfs.initFromImage(allocator, &image);
+        defer reopened.deinit();
+        var db = try open(allocator, &reopened, false);
+        defer db.close();
+
+        try std.testing.expectEqual(@as(u64, 63), db.nodeCount());
+        try std.testing.expectEqual(@as(u64, 0), db.edgeCount());
+
+        const under_b = try labelled(allocator, db, "B");
+        defer allocator.free(under_b);
+        try std.testing.expectEqual(@as(usize, 62), under_b.len);
+
+        const v0 = (try db.getNodeProperty(ids[0], "v")).?;
+        try std.testing.expectEqual(@as(i64, 999), v0.int_val);
+    }
+}
+
+test "truncated batched node or edge insert WAL record refuses the open" {
+    const allocator = std.testing.allocator;
+    {
+        var image = try imageWithRecord(allocator, .insert, &.{@intFromEnum(wal_payload.PayloadType.node_batch_insert)});
+        defer image.deinit(allocator);
+        try expectOpenRefused(allocator, &image);
+    }
+    {
+        var image = try imageWithRecord(allocator, .insert, &.{@intFromEnum(wal_payload.PayloadType.edge_batch_insert)});
+        defer image.deinit(allocator);
+        try expectOpenRefused(allocator, &image);
+    }
+}

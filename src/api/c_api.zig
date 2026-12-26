@@ -1177,6 +1177,48 @@ fn resultValueToBorrowedCValue(result_val: ResultValue, c_val: *lattice_value, a
     }
 }
 
+const ReadOnlyZigValue = struct {
+    value: PropertyValue,
+    owns_heap: bool,
+
+    fn deinit(self: *ReadOnlyZigValue, allocator: Allocator) void {
+        if (self.owns_heap) {
+            self.value.deinit(allocator);
+        }
+        self.* = undefined;
+    }
+};
+
+/// Convert a C `lattice_value` into a read-only `PropertyValue` valid for the
+/// duration of the current C API call. Flat scalar and slice payloads borrow
+/// the caller's memory directly without heap allocation; nested lists/maps
+/// fall back to `cValueToOwnedZigValue`.
+fn cValueToReadOnlyZigValue(c_val: *const lattice_value, allocator: Allocator) ValueConversionError!ReadOnlyZigValue {
+    const value_type = checkedEnum(lattice_value_type, &c_val.value_type) orelse return error.InvalidValue;
+    return switch (value_type) {
+        .null => .{ .value = .{ .null_val = {} }, .owns_heap = false },
+        .bool => .{ .value = .{ .bool_val = c_val.data.bool_val }, .owns_heap = false },
+        .int => .{ .value = .{ .int_val = c_val.data.int_val }, .owns_heap = false },
+        .float => .{ .value = .{ .float_val = c_val.data.float_val }, .owns_heap = false },
+        .string => blk: {
+            const slice = try cBytesToSlice(c_val.data.string_val.ptr, c_val.data.string_val.len);
+            break :blk .{ .value = .{ .string_val = slice }, .owns_heap = false };
+        },
+        .bytes => blk: {
+            const slice = try cBytesToSlice(c_val.data.bytes_val.ptr, c_val.data.bytes_val.len);
+            break :blk .{ .value = .{ .bytes_val = slice }, .owns_heap = false };
+        },
+        .vector => blk: {
+            const slice = try cVectorToSlice(c_val.data.vector_val.ptr, c_val.data.vector_val.dimensions);
+            break :blk .{ .value = .{ .vector_val = slice }, .owns_heap = false };
+        },
+        .list, .map => .{
+            .value = try cValueToOwnedZigValue(c_val, allocator),
+            .owns_heap = true,
+        },
+    };
+}
+
 fn cValueToOwnedZigValue(c_val: *const lattice_value, allocator: Allocator) ValueConversionError!PropertyValue {
     const value_type = checkedEnum(lattice_value_type, &c_val.value_type) orelse return error.InvalidValue;
     return switch (value_type) {
@@ -2493,8 +2535,8 @@ pub export fn lattice_node_set_property(
     const key_slice = cStrToSlice(key) orelse return .err_invalid_arg;
     const c_val = value orelse return .err_invalid_arg;
 
-    // Convert C value to an owned Zig PropertyValue for the duration of this call.
-    var zig_value = cValueToOwnedZigValue(c_val, global_allocator) catch |err| return mapValueConversionError(err);
+    // Borrow flat scalar/slice values directly for the duration of this call.
+    var zig_value = cValueToReadOnlyZigValue(c_val, global_allocator) catch |err| return mapValueConversionError(err);
     defer zig_value.deinit(global_allocator);
 
     const active_txn_result = lockActiveTxnDb(txn_handle);
@@ -2505,7 +2547,7 @@ pub export fn lattice_node_set_property(
 
     // Pass transaction if it's a real one (id != 0)
     const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
-    txn_handle.db_handle.db.setNodeProperty(txn_ptr, node_id, key_slice, zig_value) catch |err| {
+    txn_handle.db_handle.db.setNodeProperty(txn_ptr, node_id, key_slice, zig_value.value) catch |err| {
         return mapDatabaseError(err);
     };
 
@@ -3696,6 +3738,105 @@ pub const lattice_node_with_vector = extern struct {
     vector: [*c]const f32,
     dimensions: u32,
 };
+
+pub const lattice_property_entry = extern struct {
+    key: [*c]const u8,
+    value: lattice_value,
+};
+
+pub const lattice_node_spec = extern struct {
+    labels: [*c]const [*c]const u8,
+    label_count: u32,
+    properties: [*c]const lattice_property_entry,
+    property_count: u32,
+};
+
+/// Create multiple labeled, property-bearing nodes in one call.
+pub export fn lattice_batch_insert_nodes(
+    txn: ?*lattice_txn,
+    nodes: [*c]const lattice_node_spec,
+    count: u32,
+    node_ids_out: [*c]lattice_node_id,
+    count_out: ?*u32,
+) lattice_error {
+    if (count_out) |co| co.* = 0;
+
+    const txn_handle = acquireTxn(txn) orelse return .err_invalid_arg;
+    defer releaseTxn(txn_handle);
+    const out_created = count_out orelse return .err_invalid_arg;
+    if (count == 0) return .ok;
+    if (nodes == null or node_ids_out == null) return .err_invalid_arg;
+
+    var arena = std.heap.ArenaAllocator.init(global_allocator);
+    defer arena.deinit();
+    const temp_alloc = arena.allocator();
+
+    var owned_nested: std.ArrayListUnmanaged(PropertyValue) = .empty;
+    defer {
+        for (owned_nested.items) |*val| val.deinit(global_allocator);
+        owned_nested.deinit(global_allocator);
+    }
+
+    const zig_specs = temp_alloc.alloc(Database.NodeSpec, count) catch return .err_out_of_memory;
+    const c_specs = nodes[0..count];
+
+    for (c_specs, 0..) |c_spec, i| {
+        const label_slices: []const []const u8 = if (c_spec.label_count == 0)
+            &.{}
+        else blk: {
+            if (c_spec.labels == null) return .err_invalid_arg;
+            const out_labels = temp_alloc.alloc([]const u8, c_spec.label_count) catch return .err_out_of_memory;
+            for (c_spec.labels[0..c_spec.label_count], 0..) |raw_lbl, li| {
+                const lbl = cStrToSlice(raw_lbl) orelse return .err_invalid_arg;
+                if (lbl.len == 0) return .err_invalid_arg;
+                out_labels[li] = lbl;
+            }
+            break :blk out_labels;
+        };
+
+        const prop_specs: []const Database.PropertySpec = if (c_spec.property_count == 0)
+            &.{}
+        else blk: {
+            if (c_spec.properties == null) return .err_invalid_arg;
+            const out_props = temp_alloc.alloc(Database.PropertySpec, c_spec.property_count) catch return .err_out_of_memory;
+            for (c_spec.properties[0..c_spec.property_count], 0..) |c_prop, pi| {
+                const k_slice = cStrToSlice(c_prop.key) orelse return .err_invalid_arg;
+                if (k_slice.len == 0) return .err_invalid_arg;
+                const ro = cValueToReadOnlyZigValue(&c_prop.value, global_allocator) catch |err| return mapValueConversionError(err);
+                if (ro.owns_heap) {
+                    owned_nested.append(global_allocator, ro.value) catch {
+                        var cleanup = ro.value;
+                        cleanup.deinit(global_allocator);
+                        return .err_out_of_memory;
+                    };
+                }
+                out_props[pi] = .{ .key = k_slice, .value = ro.value };
+            }
+            break :blk out_props;
+        };
+
+        zig_specs[i] = .{
+            .labels = label_slices,
+            .properties = prop_specs,
+        };
+    }
+
+    const active_txn_result = lockActiveTxnDb(txn_handle);
+    if (active_txn_result != .ok) return active_txn_result;
+    defer unlockTxnDb(txn_handle);
+
+    if (txn_handle.txn.mode == .read_only) return .err_read_only;
+    const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
+
+    const created = txn_handle.db_handle.db.batchCreateNodes(
+        txn_ptr,
+        zig_specs,
+        node_ids_out[0..count],
+    ) catch |err| return mapDatabaseError(err);
+
+    out_created.* = @intCast(created);
+    return .ok;
+}
 
 /// Create multiple nodes with vectors in a single call.
 /// On success, node_ids_out[0..count_out] contains created node IDs.

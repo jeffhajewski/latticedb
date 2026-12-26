@@ -431,6 +431,63 @@ static void wl_batch_nodes(void) {
            (double)total / 1e3 / (double)opt.ops, db_files_mb(opt.db), peak_rss_mb());
 }
 
+/* Same Person {uid, name} nodes created via 1-call lattice_batch_insert_nodes
+ * per transaction, matching SQLite's single INSERT INTO person(uid, name) row op. */
+static void wl_batch_nodes_spec(void) {
+    remove_db(opt.db);
+    lattice_database *db = open_db(1, 0, opt.cache_mb);
+    long txns = (opt.ops + opt.batch - 1) / opt.batch;
+    uint64_t *s = malloc(sizeof(uint64_t) * (size_t)txns);
+    const char *person_label = "Person";
+    lattice_node_spec *specs = malloc(sizeof(lattice_node_spec) * (size_t)opt.batch);
+    lattice_property_entry *props = malloc(sizeof(lattice_property_entry) * 2 * (size_t)opt.batch);
+    char (*names)[32] = malloc(32 * (size_t)opt.batch);
+    lattice_node_id *out_ids = malloc(sizeof(lattice_node_id) * (size_t)opt.batch);
+
+    long i = 0, t = 0;
+    uint64_t start = now_ns();
+    while (i < opt.ops) {
+        uint64_t t0 = now_ns();
+        long m = opt.ops - i < opt.batch ? opt.ops - i : opt.batch;
+        for (long k = 0; k < m; k++) {
+            long uid = i + k;
+            int len = snprintf(names[k], 32, "person-%ld", uid);
+            props[k * 2].key = "uid";
+            props[k * 2].value = int_value(uid);
+            props[k * 2 + 1].key = "name";
+            props[k * 2 + 1].value = str_value(names[k], (size_t)len);
+            specs[k].labels = &person_label;
+            specs[k].label_count = 1;
+            specs[k].properties = &props[k * 2];
+            specs[k].property_count = 2;
+        }
+        lattice_txn *txn;
+        uint32_t created = 0;
+        CHECK(lattice_begin(db, LATTICE_TXN_READ_WRITE, &txn));
+        CHECK(lattice_batch_insert_nodes(txn, specs, (uint32_t)m, out_ids, &created));
+        CHECK(lattice_commit(txn));
+        i += m;
+        s[t++] = now_ns() - t0;
+    }
+    uint64_t total = now_ns() - start;
+    uint64_t c0 = now_ns();
+    CHECK(lattice_close(db));
+    uint64_t close_ns = now_ns() - c0;
+    stats st = summarize(s, t, 1.0);
+    printf("RESULT workload=batch_nodes_spec ops=%ld batch=%ld", opt.ops, opt.batch);
+    print_common();
+    printf(" per_sec=%.0f total_s=%.3f close_s=%.3f", (double)opt.ops / ((double)total / 1e9),
+           (double)total / 1e9, (double)close_ns / 1e9);
+    print_stats("txn_us", st);
+    printf(" per_op_us=%.3f file_mb=%.1f peak_rss_mb=%.1f\n",
+           (double)total / 1e3 / (double)opt.ops, db_files_mb(opt.db), peak_rss_mb());
+    free(out_ids);
+    free(names);
+    free(props);
+    free(specs);
+    free(s);
+}
+
 /* opt.ops edges between opt.n existing nodes, in transactions of opt.batch. */
 static void wl_batch_edges(void) {
     remove_db(opt.db);
@@ -1438,6 +1495,7 @@ int main(int argc, char **argv) {
     if (strcmp(w, "commit_node") == 0) wl_commit_node();
     else if (strcmp(w, "commit_edge") == 0) wl_commit_edge();
     else if (strcmp(w, "batch_nodes") == 0) wl_batch_nodes();
+    else if (strcmp(w, "batch_nodes_spec") == 0) wl_batch_nodes_spec();
     else if (strcmp(w, "batch_edges") == 0) wl_batch_edges();
     else if (strcmp(w, "bulk") == 0) wl_bulk();
     else if (strcmp(w, "lookup") == 0) wl_lookup();

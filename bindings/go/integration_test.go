@@ -1259,3 +1259,98 @@ func TestPackedQueryAllValueTypesAndParallelReaders(t *testing.T) {
 		t.Fatalf("parallel reader failed: %v", err)
 	}
 }
+
+func TestBatchInsertNodes(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "batch_nodes.db")
+
+	db, err := Open(dbPath, OpenOptions{Create: true})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() {
+		if closeErr := db.Close(); closeErr != nil {
+			t.Fatalf("close db: %v", closeErr)
+		}
+	}()
+
+	err = db.View(func(tx *Tx) error {
+		_, batchErr := tx.BatchInsertNodes([]CreateNodeOptions{{Labels: []string{"Person"}}})
+		if !errors.Is(batchErr, ErrReadOnlyTx) {
+			t.Fatalf("expected ErrReadOnlyTx, got %v", batchErr)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("view check: %v", err)
+	}
+
+	var ids []NodeID
+	err = db.Update(func(tx *Tx) error {
+		emptyIDs, emptyErr := tx.BatchInsertNodes(nil)
+		if emptyErr != nil || len(emptyIDs) != 0 {
+			t.Fatalf("empty BatchInsertNodes = (%v, %v), want ([], nil)", emptyIDs, emptyErr)
+		}
+
+		specs := []CreateNodeOptions{
+			{
+				Labels: []string{"Person", "Admin"},
+				Properties: map[string]Value{
+					"uid":     1,
+					"name":    "Alice",
+					"tags":    []any{"core", "ops"},
+					"meta":    map[string]any{"tier": 1},
+					"omitted": nil,
+				},
+			},
+			{
+				Labels:     []string{"Person"},
+				Properties: map[string]Value{"uid": 2, "name": "Bob", "active": true},
+			},
+			{},
+		}
+		for i := 3; i < 103; i++ {
+			specs = append(specs, CreateNodeOptions{
+				Labels:     []string{"Person"},
+				Properties: map[string]Value{"uid": i},
+			})
+		}
+
+		var batchErr error
+		ids, batchErr = tx.BatchInsertNodes(specs)
+		return batchErr
+	})
+	if err != nil {
+		t.Fatalf("BatchInsertNodes update: %v", err)
+	}
+	if len(ids) != 103 {
+		t.Fatalf("len(ids) = %d, want 103", len(ids))
+	}
+
+	err = db.View(func(tx *Tx) error {
+		alice, getErr := tx.GetNode(ids[0])
+		if getErr != nil {
+			return getErr
+		}
+		if alice == nil || len(alice.Labels) != 2 || alice.Labels[0] != "Person" || alice.Labels[1] != "Admin" {
+			t.Fatalf("unexpected alice labels: %#v", alice)
+		}
+		if _, hasNull := alice.Properties["omitted"]; hasNull {
+			t.Fatalf("nil property should have been omitted: %#v", alice.Properties)
+		}
+		if alice.Properties["name"] != "Alice" || alice.Properties["uid"] != int64(1) {
+			t.Fatalf("unexpected alice properties: %#v", alice.Properties)
+		}
+
+		unlabeled, getErr := tx.GetNode(ids[2])
+		if getErr != nil {
+			return getErr
+		}
+		if unlabeled == nil || len(unlabeled.Labels) != 0 || len(unlabeled.Properties) != 0 {
+			t.Fatalf("unexpected unlabeled node: %#v", unlabeled)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("verify BatchInsertNodes: %v", err)
+	}
+}

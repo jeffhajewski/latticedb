@@ -44,4 +44,17 @@ size_t lattice_go_query_param_size(void);
 void lattice_go_query_param_set_name(lattice_query_param* param, const char* name);
 lattice_value* lattice_go_query_param_value(lattice_query_param* param);
 
+size_t lattice_go_property_entry_size(void);
+void lattice_go_property_entry_set_key(lattice_property_entry* entry, const char* key);
+lattice_value* lattice_go_property_entry_value(lattice_property_entry* entry);
+
+size_t lattice_go_node_spec_size(void);
+void lattice_go_node_spec_set(
+    lattice_node_spec* spec,
+    const char* const* labels,
+    uint32_t label_count,
+    const lattice_property_entry* properties,
+    uint32_t property_count
+);
+
 #endif

@@ -714,10 +714,11 @@ test "btree: failed internal split releases all pinned pages" {
 
     try std.testing.expectEqual(@as(usize, 0), db.bp.getStats().pinned_frames);
 
-    // The next insert first splits a leaf, then attempts to split the full
-    // root internal page. Let the leaf split allocations succeed and fail the
-    // first allocation inside the internal split path.
-    failing_allocator_state.fail_index = failing_allocator_state.alloc_index + 3;
+    // The next insert first splits a leaf (whose zero-copy right-edge append
+    // split allocates only the separator key), then attempts to split the full
+    // root internal page. Let the leaf separator allocation succeed and fail
+    // the first allocation inside the internal split path.
+    failing_allocator_state.fail_index = failing_allocator_state.alloc_index + 1;
 
     const result = tree.insert(longSplitKey(&key_buf, split_index), "value");
     try std.testing.expectError(BTreeError.OutOfMemory, result);
@@ -1427,4 +1428,41 @@ test "btree: random workload of inserts, replaces, puts and deletes matches a mo
         }
         try std.testing.expectEqual(@as(usize, 0), db.bp.getStats().pinned_frames);
     }
+}
+
+test "btree: BatchInsertCursor handles sorted runs, out-of-range re-descent, and height>=3 splits" {
+    const allocator = std.testing.allocator;
+    var db = try helpers.TempDb.initWithPoolSize(allocator, "batch_insert_cursor", 2 * 1024 * 1024);
+    defer db.deinit();
+
+    var tree = try db.createBTree();
+
+    {
+        var cursor = BTree.BatchInsertCursor.init(&tree);
+        defer cursor.release();
+
+        // Phase 1: ascending even keys growing tree to height >= 3.
+        for (0..25_000) |i| {
+            var kbuf: [32]u8 = undefined;
+            const key = std.fmt.bufPrint(&kbuf, "key{d:08}", .{i * 2}) catch unreachable;
+            try cursor.insert(key, "even_val");
+        }
+
+        // Phase 2: interleaved jumps forcing cursor bound invalidation and re-descent.
+        for (0..1_000) |j| {
+            const idx = (j * 47) % 25_000;
+            var kbuf: [32]u8 = undefined;
+            const key = std.fmt.bufPrint(&kbuf, "key{d:08}", .{idx * 2 + 1}) catch unreachable;
+            cursor.insert(key, "odd_val") catch |err| switch (err) {
+                BTreeError.DuplicateKey => {},
+                else => return err,
+            };
+        }
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), db.bp.getStats().pinned_frames);
+    const stats = try helpers.getTreeStats(&tree);
+    try std.testing.expect(stats.height >= 3);
+    try std.testing.expectEqual(@as(usize, 26_000), stats.total_entries);
+    try helpers.validateBTreeInvariants(&tree);
 }

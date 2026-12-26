@@ -483,7 +483,9 @@ pub const RecoveryManager = struct {
         switch (entry.record_type) {
             .insert => switch (payload_type) {
                 .node_insert => try self.redoNodeInsert(ctx, payload),
+                .node_batch_insert => try self.redoNodeBatchInsert(ctx, payload),
                 .edge_insert => try self.redoEdgeInsert(ctx, payload),
+                .edge_batch_insert => try self.redoEdgeBatchInsert(ctx, payload),
                 .stream_append => try self.redoStreamAppend(ctx, payload),
                 .changefeed_events => try self.redoChangefeed(ctx, payload),
                 else => return RecoveryError.InvalidRecord,
@@ -587,6 +589,154 @@ pub const RecoveryManager = struct {
         }
         try putNode(ctx, p.node_id, existing != null, labels.items, &.{});
         for (labels.items) |label_id| try labelIndexSet(ctx, label_id, p.node_id, true);
+    }
+
+    fn redoNodeBatchInsert(self: *Self, ctx: LogicalRecoveryContext, payload: []const u8) RecoveryError!void {
+        if (payload.len < 4 or payload[0] != @intFromEnum(wal_payload.PayloadType.node_batch_insert)) {
+            return RecoveryError.InvalidRecord;
+        }
+        if (payload[1] != wal_payload.BATCH_INSERT_LOG_VERSION) return RecoveryError.InvalidRecord;
+
+        var pos: usize = 2;
+        const node_count = wal_payload.readUleb128(payload, &pos) catch return RecoveryError.InvalidRecord;
+        const sym_count = wal_payload.readUleb128(payload, &pos) catch return RecoveryError.InvalidRecord;
+        if (node_count == 0 or node_count > payload.len or sym_count > payload.len) {
+            return RecoveryError.InvalidRecord;
+        }
+
+        var sym_map: std.AutoHashMapUnmanaged(u16, symbols_mod.SymbolId) = .empty;
+        defer sym_map.deinit(self.allocator);
+        sym_map.ensureTotalCapacity(self.allocator, @intCast(sym_count)) catch return RecoveryError.OutOfMemory;
+
+        var s: usize = 0;
+        while (s < sym_count) : (s += 1) {
+            const old_id = wal_payload.readU16Le(payload, &pos) catch return RecoveryError.InvalidRecord;
+            const name_len: usize = wal_payload.readU16Le(payload, &pos) catch return RecoveryError.InvalidRecord;
+            if (pos + name_len > payload.len) return RecoveryError.InvalidRecord;
+            const name = payload[pos..][0..name_len];
+            pos += name_len;
+            const new_id = ctx.symbol_table.intern(name) catch return RecoveryError.IoError;
+            sym_map.putAssumeCapacity(old_id, new_id);
+        }
+
+        var labels: std.ArrayListUnmanaged(symbols_mod.SymbolId) = .empty;
+        defer labels.deinit(self.allocator);
+        var props: std.ArrayListUnmanaged(node_mod.Property) = .empty;
+        defer {
+            for (props.items) |*prop| prop.value.deinit(self.allocator);
+            props.deinit(self.allocator);
+        }
+
+        var n: usize = 0;
+        while (n < node_count) : (n += 1) {
+            labels.clearRetainingCapacity();
+            for (props.items) |*prop| prop.value.deinit(self.allocator);
+            props.clearRetainingCapacity();
+
+            const node_id = wal_payload.readUleb128(payload, &pos) catch return RecoveryError.InvalidRecord;
+            const label_count = wal_payload.readUleb128(payload, &pos) catch return RecoveryError.InvalidRecord;
+            if (label_count > payload.len - pos) return RecoveryError.InvalidRecord;
+            labels.ensureTotalCapacity(self.allocator, @intCast(label_count)) catch return RecoveryError.OutOfMemory;
+            var l: usize = 0;
+            while (l < label_count) : (l += 1) {
+                const raw_lid = wal_payload.readU16Le(payload, &pos) catch return RecoveryError.InvalidRecord;
+                const mapped_lid = sym_map.get(raw_lid) orelse return RecoveryError.InvalidRecord;
+                labels.appendAssumeCapacity(mapped_lid);
+            }
+
+            const prop_count = wal_payload.readUleb128(payload, &pos) catch return RecoveryError.InvalidRecord;
+            if (prop_count > payload.len - pos) return RecoveryError.InvalidRecord;
+            props.ensureTotalCapacity(self.allocator, @intCast(prop_count)) catch return RecoveryError.OutOfMemory;
+            var p_idx: usize = 0;
+            while (p_idx < prop_count) : (p_idx += 1) {
+                const raw_kid = wal_payload.readU16Le(payload, &pos) catch return RecoveryError.InvalidRecord;
+                const mapped_kid = sym_map.get(raw_kid) orelse return RecoveryError.InvalidRecord;
+                const val_len_u64 = wal_payload.readUleb128(payload, &pos) catch return RecoveryError.InvalidRecord;
+                if (val_len_u64 == 0 or val_len_u64 > payload.len - pos) return RecoveryError.InvalidRecord;
+                const val_len: usize = @intCast(val_len_u64);
+                const val_bytes = payload[pos..][0..val_len];
+                pos += val_len;
+                const decoded = wal_payload.deserializePropertyValueFromBytes(self.allocator, val_bytes) catch return RecoveryError.InvalidRecord;
+                props.appendAssumeCapacity(.{ .key_id = mapped_kid, .value = decoded });
+            }
+
+            var existing = try getNode(ctx, node_id);
+            defer if (existing) |*node| node.deinit(self.allocator);
+            if (existing) |node| {
+                for (node.labels) |lid| {
+                    if (!containsId(labels.items, lid)) try labelIndexSet(ctx, lid, node_id, false);
+                }
+            }
+            try putNode(ctx, node_id, existing != null, labels.items, props.items);
+            for (labels.items) |lid| try labelIndexSet(ctx, lid, node_id, true);
+        }
+        if (pos != payload.len) return RecoveryError.InvalidRecord;
+    }
+
+    fn redoEdgeBatchInsert(self: *Self, ctx: LogicalRecoveryContext, payload: []const u8) RecoveryError!void {
+        if (payload.len < 4 or payload[0] != @intFromEnum(wal_payload.PayloadType.edge_batch_insert)) {
+            return RecoveryError.InvalidRecord;
+        }
+        if (payload[1] != wal_payload.BATCH_INSERT_LOG_VERSION) return RecoveryError.InvalidRecord;
+
+        var pos: usize = 2;
+        const edge_count = wal_payload.readUleb128(payload, &pos) catch return RecoveryError.InvalidRecord;
+        const sym_count = wal_payload.readUleb128(payload, &pos) catch return RecoveryError.InvalidRecord;
+        if (edge_count == 0 or edge_count > payload.len or sym_count > payload.len) {
+            return RecoveryError.InvalidRecord;
+        }
+
+        var sym_map: std.AutoHashMapUnmanaged(u16, symbols_mod.SymbolId) = .empty;
+        defer sym_map.deinit(self.allocator);
+        sym_map.ensureTotalCapacity(self.allocator, @intCast(sym_count)) catch return RecoveryError.OutOfMemory;
+
+        var s: usize = 0;
+        while (s < sym_count) : (s += 1) {
+            const old_id = wal_payload.readU16Le(payload, &pos) catch return RecoveryError.InvalidRecord;
+            const name_len: usize = wal_payload.readU16Le(payload, &pos) catch return RecoveryError.InvalidRecord;
+            if (pos + name_len > payload.len) return RecoveryError.InvalidRecord;
+            const name = payload[pos..][0..name_len];
+            pos += name_len;
+            const new_id = ctx.symbol_table.intern(name) catch return RecoveryError.IoError;
+            sym_map.putAssumeCapacity(old_id, new_id);
+        }
+
+        var props: std.ArrayListUnmanaged(node_mod.Property) = .empty;
+        defer {
+            for (props.items) |*prop| prop.value.deinit(self.allocator);
+            props.deinit(self.allocator);
+        }
+
+        var e_idx: usize = 0;
+        while (e_idx < edge_count) : (e_idx += 1) {
+            for (props.items) |*prop| prop.value.deinit(self.allocator);
+            props.clearRetainingCapacity();
+
+            const edge_id = wal_payload.readUleb128(payload, &pos) catch return RecoveryError.InvalidRecord;
+            const source = wal_payload.readUleb128(payload, &pos) catch return RecoveryError.InvalidRecord;
+            const target = wal_payload.readUleb128(payload, &pos) catch return RecoveryError.InvalidRecord;
+            const raw_type = wal_payload.readU16Le(payload, &pos) catch return RecoveryError.InvalidRecord;
+            const mapped_type = sym_map.get(raw_type) orelse return RecoveryError.InvalidRecord;
+
+            const prop_count = wal_payload.readUleb128(payload, &pos) catch return RecoveryError.InvalidRecord;
+            if (prop_count > payload.len - pos) return RecoveryError.InvalidRecord;
+            props.ensureTotalCapacity(self.allocator, @intCast(prop_count)) catch return RecoveryError.OutOfMemory;
+            var p_idx: usize = 0;
+            while (p_idx < prop_count) : (p_idx += 1) {
+                const raw_kid = wal_payload.readU16Le(payload, &pos) catch return RecoveryError.InvalidRecord;
+                const mapped_kid = sym_map.get(raw_kid) orelse return RecoveryError.InvalidRecord;
+                const val_len_u64 = wal_payload.readUleb128(payload, &pos) catch return RecoveryError.InvalidRecord;
+                if (val_len_u64 == 0 or val_len_u64 > payload.len - pos) return RecoveryError.InvalidRecord;
+                const val_len: usize = @intCast(val_len_u64);
+                const val_bytes = payload[pos..][0..val_len];
+                pos += val_len;
+                const decoded = wal_payload.deserializePropertyValueFromBytes(self.allocator, val_bytes) catch return RecoveryError.InvalidRecord;
+                props.appendAssumeCapacity(.{ .key_id = mapped_kid, .value = decoded });
+            }
+
+            try putEdge(ctx, edge_id, source, target, mapped_type, props.items);
+        }
+        if (pos != payload.len) return RecoveryError.InvalidRecord;
     }
 
     fn redoNodeDelete(self: *Self, ctx: LogicalRecoveryContext, payload: []const u8) RecoveryError!void {

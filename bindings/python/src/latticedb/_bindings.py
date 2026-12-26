@@ -450,6 +450,26 @@ class NodeWithVector(Structure):
     ]
 
 
+class LatticePropertyEntry(Structure):
+    """Corresponds to lattice_property_entry in lattice.h."""
+
+    _fields_ = [
+        ("key", c_char_p),
+        ("value", LatticeValue),
+    ]
+
+
+class LatticeNodeSpec(Structure):
+    """Corresponds to lattice_node_spec in lattice.h."""
+
+    _fields_ = [
+        ("labels", POINTER(c_char_p)),
+        ("label_count", c_uint32),
+        ("properties", POINTER(LatticePropertyEntry)),
+        ("property_count", c_uint32),
+    ]
+
+
 class OpenOptions(Structure):
     _fields_ = [
         ("create", c_bool),
@@ -670,6 +690,7 @@ class LatticeLib:
         self._has_fork_diff_merge = hasattr(self._lib, "lattice_database_merge_fork")
         self._has_metrics = hasattr(self._lib, "lattice_database_metrics_json")
         self._has_context_retrieval = hasattr(self._lib, "lattice_retrieve_context")
+        self._has_batch_insert_nodes = hasattr(self._lib, "lattice_batch_insert_nodes")
         self._setup_functions()
 
     def _setup_functions(self) -> None:
@@ -1152,6 +1173,16 @@ class LatticeLib:
             POINTER(c_uint32),
         ]
         self._lib.lattice_batch_insert.restype = c_int
+
+        if self._has_batch_insert_nodes:
+            self._lib.lattice_batch_insert_nodes.argtypes = [
+                LatticeTxn,
+                POINTER(LatticeNodeSpec),
+                c_uint32,
+                POINTER(LatticeNodeId),
+                POINTER(c_uint32),
+            ]
+            self._lib.lattice_batch_insert_nodes.restype = c_int
 
         # lattice_vector_search
         self._lib.lattice_vector_search.argtypes = [

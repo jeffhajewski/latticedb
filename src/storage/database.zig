@@ -2290,6 +2290,14 @@ pub const Database = struct {
             dest_vfs.delete(temp_path) catch {};
             return DatabaseError.IoError;
         };
+        if (std.fmt.allocPrint(self.allocator, "{s}-wal", .{dest_path})) |stale_wal| {
+            defer self.allocator.free(stale_wal);
+            dest_vfs.delete(stale_wal) catch {};
+        } else |_| {}
+        if (std.fmt.allocPrint(self.allocator, "{s}-journal", .{dest_path})) |stale_jrn| {
+            defer self.allocator.free(stale_jrn);
+            dest_vfs.delete(stale_jrn) catch {};
+        } else |_| {}
         dest_vfs.syncParentDir(dest_path);
 
         const end_ns = @import("compat").nanoTimestamp();

@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Sequence, Set, Union
 
-import numpy as np
-
 from latticedb._bindings import LatticeNotFoundError, LatticeUnsupportedError
 from latticedb.embedding import EmbeddingClient, hash_embed
 from latticedb.transaction import Transaction
@@ -13,6 +11,7 @@ from latticedb.types import StreamRecord
 from latticedb.worker import ChangefeedWorker
 
 if TYPE_CHECKING:
+    import numpy as np
     from numpy.typing import NDArray
 
     from latticedb.database import Database
@@ -169,6 +168,8 @@ class AutoEmbedder:
         self.stop()
 
     def _compute_vector(self, text: str) -> "NDArray[np.float32]":
+        import numpy as np
+
         raw = self._embed_fn(text)
         arr = np.ascontiguousarray(raw, dtype=np.float32)
         self._embed_count += 1

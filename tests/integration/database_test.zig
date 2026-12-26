@@ -3102,11 +3102,12 @@ test "database: backup allows read-only txns, validates dest path, and preserves
     const dest = "/tmp/lattice_backup_online_dst.ltdb";
     const dest_wal = "/tmp/lattice_backup_online_dst.ltdb-wal";
     const mem_dest = "/tmp/lattice_backup_online_mem.ltdb";
+    const mem_dest_wal = "/tmp/lattice_backup_online_mem.ltdb-wal";
 
-    for ([_][]const u8{ path, wal_path, dest, dest_wal, mem_dest }) |p| {
+    for ([_][]const u8{ path, wal_path, dest, dest_wal, mem_dest, mem_dest_wal }) |p| {
         @import("compat").fs.cwd().deleteFile(p) catch {};
     }
-    defer for ([_][]const u8{ path, wal_path, dest, dest_wal, mem_dest }) |p| {
+    defer for ([_][]const u8{ path, wal_path, dest, dest_wal, mem_dest, mem_dest_wal }) |p| {
         @import("compat").fs.cwd().deleteFile(p) catch {};
     };
 

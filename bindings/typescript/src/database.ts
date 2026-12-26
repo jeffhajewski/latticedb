@@ -2,6 +2,7 @@
  * Database class for Lattice TypeScript bindings.
  */
 
+import type { AutoEmbedder, AutoEmbedderOptions } from './auto_embed';
 import { Transaction } from './transaction';
 import {
   QueryResult,
@@ -728,6 +729,17 @@ export class Database {
       borrowed: maybeBorrowed,
     });
     return forked;
+  }
+
+  /**
+   * Create and initialize a declarative {@link AutoEmbedder} pipeline over this database.
+   */
+  async autoEmbed(options: AutoEmbedderOptions): Promise<AutoEmbedder> {
+    this.ensureOpen();
+    const { AutoEmbedder: AutoEmbedderClass } = await import('./auto_embed');
+    const pipeline = new AutoEmbedderClass(this, options);
+    await pipeline.ensureIndex();
+    return pipeline;
   }
 
   /**

@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, cast
 if TYPE_CHECKING:
     import numpy as np
 
+from latticedb.auto_embed import AutoEmbedder
 from latticedb.database import Database, deserialize
 from latticedb.transaction import Transaction
 from latticedb.worker import ChangefeedWorker
@@ -109,6 +110,7 @@ __all__ = [
     "Database",
     "Transaction",
     "ChangefeedWorker",
+    "AutoEmbedder",
     "Node",
     "Edge",
     "QueryResult",

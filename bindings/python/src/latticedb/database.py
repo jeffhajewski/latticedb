@@ -6,11 +6,14 @@ import ctypes
 import warnings
 from ctypes import POINTER, byref, c_size_t, c_ubyte, c_void_p
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 if TYPE_CHECKING:
     import numpy as np
     from numpy.typing import NDArray
+
+    from latticedb.auto_embed import AutoEmbedder, EmbedCallable
+    from latticedb.embedding import EmbeddingClient
 
 from latticedb._bindings import (
     LATTICE_TXN_READ_ONLY,
@@ -1483,6 +1486,47 @@ class Database:
         forked._closed = False
         forked._borrowed = getattr(self, "_borrowed", None)
         return forked
+
+    def auto_embed(
+        self,
+        label: str,
+        source_property: Union[str, Sequence[str]],
+        *,
+        vector_property: str = "embedding",
+        dimensions: int = 128,
+        embedder: Optional[Union["EmbedCallable", "EmbeddingClient"]] = None,
+        metric: str = "cosine",
+        m: Optional[int] = None,
+        ef_construction: Optional[int] = None,
+        ensure_index: bool = True,
+        separator: str = "\n\n",
+        consumer: Optional[str] = None,
+        batch_size: int = 100,
+        poll_timeout_ms: int = 250,
+        on_trimmed: str = "error",
+        on_error: Optional[Callable[[Exception], None]] = None,
+    ) -> "AutoEmbedder":
+        """Create a declarative :class:`AutoEmbedder` pipeline over this database."""
+        from latticedb.auto_embed import AutoEmbedder as _AutoEmbedder
+
+        return _AutoEmbedder(
+            self,
+            label,
+            source_property,
+            vector_property=vector_property,
+            dimensions=dimensions,
+            embedder=embedder,
+            metric=metric,
+            m=m,
+            ef_construction=ef_construction,
+            ensure_index=ensure_index,
+            separator=separator,
+            consumer=consumer,
+            batch_size=batch_size,
+            poll_timeout_ms=poll_timeout_ms,
+            on_trimmed=on_trimmed,
+            on_error=on_error,
+        )
 
     def personalized_pagerank(
         self,

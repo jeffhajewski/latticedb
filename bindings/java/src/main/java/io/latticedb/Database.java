@@ -590,6 +590,11 @@ public final class Database implements AutoCloseable {
         return new Database(":memory:", OpenOptions.defaults(), forkHandle);
     }
 
+    /** Starts building a declarative {@link AutoEmbedder} pipeline over this database. */
+    public AutoEmbedder.Builder autoEmbed(String label, String sourceProperty, int dimensions) {
+        return AutoEmbedder.builder(this, label, sourceProperty, dimensions);
+    }
+
     /* ------------------------------------------------------------------ */
     /* Personalized PageRank & GraphRAG Context Retrieval                  */
     /* ------------------------------------------------------------------ */

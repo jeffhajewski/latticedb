@@ -37,6 +37,7 @@ export {
   ChangefeedHandler,
   OnTrimmedPolicy,
 } from './worker';
+export { AutoEmbedder, AutoEmbedderOptions, EmbedFunction } from './auto_embed';
 export {
   Node,
   Edge,

@@ -187,6 +187,11 @@ public final class Transaction implements AutoCloseable {
         Native.nodeRemoveLabel(handle, nodeId, label);
     }
 
+    public List<Long> getNodesByLabel(String label) {
+        ensureActive();
+        return Database.toIdList(Native.getNodesByLabelTxn(handle, label));
+    }
+
     /** Sets a property on a node. A null value removes the property, as
      * Cypher's {@code SET n.x = null} does; removing one the node does not
      * have does nothing. (Up to 0.18.0 it stored the null.) */

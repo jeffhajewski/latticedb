@@ -20,8 +20,14 @@ pip install latticedb
 ```
 
 Requires Python 3.9+ and NumPy. The published wheels bundle the native library
-for Linux (x86_64, aarch64), macOS (x86_64, arm64) and Windows (x64, ARM64), so
-nothing else needs installing.
+for Linux (x86_64, aarch64), macOS (x86_64, arm64) and Windows (x64, ARM64),
+including the embedded CLI (`latticedb` and `python -m latticedb`), so you can run
+the MCP server and Studio directly without installing a separate binary:
+
+```bash
+uvx latticedb mcp ~/.agent/memory.ltdb --studio
+python -m latticedb studio social.ltdb --open
+```
 
 ## TypeScript / Node.js
 
@@ -30,8 +36,15 @@ npm install @hajewski/latticedb
 ```
 
 Requires Node.js 18+. The published package bundles the native library for Linux
-(x64, arm64), macOS (x64, arm64) and Windows (x64, arm64). Electron apps must unpack
-it from `app.asar`; see the
+(x64, arm64), macOS (x64, arm64) and Windows (x64, arm64), and exposes a
+`latticedb` binary entrypoint for zero-install CLI, MCP, and Studio execution:
+
+```bash
+npx @hajewski/latticedb mcp ~/.agent/memory.ltdb --studio
+npx @hajewski/latticedb studio social.ltdb --open
+```
+
+Electron apps must unpack the native library from `app.asar`; see the
 [TypeScript README](https://github.com/jeffhajewski/latticedb/blob/main/bindings/typescript/README.md#electron).
 
 ## Go and Java

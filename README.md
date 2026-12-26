@@ -38,7 +38,7 @@ The installer runs on Linux and macOS. On Windows, download the `.zip` archive f
 pip install latticedb
 ```
 
-Published wheels bundle `liblattice` for Linux (x86_64, aarch64), macOS (x86_64, arm64) and Windows (x64, ARM64). Source installs can also bundle a staged native library during wheel builds with `LATTICE_BUNDLE_LIB_DIR=/path/to/lib`.
+Published wheels bundle `liblattice` for Linux (x86_64, aarch64), macOS (x86_64, arm64) and Windows (x64, ARM64), including the full embedded CLI (`latticedb` / `python -m latticedb` / `uvx latticedb mcp memory.ltdb --studio`) with no separate binary download. Source installs can also bundle a staged native library during wheel builds with `LATTICE_BUNDLE_LIB_DIR=/path/to/lib`.
 
 **TypeScript / Node.js**
 
@@ -46,7 +46,7 @@ Published wheels bundle `liblattice` for Linux (x86_64, aarch64), macOS (x86_64,
 npm install @hajewski/latticedb
 ```
 
-The published package bundles `liblattice` for the same six platforms. Source checkouts can stage the native library into the package with `LATTICE_BUNDLE_LIB_DIR=/path/to/lib npm run bundle:native`.
+The published package bundles `liblattice` for the same six platforms and exposes the `latticedb` CLI binary directly (`npx @hajewski/latticedb mcp memory.ltdb --studio`, `npx @hajewski/latticedb studio knowledge.ltdb --open`). Source checkouts can stage the native library into the package with `LATTICE_BUNDLE_LIB_DIR=/path/to/lib npm run bundle:native`.
 
 Electron apps run the bindings in the main process and must unpack the native library from `app.asar`; see [Electron](bindings/typescript/README.md#electron).
 
@@ -323,8 +323,8 @@ See [Competitive Analysis](book/src/performance/competitive-analysis.md) and the
   file records the index, so reopening needs no vector options
 - Set, read and remove a node's vector from any binding, or from Cypher with
   `SET n.embedding = $vector` and `REMOVE n.embedding`
-- Built-in hash embeddings or HTTP client for Ollama/OpenAI
-- Bulk vector node insertion for fast ingestion
+- Built-in hash embeddings, offline `LocalEmbedder` adapters (`fastembed`, `sentence-transformers`, `@huggingface/transformers`, or custom batch callables), or HTTP client for Ollama/OpenAI
+- Multi-core wave-parallel HNSW bulk vector construction for large transactional vector ingestion
 
 **Full-Text Search**
 - BM25-ranked inverted index; words split by Unicode, lowercased and accent-folded, with English stop words dropped
@@ -348,11 +348,13 @@ See [Competitive Analysis](book/src/performance/competitive-analysis.md) and the
 - Single-file storage with write-ahead log for crash recovery, tested by cutting
   the power at every sync point of a simulated disk
 - Parallel multi-core in-process readers (`RwLock`) alongside a single serialized writer
-- Packed `LPR1` batch query FFI eliminating per-row/per-cell FFI round-trips across Python, TypeScript, Go, Java, and Swift, with non-blocking worker-thread query execution in Node.js
-- Scoped per-`(Label, property)` two-tier `VSQ8` + exact `f32` HNSW vector indexes alongside declarative `AutoEmbedder` pipelines
-- Forward-Push Local Personalized PageRank and one-call token-budgeted GraphRAG `retrieveContext` (plus Cypher `CALL db.retrieveContext`, `CALL algo.ppr`, `CALL algo.shortestPath`, and `CALL db.metrics`)
-- Instant Copy-on-Write in-memory database branching (`db.fork()`), structural `diff()`, and atomic ACID `mergeFork()`
-- Embedded `lattice studio` visual graph & GraphRAG workbench (with Prometheus `GET /metrics` and Slow-Query Flight Recorder) and zero-dependency `lattice mcp` server
+- Packed `LPR1` batch query FFI and single-call `batch_insert_nodes` / `batch_insert_edges` across Python, TypeScript, Go, Java, and Swift, with non-blocking worker-thread query execution in Node.js
+- Scoped per-`(Label, property)` two-tier `VSQ8` + exact `f32` HNSW vector indexes alongside declarative `AutoEmbedder` pipelines (with batched local inference via `LocalEmbedder`)
+- Forward-Push Local Personalized PageRank and one-call token-budgeted GraphRAG `retrieveContext` with Ebbinghaus recency time-decay (`recency_half_life_ms`) and numeric importance weighting (plus Cypher `CALL db.retrieveContext`, `CALL algo.ppr`, `CALL algo.shortestPath`, and `CALL db.metrics`)
+- Native 4-tier lexical & semantic entity resolution (`resolve_entity` / `resolveEntity` / `ResolveEntity` / `lattice_resolve_entity`) fusing folded exact lookup, recorded aliases, length-guarded Levenshtein fuzzy search, and HNSW vector similarity
+- Instant Copy-on-Write in-memory database branching (`db.fork()`), structural `diff()`, atomic ACID `mergeFork()`, and 3-way object-store snapshot rebasing (`SnapshotSession` / `sync_snapshot` / `syncSnapshot`)
+- Zero-dependency `AgentMemoryToolkit` in Python and TypeScript with OpenAI / Vercel AI SDK / LiteLLM JSON-Schema tool definitions and speculative CoW branch contexts
+- Embedded `lattice studio` visual graph & GraphRAG workbench and zero-dependency `lattice mcp` server—runnable together in one process (`lattice mcp memory.ltdb --studio`) and directly via `uvx latticedb` or `npx @hajewski/latticedb` with zero separate binary install
 - Built-in microsecond latency histograms, stream consumer-lag tracking, and `lattice metrics` CLI exporter
 - Reactive `ChangefeedWorker` in Python, TypeScript, Go, and Java with durable consumer offsets, atomic batch enrichment + checkpointing, and `ignore_properties` feedback-loop prevention
 - `lattice check` verifies page checksums plus two-tier `VSQ8`, `VOF1` overflow `f32`, and HNSW vector integrity; `lattice compact` upgrades older vector databases with a `VSQ8` hot tier online

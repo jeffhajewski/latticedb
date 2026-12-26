@@ -107,6 +107,39 @@ const vec = hashEmbed("hello world", 128);
 // Returns a Float32Array of length 128
 ```
 
+## Offline Local Embeddings (`LocalEmbedder`)
+
+For completely local, air-gapped semantic embeddings without running an external HTTP daemon, use `LocalEmbedder`. It adds **zero required package dependencies** and lazily loads local ONNX/PyTorch backends or wraps any custom single/batch embedding callback—automatically batching vector inference when paired with `AutoEmbedder`:
+
+**Python (`fastembed`, `sentence-transformers`, `hash`, or custom `batch_fn`):**
+```python
+from latticedb.embedding import LocalEmbedder
+
+# Lazy-loads fastembed (`pip install fastembed`), default BAAI/bge-small-en-v1.5 (384-d)
+embedder = LocalEmbedder(backend="fastembed")
+
+# Or wrap any custom batch callable:
+custom = LocalEmbedder(batch_fn=my_batch_encoder, dimensions=384, normalize=True)
+
+pipeline = db.auto_embed("Chunk", "text", embedder=embedder)
+pipeline.backfill()  # Embeds pending nodes in batch calls
+```
+
+**TypeScript (`@huggingface/transformers`, `hash`, or custom `batchFn`):**
+```typescript
+import { LocalEmbedder } from "@hajewski/latticedb/embedding";
+
+// Lazy-loads @huggingface/transformers (default Xenova/all-MiniLM-L6-v2)
+const embedder = new LocalEmbedder({ backend: "transformers" });
+
+const pipeline = await db.autoEmbed({
+  label: "Chunk",
+  sourceProperty: "text",
+  embedder,
+});
+await pipeline.backfill();
+```
+
 ## HTTP Embedding Client
 
 For production-quality semantic embeddings, use the HTTP client to connect to an embedding service.
@@ -213,9 +246,7 @@ nearest `k` over the whole database, use `vector_search`. See
 
 ## Batch Insert
 
-For bulk loading, `batch_insert_vectors` creates a node and stores its vector for
-every row in one call. It saves one binding call per node; each vector still goes
-into the HNSW index individually:
+For bulk loading, `batch_insert_vectors` creates every node in a single batched transaction pass and constructs the HNSW graph using multi-core wave-parallel beam search once the batch crosses the parallel wave threshold:
 
 ```python
 import numpy as np

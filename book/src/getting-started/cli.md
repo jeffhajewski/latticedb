@@ -1,7 +1,10 @@
 # The `lattice` Command
 
-Installing LatticeDB gives you a `lattice` command. It is the fastest way to create a
-database, poke around in one, and move data in and out — no code required.
+Installing LatticeDB gives you a `lattice` command—and installing the Python or
+TypeScript package (`pip install latticedb` / `npm install @hajewski/latticedb`)
+exposes the exact same native CLI as `latticedb`, `uvx latticedb`, or
+`npx @hajewski/latticedb` with no separate binary download. It is the fastest way
+to create a database, poke around in one, and move data in and out — no code required.
 
 Every command follows the same shape:
 
@@ -1058,20 +1061,37 @@ lattice count social.lattice --format=csv >> counts.csv
 
 ### Model Context Protocol Server (`lattice mcp`)
 
-`lattice mcp <path>` turns any single-file database into a zero-dependency MCP JSON-RPC 2.0 server over `stdio` (supporting both newline-delimited JSON and `Content-Length` framing). When opened in writable mode, `<path>` is created automatically if it does not exist yet:
+`lattice mcp <path>` turns any single-file database into a zero-dependency MCP JSON-RPC 2.0 server over `stdio` (supporting both newline-delimited JSON and `Content-Length` framing). When opened in writable mode, `<path>` is created automatically if it does not exist yet—and you can run it straight from `uvx` or `npx` without installing a standalone binary:
 
 ```json
 {
   "mcpServers": {
     "memory": {
-      "command": "lattice",
-      "args": ["mcp", "/Users/you/.agent/memory.ltdb"]
+      "command": "npx",
+      "args": ["-y", "@hajewski/latticedb", "mcp", "/Users/you/.agent/memory.ltdb", "--studio"]
     }
   }
 }
 ```
 
-Pass `--read-only` to expose only inspection and retrieval tools (`lattice_schema`, `lattice_query`, `lattice_search`, `lattice_recall`) while blocking mutations (`lattice_remember`, `lattice_link`, `lattice_forget`, and mutating Cypher statements).
+Or via Python's `uvx`:
+
+```json
+{
+  "mcpServers": {
+    "memory": {
+      "command": "uvx",
+      "args": ["latticedb", "mcp", "/Users/you/.agent/memory.ltdb", "--studio"]
+    }
+  }
+}
+```
+
+#### Co-Hosted Live Studio Inspection (`--studio` / `--studio-port=<port>`)
+
+Because LatticeDB uses a single-process file lock for writes, running a separate `lattice studio` process against a database owned by `lattice mcp` would normally conflict with the active writer lock. Passing `--studio` (default port `7474`) or `--studio-port=<port>` to `lattice mcp` co-hosts Lattice Studio on a background thread inside the **same process**, sharing a single database handle and reader-writer lock (`RwLock`) while logging Studio's URL to `stderr` so MCP JSON-RPC `stdout` stays clean. You can watch every `lattice_remember`, `lattice_resolve_entity`, `lattice_link`, and `lattice_recall` operation stream live onto the Studio graph canvas and SSE changefeed tape as your agent thinks.
+
+Pass `--read-only` to expose only inspection and retrieval tools (`lattice_schema`, `lattice_query`, `lattice_search`, `lattice_recall`, and read-only `lattice_resolve_entity`) while blocking mutations (`lattice_remember`, `lattice_link`, `lattice_forget`, `create_if_missing` entity creation, and mutating Cypher statements).
 
 ### Local Visual Workbench (`lattice studio`)
 
@@ -1120,7 +1140,7 @@ See [Observability and Metrics](../guides/observability.md) for Prometheus scrap
 | `schema <path>` | Show the shape of the data |
 | `count <path>` | Show node and edge totals |
 | `metrics <path>` | Export storage, buffer pool, WAL, stream lag, and latency metrics (`table`, `json`, `csv`, `prometheus`) |
-| `mcp <path>` | Run a zero-dependency Model Context Protocol (MCP) server over stdio |
+| `mcp <path>` | Run a zero-dependency MCP server over stdio (`--studio` / `--studio-port=<n>` co-hosts Studio live) |
 | `studio <path>` | Launch the embedded local visual graph, Cypher, GraphRAG, and Prometheus `/metrics` inspector |
 | `update` | Update your LatticeDB installation |
 | `version` | Print the version and file format version |

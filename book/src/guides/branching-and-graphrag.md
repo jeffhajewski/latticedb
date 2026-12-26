@@ -8,7 +8,8 @@ Pure vector search retrieves disconnected chunks without structural context, whi
 
 1. **Hybrid Seed Extraction**: Searches BM25/fuzzy full-text indexes and global or scoped HNSW vector indexes (or generates a deterministic `hashEmbed` vector when no external embedding vector is supplied), then fuses candidate ranks via Reciprocal Rank Fusion (`RRF`).
 2. **Forward-Push Local Personalized PageRank (Andersen-Chung-Lang)**: Spreads activation outward from seed nodes in sub-millisecond time while touching only the local neighborhood—optionally dampening high-degree hubs (`penalize_hubs = true`) and filtering temporal validity windows (`valid_from` / `valid_to` via `active_only` or point-in-time `as_of_ms`).
-3. **Token-Budgeted Subgraph Assembly**: Packs the highest-scoring entities and their induced connecting relationships into an LLM-ready prompt block bounded by `max_tokens`.
+3. **Ebbinghaus Recency Time-Decay & Importance Boosting**: Optionally multiplies PPR activation scores by exponential recency decay $0.5^{\Delta t / t_{1/2}}$ (`recency_half_life_ms`, `reference_time_ms`, `recency_property`—falling back automatically across `updated_at`, `valid_from`, `created_at`, and `timestamp`) and numeric importance boosting $1 + w \cdot \max(0, \text{prop})$ (`importance_property`, `importance_weight`).
+4. **Token-Budgeted Subgraph Assembly**: Packs the highest-scoring entities and their induced connecting relationships into an LLM-ready prompt block bounded by `max_tokens`.
 
 ### Python
 
@@ -20,6 +21,9 @@ ctx = db.retrieve_context(
     max_nodes=20,
     max_tokens=1500,
     penalize_hubs=True,
+    recency_half_life_ms=7 * 86_400_000,  # 7-day half-life
+    importance_property="importance",
+    importance_weight=0.5,
 )
 print(ctx.text)
 print(f"{len(ctx.nodes)} nodes, {len(ctx.edges)} edges, ~{ctx.estimated_tokens} tokens")
@@ -34,7 +38,10 @@ CALL db.retrieveContext("spreading activation", {
   maxHops: 2,
   maxNodes: 15,
   maxTokens: 1500,
-  useHashEmbed: true
+  useHashEmbed: true,
+  recencyHalfLifeMs: 604800000,
+  importanceProperty: "importance",
+  importanceWeight: 0.5
 })
 YIELD rank, node, score, hop, isSeed, estimatedTokens
 RETURN rank, node.title AS title, score, hop, isSeed
@@ -105,7 +112,50 @@ embedder = db.auto_embed(
 embedder.drain()  # or embedder.start() / embedder.stop() for background sync
 ```
 
-## Zero-Dependency `lattice mcp` and `lattice studio`
+## Semantic & Lexical Entity Resolution (`resolve_entity` / `resolveEntity`)
 
-- **`lattice mcp <path> [--read-only]`**: Exposes any `.ltdb` file over stdio as a Model Context Protocol (MCP) JSON-RPC 2.0 server with Cypher query execution, hybrid search, schema inspection, and temporal agent memory tools (`lattice_remember`, `lattice_recall`, `lattice_link`, `lattice_forget`).
-- **`lattice studio <path> [--port=7474] [--open]`**: Launches the embedded visual property-graph workbench, Cypher `EXPLAIN`/`PROFILE` pipeline viewer, interactive GraphRAG Context Lab, Schema & Index Search Bench, real-time SSE changefeed tape, and Prometheus `/metrics` observability console.
+Long-lived agents often extract surface variants (`"Postgres"`, `"Postgre-SQL"`, `"PostgrSQL"`, `"PostgreSQL"`) that fracture a knowledge graph into disconnected duplicate islands. LatticeDB builds 4-tier entity resolution directly into ACID transactions:
+
+1. **Exact & Folded Lookup**: Matches canonical `name` (utilizing ordered property indexes when declared) and alphanumeric case-folded forms (`"Postgre-SQL"` $\rightarrow$ `"PostgreSQL"`).
+2. **Alias Array Lookup**: Checks recorded surface forms on `aliases` (`List[str]`).
+3. **Length-Guarded Levenshtein Fuzzy Match**: Queries the FTS fuzzy dictionary with short-acronym guards so `"PostgrSQL"` resolves to `"PostgreSQL"` without falsely merging `"Go"` and `"Do"`.
+4. **Scoped HNSW Semantic Match**: Compares an optional embedding vector (or `use_hash_embed`) against `max_vector_distance`.
+
+When `record_alias=True` and a fuzzy or semantic match succeeds, the new surface form is appended to `aliases` atomically; when no tier matches and `create_if_missing=True`, the canonical entity node is created in the same call:
+
+```python
+with db.write() as txn:
+    pg = txn.resolve_entity("Entity", "PostgreSQL")       # created=True
+    hit = txn.resolve_entity("Entity", "PostgrSQL")       # match_kind="fuzzy", node_id == pg.node_id
+    lt = txn.resolve_entity("Entity", "LatticeDB")
+    txn.batch_insert_edges([
+        {"source_id": lt.node_id, "target_id": pg.node_id, "edge_type": "BENCHMARKED_AGAINST"}
+    ])
+    txn.commit()
+```
+
+## Agent Memory Toolkit & 3-Way Object-Store Snapshot Sync
+
+Both the Python (`latticedb.AgentMemoryToolkit`, `SnapshotSession`, `sync_snapshot`) and TypeScript (`createAgentMemoryToolkit`, `SnapshotSession`, `syncSnapshot`) SDKs ship zero-dependency helpers for tool-calling agents and serverless snapshot storage:
+
+```python
+from latticedb import AgentMemoryToolkit, Database, sync_snapshot
+from latticedb.embedding import LocalEmbedder
+
+with Database("agent.ltdb", create=True) as db:
+    memory = AgentMemoryToolkit(db, embedder=LocalEmbedder(backend="hash", dimensions=64))
+    memory.remember(
+        "LatticeDB co-hosts Studio inside the MCP process via --studio",
+        entities=["LatticeDB", "Lattice Studio"],
+        importance=2.0,
+    )
+    tools = memory.openai_tools()  # Ready for OpenAI / LiteLLM / LangChain tool calling
+    ctx = memory.recall("How do I inspect MCP live?", max_tokens=1000)
+```
+
+For serverless workers storing `.ltdb` snapshots in S3, Cloudflare R2, or GCS with `ETag` / `If-Match` preconditions, `SnapshotSession` opens remote bytes zero-copy (`deserialize(..., copy=False)`), forks a Copy-on-Write working branch carrying the ancestor `fork_horizon`, and automatically performs a 3-way `merge_fork` rebase if another worker updates the bucket concurrently (`sync_snapshot` / `syncSnapshot`).
+
+## Zero-Dependency `lattice mcp` and Co-Hosted `lattice studio`
+
+- **`lattice mcp <path> [--read-only] [--studio] [--studio-port=7474]`**: Exposes any `.ltdb` file over stdio as a Model Context Protocol (MCP) JSON-RPC 2.0 server with Cypher query execution, hybrid search, schema inspection, semantic entity resolution (`lattice_resolve_entity`), and temporal/recency-aware agent memory tools (`lattice_remember`, `lattice_recall`, `lattice_link`, `lattice_forget`). Passing `--studio` co-hosts Lattice Studio on a background thread sharing the exact same single-writer database handle (`stderr` logs only, keeping JSON-RPC `stdout` untouched). Runnable with zero separate binary install via `uvx latticedb mcp memory.ltdb --studio` or `npx @hajewski/latticedb mcp memory.ltdb --studio`.
+- **`lattice studio <path> [--port=7474] [--open]`**: Launches the embedded visual property-graph workbench, Cypher `EXPLAIN`/`PROFILE` pipeline viewer, interactive GraphRAG Context Lab (with recency decay & importance controls), Schema & Index Search Bench, real-time SSE changefeed tape, and Prometheus `/metrics` observability console.

@@ -206,10 +206,27 @@ pub const SemanticAnalyzer = struct {
                 .call_subquery => |sq| self.analyzeCallSubquery(sq),
                 .call => |c| {
                     for (c.arguments) |arg| self.analyzeExpression(arg);
+                    const maybe_proc = procedures.Procedure.find(c.procedure);
                     if (c.yields) |items| {
-                        for (items) |item| self.registerVariable(item.alias orelse item.column, .alias, item.location);
+                        for (items) |item| {
+                            const kind: VariableKind = if (maybe_proc) |p| switch (p.columnEntityKind(item.column)) {
+                                .node => .node,
+                                .edge => .edge,
+                                .scalar => .alias,
+                            } else .alias;
+                            self.registerVariable(item.alias orelse item.column, kind, item.location);
+                        }
                     } else if (c.yield_all) {
-                        if (procedures.Procedure.find(c.procedure)) |p| for (p.columns()) |column| self.registerVariable(column, .alias, c.location);
+                        if (maybe_proc) |p| {
+                            for (p.columns()) |column| {
+                                const kind: VariableKind = switch (p.columnEntityKind(column)) {
+                                    .node => .node,
+                                    .edge => .edge,
+                                    .scalar => .alias,
+                                };
+                                self.registerVariable(column, kind, c.location);
+                            }
+                        }
                     }
                 },
             }

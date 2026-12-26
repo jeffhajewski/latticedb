@@ -1,71 +1,90 @@
-//! Built-in procedures for `CALL name() [YIELD ...]`: what the database's
-//! schema-free catalog holds. Each answers with rows of strings, sorted so
-//! that the answer does not depend on storage order.
+//! Built-in procedures for `CALL name(...) [YIELD ...]`:
 //!
-//! - `db.labels()`: `label`, every node label in use.
-//! - `db.relationshipTypes()`: `relationshipType`, every relationship type
-//!   in use.
-//! - `db.propertyKeys()`: `propertyKey`, every property key some node or
-//!   relationship has. This reads every node and relationship.
-//! - `db.indexes()`: `type` (`property`, `fulltext`, or `vector`),
-//!   `entityType` (`NODE` or `RELATIONSHIP`), `labelOrType`, `property`,
-//!   `encoding`: every declared property, full-text, and vector index. A
-//!   property index's encoding is `ordered_dense` (a label's, created by this
-//!   release), `ordered` (a relationship type's), or `digest` (created by
-//!   0.16.0: equality only until `lattice compact --upgrade-indexes` rebuilds
-//!   it); a full-text index's is `fulltext`; a vector index's is
-//!   `hnsw_sq8_f32` (two-tier hot SQ8 + exact f32) or `hnsw_f32`.
+//! Catalog & Observability:
+//! - `db.labels()` -> `label`
+//! - `db.relationshipTypes()` -> `relationshipType`
+//! - `db.propertyKeys()` -> `propertyKey`
+//! - `db.indexes()` -> `type`, `entityType`, `labelOrType`, `property`, `encoding`
+//! - `db.metrics()` -> `name`, `category`, `value`
 //!
-//! Only listing procedures exist; searching is done with `@@` and `<=>` in
-//! WHERE.
+//! Graph Algorithms & GraphRAG Context Retrieval:
+//! - `algo.ppr(seeds[, options])` -> `node`, `nodeId`, `score`, `hop`, `isSeed`
+//! - `algo.shortestPath(source, target[, options])` -> `step`, `node`, `nodeId`, `edge`, `edgeId`, `relationshipType`
+//! - `db.retrieveContext(queryText[, options])` -> `rank`, `node`, `nodeId`, `score`, `hop`, `isSeed`, `renderedText`, `estimatedTokens`
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+const ast = @import("../ast.zig");
 const executor = @import("../executor.zig");
 const Operator = executor.Operator;
 const OperatorError = executor.OperatorError;
 const Row = executor.Row;
+const SlotValue = executor.SlotValue;
 const ExecutionContext = executor.ExecutionContext;
-const MAX_SLOTS = executor.MAX_SLOTS;
+
+const expression_mod = @import("../expression.zig");
+const ExpressionEvaluator = expression_mod.ExpressionEvaluator;
+const EvalResult = expression_mod.EvalResult;
+const EvalError = expression_mod.EvalError;
+
+const core_types = @import("../../core/types.zig");
+const NodeId = core_types.NodeId;
+const EdgeId = core_types.EdgeId;
 
 const database_mod = @import("../../storage/database.zig");
 const Database = database_mod.Database;
 const property_index_mod = @import("../../graph/property_index.zig");
 const fts_catalog_mod = @import("../../fts/catalog.zig");
 const symbols = @import("../../graph/symbols.zig");
+const context_mod = @import("../../graph/context.zig");
 const expand_ops = @import("expand.zig");
 
 /// The procedures a query can CALL, their names and columns.
 pub const Procedure = @import("../procedures.zig").Procedure;
 
+const AnswerRows = std.ArrayList([]const SlotValue);
+
 /// Calls a procedure for each input row and passes on the input row once per
 /// row of the procedure's answer, with the columns asked for in their slots.
-/// The answer is the same for every input row, so it is computed once.
+/// Zero-argument catalog/metrics procedures compute once and reuse their rows;
+/// parameterized graph/GraphRAG procedures evaluate arguments per input row.
 pub const ProcedureCall = struct {
     input: Operator,
     procedure: Procedure,
+    arguments: []const *ast.Expression,
     /// For each column of the procedure, the slot it goes to, or null when
     /// it was not asked for.
     column_slots: []const ?u8,
     database: *Database,
     allocator: Allocator,
+    evaluator: ExpressionEvaluator,
 
-    answer: ?[]const []const []const u8 = null,
+    static_answer: ?[]const []const SlotValue = null,
+    row_answer: []const []const SlotValue = &.{},
     current: ?*Row = null,
     index: usize = 0,
     output_row: ?*Row = null,
 
     const Self = @This();
 
-    pub fn init(allocator: Allocator, input: Operator, procedure: Procedure, column_slots: []const ?u8, database: *Database) !*Self {
+    pub fn init(
+        allocator: Allocator,
+        input: Operator,
+        procedure: Procedure,
+        arguments: []const *ast.Expression,
+        column_slots: []const ?u8,
+        database: *Database,
+    ) !*Self {
         const self = try allocator.create(Self);
         self.* = .{
             .input = input,
             .procedure = procedure,
+            .arguments = arguments,
             .column_slots = column_slots,
             .database = database,
             .allocator = allocator,
+            .evaluator = ExpressionEvaluator.init(allocator),
         };
         return self;
     }
@@ -85,65 +104,113 @@ pub const ProcedureCall = struct {
         const self: *Self = @ptrCast(@alignCast(ptr));
         self.output_row = ctx.allocRow() catch return OperatorError.OutOfMemory;
         self.current = null;
+        self.static_answer = null;
+        self.row_answer = &.{};
+        self.index = 0;
         try self.input.open(ctx);
     }
 
     fn next(ptr: *anyopaque, ctx: *ExecutionContext) OperatorError!?*Row {
         const self: *Self = @ptrCast(@alignCast(ptr));
         const out = self.output_row orelse return OperatorError.NotInitialized;
-        const answer = self.answer orelse blk: {
-            const computed = try self.compute(ctx);
-            self.answer = computed;
-            break :blk computed;
-        };
+
         while (true) {
             const input_row = self.current orelse blk: {
                 const row = try self.input.next(ctx) orelse return null;
                 self.current = row;
                 self.index = 0;
+                if (self.arguments.len == 0) {
+                    if (self.static_answer == null) {
+                        self.static_answer = try self.computeForRow(row, ctx);
+                    }
+                    self.row_answer = self.static_answer.?;
+                } else {
+                    self.row_answer = try self.computeForRow(row, ctx);
+                }
                 break :blk row;
             };
-            if (self.index >= answer.len) {
+
+            if (self.index >= self.row_answer.len) {
                 self.current = null;
                 continue;
             }
-            const values = answer[self.index];
+            const values = self.row_answer[self.index];
             self.index += 1;
             out.* = input_row.*;
             for (self.column_slots, values) |slot, value| {
                 const s = slot orelse continue;
-                out.setSlot(s, .{ .property = .{ .string_val = value } });
+                out.setSlot(s, value);
             }
             return out;
         }
     }
 
-    const Rows = std.ArrayList([]const []const u8);
+    fn evalArg(self: *Self, idx: usize, row: *const Row, ctx: *ExecutionContext) OperatorError!EvalResult {
+        return self.evaluator.evaluate(self.arguments[idx], row, ctx) catch |err| switch (err) {
+            EvalError.OutOfMemory => OperatorError.OutOfMemory,
+            EvalError.StorageError => OperatorError.StorageError,
+            EvalError.TypeError => OperatorError.TypeError,
+            EvalError.UnboundVariable => OperatorError.UnboundVariable,
+            EvalError.PropertyNotFound => OperatorError.PropertyNotFound,
+            else => OperatorError.EvaluationError,
+        };
+    }
 
-    fn compute(self: *Self, ctx: *ExecutionContext) OperatorError![]const []const []const u8 {
-        var rows: Rows = .empty;
+    fn computeForRow(self: *Self, row: *const Row, ctx: *ExecutionContext) OperatorError![]const []const SlotValue {
+        var rows: AnswerRows = .empty;
         switch (self.procedure) {
             .labels => {
                 const labels = self.database.getAllLabels() catch |err| return ctx.storageFailure(err, "listing the labels for db.labels()", .{});
                 defer self.database.freeLabelInfos(labels);
-                for (labels) |info| try self.addRow(&rows, &.{info.name});
+                for (labels) |info| try self.addStringRow(&rows, &.{info.name});
+                const items = rows.toOwnedSlice(self.allocator) catch return OperatorError.OutOfMemory;
+                std.mem.sort([]const SlotValue, items, {}, stringRowLessThan);
+                return items;
             },
             .relationship_types => {
                 const types = self.database.getAllEdgeTypes() catch |err| return ctx.storageFailure(err, "listing the relationship types for db.relationshipTypes()", .{});
                 defer self.database.freeEdgeTypeInfos(types);
-                for (types) |info| try self.addRow(&rows, &.{info.name});
+                for (types) |info| try self.addStringRow(&rows, &.{info.name});
+                const items = rows.toOwnedSlice(self.allocator) catch return OperatorError.OutOfMemory;
+                std.mem.sort([]const SlotValue, items, {}, stringRowLessThan);
+                return items;
             },
-            .property_keys => try self.propertyKeys(ctx, &rows),
-            .indexes => try self.indexes(ctx, &rows),
+            .property_keys => {
+                try self.propertyKeys(ctx, &rows);
+                const items = rows.toOwnedSlice(self.allocator) catch return OperatorError.OutOfMemory;
+                std.mem.sort([]const SlotValue, items, {}, stringRowLessThan);
+                return items;
+            },
+            .indexes => {
+                try self.indexes(ctx, &rows);
+                const items = rows.toOwnedSlice(self.allocator) catch return OperatorError.OutOfMemory;
+                std.mem.sort([]const SlotValue, items, {}, stringRowLessThan);
+                return items;
+            },
+            .metrics => {
+                try self.computeMetrics(ctx, &rows);
+                return rows.toOwnedSlice(self.allocator) catch return OperatorError.OutOfMemory;
+            },
+            .ppr => {
+                try self.computePpr(row, ctx, &rows);
+                return rows.toOwnedSlice(self.allocator) catch return OperatorError.OutOfMemory;
+            },
+            .shortest_path => {
+                try self.computeShortestPath(row, ctx, &rows);
+                return rows.toOwnedSlice(self.allocator) catch return OperatorError.OutOfMemory;
+            },
+            .retrieve_context => {
+                try self.computeRetrieveContext(row, ctx, &rows);
+                return rows.toOwnedSlice(self.allocator) catch return OperatorError.OutOfMemory;
+            },
         }
-        const items = rows.toOwnedSlice(self.allocator) catch return OperatorError.OutOfMemory;
-        std.mem.sort([]const []const u8, items, {}, rowLessThan);
-        return items;
     }
 
-    fn rowLessThan(_: void, a: []const []const u8, b: []const []const u8) bool {
+    fn stringRowLessThan(_: void, a: []const SlotValue, b: []const SlotValue) bool {
         for (a, b) |x, y| {
-            switch (std.mem.order(u8, x, y)) {
+            const sx = if (x == .property and x.property == .string_val) x.property.string_val else "";
+            const sy = if (y == .property and y.property == .string_val) y.property.string_val else "";
+            switch (std.mem.order(u8, sx, sy)) {
                 .lt => return true,
                 .gt => return false,
                 .eq => {},
@@ -152,27 +219,35 @@ pub const ProcedureCall = struct {
         return false;
     }
 
-    fn addRow(self: *Self, rows: *Rows, values: []const []const u8) OperatorError!void {
-        const row = self.allocator.alloc([]const u8, values.len) catch return OperatorError.OutOfMemory;
-        for (values, row) |v, *r| r.* = self.allocator.dupe(u8, v) catch return OperatorError.OutOfMemory;
+    fn addSlotRow(self: *Self, rows: *AnswerRows, values: []const SlotValue) OperatorError!void {
+        const duped = self.allocator.dupe(SlotValue, values) catch return OperatorError.OutOfMemory;
+        rows.append(self.allocator, duped) catch return OperatorError.OutOfMemory;
+    }
+
+    fn addStringRow(self: *Self, rows: *AnswerRows, values: []const []const u8) OperatorError!void {
+        const row = self.allocator.alloc(SlotValue, values.len) catch return OperatorError.OutOfMemory;
+        for (values, row) |v, *r| {
+            const copy = self.allocator.dupe(u8, v) catch return OperatorError.OutOfMemory;
+            r.* = .{ .property = .{ .string_val = copy } };
+        }
         rows.append(self.allocator, row) catch return OperatorError.OutOfMemory;
     }
 
-    fn addSymbolRow(self: *Self, ctx: *ExecutionContext, rows: *Rows, prefix: []const []const u8, ids: []const symbols.SymbolId) OperatorError!void {
-        var values: [4][]const u8 = undefined;
+    fn addSymbolRow(self: *Self, ctx: *ExecutionContext, rows: *AnswerRows, prefix: []const []const u8, ids: []const symbols.SymbolId) OperatorError!void {
+        var values: [5][]const u8 = undefined;
         for (prefix, 0..) |p, i| values[i] = p;
-        var resolved: [4]?[]const u8 = .{ null, null, null, null };
+        var resolved: [5]?[]const u8 = .{ null, null, null, null, null };
         defer for (resolved) |r| if (r) |s| self.database.symbol_table.freeString(s);
         for (ids, prefix.len..) |id, i| {
             const s = self.database.symbol_table.resolve(id) catch |err| return ctx.storageFailure(err, "reading the name of symbol {d}", .{id});
             resolved[i] = s;
             values[i] = s;
         }
-        try self.addRow(rows, values[0 .. prefix.len + ids.len]);
+        try self.addStringRow(rows, values[0 .. prefix.len + ids.len]);
     }
 
     /// Every key some node or relationship has, from reading them all.
-    fn propertyKeys(self: *Self, ctx: *ExecutionContext, rows: *Rows) OperatorError!void {
+    fn propertyKeys(self: *Self, ctx: *ExecutionContext, rows: *AnswerRows) OperatorError!void {
         const db = self.database;
         var seen = std.AutoHashMap(symbols.SymbolId, void).init(self.allocator);
         defer seen.deinit();
@@ -197,7 +272,7 @@ pub const ProcedureCall = struct {
     }
 
     /// Every declared property, full-text, and vector index.
-    fn indexes(self: *Self, ctx: *ExecutionContext, rows: *Rows) OperatorError!void {
+    fn indexes(self: *Self, ctx: *ExecutionContext, rows: *AnswerRows) OperatorError!void {
         const db = self.database;
         if (db.property_index) |*index| {
             inline for (.{ property_index_mod.EntityKind.node, property_index_mod.EntityKind.edge }) |kind| {
@@ -222,7 +297,7 @@ pub const ProcedureCall = struct {
         }
         if (db.vector_storage) |*vs| {
             const encoding: []const u8 = if (vs.hasSq8()) "hnsw_sq8_f32" else "hnsw_f32";
-            try self.addRow(rows, &.{ "vector", "NODE", "*", "embedding", encoding });
+            try self.addStringRow(rows, &.{ "vector", "NODE", "*", "embedding", encoding });
         }
         for (db.scoped_vector_indexes.items) |inst| {
             const encoding: []const u8 = if (inst.vector_storage.hasSq8()) "hnsw_sq8_f32" else "hnsw_f32";
@@ -233,7 +308,7 @@ pub const ProcedureCall = struct {
     fn addIndexRow(
         self: *Self,
         ctx: *ExecutionContext,
-        rows: *Rows,
+        rows: *AnswerRows,
         index_type: []const u8,
         node: bool,
         scope_id: symbols.SymbolId,
@@ -245,11 +320,595 @@ pub const ProcedureCall = struct {
         defer db.symbol_table.freeString(scope);
         const property = db.symbol_table.resolve(property_id) catch |err| return ctx.storageFailure(err, "reading the name of symbol {d}", .{property_id});
         defer db.symbol_table.freeString(property);
-        try self.addRow(rows, &.{ index_type, entityName(node), scope, property, encoding });
+        try self.addStringRow(rows, &.{ index_type, entityName(node), scope, property, encoding });
     }
 
     fn entityName(node: bool) []const u8 {
         return if (node) "NODE" else "RELATIONSHIP";
+    }
+
+    // ========================================================================
+    // CALL db.metrics()
+    // ========================================================================
+
+    fn addMetricInt(self: *Self, rows: *AnswerRows, name_str: []const u8, cat_str: []const u8, val: u64) OperatorError!void {
+        const n_copy = self.allocator.dupe(u8, name_str) catch return OperatorError.OutOfMemory;
+        const c_copy = self.allocator.dupe(u8, cat_str) catch return OperatorError.OutOfMemory;
+        const signed: i64 = if (val > std.math.maxInt(i64)) std.math.maxInt(i64) else @intCast(val);
+        try self.addSlotRow(rows, &.{
+            .{ .property = .{ .string_val = n_copy } },
+            .{ .property = .{ .string_val = c_copy } },
+            .{ .property = .{ .int_val = signed } },
+        });
+    }
+
+    fn addMetricFloat(self: *Self, rows: *AnswerRows, name_str: []const u8, cat_str: []const u8, val: f64) OperatorError!void {
+        const n_copy = self.allocator.dupe(u8, name_str) catch return OperatorError.OutOfMemory;
+        const c_copy = self.allocator.dupe(u8, cat_str) catch return OperatorError.OutOfMemory;
+        try self.addSlotRow(rows, &.{
+            .{ .property = .{ .string_val = n_copy } },
+            .{ .property = .{ .string_val = c_copy } },
+            .{ .property = .{ .float_val = val } },
+        });
+    }
+
+    fn computeMetrics(self: *Self, ctx: *ExecutionContext, rows: *AnswerRows) OperatorError!void {
+        const db = self.database;
+        const bp = db.buffer_pool.metricsSnapshot();
+        const qc = db.queryCacheStats();
+        const page_size: u64 = db.page_manager.getPageSize();
+        const pages_total: u64 = db.page_manager.pageCount();
+        const file_bytes: u64 = db.page_manager.file.size() catch (pages_total * page_size);
+        const cf = db.changefeedStatus() catch Database.ChangefeedStatus{
+            .retention = db.changefeed_retention,
+            .oldest_sequence = null,
+            .last_sequence = 0,
+        };
+
+        // Graph
+        try self.addMetricInt(rows, "nodes", "graph", db.nodeCount());
+        try self.addMetricInt(rows, "edges", "graph", db.edgeCount());
+
+        // Storage
+        try self.addMetricInt(rows, "page_size_bytes", "storage", page_size);
+        try self.addMetricInt(rows, "pages_total", "storage", pages_total);
+        try self.addMetricInt(rows, "file_size_bytes", "storage", file_bytes);
+        try self.addMetricInt(rows, "disk_reads_total", "storage", db.page_manager.disk_reads.load(.monotonic));
+        try self.addMetricInt(rows, "disk_writes_total", "storage", db.page_manager.disk_writes.load(.monotonic));
+        try self.addMetricInt(rows, "disk_syncs_total", "storage", db.page_manager.disk_syncs.load(.monotonic));
+        try self.addMetricInt(rows, "pages_allocated_total", "storage", db.page_manager.pages_allocated.load(.monotonic));
+        try self.addMetricInt(rows, "pages_freed_total", "storage", db.page_manager.pages_freed.load(.monotonic));
+
+        // Buffer Pool
+        try self.addMetricInt(rows, "capacity_frames", "buffer_pool", bp.capacity_frames);
+        try self.addMetricInt(rows, "resident_frames", "buffer_pool", bp.resident_frames);
+        try self.addMetricInt(rows, "pinned_frames", "buffer_pool", bp.pinned_frames);
+        try self.addMetricInt(rows, "dirty_frames", "buffer_pool", bp.dirty_frames);
+        try self.addMetricInt(rows, "overflow_frames", "buffer_pool", bp.overflow_frames);
+        try self.addMetricInt(rows, "hits_total", "buffer_pool", bp.hits_total);
+        try self.addMetricInt(rows, "misses_total", "buffer_pool", bp.misses_total);
+        try self.addMetricFloat(rows, "hit_ratio", "buffer_pool", bp.hit_ratio);
+        try self.addMetricInt(rows, "evictions_total", "buffer_pool", bp.evictions_total);
+        try self.addMetricInt(rows, "cold_recycles_total", "buffer_pool", bp.cold_recycles_total);
+        try self.addMetricInt(rows, "flushes_total", "buffer_pool", bp.flushes_total);
+        try self.addMetricInt(rows, "pages_flushed_total", "buffer_pool", bp.pages_flushed_total);
+
+        // WAL & Durability
+        try self.addMetricInt(rows, "wal_enabled", "wal", @intFromBool(db.wal != null));
+        try self.addMetricInt(rows, "wal_frames", "wal", if (db.wal) |*w| w.header.frame_count else 0);
+        try self.addMetricInt(rows, "wal_current_lsn", "wal", if (db.wal) |*w| w.getCurrentLsn() else 0);
+        try self.addMetricInt(rows, "wal_records_appended_total", "wal", if (db.wal) |*w| w.records_appended.load(.monotonic) else 0);
+        try self.addMetricInt(rows, "wal_syncs_total", "wal", if (db.wal) |*w| w.syncs.load(.monotonic) else 0);
+        try self.addMetricInt(rows, "checkpoints_total", "wal", db.metrics.checkpoints_total.load(.monotonic));
+        try self.addMetricInt(rows, "backups_total", "wal", db.metrics.backups_total.load(.monotonic));
+        try self.addMetricInt(rows, "forks_total", "wal", db.metrics.forks_total.load(.monotonic));
+
+        // Transactions
+        try self.addMetricInt(rows, "active_readers", "transactions", db.metrics.active_readers.load(.monotonic));
+        try self.addMetricInt(rows, "active_writer", "transactions", db.metrics.active_writers.load(.monotonic));
+        try self.addMetricInt(rows, "committed_total", "transactions", db.metrics.txns_committed_total.load(.monotonic));
+        try self.addMetricInt(rows, "aborted_total", "transactions", db.metrics.txns_aborted_total.load(.monotonic));
+        try self.addMetricInt(rows, "conflicted_total", "transactions", db.metrics.txns_conflicted_total.load(.monotonic));
+
+        // Queries & Retrieval
+        try self.addMetricInt(rows, "queries_total", "queries", db.metrics.queries_total.load(.monotonic));
+        try self.addMetricInt(rows, "queries_read_total", "queries", db.metrics.queries_read_total.load(.monotonic));
+        try self.addMetricInt(rows, "queries_write_total", "queries", db.metrics.queries_write_total.load(.monotonic));
+        try self.addMetricInt(rows, "queries_failed_total", "queries", db.metrics.queries_failed_total.load(.monotonic));
+        try self.addMetricInt(rows, "queries_slow_total", "queries", db.metrics.slow_queries.total_recorded.load(.monotonic));
+        try self.addMetricInt(rows, "cache_entries", "queries", qc.entries);
+        try self.addMetricInt(rows, "cache_hits_total", "queries", qc.hits);
+        try self.addMetricInt(rows, "cache_misses_total", "queries", qc.misses);
+        try self.addMetricInt(rows, "vector_searches_total", "queries", db.metrics.vector_searches_total.load(.monotonic));
+        try self.addMetricInt(rows, "fts_searches_total", "queries", db.metrics.fts_searches_total.load(.monotonic));
+        try self.addMetricInt(rows, "ppr_runs_total", "queries", db.metrics.ppr_runs_total.load(.monotonic));
+        try self.addMetricInt(rows, "context_retrievals_total", "queries", db.metrics.context_retrievals_total.load(.monotonic));
+
+        // Latencies
+        const q_snap = db.metrics.query_latency.snapshot();
+        try self.addMetricFloat(rows, "query_p50_us", "latency_us", q_snap.p50_us);
+        try self.addMetricFloat(rows, "query_p95_us", "latency_us", q_snap.p95_us);
+        try self.addMetricFloat(rows, "query_p99_us", "latency_us", q_snap.p99_us);
+        try self.addMetricFloat(rows, "query_max_us", "latency_us", q_snap.max_us);
+
+        // Streams
+        try self.addMetricInt(rows, "changefeed_last_sequence", "streams", cf.last_sequence);
+        try self.addMetricInt(rows, "changefeed_oldest_sequence", "streams", cf.oldest_sequence orelse 0);
+
+        const lags = db.collectConsumerLag(self.allocator) catch |err| return ctx.storageFailure(err, "scanning consumer offsets for db.metrics()", .{});
+        defer Database.freeConsumerLag(self.allocator, lags);
+        for (lags) |lag_entry| {
+            const metric_name = std.fmt.allocPrint(self.allocator, "consumer_lag:{s}:{s}", .{ lag_entry.stream, lag_entry.consumer }) catch return OperatorError.OutOfMemory;
+            try self.addMetricInt(rows, metric_name, "streams", lag_entry.lag);
+        }
+    }
+
+    // ========================================================================
+    // Option & Seed Parsing Helpers
+    // ========================================================================
+
+    fn mapLookup(entries: []const EvalResult.MapEntry, key_a: []const u8, key_b: []const u8) ?EvalResult {
+        for (entries) |entry| {
+            if (std.ascii.eqlIgnoreCase(entry.key, key_a) or (key_b.len > 0 and std.ascii.eqlIgnoreCase(entry.key, key_b))) {
+                return entry.value;
+            }
+        }
+        return null;
+    }
+
+    fn extractNodeId(val: EvalResult, ctx: *ExecutionContext, loc: ast.SourceLocation, what: []const u8) OperatorError!?NodeId {
+        return switch (val) {
+            .null_val => null,
+            .node_ref => |nid| nid,
+            .int_val => |id| {
+                if (id < 0) return ctx.fail(OperatorError.TypeError, loc, "{s} requires a non-negative node id, got {d}", .{ what, id });
+                return @intCast(id);
+            },
+            else => ctx.fail(OperatorError.TypeError, loc, "{s} expects a node or integer node id", .{what}),
+        };
+    }
+
+    fn extractFloat(val: EvalResult) ?f64 {
+        return switch (val) {
+            .float_val => |f| f,
+            .int_val => |i| @floatFromInt(i),
+            else => null,
+        };
+    }
+
+    fn extractInt(val: EvalResult) ?i64 {
+        return switch (val) {
+            .int_val => |i| i,
+            .float_val => |f| expression_mod.floatToInt(f),
+            else => null,
+        };
+    }
+
+    // ========================================================================
+    // CALL algo.ppr(seeds[, options])
+    // ========================================================================
+
+    fn appendPprSeedFromVal(
+        self: *Self,
+        seeds: *std.ArrayList(context_mod.PprSeed),
+        val: EvalResult,
+        ctx: *ExecutionContext,
+        loc: ast.SourceLocation,
+    ) OperatorError!void {
+        switch (val) {
+            .null_val => {},
+            .node_ref => |nid| seeds.append(self.allocator, .{ .node_id = nid, .weight = 1.0 }) catch return OperatorError.OutOfMemory,
+            .int_val => |id| {
+                if (id < 0) return ctx.fail(OperatorError.TypeError, loc, "algo.ppr() seed node id must be non-negative, got {d}", .{id});
+                seeds.append(self.allocator, .{ .node_id = @intCast(id), .weight = 1.0 }) catch return OperatorError.OutOfMemory;
+            },
+            .map_val => |entries| {
+                const n_val = mapLookup(entries, "node", "node_id") orelse mapLookup(entries, "nodeId", "id") orelse {
+                    return ctx.fail(OperatorError.TypeError, loc, "algo.ppr() seed map requires a `node` or `nodeId` key", .{});
+                };
+                const nid = (try extractNodeId(n_val, ctx, loc, "algo.ppr() seed")) orelse return;
+                var weight: f64 = 1.0;
+                if (mapLookup(entries, "weight", "")) |w_val| {
+                    weight = extractFloat(w_val) orelse return ctx.fail(OperatorError.TypeError, loc, "algo.ppr() seed `weight` must be a number", .{});
+                }
+                seeds.append(self.allocator, .{ .node_id = nid, .weight = weight }) catch return OperatorError.OutOfMemory;
+            },
+            else => return ctx.fail(OperatorError.TypeError, loc, "algo.ppr() seeds must be a node, integer id, seed map, or list of seeds", .{}),
+        }
+    }
+
+    fn computePpr(self: *Self, row: *const Row, ctx: *ExecutionContext, rows: *AnswerRows) OperatorError!void {
+        const seeds_val = try self.evalArg(0, row, ctx);
+        const seeds_loc = self.arguments[0].getLocation();
+
+        var seeds: std.ArrayList(context_mod.PprSeed) = .empty;
+        switch (seeds_val) {
+            .null_val => return,
+            .list_val => |items| {
+                for (items) |item| try self.appendPprSeedFromVal(&seeds, item, ctx, seeds_loc);
+            },
+            else => try self.appendPprSeedFromVal(&seeds, seeds_val, ctx, seeds_loc),
+        }
+        if (seeds.items.len == 0) return;
+
+        var opts = context_mod.PprOptions{};
+        if (self.arguments.len >= 2) {
+            const opts_val = try self.evalArg(1, row, ctx);
+            if (opts_val != .null_val) {
+                if (opts_val != .map_val) {
+                    return ctx.fail(OperatorError.TypeError, self.arguments[1].getLocation(), "algo.ppr() options must be a map", .{});
+                }
+                const entries = opts_val.map_val;
+                if (mapLookup(entries, "damping", "")) |v| {
+                    if (extractFloat(v)) |f| opts.damping = f;
+                }
+                if (mapLookup(entries, "epsilon", "")) |v| {
+                    if (extractFloat(v)) |f| opts.epsilon = f;
+                }
+                if (mapLookup(entries, "max_hops", "maxHops")) |v| {
+                    if (extractInt(v)) |i| opts.max_hops = @intCast(std.math.clamp(i, 0, std.math.maxInt(u16)));
+                }
+                if (mapLookup(entries, "max_results", "maxResults") orelse mapLookup(entries, "limit", "")) |v| {
+                    if (extractInt(v)) |i| opts.max_results = @intCast(std.math.clamp(i, 0, 100_000));
+                }
+                if (mapLookup(entries, "max_pushes", "maxPushes")) |v| {
+                    if (extractInt(v)) |i| opts.max_pushes = @intCast(std.math.clamp(i, 1, 10_000_000));
+                }
+                if (mapLookup(entries, "penalize_hubs", "penalizeHubs")) |v| {
+                    if (v == .bool_val) opts.penalize_hubs = v.bool_val;
+                }
+                if (mapLookup(entries, "active_only", "activeOnly")) |v| {
+                    if (v == .bool_val) opts.active_only = v.bool_val;
+                }
+                if (mapLookup(entries, "as_of_ms", "asOfMs")) |v| {
+                    if (extractInt(v)) |i| opts.as_of_ms = i;
+                }
+            }
+        }
+
+        const ranked = self.database.personalizedPageRankInTxn(self.allocator, ctx.txn, seeds.items, opts) catch |err| {
+            return ctx.storageFailure(err, "running algo.ppr()", .{});
+        };
+        defer self.allocator.free(ranked);
+
+        for (ranked) |item| {
+            try self.addSlotRow(rows, &.{
+                .{ .node_ref = item.node_id },
+                .{ .property = .{ .int_val = @intCast(item.node_id) } },
+                .{ .property = .{ .float_val = item.score } },
+                .{ .property = .{ .int_val = item.hop } },
+                .{ .property = .{ .bool_val = item.is_seed } },
+            });
+        }
+    }
+
+    // ========================================================================
+    // CALL algo.shortestPath(source, target[, options])
+    // ========================================================================
+
+    const PathDir = enum { outgoing, incoming, both };
+
+    fn computeShortestPath(self: *Self, row: *const Row, ctx: *ExecutionContext, rows: *AnswerRows) OperatorError!void {
+        const src_val = try self.evalArg(0, row, ctx);
+        const dst_val = try self.evalArg(1, row, ctx);
+
+        const source_id = (try extractNodeId(src_val, ctx, self.arguments[0].getLocation(), "algo.shortestPath() source")) orelse return;
+        const target_id = (try extractNodeId(dst_val, ctx, self.arguments[1].getLocation(), "algo.shortestPath() target")) orelse return;
+
+        var max_hops: usize = 16;
+        var dir: PathDir = .outgoing;
+        var filter_types = false;
+        var allowed_types: std.ArrayList(symbols.SymbolId) = .empty;
+
+        if (self.arguments.len >= 3) {
+            const opts_val = try self.evalArg(2, row, ctx);
+            if (opts_val != .null_val) {
+                const loc = self.arguments[2].getLocation();
+                if (opts_val != .map_val) {
+                    return ctx.fail(OperatorError.TypeError, loc, "algo.shortestPath() options must be a map", .{});
+                }
+                const entries = opts_val.map_val;
+                if (mapLookup(entries, "max_hops", "maxHops")) |v| {
+                    if (extractInt(v)) |i| max_hops = @intCast(std.math.clamp(i, 0, 256));
+                }
+                if (mapLookup(entries, "direction", "")) |v| {
+                    if (v == .string_val) {
+                        if (std.ascii.eqlIgnoreCase(v.string_val, "outgoing") or std.ascii.eqlIgnoreCase(v.string_val, "out")) {
+                            dir = .outgoing;
+                        } else if (std.ascii.eqlIgnoreCase(v.string_val, "incoming") or std.ascii.eqlIgnoreCase(v.string_val, "in")) {
+                            dir = .incoming;
+                        } else if (std.ascii.eqlIgnoreCase(v.string_val, "both") or std.ascii.eqlIgnoreCase(v.string_val, "undirected")) {
+                            dir = .both;
+                        } else {
+                            return ctx.fail(OperatorError.TypeError, loc, "algo.shortestPath() direction must be 'outgoing', 'incoming', or 'both'", .{});
+                        }
+                    }
+                }
+                if (mapLookup(entries, "relationship_types", "relationshipTypes") orelse mapLookup(entries, "types", "type")) |v| {
+                    switch (v) {
+                        .null_val => {},
+                        .string_val => |s| {
+                            filter_types = true;
+                            if (self.database.symbol_table.lookup(s) catch null) |sid| {
+                                allowed_types.append(self.allocator, sid) catch return OperatorError.OutOfMemory;
+                            }
+                        },
+                        .list_val => |list| {
+                            filter_types = true;
+                            for (list) |elem| {
+                                if (elem == .string_val) {
+                                    if (self.database.symbol_table.lookup(elem.string_val) catch null) |sid| {
+                                        allowed_types.append(self.allocator, sid) catch return OperatorError.OutOfMemory;
+                                    }
+                                }
+                            }
+                        },
+                        else => return ctx.fail(OperatorError.TypeError, loc, "algo.shortestPath() relationship_types must be a string or list of strings", .{}),
+                    }
+                }
+            }
+        }
+
+        const db = self.database;
+        const src_visible = db.nodeVisibleInTxn(ctx.txn, source_id) catch |err| return ctx.storageFailure(err, "checking source node in algo.shortestPath()", .{});
+        if (!src_visible) return;
+        const dst_visible = db.nodeVisibleInTxn(ctx.txn, target_id) catch |err| return ctx.storageFailure(err, "checking target node in algo.shortestPath()", .{});
+        if (!dst_visible) return;
+
+        if (source_id == target_id) {
+            try self.addSlotRow(rows, &.{
+                .{ .property = .{ .int_val = 0 } },
+                .{ .node_ref = source_id },
+                .{ .property = .{ .int_val = @intCast(source_id) } },
+                .{ .property = .{ .null_val = {} } },
+                .{ .property = .{ .null_val = {} } },
+                .{ .property = .{ .null_val = {} } },
+            });
+            return;
+        }
+
+        if (max_hops == 0 or (filter_types and allowed_types.items.len == 0)) return;
+
+        const StepParent = struct {
+            prev_node: NodeId,
+            edge_id: EdgeId,
+            edge_type: symbols.SymbolId,
+            depth: usize,
+        };
+
+        var parents = std.AutoHashMap(NodeId, StepParent).init(self.allocator);
+        defer parents.deinit();
+        var visited = std.AutoHashMap(NodeId, void).init(self.allocator);
+        defer visited.deinit();
+        visited.put(source_id, {}) catch return OperatorError.OutOfMemory;
+
+        var queue: std.ArrayList(NodeId) = .empty;
+        queue.append(self.allocator, source_id) catch return OperatorError.OutOfMemory;
+        var q_head: usize = 0;
+        var found = false;
+
+        const typeAllowed = struct {
+            fn ok(do_filter: bool, allowed: []const symbols.SymbolId, candidate: symbols.SymbolId) bool {
+                if (!do_filter) return true;
+                for (allowed) |s| if (s == candidate) return true;
+                return false;
+            }
+        }.ok;
+
+        bfs: while (q_head < queue.items.len) : (q_head += 1) {
+            const cur = queue.items[q_head];
+            const cur_depth: usize = if (cur == source_id) 0 else parents.get(cur).?.depth;
+            if (cur_depth >= max_hops) continue;
+
+            if (dir == .outgoing or dir == .both) {
+                const out_refs = db.getOutgoingEdgeRefsInTxn(ctx.txn, cur) catch |err| return ctx.storageFailure(err, "expanding outgoing edges in algo.shortestPath()", .{});
+                defer db.allocator.free(out_refs);
+                for (out_refs) |ref| {
+                    if (!typeAllowed(filter_types, allowed_types.items, ref.edge_type)) continue;
+                    const nb = ref.target;
+                    if (visited.contains(nb)) continue;
+                    if (!(db.nodeVisibleInTxn(ctx.txn, nb) catch false)) continue;
+                    visited.put(nb, {}) catch return OperatorError.OutOfMemory;
+                    parents.put(nb, .{
+                        .prev_node = cur,
+                        .edge_id = ref.id,
+                        .edge_type = ref.edge_type,
+                        .depth = cur_depth + 1,
+                    }) catch return OperatorError.OutOfMemory;
+                    if (nb == target_id) {
+                        found = true;
+                        break :bfs;
+                    }
+                    queue.append(self.allocator, nb) catch return OperatorError.OutOfMemory;
+                }
+            }
+
+            if (dir == .incoming or dir == .both) {
+                const in_refs = db.getIncomingEdgeRefsInTxn(ctx.txn, cur) catch |err| return ctx.storageFailure(err, "expanding incoming edges in algo.shortestPath()", .{});
+                defer db.allocator.free(in_refs);
+                for (in_refs) |ref| {
+                    if (!typeAllowed(filter_types, allowed_types.items, ref.edge_type)) continue;
+                    const nb = ref.source;
+                    if (visited.contains(nb)) continue;
+                    if (!(db.nodeVisibleInTxn(ctx.txn, nb) catch false)) continue;
+                    visited.put(nb, {}) catch return OperatorError.OutOfMemory;
+                    parents.put(nb, .{
+                        .prev_node = cur,
+                        .edge_id = ref.id,
+                        .edge_type = ref.edge_type,
+                        .depth = cur_depth + 1,
+                    }) catch return OperatorError.OutOfMemory;
+                    if (nb == target_id) {
+                        found = true;
+                        break :bfs;
+                    }
+                    queue.append(self.allocator, nb) catch return OperatorError.OutOfMemory;
+                }
+            }
+        }
+
+        if (!found) return;
+
+        const total_steps = parents.get(target_id).?.depth;
+        var chain_nodes = self.allocator.alloc(NodeId, total_steps + 1) catch return OperatorError.OutOfMemory;
+        var chain_edges = self.allocator.alloc(EdgeId, total_steps + 1) catch return OperatorError.OutOfMemory;
+        var chain_types = self.allocator.alloc(symbols.SymbolId, total_steps + 1) catch return OperatorError.OutOfMemory;
+
+        var walk = target_id;
+        var pos = total_steps;
+        while (pos > 0) : (pos -= 1) {
+            const p = parents.get(walk).?;
+            chain_nodes[pos] = walk;
+            chain_edges[pos] = p.edge_id;
+            chain_types[pos] = p.edge_type;
+            walk = p.prev_node;
+        }
+        chain_nodes[0] = source_id;
+
+        try self.addSlotRow(rows, &.{
+            .{ .property = .{ .int_val = 0 } },
+            .{ .node_ref = source_id },
+            .{ .property = .{ .int_val = @intCast(source_id) } },
+            .{ .property = .{ .null_val = {} } },
+            .{ .property = .{ .null_val = {} } },
+            .{ .property = .{ .null_val = {} } },
+        });
+
+        var step_idx: usize = 1;
+        while (step_idx <= total_steps) : (step_idx += 1) {
+            const resolved = db.symbol_table.resolve(chain_types[step_idx]) catch |err| return ctx.storageFailure(err, "resolving edge type in algo.shortestPath()", .{});
+            defer db.symbol_table.freeString(resolved);
+            const type_copy = self.allocator.dupe(u8, resolved) catch return OperatorError.OutOfMemory;
+
+            try self.addSlotRow(rows, &.{
+                .{ .property = .{ .int_val = @intCast(step_idx) } },
+                .{ .node_ref = chain_nodes[step_idx] },
+                .{ .property = .{ .int_val = @intCast(chain_nodes[step_idx]) } },
+                .{ .edge_ref = chain_edges[step_idx] },
+                .{ .property = .{ .int_val = @intCast(chain_edges[step_idx]) } },
+                .{ .property = .{ .string_val = type_copy } },
+            });
+        }
+    }
+
+    // ========================================================================
+    // CALL db.retrieveContext(queryText[, options])
+    // ========================================================================
+
+    fn computeRetrieveContext(self: *Self, row: *const Row, ctx: *ExecutionContext, rows: *AnswerRows) OperatorError!void {
+        const q_val = try self.evalArg(0, row, ctx);
+        var opts = context_mod.ContextOptions{};
+        switch (q_val) {
+            .null_val => opts.query_text = null,
+            .string_val => |s| opts.query_text = s,
+            else => return ctx.fail(OperatorError.TypeError, self.arguments[0].getLocation(), "db.retrieveContext() queryText must be a string or null", .{}),
+        }
+
+        var seed_ids: std.ArrayList(NodeId) = .empty;
+        var vec_buf: std.ArrayList(f32) = .empty;
+
+        if (self.arguments.len >= 2) {
+            const opts_val = try self.evalArg(1, row, ctx);
+            if (opts_val != .null_val) {
+                const loc = self.arguments[1].getLocation();
+                if (opts_val != .map_val) {
+                    return ctx.fail(OperatorError.TypeError, loc, "db.retrieveContext() options must be a map", .{});
+                }
+                const entries = opts_val.map_val;
+                if (mapLookup(entries, "max_nodes", "maxNodes")) |v| {
+                    if (extractInt(v)) |i| opts.max_nodes = @intCast(std.math.clamp(i, 1, 10_000));
+                }
+                if (mapLookup(entries, "max_tokens", "maxTokens")) |v| {
+                    if (extractInt(v)) |i| opts.max_tokens = @intCast(std.math.clamp(i, 1, 1_000_000));
+                }
+                if (mapLookup(entries, "max_hops", "maxHops")) |v| {
+                    if (extractInt(v)) |i| opts.max_hops = @intCast(std.math.clamp(i, 0, std.math.maxInt(u16)));
+                }
+                if (mapLookup(entries, "damping", "")) |v| {
+                    if (extractFloat(v)) |f| opts.damping = f;
+                }
+                if (mapLookup(entries, "epsilon", "")) |v| {
+                    if (extractFloat(v)) |f| opts.epsilon = f;
+                }
+                if (mapLookup(entries, "penalize_hubs", "penalizeHubs")) |v| {
+                    if (v == .bool_val) opts.penalize_hubs = v.bool_val;
+                }
+                if (mapLookup(entries, "use_hash_embed", "useHashEmbed")) |v| {
+                    if (v == .bool_val) opts.use_hash_embed = v.bool_val;
+                }
+                if (mapLookup(entries, "active_only", "activeOnly")) |v| {
+                    if (v == .bool_val) opts.active_only = v.bool_val;
+                }
+                if (mapLookup(entries, "as_of_ms", "asOfMs")) |v| {
+                    if (extractInt(v)) |i| opts.as_of_ms = i;
+                }
+                if (mapLookup(entries, "fts_label", "ftsLabel")) |v| {
+                    if (v == .string_val) opts.fts_label = v.string_val;
+                }
+                if (mapLookup(entries, "fts_property", "ftsProperty")) |v| {
+                    if (v == .string_val) opts.fts_property = v.string_val;
+                }
+                if (mapLookup(entries, "vector_label", "vectorLabel")) |v| {
+                    if (v == .string_val) opts.vector_label = v.string_val;
+                }
+                if (mapLookup(entries, "vector_property", "vectorProperty")) |v| {
+                    if (v == .string_val) opts.vector_property = v.string_val;
+                }
+                if (mapLookup(entries, "query_vector", "queryVector")) |v| {
+                    switch (v) {
+                        .vector_val => |vec| opts.query_vector = vec,
+                        .list_val => |list| {
+                            for (list) |elem| {
+                                const f = extractFloat(elem) orelse return ctx.fail(OperatorError.TypeError, loc, "db.retrieveContext() query_vector elements must be numbers", .{});
+                                vec_buf.append(self.allocator, @floatCast(f)) catch return OperatorError.OutOfMemory;
+                            }
+                            opts.query_vector = vec_buf.items;
+                        },
+                        .null_val => {},
+                        else => return ctx.fail(OperatorError.TypeError, loc, "db.retrieveContext() query_vector must be a list of numbers", .{}),
+                    }
+                }
+                if (mapLookup(entries, "seed_node_ids", "seedNodeIds") orelse mapLookup(entries, "seeds", "")) |v| {
+                    switch (v) {
+                        .null_val => {},
+                        .list_val => |list| {
+                            for (list) |elem| {
+                                if (try extractNodeId(elem, ctx, loc, "db.retrieveContext() seeds")) |nid| {
+                                    seed_ids.append(self.allocator, nid) catch return OperatorError.OutOfMemory;
+                                }
+                            }
+                        },
+                        else => {
+                            if (try extractNodeId(v, ctx, loc, "db.retrieveContext() seeds")) |nid| {
+                                seed_ids.append(self.allocator, nid) catch return OperatorError.OutOfMemory;
+                            }
+                        },
+                    }
+                }
+            }
+        }
+        opts.seed_node_ids = seed_ids.items;
+
+        var res = self.database.retrieveContextInTxn(self.allocator, ctx.txn, opts) catch |err| {
+            return ctx.storageFailure(err, "running db.retrieveContext()", .{});
+        };
+        defer res.deinit();
+
+        const rendered_copy = self.allocator.dupe(u8, res.rendered_text) catch return OperatorError.OutOfMemory;
+        const est_tokens: i64 = @intCast(res.estimated_tokens);
+
+        for (res.nodes, 0..) |item, idx| {
+            try self.addSlotRow(rows, &.{
+                .{ .property = .{ .int_val = @intCast(idx + 1) } },
+                .{ .node_ref = item.node_id },
+                .{ .property = .{ .int_val = @intCast(item.node_id) } },
+                .{ .property = .{ .float_val = item.score } },
+                .{ .property = .{ .int_val = item.hop } },
+                .{ .property = .{ .bool_val = item.is_seed } },
+                .{ .property = .{ .string_val = rendered_copy } },
+                .{ .property = .{ .int_val = est_tokens } },
+            });
+        }
     }
 
     fn close(ptr: *anyopaque, ctx: *ExecutionContext) void {
@@ -266,5 +925,9 @@ pub const ProcedureCall = struct {
 
 test "procedures are found by name in any case" {
     try std.testing.expectEqual(Procedure.labels, Procedure.find("DB.LABELS").?);
+    try std.testing.expectEqual(Procedure.metrics, Procedure.find("db.metrics").?);
+    try std.testing.expectEqual(Procedure.ppr, Procedure.find("ALGO.PPR").?);
+    try std.testing.expectEqual(Procedure.shortest_path, Procedure.find("algo.shortestpath").?);
+    try std.testing.expectEqual(Procedure.retrieve_context, Procedure.find("db.retrievecontext").?);
     try std.testing.expect(Procedure.find("db.nope") == null);
 }

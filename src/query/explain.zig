@@ -459,7 +459,10 @@ fn describeOperator(
     if (castOp(procedure_ops.ProcedureCall, op)) |pc| {
         return .{
             .name = "ProcedureCall",
-            .details = try std.fmt.allocPrint(arena, "CALL {s}()", .{pc.procedure.name()}),
+            .details = try std.fmt.allocPrint(arena, "CALL {s}({s})", .{
+                pc.procedure.name(),
+                if (pc.arguments.len > 0) "..." else "",
+            }),
         };
     }
 

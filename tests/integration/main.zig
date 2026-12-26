@@ -45,6 +45,7 @@ const context_retrieval_test = @import("context_retrieval_test.zig");
 const fork_test = @import("fork_test.zig");
 const studio_test = @import("studio_test.zig");
 const metrics_test = @import("metrics_test.zig");
+const procedure_algo_test = @import("procedure_algo_test.zig");
 
 // Re-export tests from all modules
 test {
@@ -111,6 +112,7 @@ test {
     _ = fork_test;
     _ = studio_test;
     _ = metrics_test;
+    _ = procedure_algo_test;
 }
 
 test "integration test runner initialized" {

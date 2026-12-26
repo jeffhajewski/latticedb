@@ -1,24 +1,73 @@
-//! The built-in procedures `CALL` can run, by name, with the columns of
-//! their rows. Kept apart from the operator that runs them so that the
-//! parser can know the columns `YIELD *` brings into scope.
+//! The built-in procedures `CALL` can run, by name, with their argument
+//! bounds and output column schemas. Kept apart from the operator that runs
+//! them so the parser and semantic analyzer know the columns `YIELD *` and
+//! `YIELD ...` bring into scope (and which columns are graph entities).
 
 const std = @import("std");
+
+pub const ColumnEntityKind = enum {
+    scalar,
+    node,
+    edge,
+};
 
 pub const Procedure = enum {
     labels,
     relationship_types,
     property_keys,
     indexes,
+    metrics,
+    ppr,
+    shortest_path,
+    retrieve_context,
 
-    pub const all = [_]Procedure{ .labels, .relationship_types, .property_keys, .indexes };
+    pub const all = [_]Procedure{
+        .labels,
+        .relationship_types,
+        .property_keys,
+        .indexes,
+        .metrics,
+        .ppr,
+        .shortest_path,
+        .retrieve_context,
+    };
 
-    /// The name it is called by.
+    /// The dotted procedure name used in `CALL`.
     pub fn name(self: Procedure) []const u8 {
         return switch (self) {
             .labels => "db.labels",
             .relationship_types => "db.relationshipTypes",
             .property_keys => "db.propertyKeys",
             .indexes => "db.indexes",
+            .metrics => "db.metrics",
+            .ppr => "algo.ppr",
+            .shortest_path => "algo.shortestPath",
+            .retrieve_context => "db.retrieveContext",
+        };
+    }
+
+    pub fn minArgs(self: Procedure) usize {
+        return switch (self) {
+            .labels, .relationship_types, .property_keys, .indexes, .metrics => 0,
+            .ppr, .retrieve_context => 1,
+            .shortest_path => 2,
+        };
+    }
+
+    pub fn maxArgs(self: Procedure) usize {
+        return switch (self) {
+            .labels, .relationship_types, .property_keys, .indexes, .metrics => 0,
+            .ppr, .retrieve_context => 2,
+            .shortest_path => 3,
+        };
+    }
+
+    pub fn signature(self: Procedure) []const u8 {
+        return switch (self) {
+            .labels, .relationship_types, .property_keys, .indexes, .metrics => "()",
+            .ppr => "(seeds[, options])",
+            .shortest_path => "(source, target[, options])",
+            .retrieve_context => "(queryText[, options])",
         };
     }
 
@@ -29,6 +78,24 @@ pub const Procedure = enum {
             .relationship_types => &.{"relationshipType"},
             .property_keys => &.{"propertyKey"},
             .indexes => &.{ "type", "entityType", "labelOrType", "property", "encoding" },
+            .metrics => &.{ "name", "category", "value" },
+            .ppr => &.{ "node", "nodeId", "score", "hop", "isSeed" },
+            .shortest_path => &.{ "step", "node", "nodeId", "edge", "edgeId", "relationshipType" },
+            .retrieve_context => &.{ "rank", "node", "nodeId", "score", "hop", "isSeed", "renderedText", "estimatedTokens" },
+        };
+    }
+
+    /// Entity kind for column `col_name` so `YIELD node` / `YIELD edge` binds as a real graph entity.
+    pub fn columnEntityKind(self: Procedure, col_name: []const u8) ColumnEntityKind {
+        return switch (self) {
+            .ppr, .retrieve_context => if (std.mem.eql(u8, col_name, "node")) .node else .scalar,
+            .shortest_path => if (std.mem.eql(u8, col_name, "node"))
+                .node
+            else if (std.mem.eql(u8, col_name, "edge"))
+                .edge
+            else
+                .scalar,
+            else => .scalar,
         };
     }
 

@@ -1157,15 +1157,25 @@ pub const QueryPlanner = struct {
         return null;
     }
 
-    /// Plan `CALL procedure() [YIELD ...]`: each input row once per row of the
+    /// Plan `CALL procedure(...) [YIELD ...]`: each input row once per row of the
     /// procedure's answer, with the yielded columns bound as variables.
     fn planCall(self: *Self, call: *const ast.CallClause, input: Operator, standalone: bool) PlannerError!Operator {
         const procedure = procedure_ops.Procedure.find(call.procedure) orelse {
-            self.setPlanDetail("Unknown procedure '{s}'; the procedures are db.labels(), db.relationshipTypes(), db.propertyKeys() and db.indexes()", .{call.procedure});
+            self.setPlanDetail(
+                "Unknown procedure '{s}'; the procedures are db.labels(), db.relationshipTypes(), db.propertyKeys(), db.indexes(), db.metrics(), db.retrieveContext(), algo.ppr() and algo.shortestPath()",
+                .{call.procedure},
+            );
             return PlannerError.InvalidQuery;
         };
-        if (call.arguments.len > 0) {
+        if (procedure.maxArgs() == 0 and call.arguments.len > 0) {
             self.setPlanDetail("{s}() takes no arguments", .{procedure.name()});
+            return PlannerError.InvalidQuery;
+        }
+        if (call.arguments.len < procedure.minArgs() or call.arguments.len > procedure.maxArgs()) {
+            self.setPlanDetail(
+                "{s}{s} expects {d}..{d} argument(s), got {d}",
+                .{ procedure.name(), procedure.signature(), procedure.minArgs(), procedure.maxArgs(), call.arguments.len },
+            );
             return PlannerError.InvalidQuery;
         }
         if (!standalone and call.yield_all) {
@@ -1197,7 +1207,12 @@ pub const QueryPlanner = struct {
                 }
                 const name = item.alias orelse item.column;
                 const slot = try self.allocateNamedSlot(name);
-                try self.bindVariable(name, slot, .alias);
+                const var_kind: semantic.VariableKind = switch (procedure.columnEntityKind(item.column)) {
+                    .node => .node,
+                    .edge => .edge,
+                    .scalar => .alias,
+                };
+                try self.bindVariable(name, slot, var_kind);
                 slots[index] = slot;
                 names[count] = name;
                 order[count] = slot;
@@ -1206,7 +1221,12 @@ pub const QueryPlanner = struct {
         } else {
             for (columns, 0..) |column, i| {
                 const slot = try self.allocateNamedSlot(column);
-                try self.bindVariable(column, slot, .alias);
+                const var_kind: semantic.VariableKind = switch (procedure.columnEntityKind(column)) {
+                    .node => .node,
+                    .edge => .edge,
+                    .scalar => .alias,
+                };
+                try self.bindVariable(column, slot, var_kind);
                 slots[i] = slot;
                 names[count] = column;
                 order[count] = slot;
@@ -1225,7 +1245,7 @@ pub const QueryPlanner = struct {
         }
 
         const database = self.storage.database orelse return PlannerError.MissingStorage;
-        const op = procedure_ops.ProcedureCall.init(self.allocator, input, procedure, slots, database) catch
+        const op = procedure_ops.ProcedureCall.init(self.allocator, input, procedure, call.arguments, slots, database) catch
             return PlannerError.OutOfMemory;
         return op.operator();
     }
@@ -1236,6 +1256,10 @@ pub const QueryPlanner = struct {
             .relationship_types => "`relationshipType`",
             .property_keys => "`propertyKey`",
             .indexes => "`type`, `entityType`, `labelOrType`, `property` and `encoding`",
+            .metrics => "`name`, `category` and `value`",
+            .ppr => "`node`, `nodeId`, `score`, `hop` and `isSeed`",
+            .shortest_path => "`step`, `node`, `nodeId`, `edge`, `edgeId` and `relationshipType`",
+            .retrieve_context => "`rank`, `node`, `nodeId`, `score`, `hop`, `isSeed`, `renderedText` and `estimatedTokens`",
         };
     }
 

@@ -437,6 +437,23 @@ pub fn handleHttpRequest(
                 .body = studio_html,
             };
         }
+        if (std.mem.eql(u8, path, "/metrics")) {
+            state.rwlock.lockShared();
+            defer state.rwlock.unlockShared();
+            const prom = try state.db.formatMetricsPrometheus(allocator);
+            return .{
+                .status_code = 200,
+                .status_text = "OK",
+                .content_type = "text/plain; version=0.0.4; charset=utf-8",
+                .body = prom,
+            };
+        }
+        if (std.mem.eql(u8, path, "/api/metrics")) {
+            state.rwlock.lockShared();
+            defer state.rwlock.unlockShared();
+            const json = try state.db.formatMetricsJson(allocator);
+            return .{ .body = json };
+        }
         if (std.mem.eql(u8, path, "/api/info")) {
             return try handleGetInfo(allocator, state);
         }
@@ -482,6 +499,9 @@ pub fn handleHttpRequest(
         }
         if (std.mem.eql(u8, path, "/api/maintenance")) {
             return try handlePostMaintenance(allocator, state, body);
+        }
+        if (std.mem.eql(u8, path, "/api/metrics")) {
+            return try handlePostMetrics(allocator, state, body);
         }
         return jsonError(allocator, 404, "Not Found", "Unknown POST endpoint");
     }
@@ -1763,6 +1783,39 @@ fn handlePostMaintenance(allocator: Allocator, state: *StudioState, body: []cons
     return jsonError(allocator, 400, "Bad Request", "Unknown maintenance action");
 }
 
+fn handlePostMetrics(allocator: Allocator, state: *StudioState, body: []const u8) !HttpResponse {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
+        return jsonError(allocator, 400, "Bad Request", "Invalid JSON body");
+    };
+    if (parsed.value != .object) return jsonError(allocator, 400, "Bad Request", "Body must be a JSON object");
+    const obj = parsed.value.object;
+    const action = optNonEmptyString(obj, "action") orelse return jsonError(allocator, 400, "Bad Request", "Missing metrics action");
+
+    state.rwlock.lockShared();
+    defer state.rwlock.unlockShared();
+
+    if (std.mem.eql(u8, action, "reset")) {
+        state.db.resetMetrics();
+        return .{ .body = "{\"ok\":true,\"action\":\"reset\"}" };
+    }
+    if (std.mem.eql(u8, action, "clear_slow_queries")) {
+        state.db.clearSlowQueries();
+        return .{ .body = "{\"ok\":true,\"action\":\"clear_slow_queries\"}" };
+    }
+    if (std.mem.eql(u8, action, "set_slow_threshold_us")) {
+        const val = obj.get("threshold_us") orelse return jsonError(allocator, 400, "Bad Request", "Missing threshold_us");
+        const raw_i64 = jsonToI64(val) orelse return jsonError(allocator, 400, "Bad Request", "threshold_us must be a non-negative integer");
+        if (raw_i64 < 0) return jsonError(allocator, 400, "Bad Request", "threshold_us must not be negative");
+        const threshold_us: u64 = @intCast(raw_i64);
+        state.db.setSlowQueryThresholdUs(threshold_us);
+        var out = mcp.JsonBuf.init(allocator);
+        try out.print("{{\"ok\":true,\"action\":\"set_slow_threshold_us\",\"threshold_us\":{d}}}", .{threshold_us});
+        return .{ .body = try out.toOwnedSlice() };
+    }
+
+    return jsonError(allocator, 400, "Bad Request", "Unknown metrics action");
+}
+
 // ============================================================================
 // Query String & JSON Value Helpers
 // ============================================================================
@@ -1932,6 +1985,36 @@ test "studio router: serves UI, CRUD, Cypher subgraph projection, shortest path,
     );
     try std.testing.expectEqual(@as(u16, 200), ctx_resp.status_code);
     try std.testing.expect(std.mem.indexOf(u8, ctx_resp.body, "Two-Tier HNSW") != null);
+
+    // 5b. Observability endpoints: Prometheus /metrics, JSON /api/metrics, and slow-query flight recorder controls
+    const set_slow = try handleHttpRequest(
+        a,
+        &state,
+        "POST",
+        "/api/metrics",
+        "{\"action\":\"set_slow_threshold_us\",\"threshold_us\":0}",
+    );
+    try std.testing.expectEqual(@as(u16, 200), set_slow.status_code);
+
+    _ = try handleHttpRequest(
+        a,
+        &state,
+        "POST",
+        "/api/query",
+        "{\"cypher\":\"CALL db.metrics() YIELD name, category, value RETURN name, value LIMIT 5\",\"mode\":\"run\"}",
+    );
+
+    const prom_resp = try handleHttpRequest(a, &state, "GET", "/metrics", "");
+    try std.testing.expectEqual(@as(u16, 200), prom_resp.status_code);
+    try std.testing.expectEqualStrings("text/plain; version=0.0.4; charset=utf-8", prom_resp.content_type);
+    try std.testing.expect(std.mem.indexOf(u8, prom_resp.body, "lattice_graph_nodes 2") != null);
+
+    const metrics_json = try handleHttpRequest(a, &state, "GET", "/api/metrics", "");
+    try std.testing.expectEqual(@as(u16, 200), metrics_json.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, metrics_json.body, "\"slow_queries\":[{") != null);
+
+    const clear_slow = try handleHttpRequest(a, &state, "POST", "/api/metrics", "{\"action\":\"clear_slow_queries\"}");
+    try std.testing.expectEqual(@as(u16, 200), clear_slow.status_code);
 
     // 6. Read-only guard rejects mutating queries and node writes with 403
     var ro_state = StudioState.init(allocator, db, ":memory:", true);

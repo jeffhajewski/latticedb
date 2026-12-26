@@ -173,6 +173,37 @@ test "studio cli: serves embedded UI and HTTP API over loopback TCP in writable 
         defer allocator.free(ctx);
         try std.testing.expect(std.mem.indexOf(u8, ctx, "Copy-on-Write Forking") != null);
 
+        // Prometheus /metrics scrape endpoint & JSON /api/metrics + flight recorder controls
+        const slow_cfg = try httpCall(
+            allocator,
+            port,
+            "POST",
+            "/api/metrics",
+            "{\"action\":\"set_slow_threshold_us\",\"threshold_us\":0}",
+        );
+        defer allocator.free(slow_cfg);
+        try std.testing.expect(std.mem.indexOf(u8, slow_cfg, "\"ok\":true") != null);
+
+        const q_metrics = try httpCall(
+            allocator,
+            port,
+            "POST",
+            "/api/query",
+            "{\"cypher\":\"CALL db.metrics() YIELD name, category, value RETURN name, category, value LIMIT 5\",\"mode\":\"run\"}",
+        );
+        defer allocator.free(q_metrics);
+        try std.testing.expect(std.mem.indexOf(u8, q_metrics, "\"row_count\":5") != null);
+
+        const prom = try httpCall(allocator, port, "GET", "/metrics", "");
+        defer allocator.free(prom);
+        try std.testing.expect(std.mem.startsWith(u8, prom, "HTTP/1.1 200 OK"));
+        try std.testing.expect(std.mem.indexOf(u8, prom, "Content-Type: text/plain; version=0.0.4") != null);
+        try std.testing.expect(std.mem.indexOf(u8, prom, "lattice_graph_nodes 2") != null);
+
+        const obs_json = try httpCall(allocator, port, "GET", "/api/metrics", "");
+        defer allocator.free(obs_json);
+        try std.testing.expect(std.mem.indexOf(u8, obs_json, "\"slow_queries\":[{") != null);
+
         // Changefeed polling & WAL checkpoint so persisted file has all state before process termination
         const ch = try httpCall(allocator, port, "GET", "/api/changes?after=0&limit=20", "");
         defer allocator.free(ch);

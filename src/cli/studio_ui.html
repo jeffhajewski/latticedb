@@ -1191,6 +1191,12 @@
     flex-wrap: wrap;
   }
 
+  .bento-grid-4 {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 14px;
+  }
+
   .bento-grid-3 {
     display: grid;
     grid-template-columns: repeat(3, 1fr);
@@ -1203,8 +1209,124 @@
     gap: 16px;
   }
 
+  .bento-grid-even {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+  }
+
+  @media (max-width: 1120px) {
+    .bento-grid-4 { grid-template-columns: repeat(2, 1fr); }
+  }
+
   @media (max-width: 1024px) {
-    .bento-grid-3, .bento-grid-2 { grid-template-columns: 1fr; }
+    .bento-grid-3, .bento-grid-2, .bento-grid-even { grid-template-columns: 1fr; }
+  }
+
+  @media (max-width: 640px) {
+    .bento-grid-4 { grid-template-columns: 1fr; }
+  }
+
+  .obs-kpi-card {
+    background: var(--bg-panel);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-sm);
+    padding: 13px 15px 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    overflow: hidden;
+  }
+
+  .obs-kpi-top {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .obs-kpi-val {
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -0.025em;
+    color: var(--ink-primary);
+    line-height: 1.1;
+  }
+
+  .obs-kpi-sub {
+    font-size: 11px;
+    color: var(--ink-secondary);
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .obs-spark {
+    width: 100%;
+    height: 46px;
+    display: block;
+    border-radius: 4px;
+    background: var(--bg-ground);
+    border: 1px solid var(--line);
+  }
+
+  .scrape-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    border: 1px solid var(--line-strong);
+    color: var(--accent);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: border-color 120ms ease, background 120ms ease;
+  }
+
+  .scrape-pill:hover {
+    border-color: var(--accent);
+  }
+
+  .lag-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+  }
+
+  .lag-badge.ok {
+    background: rgba(47, 158, 102, 0.14);
+    color: #217a4d;
+  }
+
+  [data-theme="dark"] .lag-badge.ok {
+    color: #6ee7a8;
+  }
+
+  .lag-badge.warn {
+    background: rgba(217, 138, 43, 0.16);
+    color: #9e5c0c;
+  }
+
+  [data-theme="dark"] .lag-badge.warn {
+    color: #fcd34d;
+  }
+
+  .prom-drawer {
+    background: var(--bg-ground);
+    border-top: 1px solid var(--line);
+    max-height: 290px;
+    overflow: auto;
+    padding: 12px 15px;
+    font-size: 11.5px;
+    line-height: 1.52;
+    white-space: pre;
+    color: var(--ink-primary);
   }
 
   .card {
@@ -1383,7 +1505,7 @@
         <span class="kbd-hint mono">3</span>
       </button>
       <button class="nav-tab" data-ws="engine">
-        <span>Stream &amp; Engine</span>
+        <span>Observability &amp; Engine</span>
         <span class="kbd-hint mono">4</span>
       </button>
     </nav>
@@ -1517,6 +1639,9 @@
                 <option value="MATCH (n) RETURN labels(n) AS labels, count(n) AS count ORDER BY count DESC">Node Counts by Label</option>
                 <option value="MATCH (a)-[r]->(b) RETURN type(r) AS relationship, count(r) AS count ORDER BY count DESC">Relationship Type Distribution</option>
                 <option value="CALL db.indexes()">List Declared Full-Text &amp; Property Indexes</option>
+                <option value="CALL db.metrics() YIELD name, category, value RETURN category, name, value">Engine Observability Metrics (CALL db.metrics)</option>
+                <option value="MATCH (s) WITH collect(s)[0..2] AS seeds CALL algo.ppr(seeds, {maxHops: 2, maxResults: 15}) YIELD node, score, hop, isSeed RETURN node, score, hop, isSeed">Personalized PageRank Procedure (CALL algo.ppr)</option>
+                <option value="MATCH (a), (b) WHERE id(a) &lt;&gt; id(b) WITH a, b LIMIT 1 CALL algo.shortestPath(a, b) YIELD step, node, relationshipType RETURN step, node, relationshipType">Shortest Path Procedure (CALL algo.shortestPath)</option>
                 <option value="MATCH p = (a)-[*1..3]->(b) RETURN p LIMIT 25">Variable-Length Paths (1..3 Hops)</option>
               </select>
               <button id="btnToggleParams" class="btn btn-sm">$params</button>
@@ -1824,24 +1949,142 @@
     </section>
 
     <!-- ═══════════════════════════════════════════════════════════
-         WORKSPACE 4: STREAM & ENGINE
+         WORKSPACE 4: OBSERVABILITY, STREAMS & ENGINE
          ═══════════════════════════════════════════════════════════ -->
     <section id="ws-engine" class="workspace">
       <div class="page-scroll">
         <div class="page-max">
           <div class="page-header">
             <div>
-              <h2 class="panel-heading">Changefeed Stream &amp; Storage Engine</h2>
-              <p class="panel-sub">Real-time durable <span class="mono">__lattice_changes</span> SSE event tape, page/buffer telemetry, WAL checkpointing, and online hot backups.</p>
+              <h2 class="panel-heading">Observability, Streams &amp; Storage Engine</h2>
+              <p class="panel-sub">Lock-free microsecond latency histograms, slow-query flight recorder, stream consumer lag, live <span class="mono">GET /metrics</span> Prometheus scrape endpoint, and online maintenance.</p>
             </div>
-            <div style="display:flex;gap:8px;align-items:center">
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <button id="btnCopyMetricsUrl" class="scrape-pill mono" title="Click to copy Prometheus / OpenMetrics scrape URL">
+                <span>GET /metrics</span>
+              </button>
+              <button id="btnToggleObsPoll" class="btn btn-sm" title="Toggle 1.5s live telemetry polling">Live Poll: ON</button>
+              <button id="btnTogglePromDrawer" class="btn btn-sm">Prometheus Text</button>
+              <button id="btnResetMetrics" class="btn btn-sm" title="Reset cumulative counters, histograms, and recorded slow queries">Reset Counters</button>
               <span id="sseStatusBadge" class="status-badge live"><span class="status-dot"></span><span id="sseStatusText">SSE CONNECTED</span></span>
-              <button id="btnRefreshEngine" class="btn">Refresh Telemetry</button>
+              <button id="btnRefreshEngine" class="btn btn-sm">Refresh</button>
             </div>
           </div>
 
+          <!-- Collapsible Prometheus / OpenMetrics Scrape Preview -->
+          <div id="promPreviewCard" class="card" style="display:none">
+            <div class="card-head">
+              <div style="display:flex;align-items:center;gap:10px">
+                <span class="section-eyebrow">Prometheus / OpenMetrics Exposition (version 0.0.4)</span>
+                <span id="promEndpointLabel" class="mono" style="font-size:11px;color:var(--ink-secondary)">/metrics</span>
+              </div>
+              <div style="display:flex;gap:6px">
+                <button id="btnRefreshPromText" class="btn btn-sm">Refresh Scrape</button>
+                <button id="btnCopyPromText" class="btn btn-sm btn-primary">Copy Exposition</button>
+              </div>
+            </div>
+            <div id="promExpositionOut" class="prom-drawer mono">Loading /metrics...</div>
+          </div>
+
+          <!-- Top 4 Rolling Sparkline KPI Cards -->
+          <div class="bento-grid-4">
+            <div class="obs-kpi-card">
+              <div class="obs-kpi-top">
+                <span class="section-eyebrow">Buffer Pool Hit Ratio</span>
+                <span id="kpiBpFrames" class="mono" style="font-size:11px;color:var(--ink-secondary)">0 / 0 frames</span>
+              </div>
+              <div id="kpiBpHitRatio" class="obs-kpi-val mono">100.0%</div>
+              <canvas id="sparkBpHit" class="obs-spark"></canvas>
+              <div class="obs-kpi-sub mono">
+                <span id="kpiBpHitsMisses">0 hits · 0 misses</span>
+                <span id="kpiBpDirty">0 dirty</span>
+              </div>
+            </div>
+
+            <div class="obs-kpi-card">
+              <div class="obs-kpi-top">
+                <span class="section-eyebrow">Query &amp; Search Rate</span>
+                <span id="kpiCacheRate" class="mono" style="font-size:11px;color:var(--ink-secondary)">AST cache —</span>
+              </div>
+              <div id="kpiOpsPerSec" class="obs-kpi-val mono">0.0 ops/s</div>
+              <canvas id="sparkOpsRate" class="obs-spark"></canvas>
+              <div class="obs-kpi-sub mono">
+                <span id="kpiQueryTotals">0 queries (0 R / 0 W)</span>
+                <span id="kpiSearchTotals">0 vec · 0 fts · 0 ppr</span>
+              </div>
+            </div>
+
+            <div class="obs-kpi-card">
+              <div class="obs-kpi-top">
+                <span class="section-eyebrow">Cypher Latency (p95)</span>
+                <span id="kpiLatencyMax" class="mono" style="font-size:11px;color:var(--ink-secondary)">max 0 µs</span>
+              </div>
+              <div id="kpiQueryP95" class="obs-kpi-val mono">0 µs</div>
+              <canvas id="sparkQueryLatency" class="obs-spark"></canvas>
+              <div class="obs-kpi-sub mono">
+                <span id="kpiQueryP50">p50: 0 µs</span>
+                <span id="kpiQueryP99">p99: 0 µs</span>
+              </div>
+            </div>
+
+            <div class="obs-kpi-card">
+              <div class="obs-kpi-top">
+                <span class="section-eyebrow">WAL &amp; VFS Disk I/O</span>
+                <span id="kpiActiveTxns" class="mono" style="font-size:11px;color:var(--ink-secondary)">0 readers</span>
+              </div>
+              <div id="kpiDiskIo" class="obs-kpi-val mono">0 R / 0 W</div>
+              <canvas id="sparkDiskIo" class="obs-spark"></canvas>
+              <div class="obs-kpi-sub mono">
+                <span id="kpiWalStatus">WAL 0 frames</span>
+                <span id="kpiTxnsCommitted">0 commits</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Microsecond Latency Percentiles & Stream Consumer Lag -->
           <div class="bento-grid-2">
-            <div class="card" style="min-height:460px">
+            <div class="card">
+              <div class="card-head">
+                <span class="section-eyebrow">Subsystem Microsecond Latency Histograms</span>
+                <span class="mono" style="font-size:11px;color:var(--ink-secondary)">Lock-Free 20-Bucket HDR</span>
+              </div>
+              <div id="latencyMatrixWrap" style="overflow-x:auto"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <span class="section-eyebrow">Stream &amp; AutoEmbedder Consumer Lag</span>
+                <span id="consumerRetentionLabel" class="mono" style="font-size:11px;color:var(--ink-secondary)">keep all</span>
+              </div>
+              <div id="consumerLagWrap" style="overflow-x:auto"></div>
+            </div>
+          </div>
+
+          <!-- Slow-Query Flight Recorder -->
+          <div class="card">
+            <div class="card-head">
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                <span class="section-eyebrow">Slow-Query Flight Recorder</span>
+                <span id="slowQueryCountBadge" class="mono" style="font-size:11px;color:var(--ink-secondary)">0 captured</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <label class="mono" style="font-size:11px;color:var(--ink-secondary)">Threshold:</label>
+                <select id="slowThresholdSelect" class="select mono" style="height:25px;padding:0 8px;font-size:11px">
+                  <option value="0">Capture All (0 µs)</option>
+                  <option value="100">&gt; 100 µs</option>
+                  <option value="1000">&gt; 1 ms (1,000 µs)</option>
+                  <option value="10000" selected>&gt; 10 ms (10,000 µs)</option>
+                  <option value="100000">&gt; 100 ms</option>
+                </select>
+                <button id="btnClearSlowQueries" class="btn btn-sm">Clear Recorder</button>
+              </div>
+            </div>
+            <div id="slowQueriesTableWrap" style="max-height:300px;overflow:auto"></div>
+          </div>
+
+          <!-- Live Changefeed Tape, Engine Specs & Operations Console -->
+          <div class="bento-grid-2">
+            <div class="card" style="min-height:420px">
               <div class="card-head">
                 <div style="display:flex;align-items:center;gap:10px">
                   <span class="section-eyebrow">Live Event Tape (__lattice_changes)</span>
@@ -1856,13 +2099,13 @@
                   <button id="btnClearStreamView" class="btn btn-sm">Clear View</button>
                 </div>
               </div>
-              <div id="streamTape" style="flex:1;max-height:520px;overflow-y:auto"></div>
+              <div id="streamTape" style="flex:1;max-height:480px;overflow-y:auto"></div>
             </div>
 
             <div style="display:flex;flex-direction:column;gap:16px">
               <div class="card">
                 <div class="card-head">
-                  <span class="section-eyebrow">Storage &amp; Cache Telemetry</span>
+                  <span class="section-eyebrow">Storage &amp; File Geometry</span>
                 </div>
                 <div id="engineSpecs" class="spec-grid mono"></div>
               </div>
@@ -2005,6 +2248,18 @@
     streamEvents: [],
     lastSeq: 0,
     eventSource: null,
+
+    metrics: null,
+    obsPollEnabled: true,
+    obsPollTimer: null,
+    obsPrevSample: null,
+    obsHistory: {
+      bpHitPct: [],
+      opsPerSec: [],
+      queryP50: [],
+      queryP95: [],
+      diskOpsPerSec: [],
+    },
   };
 
   const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -2140,7 +2395,10 @@
     });
     if (ws === "graph") resizeCanvas();
     if (ws === "schema") refreshSchemaView();
-    if (ws === "engine") refreshInfoAndEngine();
+    if (ws === "engine") {
+      refreshInfoAndEngine();
+      refreshMetricsView();
+    }
   }
 
   document.querySelectorAll(".nav-tab").forEach((btn) => {
@@ -4488,7 +4746,429 @@
     state.streamEvents = [];
     renderStreamTape();
   });
-  $("btnRefreshEngine").addEventListener("click", refreshInfoAndEngine);
+  $("btnRefreshEngine").addEventListener("click", async () => {
+    await Promise.all([refreshInfoAndEngine(), refreshMetricsView()]);
+  });
+
+  // ── Live Engine Observability, Histograms, Flight Recorder & Prometheus ──
+  const MAX_OBS_POINTS = 56;
+
+  function pushObsPoint(arr, val) {
+    arr.push(Number.isFinite(val) ? val : 0);
+    if (arr.length > MAX_OBS_POINTS) arr.shift();
+  }
+
+  function formatMicros(us) {
+    const n = Number(us || 0);
+    if (n === 0) return "0 µs";
+    if (n < 1000) return `${n < 10 ? n.toFixed(1) : Math.round(n)} µs`;
+    if (n < 1_000_000) return `${(n / 1000).toFixed(2)} ms`;
+    return `${(n / 1_000_000).toFixed(2)} s`;
+  }
+
+  function drawRollingSparkline(canvasEl, primarySeries, opts = {}) {
+    if (!canvasEl) return;
+    const w = canvasEl.clientWidth || 260;
+    const h = canvasEl.clientHeight || 46;
+    if (w <= 0 || h <= 0) return;
+    const dpr = window.devicePixelRatio || 1;
+    canvasEl.width = Math.round(w * dpr);
+    canvasEl.height = Math.round(h * dpr);
+    const g = canvasEl.getContext("2d");
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, w, h);
+
+    const styles = getComputedStyle(document.documentElement);
+    const strokeCol = opts.color || styles.getPropertyValue("--accent").trim() || "#4A90D9";
+    const gridCol = styles.getPropertyValue("--line").trim() || "rgba(140,160,185,0.2)";
+
+    // Subtle horizontal mid-gridline
+    g.strokeStyle = gridCol;
+    g.lineWidth = 1;
+    g.beginPath();
+    g.moveTo(0, Math.round(h * 0.5) + 0.5);
+    g.lineTo(w, Math.round(h * 0.5) + 0.5);
+    g.stroke();
+
+    if (!primarySeries || primarySeries.length === 0) return;
+    const secondary = opts.secondarySeries || null;
+    let maxVal = opts.fixedMax !== undefined ? opts.fixedMax : 0.0001;
+    if (opts.fixedMax === undefined) {
+      for (const v of primarySeries) if (v > maxVal) maxVal = v;
+      if (secondary) for (const v of secondary) if (v > maxVal) maxVal = v;
+      maxVal *= 1.12;
+    }
+    const minVal = opts.fixedMin !== undefined ? opts.fixedMin : 0;
+    const span = Math.max(0.0001, maxVal - minVal);
+    const padY = 4;
+    const plotH = h - padY * 2;
+    const count = primarySeries.length;
+    const stepX = count > 1 ? w / (MAX_OBS_POINTS - 1) : w;
+    const startX = w - (count - 1) * stepX;
+
+    const plotLine = (series, color, fillAlpha) => {
+      if (!series || series.length === 0) return;
+      g.beginPath();
+      for (let i = 0; i < series.length; i++) {
+        const x = count === 1 ? w : startX + i * stepX;
+        const norm = Math.max(0, Math.min(1, (series[i] - minVal) / span));
+        const y = padY + plotH * (1 - norm);
+        if (i === 0) g.moveTo(count === 1 ? 0 : x, y);
+        else g.lineTo(x, y);
+        if (count === 1) g.lineTo(w, y);
+      }
+      g.strokeStyle = color;
+      g.lineWidth = 1.75;
+      g.lineJoin = "round";
+      g.stroke();
+
+      if (fillAlpha > 0) {
+        g.lineTo(w, h);
+        g.lineTo(count === 1 ? 0 : startX, h);
+        g.closePath();
+        g.fillStyle = color;
+        g.globalAlpha = fillAlpha;
+        g.fill();
+        g.globalAlpha = 1.0;
+      }
+    };
+
+    if (secondary) {
+      plotLine(secondary, opts.secondaryColor || "#2F9E66", 0);
+    }
+    plotLine(primarySeries, strokeCol, 0.13);
+  }
+
+  async function refreshMetricsView() {
+    try {
+      const m = await api("/api/metrics");
+      state.metrics = m;
+
+      // Update top masthead live counters smoothly as well
+      if (m.graph) {
+        $("statNodes").textContent = Number(m.graph.nodes || 0).toLocaleString();
+        $("statEdges").textContent = Number(m.graph.edges || 0).toLocaleString();
+      }
+      if (m.storage && m.storage.pages_total !== undefined) {
+        $("statPages").textContent = Number(m.storage.pages_total || 0).toLocaleString();
+      }
+      if (m.streams && m.streams.changefeed_last_sequence >= state.lastSeq) {
+        state.lastSeq = m.streams.changefeed_last_sequence;
+        $("statSeq").textContent = String(state.lastSeq);
+      }
+
+      const nowMs = m.timestamp_ms || Date.now();
+      const bp = m.buffer_pool || {};
+      const q = m.queries || {};
+      const st = m.storage || {};
+      const wal = m.wal || {};
+      const tx = m.transactions || {};
+      const lat = m.latencies || {};
+      const qLat = lat.query || {};
+
+      const totalOps =
+        (q.total || 0) +
+        (q.vector_searches_total || 0) +
+        (q.fts_searches_total || 0) +
+        (q.ppr_runs_total || 0) +
+        (q.context_retrievals_total || 0);
+      const totalDisk = (st.disk_reads_total || 0) + (st.disk_writes_total || 0);
+
+      let opsPerSec = 0;
+      let diskPerSec = 0;
+      if (state.obsPrevSample) {
+        const dtSec = Math.max(0.05, (nowMs - state.obsPrevSample.ts) / 1000);
+        opsPerSec = Math.max(0, (totalOps - state.obsPrevSample.ops) / dtSec);
+        diskPerSec = Math.max(0, (totalDisk - state.obsPrevSample.disk) / dtSec);
+      }
+      state.obsPrevSample = { ts: nowMs, ops: totalOps, disk: totalDisk };
+
+      const bpLookups = (bp.hits_total || 0) + (bp.misses_total || 0);
+      const hitPct = bpLookups > 0 ? (bp.hit_ratio || 0) * 100 : 100.0;
+
+      pushObsPoint(state.obsHistory.bpHitPct, hitPct);
+      pushObsPoint(state.obsHistory.opsPerSec, opsPerSec);
+      pushObsPoint(state.obsHistory.queryP50, qLat.p50_us || 0);
+      pushObsPoint(state.obsHistory.queryP95, qLat.p95_us || 0);
+      pushObsPoint(state.obsHistory.diskOpsPerSec, diskPerSec);
+
+      // Card 1: Buffer Pool
+      $("kpiBpHitRatio").textContent = `${hitPct.toFixed(1)}%`;
+      $("kpiBpFrames").textContent = `${Number(bp.resident_frames || 0).toLocaleString()} / ${Number(bp.capacity_frames || 0).toLocaleString()} frames`;
+      $("kpiBpHitsMisses").textContent = `${Number(bp.hits_total || 0).toLocaleString()} hits · ${Number(bp.misses_total || 0).toLocaleString()} misses`;
+      $("kpiBpDirty").textContent = `${bp.dirty_frames || 0} dirty · ${bp.evictions_total || 0} evict`;
+      drawRollingSparkline($("sparkBpHit"), state.obsHistory.bpHitPct, { fixedMin: 0, fixedMax: 100 });
+
+      // Card 2: Throughput & AST Cache
+      const qcLookups = (q.cache_hits_total || 0) + (q.cache_misses_total || 0);
+      const qcPct = qcLookups > 0 ? `${((q.cache_hits_total / qcLookups) * 100).toFixed(0)}% AST hit` : `${q.cache_entries || 0} plans`;
+      $("kpiCacheRate").textContent = qcPct;
+      $("kpiOpsPerSec").textContent = `${opsPerSec.toFixed(1)} ops/s`;
+      $("kpiQueryTotals").textContent = `${Number(q.total || 0).toLocaleString()} q (${q.read_total || 0}R / ${q.write_total || 0}W)`;
+      $("kpiSearchTotals").textContent = `${q.vector_searches_total || 0} vec · ${q.fts_searches_total || 0} fts · ${(q.ppr_runs_total || 0) + (q.context_retrievals_total || 0)} ppr`;
+      drawRollingSparkline($("sparkOpsRate"), state.obsHistory.opsPerSec, { color: "#2F9E66" });
+
+      // Card 3: Cypher Latency Percentiles
+      $("kpiQueryP95").textContent = formatMicros(qLat.p95_us || 0);
+      $("kpiLatencyMax").textContent = `max ${formatMicros(qLat.max_us || 0)}`;
+      $("kpiQueryP50").textContent = `p50: ${formatMicros(qLat.p50_us || 0)}`;
+      $("kpiQueryP99").textContent = `p99: ${formatMicros(qLat.p99_us || 0)}`;
+      drawRollingSparkline($("sparkQueryLatency"), state.obsHistory.queryP95, {
+        color: "#D98A2B",
+        secondarySeries: state.obsHistory.queryP50,
+        secondaryColor: "#4A90D9",
+      });
+
+      // Card 4: WAL & Disk I/O
+      $("kpiActiveTxns").textContent = `${tx.active_readers || 0} R${tx.active_writer ? " · 1 W" : ""}`;
+      $("kpiDiskIo").textContent = `${Number(st.disk_reads_total || 0).toLocaleString()} R / ${Number(st.disk_writes_total || 0).toLocaleString()} W`;
+      $("kpiWalStatus").textContent = wal.enabled ? `WAL ${wal.frames || 0}f · ${wal.syncs_total || 0} syncs` : "WAL off";
+      $("kpiTxnsCommitted").textContent = `${Number(tx.committed_total || 0).toLocaleString()} commits`;
+      drawRollingSparkline($("sparkDiskIo"), state.obsHistory.diskOpsPerSec, { color: "#6E6ADE" });
+
+      renderLatencyMatrix(lat);
+      renderConsumerLagTable(m.streams || {});
+      renderSlowQueriesTable(m.slow_queries || [], q.slow_threshold_us);
+    } catch (_) {}
+  }
+
+  function renderLatencyMatrix(lat) {
+    const wrap = $("latencyMatrixWrap");
+    if (!wrap) return;
+    const rowsSpec = [
+      ["Cypher Queries", lat.query],
+      ["Transaction Commits", lat.commit],
+      ["HNSW Vector Search", lat.vector_search],
+      ["BM25 / Fuzzy FTS", lat.fts_search],
+      ["Forward-Push Local PPR", lat.ppr],
+      ["GraphRAG Context Retrieval", lat.context_retrieval],
+      ["WAL Checkpoints", lat.checkpoint],
+    ];
+    let maxP99 = 1;
+    for (const [, h] of rowsSpec) {
+      if (h && h.p99_us > maxP99) maxP99 = h.p99_us;
+    }
+
+    wrap.innerHTML = `
+      <table class="ledger">
+        <thead>
+          <tr>
+            <th>Subsystem</th>
+            <th>Calls</th>
+            <th>Avg</th>
+            <th>p50</th>
+            <th>p95</th>
+            <th>p99</th>
+            <th>Max</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${rowsSpec.map(([label, h]) => {
+            const s = h || { count: 0, avg_us: 0, p50_us: 0, p95_us: 0, p99_us: 0, max_us: 0 };
+            const barPct = s.count > 0 ? Math.max(4, Math.min(100, (s.p99_us / maxP99) * 100)) : 0;
+            return `<tr>
+              <td style="font-weight:600">${escapeHtml(label)}</td>
+              <td class="mono">${Number(s.count || 0).toLocaleString()}</td>
+              <td class="mono" style="color:var(--ink-secondary)">${formatMicros(s.avg_us)}</td>
+              <td class="mono">${formatMicros(s.p50_us)}</td>
+              <td class="mono" style="color:var(--accent);font-weight:600">${formatMicros(s.p95_us)}</td>
+              <td class="mono">
+                <span class="score-bar-wrap" style="width:52px"><span class="score-bar-fill" style="width:${barPct.toFixed(1)}%"></span></span>
+                <span>${formatMicros(s.p99_us)}</span>
+              </td>
+              <td class="mono" style="color:var(--ink-secondary)">${formatMicros(s.max_us)}</td>
+            </tr>`;
+          }).join("")}
+        </tbody>
+      </table>
+    `;
+  }
+
+  function renderConsumerLagTable(streams) {
+    const wrap = $("consumerLagWrap");
+    if (!wrap) return;
+    $("consumerRetentionLabel").textContent =
+      `keep ${streams.changefeed_retention || "all"} · seq ${streams.changefeed_oldest_sequence || 0}..${streams.changefeed_last_sequence || 0}`;
+    const consumers = streams.consumers || [];
+    if (consumers.length === 0) {
+      wrap.innerHTML = `<div style="padding:18px;color:var(--ink-muted);font-size:12px">
+        No durable stream consumer offsets registered yet. Attach an <span class="mono">AutoEmbedder</span> or <span class="mono">ChangefeedWorker</span> to monitor real-time lag here.
+      </div>`;
+      return;
+    }
+    wrap.innerHTML = `
+      <table class="ledger">
+        <thead>
+          <tr><th>Stream</th><th>Consumer</th><th>Offset</th><th>Head</th><th>Lag</th></tr>
+        </thead>
+        <tbody>
+          ${consumers.map((c) => {
+            const lag = Number(c.lag || 0);
+            const badge = lag === 0
+              ? `<span class="lag-badge ok mono">0 synced</span>`
+              : `<span class="lag-badge warn mono">${lag.toLocaleString()} behind</span>`;
+            return `<tr>
+              <td class="mono">${escapeHtml(c.stream)}</td>
+              <td class="mono" style="font-weight:600">${escapeHtml(c.consumer)}</td>
+              <td class="mono">${Number(c.offset || 0).toLocaleString()}</td>
+              <td class="mono" style="color:var(--ink-secondary)">${Number(c.last_sequence || 0).toLocaleString()}</td>
+              <td>${badge}</td>
+            </tr>`;
+          }).join("")}
+        </tbody>
+      </table>
+    `;
+  }
+
+  function renderSlowQueriesTable(entries, thresholdUs) {
+    const wrap = $("slowQueriesTableWrap");
+    if (!wrap) return;
+    if (thresholdUs !== undefined) {
+      const sel = $("slowThresholdSelect");
+      const strVal = String(thresholdUs);
+      if ([...sel.options].some((o) => o.value === strVal)) {
+        sel.value = strVal;
+      }
+    }
+    $("slowQueryCountBadge").textContent = `${entries.length} in ring buffer`;
+
+    if (entries.length === 0) {
+      wrap.innerHTML = `<div style="padding:18px;color:var(--ink-muted);font-size:12px">
+        Zero queries exceeded the active threshold (<span class="mono">${Number(thresholdUs ?? 10000).toLocaleString()} µs</span>). Switch threshold to <span class="mono">Capture All (0 µs)</span> to inspect every executed query and profile it in 1 click.
+      </div>`;
+      return;
+    }
+
+    wrap.innerHTML = `
+      <table class="ledger">
+        <thead>
+          <tr>
+            <th>Duration</th>
+            <th>Rows</th>
+            <th>AST Cache</th>
+            <th>Mode</th>
+            <th>Cypher Statement</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody>
+          ${entries.map((sq, idx) => {
+            const statusBadge = sq.failed
+              ? `<span class="kbd-hint mono" style="color:var(--danger);border-color:var(--danger)">ERR:${escapeHtml(sq.error_stage || "exec")}</span>`
+              : `<span class="kbd-hint mono">${sq.writes ? "WRITE" : "READ"}</span>`;
+            const cacheBadge = sq.cache_hit
+              ? `<span class="mono" style="color:#2F9E66;font-size:11px;font-weight:600">HIT</span>`
+              : `<span class="mono" style="color:var(--ink-muted);font-size:11px">MISS</span>`;
+            const actionLabel = sq.writes ? "Explain" : "Profile";
+            return `<tr>
+              <td class="mono" style="font-weight:700;color:var(--accent)">${formatMicros(sq.duration_us)}</td>
+              <td class="mono">${Number(sq.rows_returned || 0).toLocaleString()}</td>
+              <td>${cacheBadge}</td>
+              <td>${statusBadge}</td>
+              <td class="mono" style="font-size:11.5px;max-width:520px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(sq.cypher)}">${escapeHtml(sq.cypher)}</td>
+              <td style="text-align:right;white-space:nowrap">
+                <button class="btn btn-sm" data-profile-sq="${idx}">${actionLabel} in Workbench</button>
+              </td>
+            </tr>`;
+          }).join("")}
+        </tbody>
+      </table>
+    `;
+
+    wrap.querySelectorAll("[data-profile-sq]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const sq = entries[Number(btn.dataset.profileSq)];
+        if (!sq || !sq.cypher) return;
+        const cleanCypher = sq.cypher.replace(/^\s*(EXPLAIN|PROFILE)\s+/i, "");
+        switchWorkspace("graph");
+        $("queryDock").classList.remove("collapsed");
+        $("cypherInput").value = cleanCypher;
+        executeCypher(sq.writes ? "explain" : "profile");
+      });
+    });
+  }
+
+  async function refreshPrometheusPreview() {
+    try {
+      const url = `${window.location.origin}/metrics`;
+      $("promEndpointLabel").textContent = url;
+      const res = await fetch("/metrics");
+      const text = await res.text();
+      $("promExpositionOut").textContent = text;
+    } catch (err) {
+      $("promExpositionOut").textContent = `Failed to load /metrics: ${err.message}`;
+    }
+  }
+
+  $("btnCopyMetricsUrl").addEventListener("click", async () => {
+    const url = `${window.location.origin}/metrics`;
+    await navigator.clipboard.writeText(url);
+    toast(`Copied Prometheus scrape URL: ${url}`);
+  });
+
+  $("btnToggleObsPoll").addEventListener("click", () => {
+    state.obsPollEnabled = !state.obsPollEnabled;
+    $("btnToggleObsPoll").textContent = state.obsPollEnabled ? "Live Poll: ON" : "Live Poll: PAUSED";
+    if (state.obsPollEnabled) refreshMetricsView();
+  });
+
+  $("btnTogglePromDrawer").addEventListener("click", async () => {
+    const card = $("promPreviewCard");
+    const opening = card.style.display === "none";
+    card.style.display = opening ? "flex" : "none";
+    if (opening) await refreshPrometheusPreview();
+  });
+
+  $("btnRefreshPromText").addEventListener("click", refreshPrometheusPreview);
+  $("btnCopyPromText").addEventListener("click", async () => {
+    await navigator.clipboard.writeText($("promExpositionOut").textContent || "");
+    toast("Copied Prometheus exposition text to clipboard");
+  });
+
+  $("btnResetMetrics").addEventListener("click", async () => {
+    try {
+      await api("/api/metrics", { method: "POST", body: { action: "reset" } });
+      state.obsPrevSample = null;
+      for (const k of Object.keys(state.obsHistory)) state.obsHistory[k] = [];
+      await refreshMetricsView();
+      toast("Reset engine metrics counters & histograms");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  $("slowThresholdSelect").addEventListener("change", async (ev) => {
+    const threshold_us = Number(ev.target.value);
+    try {
+      await api("/api/metrics", {
+        method: "POST",
+        body: { action: "set_slow_threshold_us", threshold_us },
+      });
+      await refreshMetricsView();
+      toast(`Slow-query recorder threshold set to ${threshold_us.toLocaleString()} µs`);
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  $("btnClearSlowQueries").addEventListener("click", async () => {
+    try {
+      await api("/api/metrics", { method: "POST", body: { action: "clear_slow_queries" } });
+      await refreshMetricsView();
+      toast("Cleared slow-query flight recorder");
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  function startObservabilityPolling() {
+    if (state.obsPollTimer) clearInterval(state.obsPollTimer);
+    state.obsPollTimer = setInterval(() => {
+      if (state.obsPollEnabled && state.activeWorkspace === "engine" && !document.hidden) {
+        refreshMetricsView();
+      }
+    }, 1500);
+  }
 
   async function initChangefeedStream() {
     try {
@@ -4624,7 +5304,9 @@
       { title: "Workspace 1 · Graph & Query", cat: "Navigation", run: () => switchWorkspace("graph") },
       { title: "Workspace 2 · Context Lab (GraphRAG & PPR)", cat: "Navigation", run: () => switchWorkspace("context") },
       { title: "Workspace 3 · Schema & Secondary Indexes", cat: "Navigation", run: () => switchWorkspace("schema") },
-      { title: "Workspace 4 · Changefeed Stream & Engine", cat: "Navigation", run: () => switchWorkspace("engine") },
+      { title: "Workspace 4 · Observability, Streams & Engine", cat: "Navigation", run: () => switchWorkspace("engine") },
+      { title: "Inspect Prometheus / OpenMetrics Scrape Output (/metrics)", cat: "Observability", run: async () => { switchWorkspace("engine"); $("promPreviewCard").style.display = "flex"; await refreshPrometheusPreview(); } },
+      { title: "Capture Every Query in Flight Recorder (0 µs Threshold)", cat: "Observability", run: async () => { await api("/api/metrics", { method: "POST", body: { action: "set_slow_threshold_us", threshold_us: 0 } }); switchWorkspace("engine"); toast("Flight recorder capturing all queries (0 µs)"); } },
       { title: "Layout · Layered Topological Hierarchy", cat: "Graph Layout", run: () => document.querySelector('[data-layout="hierarchy"]').click() },
       { title: "Layout · Pre-Settled Spring-Electric Force", cat: "Graph Layout", run: () => document.querySelector('[data-layout="force"]').click() },
       { title: "Layout · Concentric Radial Orbits", cat: "Graph Layout", run: () => document.querySelector('[data-layout="radial"]').click() },
@@ -4737,8 +5419,10 @@
     requestAnimationFrame(renderCanvas);
     $("cypherInput").value = "MATCH (n) OPTIONAL MATCH (n)-[r]->(m) RETURN n, r, m LIMIT 60";
     await refreshInfoAndEngine();
+    await refreshMetricsView();
     await loadSubgraph({});
     initChangefeedStream();
+    startObservabilityPolling();
   })();
 })();
 </script>

@@ -151,14 +151,14 @@ pub fn sleep(ns: u64) void {
 }
 
 pub fn randomBytes(buf: []u8) void {
-    var seed: u64 = @intCast(nanoTimestamp());
+    var seed: u64 = @truncate(@as(u128, @bitCast(nanoTimestamp())));
     seed ^= @intFromPtr(buf.ptr);
     var prng = std.Random.DefaultPrng.init(seed);
     prng.random().bytes(buf);
 }
 
 pub fn randomInt(comptime T: type) T {
-    var prng = std.Random.DefaultPrng.init(@intCast(nanoTimestamp()));
+    var prng = std.Random.DefaultPrng.init(@truncate(@as(u128, @bitCast(nanoTimestamp()))));
     return prng.random().int(T);
 }
 

@@ -250,7 +250,7 @@ pub const RecoveryManager = struct {
         pm.sync() catch return RecoveryError.IoError;
 
         const end_time = @import("compat").nanoTimestamp();
-        stats.duration_ns = @intCast(end_time - start_time);
+        stats.duration_ns = @intCast(@max(0, end_time - start_time));
 
         return stats;
     }

@@ -14,10 +14,10 @@ class ContextRetrievalTest {
 
     @Test
     void personalizedPageRankAndHybridRetrieveContext() {
-        try (Database db = Database.open(":memory:", OpenOptions.builder().create(true).build())) {
+        try (Database db = Database.open(":memory:", OpenOptions.defaults().create(true))) {
             db.createNodeFtsIndex("Memory", "text");
             db.createNodeVectorIndex("Memory", "emb", 4,
-                    VectorIndexOptions.builder().metric(VectorMetric.COSINE).build());
+                    VectorIndexOptions.defaults().metric(VectorMetric.COSINE));
 
             long[] ids = new long[7];
             db.write(tx -> {
@@ -63,6 +63,7 @@ class ContextRetrievalTest {
                 ids[6] = adr.id();
 
                 tx.createEdge(curMem.id(), adr.id(), "DECIDED_IN", Map.of("weight", 0.91));
+                return null;
             });
 
             List<PprNode> ranked = db.personalizedPageRank(

@@ -459,8 +459,8 @@ fn cmdInfo(
             }
         },
         .json => {
-            try stdout.print("{{\"path\":\"{s}\",\"size_kb\":{d},\"nodes\":{d},\"edges\":{d},\"format_version\":{d},\"id_keys\":\"{s}\",\"vector_enabled\":{},", .{
-                path,
+            try stdout.print("{{\"path\":{f},\"size_kb\":{d},\"nodes\":{d},\"edges\":{d},\"format_version\":{d},\"id_keys\":\"{s}\",\"vector_enabled\":{},", .{
+                std.json.fmt(path, .{}),
                 size_kb,
                 node_count,
                 edge_count,
@@ -966,8 +966,8 @@ fn cmdCompact(
         },
         .json => {
             try stdout.print(
-                "{{\"path\":\"{s}\",\"pages_before\":{d},\"pages_after\":{d},\"pages_removed\":{d},\"bytes_reclaimed\":{d}",
-                .{ path, stats.pages_before, stats.pages_after, stats.pages_removed, stats.bytes_reclaimed },
+                "{{\"path\":{f},\"pages_before\":{d},\"pages_after\":{d},\"pages_removed\":{d},\"bytes_reclaimed\":{d}",
+                .{ std.json.fmt(path, .{}), stats.pages_before, stats.pages_after, stats.pages_removed, stats.bytes_reclaimed },
             );
             if (upgraded) |n| try stdout.print(",\"indexes_rebuilt\":{d}", .{n});
             if (key_upgrade) |k| {
@@ -1125,8 +1125,8 @@ fn cmdBackup(
             try stdout.print("  Duration:        {d} ms\n", .{stats.duration_ns / std.time.ns_per_ms});
         },
         .json => try stdout.print(
-            "{{\"path\":\"{s}\",\"destination\":\"{s}\",\"bytes_copied\":{d},\"pages\":{d},\"pages_flushed\":{d},\"duration_ns\":{d}}}\n",
-            .{ path, dest, stats.bytes_copied, stats.pages_copied, stats.pages_flushed, stats.duration_ns },
+            "{{\"path\":{f},\"destination\":{f},\"bytes_copied\":{d},\"pages\":{d},\"pages_flushed\":{d},\"duration_ns\":{d}}}\n",
+            .{ std.json.fmt(path, .{}), std.json.fmt(dest, .{}), stats.bytes_copied, stats.pages_copied, stats.pages_flushed, stats.duration_ns },
         ),
         .csv => {
             try stdout.writeAll("path,destination,bytes_copied,pages,pages_flushed,duration_ns\n");
@@ -1174,13 +1174,13 @@ fn reportReplicationPass(
             try stdout.print("  Duration:        {d} ms\n", .{stats.duration_ns / std.time.ns_per_ms});
         },
         .json => try stdout.print(
-            "{{\"path\":\"{s}\",\"destination\":\"{s}\",\"generation\":{d},\"started_generation\":{}," ++
+            "{{\"path\":{f},\"destination\":{f},\"generation\":{d},\"started_generation\":{}," ++
                 "\"frames_shipped\":{d},\"bytes_shipped\":{d},\"snapshot_bytes\":{d},\"duration_ns\":{d}}}\n",
             .{
-                path,                 dest,
-                stats.generation,     stats.started_generation,
-                stats.frames_shipped, stats.bytes_shipped,
-                stats.snapshot_bytes, stats.duration_ns,
+                std.json.fmt(path, .{}), std.json.fmt(dest, .{}),
+                stats.generation,        stats.started_generation,
+                stats.frames_shipped,    stats.bytes_shipped,
+                stats.snapshot_bytes,    stats.duration_ns,
             },
         ),
         .csv => try stdout.print(
@@ -1454,11 +1454,11 @@ fn cmdRestore(
             try stdout.print("  Duration:        {d} ms\n", .{stats.duration_ns / std.time.ns_per_ms});
         },
         .json => try stdout.print(
-            "{{\"source\":\"{s}\",\"output\":\"{s}\",\"generation\":{d},\"segments_applied\":{d}," ++
+            "{{\"source\":{f},\"output\":{f},\"generation\":{d},\"segments_applied\":{d}," ++
                 "\"frames_applied\":{d},\"bytes_written\":{d},\"restored_to_ms\":{d},\"duration_ns\":{d}}}\n",
             .{
-                source,
-                output_path,
+                std.json.fmt(source, .{}),
+                std.json.fmt(output_path, .{}),
                 stats.generation,
                 stats.segments_applied,
                 stats.frames_applied,
@@ -1532,8 +1532,8 @@ fn cmdChangefeed(
             if (parsed_args.trim) try stdout.print("  Trimmed:        {d} events\n", .{removed});
         },
         .json => try stdout.print(
-            "{{\"path\":\"{s}\",\"retention\":\"{s}\",\"events\":{d},\"legacy_events\":{d},\"bytes\":{d},\"oldest_sequence\":{d},\"last_sequence\":{d},\"trimmed\":{d}}}\n",
-            .{ path, policy, held.events, held.legacy_events, held.bytes, feed.oldest_sequence orelse 0, feed.last_sequence, removed },
+            "{{\"path\":{f},\"retention\":{f},\"events\":{d},\"legacy_events\":{d},\"bytes\":{d},\"oldest_sequence\":{d},\"last_sequence\":{d},\"trimmed\":{d}}}\n",
+            .{ std.json.fmt(path, .{}), std.json.fmt(policy, .{}), held.events, held.legacy_events, held.bytes, feed.oldest_sequence orelse 0, feed.last_sequence, removed },
         ),
         .csv => {
             try stdout.writeAll("property,value\n");
@@ -1575,8 +1575,8 @@ fn cmdCheckpoint(
             try stdout.print("  Duration:        {d} ms\n", .{stats.duration_ns / std.time.ns_per_ms});
         },
         .json => try stdout.print(
-            "{{\"path\":\"{s}\",\"pages_flushed\":{d},\"checkpoint_lsn\":{d},\"wal_truncated\":{},\"duration_ns\":{d}}}\n",
-            .{ path, stats.pages_flushed, stats.checkpoint_lsn, stats.wal_truncated, stats.duration_ns },
+            "{{\"path\":{f},\"pages_flushed\":{d},\"checkpoint_lsn\":{d},\"wal_truncated\":{},\"duration_ns\":{d}}}\n",
+            .{ std.json.fmt(path, .{}), stats.pages_flushed, stats.checkpoint_lsn, stats.wal_truncated, stats.duration_ns },
         ),
         .csv => {
             try stdout.writeAll("path,pages_flushed,checkpoint_lsn,wal_truncated,duration_ns\n");
@@ -1742,8 +1742,8 @@ fn cmdCheck(
             }
         },
         .json => {
-            try stdout.print("{{\"path\":\"{s}\",\"pages_checked\":{d},\"blank_pages\":{d},\"journal_applied\":{},\"wal_present\":{},\"wal_validated\":false,\"min_reader_version\":{d},\"min_reader_reasons\":[", .{
-                path,
+            try stdout.print("{{\"path\":{f},\"pages_checked\":{d},\"blank_pages\":{d},\"journal_applied\":{},\"wal_present\":{},\"wal_validated\":false,\"min_reader_version\":{d},\"min_reader_reasons\":[", .{
+                std.json.fmt(path, .{}),
                 stats.pages_checked,
                 stats.blank_pages,
                 stats.journal_applied,
@@ -2454,11 +2454,11 @@ fn cmdExport(
                     try stdout.print("  Edges exported: {d} -> {s}\n", .{ s.edges_exported, edges_path });
                 },
                 .json => {
-                    try stdout.print("{{\"nodes_exported\":{d},\"edges_exported\":{d},\"nodes_file\":\"{s}\",\"edges_file\":\"{s}\"}}\n", .{
+                    try stdout.print("{{\"nodes_exported\":{d},\"edges_exported\":{d},\"nodes_file\":{f},\"edges_file\":{f}}}\n", .{
                         s.nodes_exported,
                         s.edges_exported,
-                        nodes_path,
-                        edges_path,
+                        std.json.fmt(nodes_path, .{}),
+                        std.json.fmt(edges_path, .{}),
                     });
                 },
                 .csv => {
@@ -3678,6 +3678,9 @@ fn runForTest(allocator: std.mem.Allocator, argv: []const []const u8, out: *std.
     switch (parsed.command.?) {
         .changefeed => try cmdChangefeed(allocator, &out.writer, &err_buf.writer, &parsed),
         .info => try cmdInfo(allocator, &out.writer, &err_buf.writer, &parsed),
+        .check => try cmdCheck(allocator, &out.writer, &err_buf.writer, &parsed),
+        .checkpoint => try cmdCheckpoint(allocator, &out.writer, &err_buf.writer, &parsed),
+        .backup => try cmdBackup(allocator, &out.writer, &err_buf.writer, &parsed),
         .metrics => try cmdMetrics(allocator, &out.writer, &err_buf.writer, &parsed),
         .models => try cmdModels(allocator, &out.writer, &err_buf.writer, &parsed),
         .embed => try cmdEmbed(allocator, &out.writer, &err_buf.writer, &parsed),
@@ -3814,4 +3817,42 @@ test "cli metrics command exports table json and prometheus formats" {
     out.clearRetainingCapacity();
     try runForTest(allocator, &.{ "lattice", "metrics", path, "--format=json" }, &out);
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "\"buffer_pool\":") != null);
+}
+
+test "cli json output escapes backslashes in Windows-style paths" {
+    const allocator = std.testing.allocator;
+    const path = "/tmp/lattice_cli_win\\U\\test.ltdb";
+    const dest = "/tmp/lattice_cli_win\\U\\backup.ltdb";
+    cleanupTestDatabaseFiles(path);
+    cleanupTestDatabaseFiles(dest);
+    defer cleanupTestDatabaseFiles(path);
+    defer cleanupTestDatabaseFiles(dest);
+
+    {
+        var db = try Database.open(allocator, path, .{
+            .create = true,
+            .config = .{ .enable_fts = false },
+        });
+        defer db.close();
+        var txn = try db.beginTransaction(.read_write);
+        _ = try db.createNode(&txn, &.{"WinNode"});
+        try db.commitTransaction(&txn);
+    }
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+
+    inline for (.{
+        &[_][]const u8{ "lattice", "info", path, "--format=json" },
+        &[_][]const u8{ "lattice", "check", path, "--format=json" },
+        &[_][]const u8{ "lattice", "changefeed", path, "--format=json" },
+        &[_][]const u8{ "lattice", "checkpoint", path, "--format=json" },
+        &[_][]const u8{ "lattice", "backup", path, "--file=" ++ dest, "--format=json" },
+    }) |argv| {
+        out.clearRetainingCapacity();
+        try runForTest(allocator, argv, &out);
+        var parsed_json = try std.json.parseFromSlice(std.json.Value, allocator, out.written(), .{});
+        defer parsed_json.deinit();
+        try std.testing.expectEqualStrings(path, parsed_json.value.object.get("path").?.string);
+    }
 }

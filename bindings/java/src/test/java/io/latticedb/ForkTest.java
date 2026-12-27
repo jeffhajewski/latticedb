@@ -15,11 +15,12 @@ class ForkTest {
     void forkPreservesSnapshotAcrossDiskMutationsCloseAndReadOnly(@TempDir Path tempDir) {
         Path dbPath = tempDir.resolve("parent.lattice");
         Database forked;
-        try (Database db = Database.open(dbPath, OpenOptions.builder().create(true).build())) {
+        try (Database db = Database.open(dbPath.toString(), OpenOptions.defaults().create(true))) {
             db.write(tx -> {
                 for (int i = 0; i < 20; i++) {
                     tx.createNode(List.of("Doc"), Map.of("ver", 1L, "idx", (long) i));
                 }
+                return null;
             });
 
             forked = db.fork();
@@ -37,7 +38,7 @@ class ForkTest {
             assertEquals(20L, ((Number) sub.rows().get(0).get("c")).longValue());
         }
 
-        try (Database ro = Database.open(dbPath, OpenOptions.builder().readOnly(true).build());
+        try (Database ro = Database.open(dbPath.toString(), OpenOptions.defaults().readOnly(true));
              Database sandbox = ro.fork()) {
             sandbox.query("CREATE (:Doc {ver: 3, idx: 300})");
             assertEquals(21L, ((Number) sandbox.query("MATCH (d:Doc) RETURN count(d) AS c").rows().get(0).get("c")).longValue());

@@ -12,7 +12,7 @@ class AutoEmbedderTest {
 
     @Test
     void backfillLiveSyncClearAndLoopPrevention() {
-        try (Database db = Database.open(":memory:", OpenOptions.builder().create(true).build())) {
+        try (Database db = Database.open(":memory:", OpenOptions.defaults().create(true))) {
             List<String> calls = new ArrayList<>();
             AutoEmbedder.Embedder embed = text -> {
                 calls.add(text);
@@ -48,13 +48,16 @@ class AutoEmbedderTest {
                 assertTrue(calls.isEmpty());
 
                 List<VectorSearchResult> hits = db.vectorSearch(
+                        "Article",
+                        "body_vec",
                         new float[]{0f, 1f, 0f, 0f},
-                        VectorSearchOptions.builder().k(2).label("Article").property("body_vec").build());
+                        VectorSearchOptions.defaults().k(2));
                 assertEquals(n2, hits.get(0).nodeId());
 
                 db.write(tx -> {
                     tx.setProperty(n2, "title", null);
                     tx.setProperty(n2, "body", null);
+                    return null;
                 });
                 pipeline.drain();
 

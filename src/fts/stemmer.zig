@@ -289,9 +289,9 @@ fn step3(buf: *[64]u8, len: usize) usize {
 // Step 4: Remove -ant, -ence, etc. (m > 1)
 fn step4(buf: *[64]u8, len: usize) usize {
     const suffixes = [_][]const u8{
-        "al",    "ance",  "ence", "er",   "ic",   "able",
-        "ible",  "ant",   "ement", "ment", "ent",  "ion",
-        "ou",    "ism",   "ate",  "iti",  "ous",  "ive",
+        "al",   "ance", "ence",  "er",   "ic",  "able",
+        "ible", "ant",  "ement", "ment", "ent", "ion",
+        "ou",   "ism",  "ate",   "iti",  "ous", "ive",
         "ize",
     };
 

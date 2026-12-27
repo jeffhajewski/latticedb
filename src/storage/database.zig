@@ -2398,7 +2398,7 @@ pub const Database = struct {
             .bytes_copied = copied,
             .pages_copied = prepared.page_count,
             .pages_flushed = prepared.pages_flushed,
-            .duration_ns = @intCast(end_ns - prepared.start_ns),
+            .duration_ns = @intCast(@max(0, end_ns - prepared.start_ns)),
         };
     }
 
@@ -8245,7 +8245,10 @@ pub const Database = struct {
                     return entry.id;
                 }
             }
-            const id = self.symbol_table.intern(name) catch return DatabaseError.IoError;
+            const id = self.symbol_table.intern(name) catch |err| return switch (err) {
+                symbols_mod.SymbolError.OutOfMemory => DatabaseError.OutOfMemory,
+                else => DatabaseError.IoError,
+            };
             const slot = overlay.recent_symbol_cursor & 7;
             overlay.recent_symbol_cursor +%= 1;
             @memcpy(overlay.recent_symbols[slot].buf[0..name.len], name);
@@ -8253,7 +8256,10 @@ pub const Database = struct {
             overlay.recent_symbols[slot].id = id;
             return id;
         }
-        return self.symbol_table.intern(name) catch DatabaseError.IoError;
+        return self.symbol_table.intern(name) catch |err| switch (err) {
+            symbols_mod.SymbolError.OutOfMemory => DatabaseError.OutOfMemory,
+            else => DatabaseError.IoError,
+        };
     }
 
     /// Create a single node together with its initial properties in one pass.

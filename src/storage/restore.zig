@@ -293,6 +293,6 @@ pub fn restore(
 
     stats.segments_applied = applied;
     stats.frames_applied = frames;
-    stats.duration_ns = @intCast(compat.nanoTimestamp() - start_ns);
+    stats.duration_ns = @intCast(@max(0, compat.nanoTimestamp() - start_ns));
     return stats;
 }

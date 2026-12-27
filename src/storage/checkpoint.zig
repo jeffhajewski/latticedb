@@ -113,7 +113,7 @@ pub const Checkpointer = struct {
         if (mode == .passive and self.hasPinnedDirtyPage()) {
             const skipped = CheckpointStats{
                 .pages_flushed = 0,
-                .duration_ns = @intCast(@import("compat").nanoTimestamp() - start_time),
+                .duration_ns = @intCast(@max(0, @import("compat").nanoTimestamp() - start_time)),
                 .checkpoint_lsn = self.wal.getCheckpointLsn(),
                 .wal_truncated = false,
             };
@@ -151,7 +151,7 @@ pub const Checkpointer = struct {
             .passive => (try self.flushPassive()) orelse {
                 const skipped = CheckpointStats{
                     .pages_flushed = 0,
-                    .duration_ns = @intCast(@import("compat").nanoTimestamp() - start_time),
+                    .duration_ns = @intCast(@max(0, @import("compat").nanoTimestamp() - start_time)),
                     .checkpoint_lsn = self.wal.getCheckpointLsn(),
                     .wal_truncated = false,
                 };
@@ -194,7 +194,7 @@ pub const Checkpointer = struct {
 
         const stats = CheckpointStats{
             .pages_flushed = pages_flushed,
-            .duration_ns = @intCast(end_time - start_time),
+            .duration_ns = @intCast(@max(0, end_time - start_time)),
             .checkpoint_lsn = end_lsn,
             .wal_truncated = wal_truncated,
         };

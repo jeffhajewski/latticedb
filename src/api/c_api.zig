@@ -56,8 +56,15 @@ const TxnMode = txn_mod.TxnMode;
 /// smp_allocator. Both are thread-safe, which the bindings need: they call in
 /// from several threads at once.
 var gpa: std.heap.DebugAllocator(.{ .thread_safe = true }) = .init;
+/// On Windows, `lattice.dll` is loaded dynamically via `LoadLibraryW` (e.g. by
+/// Node.js/Koffi or Python/ctypes) after host worker threads already exist.
+/// Zig 0.16's `SmpAllocator` relies on PE implicit `.tls` (`threadlocal`) and
+/// `PageAllocator` (`NtAllocateVirtualMemory`), whereas `c_allocator` delegates
+/// directly to the linked UCRT thread-safe heap across any foreign thread pool.
 const global_allocator: Allocator = if (builtin.mode == .Debug)
     gpa.allocator()
+else if (builtin.os.tag == .windows)
+    std.heap.c_allocator
 else
     std.heap.smp_allocator;
 
@@ -6702,7 +6709,7 @@ pub export fn lattice_database_clear_slow_queries(db: ?*lattice_database) lattic
 
 /// Get version string
 pub export fn lattice_version() [*c]const u8 {
-    return "0.22.0";
+    return "0.22.1";
 }
 
 /// Get error message for error code
@@ -7128,7 +7135,7 @@ test "value type tags match header" {
 test "version returns expected string" {
     const version = lattice_version();
     try std.testing.expect(version != null);
-    try std.testing.expectEqualStrings("0.22.0", std.mem.sliceTo(version, 0));
+    try std.testing.expectEqualStrings("0.22.1", std.mem.sliceTo(version, 0));
 }
 
 test "error message returns valid strings" {

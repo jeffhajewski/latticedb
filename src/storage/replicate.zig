@@ -656,6 +656,6 @@ pub fn replicate(
 
     try writeManifest(allocator, dest_dir, manifest);
 
-    stats.duration_ns = @intCast(compat.nanoTimestamp() - start_ns);
+    stats.duration_ns = @intCast(@max(0, compat.nanoTimestamp() - start_ns));
     return stats;
 }

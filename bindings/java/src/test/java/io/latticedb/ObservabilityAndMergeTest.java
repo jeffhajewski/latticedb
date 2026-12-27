@@ -12,7 +12,7 @@ class ObservabilityAndMergeTest {
     @Test
     void metricsPrometheusSlowQueriesAndCallProcedure(@TempDir Path tempDir) {
         Path dbPath = tempDir.resolve("metrics.ltdb");
-        try (Database db = Database.open(dbPath, OpenOptions.builder().create(true).build())) {
+        try (Database db = Database.open(dbPath.toString(), OpenOptions.defaults().create(true))) {
             db.setSlowQueryThresholdMicros(0L);
             db.query("CREATE (:Agent {name: 'Atlas', role: 'planner'})");
             QueryResult rows = db.query("MATCH (a:Agent) RETURN a.name AS name");
@@ -46,7 +46,7 @@ class ObservabilityAndMergeTest {
     @Test
     void forkDiffAndMergeWithConcurrentParentWrites(@TempDir Path tempDir) {
         Path dbPath = tempDir.resolve("merge.ltdb");
-        try (Database db = Database.open(dbPath, OpenOptions.builder().create(true).build())) {
+        try (Database db = Database.open(dbPath.toString(), OpenOptions.defaults().create(true))) {
             db.query("CREATE (a:Topic {name: 'GraphRAG', score: 1})-[:RELATES {weight: 1}]->(b:Topic {name: 'PPR', score: 2})");
 
             try (Database fork = db.fork()) {

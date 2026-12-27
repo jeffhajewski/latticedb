@@ -15,19 +15,19 @@ const Language = tokenizer.Language;
 // ============================================================================
 
 pub const ENGLISH_STOP_WORDS = [_][]const u8{
-    "a",      "an",     "and",    "are",    "as",     "at",     "be",     "by",
-    "for",    "from",   "has",    "have",   "he",     "in",     "is",     "it",
-    "its",    "of",     "on",     "or",     "that",   "the",    "to",     "was",
-    "were",   "will",   "with",   "this",   "but",    "they",   "had",    "not",
-    "you",    "which",  "can",    "if",     "their",  "said",   "each",   "she",
-    "do",     "how",    "we",     "so",     "up",     "out",    "about",  "who",
-    "been",   "would",  "there",  "what",   "when",   "your",   "all",    "no",
-    "just",   "more",   "some",   "into",   "than",   "could",  "other",  "then",
-    "only",   "over",   "such",   "our",    "also",   "may",    "these",  "after",
-    "any",    "most",   "very",   "where",  "much",   "should", "those",  "being",
-    "because","before", "between","both",   "come",   "could",  "did",    "does",
-    "done",   "during", "get",    "got",    "him",    "her",    "here",   "his",
-    "i",      "me",     "my",     "myself",
+    "a",       "an",     "and",     "are",    "as",    "at",     "be",    "by",
+    "for",     "from",   "has",     "have",   "he",    "in",     "is",    "it",
+    "its",     "of",     "on",      "or",     "that",  "the",    "to",    "was",
+    "were",    "will",   "with",    "this",   "but",   "they",   "had",   "not",
+    "you",     "which",  "can",     "if",     "their", "said",   "each",  "she",
+    "do",      "how",    "we",      "so",     "up",    "out",    "about", "who",
+    "been",    "would",  "there",   "what",   "when",  "your",   "all",   "no",
+    "just",    "more",   "some",    "into",   "than",  "could",  "other", "then",
+    "only",    "over",   "such",    "our",    "also",  "may",    "these", "after",
+    "any",     "most",   "very",    "where",  "much",  "should", "those", "being",
+    "because", "before", "between", "both",   "come",  "could",  "did",   "does",
+    "done",    "during", "get",     "got",    "him",   "her",    "here",  "his",
+    "i",       "me",     "my",      "myself",
 };
 
 // ============================================================================

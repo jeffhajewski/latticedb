@@ -955,6 +955,11 @@ func toCGOContextOptions(opts ContextOptions) cgobridge.ContextOptions {
 		RecencyProperty:    opts.RecencyProperty,
 		ImportanceProperty: opts.ImportanceProperty,
 		ImportanceWeight:   opts.ImportanceWeight,
+		UseLocalEmbed:      opts.UseLocalEmbed,
+		EmbedModel:         opts.EmbedModel,
+		UseLocalRerank:     opts.UseLocalRerank,
+		RerankModel:        opts.RerankModel,
+		RerankProperty:     opts.RerankProperty,
 	}
 }
 

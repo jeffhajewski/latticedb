@@ -3121,6 +3121,43 @@ export class LatticeFFI {
   }
 
   /**
+   * Score candidate documents against `query` in `[0.0, 1.0]` using LatticeDB's
+   * native GGUF cross-encoder reranker (or bi-encoder cosine fallback).
+   */
+  localRerank(query: string, docs: string[], model?: string): number[] {
+    if (docs.length === 0) {
+      return [];
+    }
+    if (!this.bindings.lattice_local_rerank) {
+      throw new LatticeError(
+        'lattice_local_rerank is not available in the native library',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    const queryBuf = Buffer.from(query, 'utf8');
+    const safeDocs = docs.some((d) => d.includes('\0'))
+      ? docs.map((d) => d.replace(/\0/g, ' '))
+      : docs;
+    const scoresBuf = Buffer.alloc(safeDocs.length * 4);
+    const err = this.bindings.lattice_local_rerank(
+      queryBuf,
+      queryBuf.length,
+      safeDocs,
+      null,
+      safeDocs.length,
+      model ?? null,
+      scoresBuf
+    );
+    this.checkError(err);
+
+    const out: number[] = new Array<number>(safeDocs.length);
+    for (let i = 0; i < safeDocs.length; i++) {
+      out[i] = scoresBuf.readFloatLE(i * 4);
+    }
+    return out;
+  }
+
+  /**
    * Create an HTTP embedding client.
    */
   embeddingClientCreate(config: {
@@ -3272,13 +3309,16 @@ export class LatticeFFI {
     isTxn: boolean,
     options: ContextOptions = {}
   ): ContextResult {
+    const fnV3 = isTxn
+      ? this.bindings.lattice_retrieve_context_txn_v3
+      : this.bindings.lattice_retrieve_context_v3;
     const fnV2 = isTxn
       ? this.bindings.lattice_retrieve_context_txn_v2
       : this.bindings.lattice_retrieve_context_v2;
     const fnV1 = isTxn
       ? this.bindings.lattice_retrieve_context_txn
       : this.bindings.lattice_retrieve_context;
-    const fn = fnV2 ?? fnV1;
+    const fn = fnV3 ?? fnV2 ?? fnV1;
     if (
       !fn ||
       !this.bindings.lattice_context_result_node_count ||
@@ -3341,18 +3381,32 @@ export class LatticeFFI {
       as_of_ms: asOfVal,
     };
 
-    const cOpts = fnV2
+    const v2Fields = {
+      ...baseOpts,
+      recency_half_life_ms: halfLifeVal < 0n ? 0n : halfLifeVal,
+      has_reference_time_ms: hasRefTime,
+      reference_time_ms: refTimeVal,
+      recency_property: options.recencyProperty ?? null,
+      importance_property: options.importanceProperty ?? null,
+      importance_weight: options.importanceWeight ?? 0.0,
+    };
+
+    const cOpts = fnV3
       ? {
-          struct_size: koffi.sizeof('lattice_context_options_v2'),
-          ...baseOpts,
-          recency_half_life_ms: halfLifeVal < 0n ? 0n : halfLifeVal,
-          has_reference_time_ms: hasRefTime,
-          reference_time_ms: refTimeVal,
-          recency_property: options.recencyProperty ?? null,
-          importance_property: options.importanceProperty ?? null,
-          importance_weight: options.importanceWeight ?? 0.0,
+          struct_size: koffi.sizeof('lattice_context_options_v3'),
+          ...v2Fields,
+          use_local_embed: options.useLocalEmbed ?? false,
+          embed_model: options.embedModel ?? null,
+          use_local_rerank: options.useLocalRerank ?? false,
+          rerank_model: options.rerankModel ?? null,
+          rerank_property: options.rerankProperty ?? null,
         }
-      : baseOpts;
+      : fnV2
+        ? {
+            struct_size: koffi.sizeof('lattice_context_options_v2'),
+            ...v2Fields,
+          }
+        : baseOpts;
 
     const resultOut: unknown[] = [null];
     this.checkError(fn(handle, cOpts, resultOut));

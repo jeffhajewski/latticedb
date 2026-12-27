@@ -845,6 +845,18 @@ pub const ProcedureCall = struct {
                         opts.use_local_embed = true;
                     }
                 }
+                if (mapLookup(entries, "use_local_rerank", "useLocalRerank") orelse mapLookup(entries, "rerank", "")) |v| {
+                    if (v == .bool_val) opts.use_local_rerank = v.bool_val;
+                }
+                if (mapLookup(entries, "rerank_model", "rerankModel")) |v| {
+                    if (v == .string_val and v.string_val.len > 0) {
+                        opts.rerank_model = v.string_val;
+                        opts.use_local_rerank = true;
+                    }
+                }
+                if (mapLookup(entries, "rerank_property", "rerankProperty")) |v| {
+                    if (v == .string_val and v.string_val.len > 0) opts.rerank_property = v.string_val;
+                }
                 if (mapLookup(entries, "active_only", "activeOnly")) |v| {
                     if (v == .bool_val) opts.active_only = v.bool_val;
                 }

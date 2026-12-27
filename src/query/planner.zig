@@ -666,6 +666,7 @@ pub const QueryPlanner = struct {
             .edges = edges.items,
             .slots = self.allocator.alloc(?u8, edges.items.len) catch return PlannerError.OutOfMemory,
             .planned_flags = self.allocator.alloc(bool, edges.items.len) catch return PlannerError.OutOfMemory,
+            .as_of = match.as_of,
         };
         @memset(state.slots, null);
         @memset(state.planned_flags, false);
@@ -683,7 +684,38 @@ pub const QueryPlanner = struct {
             state.edge_base += pattern_edges;
         }
 
-        return op orelse PlannerError.InvalidQuery;
+        var result_op = op orelse return PlannerError.InvalidQuery;
+        if (match.as_of) |as_of_expr| {
+            const node_slots = try maskToSlots(self.allocator, state.temporal_node_mask);
+            const edge_slots = try maskToSlots(self.allocator, state.temporal_edge_mask);
+            const temporal_filter = filter_ops.TemporalAsOfFilter.init(
+                self.allocator,
+                result_op,
+                as_of_expr,
+                node_slots,
+                edge_slots,
+            ) catch {
+                result_op.deinit(self.allocator);
+                return PlannerError.OutOfMemory;
+            };
+            result_op = temporal_filter.operator();
+        }
+        return result_op;
+    }
+
+    fn maskToSlots(allocator: Allocator, mask: u16) PlannerError![]const u8 {
+        const count: usize = @popCount(mask);
+        if (count == 0) return &.{};
+        const out = allocator.alloc(u8, count) catch return PlannerError.OutOfMemory;
+        var idx: usize = 0;
+        var slot: u8 = 0;
+        while (slot < MAX_SLOTS) : (slot += 1) {
+            if ((mask & slotBit(slot)) != 0) {
+                out[idx] = slot;
+                idx += 1;
+            }
+        }
+        return out;
     }
 
     fn itemsContainAggregate(items: []const ast.ReturnItem) bool {
@@ -774,7 +806,8 @@ pub const QueryPlanner = struct {
             // refuses the query.
             .foreach => |f| try self.planSubqueriesIn(f.list),
             .call_subquery => {},
-            .match, .create, .merge, .remove, .limit, .skip, .call => {},
+            .match => |m| if (m.as_of) |as_of| try self.planSubqueriesIn(as_of),
+            .create, .merge, .remove, .limit, .skip, .call => {},
         }
     }
 
@@ -1287,6 +1320,11 @@ pub const QueryPlanner = struct {
         planned_flags: []bool,
         /// Starting index in `edges` for the current pattern in `match.patterns`.
         edge_base: usize = 0,
+        /// Optional `MATCH ... AS OF <expr>` timestamp expression and bitmasks
+        /// of matched node and single-hop relationship slots to filter.
+        as_of: ?*const ast.Expression = null,
+        temporal_node_mask: u16 = 0,
+        temporal_edge_mask: u16 = 0,
 
         fn typesOverlap(a: []const []const u8, b: []const []const u8) bool {
             if (a.len == 0 or b.len == 0) return true;
@@ -1941,6 +1979,10 @@ pub const QueryPlanner = struct {
             edge_slot = try self.allocateSlot();
             _ = try self.bindInternalVariable(edge_slot.?, .edge);
         }
+        if (edge_slot == null and match_edges.as_of != null and edge_pattern.quantifier == null) {
+            edge_slot = try self.allocateSlot();
+            _ = try self.bindInternalVariable(edge_slot.?, .edge);
+        }
 
         const global_edge_index = match_edges.edge_base + local_edge_index;
         var path_slot: ?u8 = null;
@@ -1956,6 +1998,9 @@ pub const QueryPlanner = struct {
                 _ = try self.bindInternalVariable(edge_slot.?, .edge);
             }
             match_edges.slots[global_edge_index] = edge_slot;
+            if (match_edges.as_of != null) {
+                match_edges.temporal_edge_mask |= slotBit(edge_slot.?);
+            }
         }
         const distinct_from = try match_edges.distinctFrom(self.allocator, global_edge_index);
         match_edges.planned_flags[global_edge_index] = true;
@@ -2029,6 +2074,7 @@ pub const QueryPlanner = struct {
             var_expand.path_slot = path_slot;
             var_expand.rels_slot = rels_slot;
             var_expand.reverse_walk_output = reverse_traversal;
+            var_expand.as_of_expr = match_edges.as_of;
             if (pattern.path_variable != null) {
                 const walk_slot = try self.allocateSlot();
                 _ = try self.bindInternalVariable(walk_slot, .alias);
@@ -2144,6 +2190,9 @@ pub const QueryPlanner = struct {
 
             const slot = existing_slot orelse try self.allocateNamedSlot(node_pattern.variable);
             node_slots[i] = slot;
+            if (match_edges.as_of != null) {
+                match_edges.temporal_node_mask |= slotBit(slot);
+            }
 
             if (node_pattern.variable) |name| {
                 if (existing_slot == null) {
@@ -2334,6 +2383,7 @@ pub const QueryPlanner = struct {
             try self.bindVariable(name, slot, .alias);
             search.path_slot = slot;
         }
+        search.as_of_expr = match_edges.as_of;
         return search.operator();
     }
 

@@ -190,6 +190,7 @@ comptime {
     _ = &c_api.lattice_local_embed;
     _ = &c_api.lattice_local_embed_batch;
     _ = &c_api.lattice_local_embed_info;
+    _ = &c_api.lattice_local_rerank;
     _ = &c_api.lattice_embedding_client_create;
     _ = &c_api.lattice_embedding_client_embed;
     _ = &c_api.lattice_embedding_client_free;
@@ -223,6 +224,8 @@ comptime {
     _ = &c_api.lattice_retrieve_context_txn;
     _ = &c_api.lattice_retrieve_context_v2;
     _ = &c_api.lattice_retrieve_context_txn_v2;
+    _ = &c_api.lattice_retrieve_context_v3;
+    _ = &c_api.lattice_retrieve_context_txn_v3;
     _ = &c_api.lattice_resolve_entity;
     _ = &c_api.lattice_context_result_node_count;
     _ = &c_api.lattice_context_result_get_node;

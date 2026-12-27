@@ -15,6 +15,7 @@ from latticedb.embedding import (
     native_embed,
     native_embed_batch,
     native_embed_info,
+    native_rerank,
 )
 
 
@@ -305,3 +306,76 @@ def test_native_gguf_embed_and_default_local_embedder(tmp_path: Path, monkeypatc
         assert len(rows) == 1
         assert rows[0]["t"] == "hello"
         assert float(rows[0]["dist"]) < 1e-4
+
+
+def test_native_rerank_and_temporal_cypher_as_of(tmp_path: Path) -> None:
+    gguf_path = tmp_path / "synthetic_rerank_bi.gguf"
+    _write_synthetic_bert_gguf(gguf_path)
+
+    # Bi-encoder GGUF fallback in native_rerank ranks identical text > unrelated text
+    assert native_rerank("hello world", []) == []
+    scores = native_rerank(
+        "hello world",
+        ["hello world", "graph vector"],
+        model=str(gguf_path),
+    )
+    assert len(scores) == 2
+    assert 0.0 <= scores[0] <= 1.0
+    assert 0.0 <= scores[1] <= 1.0
+    assert scores[0] > scores[1]
+
+    with latticedb.Database(":memory:") as db:
+        db.create_node_fts_index("Fact", "text")
+        db.query(
+            "CREATE (a:Person {name: 'Alice', valid_from: 1000}), "
+            "(c1:Company {name: 'OldCorp', valid_from: 500}), "
+            "(c2:Company {name: 'NewCorp', valid_from: 1500}), "
+            "(a)-[:WORKS_AT {valid_from: 1000, valid_to: 2000}]->(c1), "
+            "(a)-[:WORKS_AT {valid_from: 2000}]->(c2), "
+            "(f1:Fact {text: 'hello world', valid_from: 1000}), "
+            "(f2:Fact {text: 'graph vector', valid_from: 1000})"
+        )
+
+        # Cypher rerank() scalar function
+        ranked = list(
+            db.query(
+                "MATCH (f:Fact) RETURN f.text AS t, rerank('hello world', f.text, $m) AS s "
+                "ORDER BY s DESC",
+                parameters={"m": str(gguf_path)},
+            )
+        )
+        assert len(ranked) == 2
+        assert ranked[0]["t"] == "hello world"
+
+        f_rows = list(db.query("MATCH (f:Fact) RETURN id(f) AS id ORDER BY id"))
+        seed_ids = [int(r["id"]) for r in f_rows]
+
+        # Context retrieval v3 with local reranker enabled
+        ctx = db.retrieve_context(
+            "hello world",
+            seeds=seed_ids,
+            use_local_rerank=True,
+            rerank_model=str(gguf_path),
+            rerank_property="text",
+        )
+        assert len(ctx.nodes) == 2
+        assert ctx.nodes[0].properties["text"] == "hello world"
+
+        # First-class Temporal Cypher `MATCH ... AS OF`
+        r_past = list(
+            db.query(
+                "MATCH (p:Person {name: 'Alice'})-[:WORKS_AT]->(c:Company) AS OF $ts "
+                "RETURN c.name AS company",
+                parameters={"ts": 1500},
+            )
+        )
+        assert [r["company"] for r in r_past] == ["OldCorp"]
+
+        r_now = list(
+            db.query(
+                "MATCH (p:Person {name: 'Alice'})-[:WORKS_AT]->(c:Company) AS OF $ts "
+                "RETURN c.name AS company",
+                parameters={"ts": 2000},
+            )
+        )
+        assert [r["company"] for r in r_now] == ["NewCorp"]

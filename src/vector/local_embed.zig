@@ -78,6 +78,21 @@ const LayerWeights = struct {
     }
 };
 
+pub const ClassifierHead = struct {
+    pooler_w: ?[]f32 = null, // [d_model * d_model]
+    pooler_b: ?[]f32 = null, // [d_model]
+    out_w: []f32, // [n_labels * d_model]
+    out_b: []f32, // [n_labels]
+    n_labels: usize,
+
+    fn deinit(self: *ClassifierHead, allocator: Allocator) void {
+        if (self.pooler_w) |pw| allocator.free(pw);
+        if (self.pooler_b) |pb| allocator.free(pb);
+        allocator.free(self.out_w);
+        allocator.free(self.out_b);
+    }
+};
+
 pub const LocalEmbedEngine = struct {
     allocator: Allocator,
     model: GgufModel,
@@ -85,9 +100,11 @@ pub const LocalEmbedEngine = struct {
     token_embd: TensorInfo,
     pos_embd: []f32, // [context_length * d_model]
     type_embd0: []f32, // [d_model] (segment 0)
+    type_embd1: []f32, // [d_model] (segment 1)
     embd_norm_w: []f32,
     embd_norm_b: []f32,
     layers: []LayerWeights,
+    classifier: ?ClassifierHead = null,
     metal_token_threshold: usize = 96,
 
     const Self = @This();
@@ -126,11 +143,19 @@ pub const LocalEmbedEngine = struct {
 
         const type_embd0 = allocator.alloc(f32, d_model) catch return GgufError.OutOfMemory;
         errdefer allocator.free(type_embd0);
+        const type_embd1 = allocator.alloc(f32, d_model) catch return GgufError.OutOfMemory;
+        errdefer allocator.free(type_embd1);
         if (model.tensors.get("token_types.weight")) |tt_info| {
             if (tt_info.colCount() != d_model) return GgufError.InvalidTensorShape;
             tt_info.dequantizeRow(0, type_embd0);
+            if (tt_info.rowCount() >= 2) {
+                tt_info.dequantizeRow(1, type_embd1);
+            } else {
+                @memcpy(type_embd1, type_embd0);
+            }
         } else {
             @memset(type_embd0, 0.0);
+            @memset(type_embd1, 0.0);
         }
 
         const embd_norm_w = try loadVec1D(allocator, &model, "token_embd_norm.weight", d_model);
@@ -158,6 +183,9 @@ pub const LocalEmbedEngine = struct {
             );
         }
 
+        var classifier = try loadOptionalClassifierHead(allocator, &model, d_model);
+        errdefer if (classifier) |*ch| ch.deinit(allocator);
+
         const self = allocator.create(Self) catch return GgufError.OutOfMemory;
         self.* = .{
             .allocator = allocator,
@@ -166,24 +194,32 @@ pub const LocalEmbedEngine = struct {
             .token_embd = token_embd,
             .pos_embd = pos_embd,
             .type_embd0 = type_embd0,
+            .type_embd1 = type_embd1,
             .embd_norm_w = embd_norm_w,
             .embd_norm_b = embd_norm_b,
             .layers = layers,
+            .classifier = classifier,
         };
         return self;
     }
 
     pub fn deinit(self: *Self) void {
         const allocator = self.allocator;
+        if (self.classifier) |*ch| ch.deinit(allocator);
         for (self.layers) |*lw| lw.deinit(allocator);
         allocator.free(self.layers);
         allocator.free(self.embd_norm_b);
         allocator.free(self.embd_norm_w);
+        allocator.free(self.type_embd1);
         allocator.free(self.type_embd0);
         allocator.free(self.pos_embd);
         if (self.metal) |*m| m.deinit();
         self.model.deinit();
         allocator.destroy(self);
+    }
+
+    pub fn isCrossEncoder(self: *const Self) bool {
+        return self.classifier != null;
     }
 
     pub fn dimensions(self: *const Self) u32 {
@@ -469,11 +505,406 @@ pub const LocalEmbedEngine = struct {
             l2NormalizeInPlace(dst);
         }
     }
+
+    /// Score a single `(query, doc)` pair in `[0.0, 1.0]` using native cross-encoder
+    /// sequence classification (or bi-encoder cosine similarity fallback if the loaded
+    /// GGUF has no sequence-classification head).
+    pub fn rerank(
+        self: *const Self,
+        allocator: Allocator,
+        query: []const u8,
+        doc: []const u8,
+    ) LocalEmbedError!f32 {
+        return self.rerankWithMode(allocator, query, doc, .auto);
+    }
+
+    pub fn rerankWithMode(
+        self: *const Self,
+        allocator: Allocator,
+        query: []const u8,
+        doc: []const u8,
+        mode: BackendMode,
+    ) LocalEmbedError!f32 {
+        var out: [1]f32 = .{0.0};
+        const docs = [_][]const u8{doc};
+        try self.rerankBatchWithMode(allocator, query, &docs, &out, mode);
+        return out[0];
+    }
+
+    /// Score a batch of `docs` against `query`, writing normalized `[0.0, 1.0]` relevance
+    /// scores into `out_scores` (`out_scores.len == docs.len`).
+    pub fn rerankBatch(
+        self: *const Self,
+        allocator: Allocator,
+        query: []const u8,
+        docs: []const []const u8,
+        out_scores: []f32,
+    ) LocalEmbedError!void {
+        return self.rerankBatchWithMode(allocator, query, docs, out_scores, .auto);
+    }
+
+    pub fn rerankBatchWithMode(
+        self: *const Self,
+        allocator: Allocator,
+        query: []const u8,
+        docs: []const []const u8,
+        out_scores: []f32,
+        mode: BackendMode,
+    ) LocalEmbedError!void {
+        std.debug.assert(out_scores.len == docs.len);
+        if (docs.len == 0) return;
+
+        if (self.classifier) |*head| {
+            const wave_cap: usize = 32;
+            var base: usize = 0;
+            while (base < docs.len) : (base += wave_cap) {
+                const end = @min(base + wave_cap, docs.len);
+                try self.rerankCrossEncoderWave(
+                    allocator,
+                    head,
+                    query,
+                    docs[base..end],
+                    out_scores[base..end],
+                    mode,
+                );
+            }
+            return;
+        }
+
+        // Bi-encoder fallback: embed query once + packed batch of docs, rescale cosine into [0, 1].
+        const d_model: usize = @intCast(self.model.hparams.embedding_length);
+        const q_vec = try self.embedWithMode(allocator, query, mode);
+        defer allocator.free(q_vec);
+        const d_vecs = try self.embedBatchFlatWithMode(allocator, docs, mode);
+        defer allocator.free(d_vecs);
+
+        for (0..docs.len) |i| {
+            const dv = d_vecs[i * d_model ..][0..d_model];
+            const cos = simdDot(q_vec, dv);
+            out_scores[i] = std.math.clamp((cos + 1.0) * 0.5, 0.0, 1.0);
+        }
+    }
+
+    fn rerankCrossEncoderWave(
+        self: *const Self,
+        allocator: Allocator,
+        head: *const ClassifierHead,
+        query: []const u8,
+        docs: []const []const u8,
+        out_scores: []f32,
+        mode: BackendMode,
+    ) LocalEmbedError!void {
+        if (docs.len == 0) return;
+
+        const d_model: usize = @intCast(self.model.hparams.embedding_length);
+        const d_ff: usize = @intCast(self.model.hparams.feed_forward_length);
+        const n_heads: usize = @intCast(self.model.hparams.head_count);
+        const head_dim = d_model / n_heads;
+        const max_seq: usize = @intCast(self.model.hparams.context_length);
+        const eps = self.model.hparams.layer_norm_eps;
+
+        const max_possible_tokens = docs.len * max_seq;
+        const all_ids = allocator.alloc(u32, max_possible_tokens) catch return GgufError.OutOfMemory;
+        defer allocator.free(all_ids);
+        const all_types = allocator.alloc(u8, max_possible_tokens) catch return GgufError.OutOfMemory;
+        defer allocator.free(all_types);
+        const seq_offsets = allocator.alloc(usize, docs.len + 1) catch return GgufError.OutOfMemory;
+        defer allocator.free(seq_offsets);
+
+        var total_tokens: usize = 0;
+        var max_seq_in_batch: usize = 0;
+        seq_offsets[0] = 0;
+        for (docs, 0..) |doc_txt, s_idx| {
+            const len = try self.model.tokenizer.encodePair(
+                allocator,
+                query,
+                doc_txt,
+                all_ids[total_tokens .. total_tokens + max_seq],
+                all_types[total_tokens .. total_tokens + max_seq],
+            );
+            total_tokens += len;
+            if (len > max_seq_in_batch) max_seq_in_batch = len;
+            seq_offsets[s_idx + 1] = total_tokens;
+        }
+
+        const use_metal = switch (mode) {
+            .metal_gpu => self.metal != null,
+            .accelerate_amx, .simd_cpu => false,
+            .auto => self.metal != null and total_tokens >= self.metal_token_threshold,
+        };
+        const use_accelerate = switch (mode) {
+            .accelerate_amx => apple.accelerateAvailable(),
+            .metal_gpu => false,
+            .simd_cpu => false,
+            .auto => apple.accelerateAvailable() and !use_metal,
+        };
+        const m_ctx: ?*const MetalContext = if (use_metal) &self.metal.? else null;
+
+        var x_buf = SharedF32Buffer.alloc(allocator, m_ctx, total_tokens * d_model) catch return GgufError.OutOfMemory;
+        defer x_buf.deinit(allocator);
+        var q_buf = SharedF32Buffer.alloc(allocator, m_ctx, total_tokens * d_model) catch return GgufError.OutOfMemory;
+        defer q_buf.deinit(allocator);
+        var k_buf = SharedF32Buffer.alloc(allocator, m_ctx, total_tokens * d_model) catch return GgufError.OutOfMemory;
+        defer k_buf.deinit(allocator);
+        var v_buf = SharedF32Buffer.alloc(allocator, m_ctx, total_tokens * d_model) catch return GgufError.OutOfMemory;
+        defer v_buf.deinit(allocator);
+        var ctx_buf = SharedF32Buffer.alloc(allocator, m_ctx, total_tokens * d_model) catch return GgufError.OutOfMemory;
+        defer ctx_buf.deinit(allocator);
+        var proj_buf = SharedF32Buffer.alloc(allocator, m_ctx, total_tokens * d_model) catch return GgufError.OutOfMemory;
+        defer proj_buf.deinit(allocator);
+        var ffn_buf = SharedF32Buffer.alloc(allocator, m_ctx, total_tokens * d_ff) catch return GgufError.OutOfMemory;
+        defer ffn_buf.deinit(allocator);
+
+        const attn_scores = allocator.alloc(f32, @max(max_seq_in_batch, 1)) catch return GgufError.OutOfMemory;
+        defer allocator.free(attn_scores);
+
+        // Embedding lookup (`token_embd[id] + pos_embd[pos] + type_embd[seg]`) + `LayerNorm`
+        const vocab_rows = self.token_embd.rowCount();
+        for (0..docs.len) |s_idx| {
+            const start = seq_offsets[s_idx];
+            const end = seq_offsets[s_idx + 1];
+            for (start..end, 0..) |tok_global, pos| {
+                const tid: usize = @intCast(all_ids[tok_global]);
+                const safe_tid = if (tid < vocab_rows) tid else @as(usize, self.model.tokenizer.unk_token_id);
+                const dst = x_buf.slice[tok_global * d_model ..][0..d_model];
+                self.token_embd.dequantizeRow(safe_tid, dst);
+
+                const pos_row = self.pos_embd[pos * d_model ..][0..d_model];
+                const seg_row = if (all_types[tok_global] == 0) self.type_embd0 else self.type_embd1;
+                for (0..d_model) |c| {
+                    dst[c] += pos_row[c] + seg_row[c];
+                }
+                layerNormRowInPlace(dst, self.embd_norm_w, self.embd_norm_b, eps);
+            }
+        }
+
+        const inv_sqrt_hd: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+        for (self.layers) |*layer| {
+            if (use_metal) {
+                const qkv_ops = [_]MetalLinearOp{
+                    .{ .x_buf = &x_buf, .w_buf = &layer.q_w, .bias_buf = &layer.q_b, .y_buf = &q_buf, .m = total_tokens, .n = d_model, .k = d_model },
+                    .{ .x_buf = &x_buf, .w_buf = &layer.k_w, .bias_buf = &layer.k_b, .y_buf = &k_buf, .m = total_tokens, .n = d_model, .k = d_model },
+                    .{ .x_buf = &x_buf, .w_buf = &layer.v_w, .bias_buf = &layer.v_b, .y_buf = &v_buf, .m = total_tokens, .n = d_model, .k = d_model },
+                };
+                if (!self.metal.?.runLinearOps(&qkv_ops)) return LocalEmbedError.ExecutionFailed;
+            } else if (use_accelerate) {
+                apple.accelerateLinearBias(x_buf.slice, layer.q_w.slice, layer.q_b.slice, q_buf.slice, total_tokens, d_model, d_model, false);
+                apple.accelerateLinearBias(x_buf.slice, layer.k_w.slice, layer.k_b.slice, k_buf.slice, total_tokens, d_model, d_model, false);
+                apple.accelerateLinearBias(x_buf.slice, layer.v_w.slice, layer.v_b.slice, v_buf.slice, total_tokens, d_model, d_model, false);
+            } else {
+                simdLinearBias(x_buf.slice, layer.q_w.slice, layer.q_b.slice, q_buf.slice, total_tokens, d_model, d_model, false);
+                simdLinearBias(x_buf.slice, layer.k_w.slice, layer.k_b.slice, k_buf.slice, total_tokens, d_model, d_model, false);
+                simdLinearBias(x_buf.slice, layer.v_w.slice, layer.v_b.slice, v_buf.slice, total_tokens, d_model, d_model, false);
+            }
+
+            for (0..docs.len) |s_idx| {
+                const start = seq_offsets[s_idx];
+                const seq_len = seq_offsets[s_idx + 1] - start;
+                const scores = attn_scores[0..seq_len];
+
+                for (0..n_heads) |h| {
+                    const h_off = h * head_dim;
+                    for (0..seq_len) |qi| {
+                        const q_vec = q_buf.slice[(start + qi) * d_model + h_off ..][0..head_dim];
+                        var max_score: f32 = -std.math.inf(f32);
+
+                        for (0..seq_len) |ki| {
+                            const k_vec = k_buf.slice[(start + ki) * d_model + h_off ..][0..head_dim];
+                            const s = simdDot(q_vec, k_vec) * inv_sqrt_hd;
+                            scores[ki] = s;
+                            if (s > max_score) max_score = s;
+                        }
+
+                        var sum_exp: f32 = 0.0;
+                        for (scores) |*s| {
+                            const e = @exp(s.* - max_score);
+                            s.* = e;
+                            sum_exp += e;
+                        }
+                        const inv_sum = 1.0 / sum_exp;
+
+                        const out_vec = ctx_buf.slice[(start + qi) * d_model + h_off ..][0..head_dim];
+                        @memset(out_vec, 0.0);
+                        for (0..seq_len) |vi| {
+                            const weight = scores[vi] * inv_sum;
+                            const v_vec = v_buf.slice[(start + vi) * d_model + h_off ..][0..head_dim];
+                            simdAxpy(weight, v_vec, out_vec);
+                        }
+                    }
+                }
+            }
+
+            if (use_metal) {
+                const out_op = [_]MetalLinearOp{
+                    .{ .x_buf = &ctx_buf, .w_buf = &layer.out_w, .bias_buf = &layer.out_b, .y_buf = &proj_buf, .m = total_tokens, .n = d_model, .k = d_model },
+                };
+                if (!self.metal.?.runLinearOps(&out_op)) return LocalEmbedError.ExecutionFailed;
+            } else if (use_accelerate) {
+                apple.accelerateLinearBias(ctx_buf.slice, layer.out_w.slice, layer.out_b.slice, proj_buf.slice, total_tokens, d_model, d_model, false);
+            } else {
+                simdLinearBias(ctx_buf.slice, layer.out_w.slice, layer.out_b.slice, proj_buf.slice, total_tokens, d_model, d_model, false);
+            }
+
+            addResidualAndLayerNorm(x_buf.slice, proj_buf.slice, layer.attn_norm_w, layer.attn_norm_b, total_tokens, d_model, eps);
+
+            if (use_metal) {
+                const ffn_ops = [_]MetalLinearOp{
+                    .{ .x_buf = &x_buf, .w_buf = &layer.ffn_up_w, .bias_buf = &layer.ffn_up_b, .y_buf = &ffn_buf, .m = total_tokens, .n = d_ff, .k = d_model, .apply_gelu = true },
+                    .{ .x_buf = &ffn_buf, .w_buf = &layer.ffn_down_w, .bias_buf = &layer.ffn_down_b, .y_buf = &proj_buf, .m = total_tokens, .n = d_model, .k = d_ff, .apply_gelu = false },
+                };
+                if (!self.metal.?.runLinearOps(&ffn_ops)) return LocalEmbedError.ExecutionFailed;
+            } else if (use_accelerate) {
+                apple.accelerateLinearBias(x_buf.slice, layer.ffn_up_w.slice, layer.ffn_up_b.slice, ffn_buf.slice, total_tokens, d_ff, d_model, true);
+                apple.accelerateLinearBias(ffn_buf.slice, layer.ffn_down_w.slice, layer.ffn_down_b.slice, proj_buf.slice, total_tokens, d_model, d_ff, false);
+            } else {
+                simdLinearBias(x_buf.slice, layer.ffn_up_w.slice, layer.ffn_up_b.slice, ffn_buf.slice, total_tokens, d_ff, d_model, true);
+                simdLinearBias(ffn_buf.slice, layer.ffn_down_w.slice, layer.ffn_down_b.slice, proj_buf.slice, total_tokens, d_model, d_ff, false);
+            }
+
+            addResidualAndLayerNorm(x_buf.slice, proj_buf.slice, layer.layer_norm_w, layer.layer_norm_b, total_tokens, d_model, eps);
+        }
+
+        // Sequence-classification head over `[CLS]` hidden states
+        const pooled_buf = allocator.alloc(f32, d_model) catch return GgufError.OutOfMemory;
+        defer allocator.free(pooled_buf);
+
+        var logits_stack: [8]f32 = undefined;
+        for (0..docs.len) |s_idx| {
+            const start = seq_offsets[s_idx];
+            const cls_vec = x_buf.slice[start * d_model ..][0..d_model];
+            const feat: []const f32 = if (head.pooler_w) |pw| blk: {
+                for (0..d_model) |row_i| {
+                    const bias_i: f32 = if (head.pooler_b) |pb| pb[row_i] else 0.0;
+                    pooled_buf[row_i] = std.math.tanh(simdDot(cls_vec, pw[row_i * d_model ..][0..d_model]) + bias_i);
+                }
+                break :blk pooled_buf;
+            } else cls_vec;
+
+            const n_lbl = @min(head.n_labels, logits_stack.len);
+            for (0..n_lbl) |li| {
+                logits_stack[li] = simdDot(feat, head.out_w[li * d_model ..][0..d_model]) + head.out_b[li];
+            }
+
+            const raw_logit: f32 = if (n_lbl >= 2)
+                (logits_stack[1] - logits_stack[0])
+            else
+                logits_stack[0];
+            out_scores[s_idx] = scalarSigmoid(raw_logit);
+        }
+    }
 };
 
 // ============================================================================
 // Weight Loading Helpers
 // ============================================================================
+
+inline fn scalarSigmoid(x: f32) f32 {
+    if (x >= 0.0) {
+        const z = @exp(-x);
+        return 1.0 / (1.0 + z);
+    } else {
+        const z = @exp(x);
+        return z / (1.0 + z);
+    }
+}
+
+fn loadOptionalBias1D(
+    allocator: Allocator,
+    model: *const GgufModel,
+    name: []const u8,
+    expected_len: usize,
+) GgufError![]f32 {
+    const out = allocator.alloc(f32, expected_len) catch return GgufError.OutOfMemory;
+    if (model.tensors.get(name)) |info| {
+        if (info.elementCount() != expected_len) {
+            allocator.free(out);
+            return GgufError.InvalidTensorShape;
+        }
+        info.dequantizeAll(out);
+    } else {
+        @memset(out, 0.0);
+    }
+    return out;
+}
+
+fn loadOptionalClassifierHead(
+    allocator: Allocator,
+    model: *const GgufModel,
+    d_model: usize,
+) GgufError!?ClassifierHead {
+    // 1. Standard llama.cpp BERT / RoBERTa sequence-classification layout:
+    //    `cls.weight` ([d_model, d_model] pooler) + `cls_out.weight` ([d_model, n_labels] classifier)
+    //    OR `pooler.dense.weight` / `cls_pooler.weight` + `classifier.weight` / `cls_output.weight` / `score.weight`
+    const out_candidates = [_]struct { w: []const u8, b: []const u8 }{
+        .{ .w = "cls_out.weight", .b = "cls_out.bias" },
+        .{ .w = "classifier.weight", .b = "classifier.bias" },
+        .{ .w = "cls_output.weight", .b = "cls_output.bias" },
+        .{ .w = "score.weight", .b = "score.bias" },
+    };
+
+    for (out_candidates) |cand| {
+        if (model.tensors.get(cand.w)) |out_info| {
+            if (out_info.colCount() != d_model) return GgufError.InvalidTensorShape;
+            const n_labels = out_info.rowCount();
+            if (n_labels == 0 or n_labels > 8) return GgufError.InvalidTensorShape;
+
+            const out_w = allocator.alloc(f32, n_labels * d_model) catch return GgufError.OutOfMemory;
+            errdefer allocator.free(out_w);
+            out_info.dequantizeAll(out_w);
+
+            const out_b = try loadOptionalBias1D(allocator, model, cand.b, n_labels);
+            errdefer allocator.free(out_b);
+
+            var pooler_w: ?[]f32 = null;
+            errdefer if (pooler_w) |pw| allocator.free(pw);
+            var pooler_b: ?[]f32 = null;
+            errdefer if (pooler_b) |pb| allocator.free(pb);
+
+            const pooler_candidates = [_]struct { w: []const u8, b: []const u8 }{
+                .{ .w = "cls.weight", .b = "cls.bias" },
+                .{ .w = "pooler.dense.weight", .b = "pooler.dense.bias" },
+                .{ .w = "cls_pooler.weight", .b = "cls_pooler.bias" },
+            };
+            for (pooler_candidates) |pc| {
+                if (model.tensors.get(pc.w)) |p_info| {
+                    if (p_info.elementCount() == d_model * d_model) {
+                        const pw = allocator.alloc(f32, d_model * d_model) catch return GgufError.OutOfMemory;
+                        p_info.dequantizeAll(pw);
+                        pooler_w = pw;
+                        pooler_b = try loadOptionalBias1D(allocator, model, pc.b, d_model);
+                        break;
+                    }
+                }
+            }
+
+            return .{
+                .pooler_w = pooler_w,
+                .pooler_b = pooler_b,
+                .out_w = out_w,
+                .out_b = out_b,
+                .n_labels = n_labels,
+            };
+        }
+    }
+
+    // 2. Direct linear head stored as `cls.weight` ([d_model, n_labels] where n_labels <= 8 and != d_model)
+    if (model.tensors.get("cls.weight")) |cls_info| {
+        const n_labels = cls_info.rowCount();
+        if (cls_info.colCount() == d_model and n_labels >= 1 and n_labels <= 8 and n_labels != d_model) {
+            const out_w = allocator.alloc(f32, n_labels * d_model) catch return GgufError.OutOfMemory;
+            errdefer allocator.free(out_w);
+            cls_info.dequantizeAll(out_w);
+            const out_b = try loadOptionalBias1D(allocator, model, "cls.bias", n_labels);
+            return .{
+                .out_w = out_w,
+                .out_b = out_b,
+                .n_labels = n_labels,
+            };
+        }
+    }
+
+    return null;
+}
 
 fn loadVec1D(
     allocator: Allocator,
@@ -861,6 +1292,43 @@ test "local_embed: SIMD CPU, Accelerate AMX, and Metal GPU produce identical uni
             for (v_other, batch_metal[32..64]) |a, b| {
                 try std.testing.expectApproxEqAbs(a, b, 1e-4);
             }
+        }
+    }
+}
+
+test "local_embed: native GGUF cross-encoder reranks query-document pairs identically across SIMD, AMX, and Metal" {
+    const allocator = std.testing.allocator;
+    const ce_bytes = try gguf.buildSyntheticCrossEncoderGguf(allocator);
+    defer allocator.free(ce_bytes);
+
+    var engine = try LocalEmbedEngine.initFromSlice(allocator, ce_bytes);
+    defer engine.deinit();
+
+    try std.testing.expect(engine.isCrossEncoder());
+
+    const docs = [_][]const u8{
+        "recipe pasta",
+        "graph database vector search",
+    };
+    var scores_simd: [2]f32 = undefined;
+    try engine.rerankBatchWithMode(allocator, "graph vector", &docs, &scores_simd, .simd_cpu);
+
+    // Relevant graph/vector doc must outscore unrelated pasta doc!
+    try std.testing.expect(scores_simd[1] > 0.70);
+    try std.testing.expect(scores_simd[0] < 0.30);
+    try std.testing.expect(scores_simd[1] > scores_simd[0]);
+
+    if (apple.is_darwin) {
+        var scores_amx: [2]f32 = undefined;
+        try engine.rerankBatchWithMode(allocator, "graph vector", &docs, &scores_amx, .accelerate_amx);
+        try std.testing.expectApproxEqAbs(scores_simd[0], scores_amx[0], 1e-5);
+        try std.testing.expectApproxEqAbs(scores_simd[1], scores_amx[1], 1e-5);
+
+        if (engine.hasMetalGpu()) {
+            var scores_metal: [2]f32 = undefined;
+            try engine.rerankBatchWithMode(allocator, "graph vector", &docs, &scores_metal, .metal_gpu);
+            try std.testing.expectApproxEqAbs(scores_simd[0], scores_metal[0], 1e-4);
+            try std.testing.expectApproxEqAbs(scores_simd[1], scores_metal[1], 1e-4);
         }
     }
 }

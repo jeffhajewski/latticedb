@@ -891,7 +891,12 @@ fn handleToolsList(
 
     // 4. lattice_recall
     try w.writeAll(
-        \\,{"name":"lattice_recall","description":"Retrieve relevant agent memories and connected graph neighborhood within a token budget. Supports BM25 + fuzzy text search, exact topic key lookup, temporal filtering (active_only or point-in-time as_of_ms), Ebbinghaus recency time-decay, importance property boosting, and degree-penalized multi-hop neighborhood expansion.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Natural-language or keyword search query"},"key":{"type":"string","description":"Optional canonical memory topic key"},"label":{"type":"string","description":"Optional label filter (e.g. Memory)"},"active_only":{"type":"boolean","description":"Exclude memories superseded by newer facts (default true)"},"as_of_ms":{"type":"integer","description":"Optional Unix timestamp in ms for point-in-time temporal recall"},"recency_half_life_ms":{"type":"integer","description":"Optional Ebbinghaus recency half-life in ms (e.g. 604800000 for 7 days)"},"reference_time_ms":{"type":"integer","description":"Optional reference timestamp in ms for recency decay (default now)"},"importance_property":{"type":"string","description":"Optional numeric node property for importance boosting (default 'importance' when importance_weight != 0)"},"importance_weight":{"type":"number","description":"Optional importance boost weight (multiplier 1 + weight * importance)"},"hops":{"type":"integer","description":"Neighborhood expansion hops 0..2 (default 1)"},"limit":{"type":"integer","description":"Max seed/ranked nodes (default 10)"},"max_tokens":{"type":"integer","description":"Approximate token budget for returned context (default 2000)"}}}}
+        \\,{"name":"lattice_recall","description":"Retrieve relevant agent memories and connected graph neighborhood within a token budget. Supports BM25 + fuzzy text search, exact topic key lookup, temporal filtering (active_only or point-in-time as_of_ms), Ebbinghaus recency time-decay, importance property boosting, optional native GGUF cross-encoder reranking, and degree-penalized multi-hop neighborhood expansion.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Natural-language or keyword search query"},"key":{"type":"string","description":"Optional canonical memory topic key"},"label":{"type":"string","description":"Optional label filter (e.g. Memory)"},"active_only":{"type":"boolean","description":"Exclude memories superseded by newer facts (default true)"},"as_of_ms":{"type":"integer","description":"Optional Unix timestamp in ms for point-in-time temporal recall"},"recency_half_life_ms":{"type":"integer","description":"Optional Ebbinghaus recency half-life in ms (e.g. 604800000 for 7 days)"},"reference_time_ms":{"type":"integer","description":"Optional reference timestamp in ms for recency decay (default now)"},"importance_property":{"type":"string","description":"Optional numeric node property for importance boosting (default 'importance' when importance_weight != 0)"},"importance_weight":{"type":"number","description":"Optional importance boost weight (multiplier 1 + weight * importance)"},"rerank":{"type":"boolean","description":"Apply second-stage native GGUF cross-encoder reranking over top candidates"},"rerank_model":{"type":"string","description":"Optional GGUF reranker model alias or path"},"hops":{"type":"integer","description":"Neighborhood expansion hops 0..2 (default 1)"},"limit":{"type":"integer","description":"Max seed/ranked nodes (default 10)"},"max_tokens":{"type":"integer","description":"Approximate token budget for returned context (default 2000)"}}}}
+    );
+
+    // 5. lattice_rerank
+    try w.writeAll(
+        \\,{"name":"lattice_rerank","description":"Score and rank candidate documents against a query in [0.0, 1.0] using LatticeDB's native GGUF cross-encoder sequence-classification engine (Apple Accelerate AMX, Metal GPU, or SIMD).","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Search query"},"documents":{"type":"array","items":{"type":"string"},"description":"Candidate text passages to score and rank"},"model":{"type":"string","description":"Optional GGUF reranker model alias or file path"}},"required":["query","documents"]}}
     );
 
     // 5. lattice_resolve_entity
@@ -957,6 +962,8 @@ fn handleToolsCall(
         lockShared(options.rwlock);
         defer unlockShared(options.rwlock);
         return try toolRecall(allocator, db, id_val, args_val, options);
+    } else if (std.mem.eql(u8, tool_name, "lattice_rerank")) {
+        return try toolRerank(allocator, id_val, args_val, options);
     } else if (std.mem.eql(u8, tool_name, "lattice_resolve_entity")) {
         return try toolResolveEntity(allocator, db, id_val, args_val, options);
     } else if (std.mem.eql(u8, tool_name, "lattice_remember")) {
@@ -1642,6 +1649,50 @@ fn toolRecall(
         }
     }.desc);
 
+    // Optional second-stage native GGUF cross-encoder reranking
+    const want_rerank: bool = if (args_opt) |a| blk: {
+        if (a.get("rerank")) |rv| if (rv == .bool) break :blk rv.bool;
+        if (a.get("rerank_model")) |rm| if (rm == .string and rm.string.len > 0) break :blk true;
+        break :blk false;
+    } else false;
+    if (want_rerank and query_opt != null and ranked.items.len > 1) {
+        const rerank_model: ?[]const u8 = if (args_opt) |a| blk: {
+            if (a.get("rerank_model")) |rm| if (rm == .string and rm.string.len > 0) break :blk rm.string;
+            break :blk options.embed_model;
+        } else options.embed_model;
+        const cap = @min(ranked.items.len, @max(limit * 2, 16));
+        const doc_texts = try allocator.alloc([]const u8, cap);
+        const has_doc = try allocator.alloc(bool, cap);
+        var any_doc = false;
+        for (0..cap) |idx| {
+            if (lattice.graph.context.extractNodeRerankTextInTxn(allocator, db, null, ranked.items[idx].node_id, null)) |txt| {
+                doc_texts[idx] = txt;
+                has_doc[idx] = true;
+                any_doc = true;
+            } else {
+                doc_texts[idx] = "";
+                has_doc[idx] = false;
+            }
+        }
+        if (any_doc) {
+            const ce_scores = try allocator.alloc(f32, cap);
+            if (lattice.vector.model_registry.rerankBatchGlobal(allocator, query_opt.?, doc_texts, ce_scores, rerank_model)) |_| {
+                for (0..cap) |idx| {
+                    if (has_doc[idx]) {
+                        ranked.items[idx].score *= (0.15 + 1.85 * @as(f64, ce_scores[idx]));
+                    }
+                }
+                std.mem.sort(ScoredNode, ranked.items[0..cap], {}, struct {
+                    fn desc(_: void, a: ScoredNode, b: ScoredNode) bool {
+                        if (a.score != b.score) return a.score > b.score;
+                        if (a.hop != b.hop) return a.hop < b.hop;
+                        return a.node_id < b.node_id;
+                    }
+                }.desc);
+            } else |_| {}
+        }
+    }
+
     // Select nodes within limit and token budget
     var selected_set = std.AutoHashMap(NodeId, void).init(allocator);
     var nodes_json = JsonBuf.init(allocator);
@@ -1701,6 +1752,73 @@ fn toolRecall(
         "],\"node_count\":{d},\"relationship_count\":{d},\"estimated_tokens\":{d},\"truncated\":{}}}",
         .{ included_count, edge_count, approx_tokens, truncated },
     );
+    return try buildToolTextResult(allocator, id_val, out.list.items, false);
+}
+
+fn toolRerank(
+    allocator: Allocator,
+    id_val: std.json.Value,
+    args_opt: ?std.json.ObjectMap,
+    options: ServeOptions,
+) ![]u8 {
+    const args = args_opt orelse return try buildToolTextResult(allocator, id_val, "Missing arguments", true);
+    const q_val = args.get("query") orelse return try buildToolTextResult(allocator, id_val, "Missing required argument 'query'", true);
+    if (q_val != .string) return try buildToolTextResult(allocator, id_val, "'query' must be a string", true);
+    const docs_val = args.get("documents") orelse return try buildToolTextResult(allocator, id_val, "Missing required argument 'documents'", true);
+    if (docs_val != .array) return try buildToolTextResult(allocator, id_val, "'documents' must be an array of strings", true);
+
+    var docs: std.ArrayList([]const u8) = .empty;
+    for (docs_val.array.items) |item| {
+        if (item != .string) return try buildToolTextResult(allocator, id_val, "All elements of 'documents' must be strings", true);
+        try docs.append(allocator, item.string);
+    }
+
+    const model_opt: ?[]const u8 = if (args.get("model")) |mv|
+        (if (mv == .string and mv.string.len > 0) mv.string else options.embed_model)
+    else
+        options.embed_model;
+
+    const registry = lattice.vector.model_registry;
+    const effective = registry.effectiveRerankModelSpec(model_opt);
+    const acquired = registry.acquireGlobalRerankEngine(model_opt) catch |err| {
+        return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+    };
+
+    const scores = try allocator.alloc(f32, docs.items.len);
+    if (docs.items.len > 0) {
+        acquired.engine.rerankBatch(allocator, q_val.string, docs.items, scores) catch |err| {
+            return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+        };
+    }
+
+    const Ranked = struct { index: usize, score: f32 };
+    const order = try allocator.alloc(Ranked, docs.items.len);
+    for (scores, 0..) |s, i| order[i] = .{ .index = i, .score = s };
+    std.mem.sort(Ranked, order, {}, struct {
+        fn desc(_: void, a: Ranked, b: Ranked) bool {
+            if (a.score != b.score) return a.score > b.score;
+            return a.index < b.index;
+        }
+    }.desc);
+
+    var out = JsonBuf.init(allocator);
+    const w = &out;
+    try w.writeAll("{\"model\":");
+    try writeJsonString(w, effective);
+    try w.writeAll(",\"backend\":");
+    try writeJsonString(w, acquired.engine.backendName());
+    try w.print(",\"cross_encoder\":{},\"results\":[", .{acquired.engine.isCrossEncoder()});
+    for (order, 0..) |item, rank| {
+        if (rank > 0) try w.writeByte(',');
+        try w.print("{{\"rank\":{d},\"index\":{d},\"score\":{d:.6},\"text\":", .{
+            rank + 1,
+            item.index,
+            item.score,
+        });
+        try writeJsonString(w, docs.items[item.index]);
+        try w.writeByte('}');
+    }
+    try w.writeAll("]}");
     return try buildToolTextResult(allocator, id_val, out.list.items, false);
 }
 

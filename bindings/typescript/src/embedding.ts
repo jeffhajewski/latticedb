@@ -42,6 +42,9 @@ const PRESET_384_ALIASES = new Set([
   'all-minilm-l6-v2',
   'sentence-transformers/all-minilm-l6-v2',
   'minilm-l6-v2',
+  'ms-marco-minilm',
+  'ms-marco-minilm-l-6-v2',
+  'reranker',
 ]);
 
 function resolveModelArg(model?: string): string | undefined {
@@ -81,6 +84,27 @@ export function nativeEmbedInfo(
   options: { pull?: boolean } = {}
 ): NativeEmbedModelInfo {
   return getFFI().localEmbedInfo(resolveModelArg(model), options.pull ?? true);
+}
+
+function resolveRerankModelArg(model?: string): string | undefined {
+  if (model !== undefined && model.trim().length > 0) {
+    return model;
+  }
+  const envRerank = process.env.LATTICE_RERANK_MODEL;
+  if (envRerank !== undefined && envRerank.trim().length > 0) {
+    return envRerank.trim();
+  }
+  return resolveModelArg(model);
+}
+
+/**
+ * Score candidate documents against `query` in `[0.0, 1.0]` locally using
+ * LatticeDB's native GGUF cross-encoder sequence-classification engine (Apple
+ * Accelerate AMX / Metal GPU / SIMD), falling back to bi-encoder cosine similarity
+ * on bi-encoder GGUFs.
+ */
+export function nativeRerank(query: string, docs: string[], model?: string): number[] {
+  return getFFI().localRerank(query, docs, resolveRerankModelArg(model));
 }
 
 /**

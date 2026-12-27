@@ -41,6 +41,9 @@ _PRESET_384_ALIASES = frozenset(
         "all-minilm-l6-v2",
         "sentence-transformers/all-minilm-l6-v2",
         "minilm-l6-v2",
+        "ms-marco-minilm",
+        "ms-marco-minilm-l-6-v2",
+        "reranker",
     }
 )
 
@@ -228,6 +231,47 @@ def native_embed_batch(
         lib._lib.lattice_hash_embed_free(vectors_out, c_uint32(total))
 
     return [cast(np.ndarray, np.ascontiguousarray(mat[i], dtype=np.float32)) for i in range(count)]
+
+
+def native_rerank(
+    query: str,
+    docs: Sequence[str],
+    model: Optional[str] = None,
+) -> List[float]:
+    """Score candidate documents against ``query`` in ``[0.0, 1.0]`` locally.
+
+    Uses LatticeDB's native GGUF cross-encoder sequence-classification engine
+    (Apple Accelerate AMX / Metal GPU / SIMD), falling back cleanly to bi-encoder
+    cosine similarity when ``model`` points to a bi-encoder GGUF.
+    """
+    if not docs:
+        return []
+    lib = get_lib()
+    if not getattr(lib, "_has_local_rerank", False):
+        raise LatticeUnsupportedError(
+            "lattice_local_rerank is not available in the loaded liblattice",
+            LATTICE_ERROR_UNSUPPORTED,
+        )
+
+    count = len(docs)
+    query_bytes = query.encode("utf-8")
+    encoded_docs = [d.encode("utf-8") for d in docs]
+    c_ptrs = (c_char_p * count)(*encoded_docs)
+    c_lens = (c_size_t * count)(*(len(b) for b in encoded_docs))
+    model_bytes = model.encode("utf-8") if model else None
+    scores_out = (ctypes.c_float * count)()
+
+    rc = lib._lib.lattice_local_rerank(
+        query_bytes,
+        c_size_t(len(query_bytes)),
+        c_ptrs,
+        c_lens,
+        c_size_t(count),
+        model_bytes,
+        scores_out,
+    )
+    check_error(rc)
+    return [float(scores_out[i]) for i in range(count)]
 
 
 class EmbeddingClient:

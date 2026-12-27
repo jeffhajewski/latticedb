@@ -168,6 +168,11 @@ pub const MatchClause = struct {
     /// OPTIONAL MATCH: a row the patterns do not match is kept, with the
     /// variables they would have bound set to null.
     optional: bool = false,
+    /// Optional point-in-time temporal filter (`MATCH ... AS OF <expr>`).
+    /// Restricts matched nodes, relationships, and variable-length / shortest
+    /// paths to those valid at `<expr>` under half-open `[valid_from, valid_to)`
+    /// semantics.
+    as_of: ?*Expression = null,
 };
 
 /// WHERE clause - filtering condition

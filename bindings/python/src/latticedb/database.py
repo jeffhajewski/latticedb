@@ -1766,6 +1766,11 @@ class Database:
         recency_property: Optional[str] = None,
         importance_property: Optional[str] = None,
         importance_weight: float = 0.0,
+        use_local_embed: bool = False,
+        embed_model: Optional[str] = None,
+        use_local_rerank: bool = False,
+        rerank_model: Optional[str] = None,
+        rerank_property: Optional[str] = None,
     ) -> ContextResult:
         """Retrieve token-budgeted GraphRAG context fusing BM25, HNSW vector search, and PPR."""
         if self._handle is None:
@@ -1794,6 +1799,11 @@ class Database:
             recency_property=recency_property,
             importance_property=importance_property,
             importance_weight=importance_weight,
+            use_local_embed=use_local_embed,
+            embed_model=embed_model,
+            use_local_rerank=use_local_rerank,
+            rerank_model=rerank_model,
+            rerank_property=rerank_property,
         )
 
 

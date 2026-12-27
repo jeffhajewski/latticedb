@@ -31,6 +31,7 @@ pub const PresetModel = struct {
     dimensions: u32,
     approx_bytes: u64,
     sha256_hex: ?[]const u8,
+    is_reranker: bool = false,
     description: []const u8,
 };
 
@@ -79,6 +80,22 @@ pub const presets = [_]PresetModel{
         .sha256_hex = null,
         .description = "BAAI bge-small-en-v1.5 unquantized FP16 (12-layer BERT, 384-d, 64.2 MB)",
     },
+    .{
+        .canonical_name = "ms-marco-minilm",
+        .aliases = &.{
+            "reranker",
+            "ms-marco-minilm",
+            "ms-marco-minilm-l-6-v2",
+            "cross-encoder/ms-marco-minilm-l-6-v2",
+        },
+        .filename = "ms-marco-MiniLM-L-6-v2-Q8_0.gguf",
+        .hf_repo = "gpustack/ms-marco-MiniLM-L-6-v2-GGUF",
+        .dimensions = 384,
+        .approx_bytes = 25_150_000,
+        .sha256_hex = null,
+        .is_reranker = true,
+        .description = "MS-MARCO MiniLM-L6-v2 Cross-Encoder Reranker (6-layer BERT, Q8_0, ~24.0 MB)",
+    },
 };
 
 pub fn findPreset(spec: []const u8) ?*const PresetModel {
@@ -111,6 +128,24 @@ pub fn effectiveModelSpec(requested: ?[]const u8) []const u8 {
         if (trimmed.len > 0) return trimmed;
     }
     return "bge-small";
+}
+
+pub fn effectiveRerankModelSpec(requested: ?[]const u8) []const u8 {
+    if (requested) |r| {
+        const trimmed = std.mem.trim(u8, r, " \t\r\n");
+        if (trimmed.len > 0 and !std.ascii.eqlIgnoreCase(trimmed, "default")) {
+            return trimmed;
+        }
+    }
+    if (getenvSlice("LATTICE_RERANK_MODEL")) |env_rerank| {
+        const trimmed = std.mem.trim(u8, env_rerank, " \t\r\n");
+        if (trimmed.len > 0) return trimmed;
+    }
+    if (getenvSlice("LATTICE_EMBED_MODEL")) |env_embed| {
+        const trimmed = std.mem.trim(u8, env_embed, " \t\r\n");
+        if (trimmed.len > 0) return trimmed;
+    }
+    return "ms-marco-minilm";
 }
 
 /// Return the local model cache directory (owned by `allocator`).
@@ -492,6 +527,37 @@ pub fn embedBatchGlobal(
         .vectors = vecs,
         .dimensions = acquired.engine.dimensions(),
     };
+}
+
+pub fn acquireGlobalRerankEngine(requested: ?[]const u8) RegistryError!AcquiredEngine {
+    const spec = effectiveRerankModelSpec(requested);
+    return acquireGlobalEngine(spec);
+}
+
+/// Score a single `(query, doc)` pair in `[0.0, 1.0]` using the process-wide reranker
+/// (cross-encoder head when present, or bi-encoder cosine similarity fallback).
+pub fn rerankPairGlobal(
+    allocator: Allocator,
+    query: []const u8,
+    doc: []const u8,
+    requested_model: ?[]const u8,
+) RegistryError!f32 {
+    const acquired = try acquireGlobalRerankEngine(requested_model);
+    return acquired.engine.rerank(allocator, query, doc);
+}
+
+/// Score a batch of `docs` against `query` into `out_scores` (`out_scores.len == docs.len`).
+pub fn rerankBatchGlobal(
+    allocator: Allocator,
+    query: []const u8,
+    docs: []const []const u8,
+    out_scores: []f32,
+    requested_model: ?[]const u8,
+) RegistryError!void {
+    if (out_scores.len != docs.len) return RegistryError.InvalidModelSpec;
+    if (docs.len == 0) return;
+    const acquired = try acquireGlobalRerankEngine(requested_model);
+    try acquired.engine.rerankBatch(allocator, query, docs, out_scores);
 }
 
 test "model_registry: resolves preset aliases, LATTICE_EMBED_MODEL, and local GGUF files offline" {

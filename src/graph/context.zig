@@ -68,6 +68,9 @@ pub const ContextOptions = struct {
     use_hash_embed: bool = false,
     use_local_embed: bool = false,
     embed_model: ?[]const u8 = null,
+    use_local_rerank: bool = false,
+    rerank_model: ?[]const u8 = null,
+    rerank_property: ?[]const u8 = null,
     seed_node_ids: []const NodeId = &.{},
     damping: f64 = 0.85,
     epsilon: f64 = 1e-4,
@@ -312,6 +315,57 @@ pub fn readNodeTimestampMsInTxn(
         if (readNodeNumericPropertyInTxn(db, txn, node_id, k)) |ts| return ts;
     }
     return null;
+}
+
+pub fn extractNodeRerankTextInTxn(
+    arena_alloc: Allocator,
+    db: *Database,
+    txn: ?*Transaction,
+    node_id: NodeId,
+    preferred_prop: ?[]const u8,
+) ?[]const u8 {
+    if (preferred_prop) |pp| {
+        if (pp.len > 0) {
+            if (db.getNodePropertyInTxn(txn, node_id, pp) catch null) |val| {
+                var owned = val;
+                defer owned.deinit(db.allocator);
+                if (val == .string_val and val.string_val.len > 0) {
+                    const cap = @min(val.string_val.len, 1024);
+                    return arena_alloc.dupe(u8, val.string_val[0..cap]) catch null;
+                }
+            }
+        }
+    }
+
+    const props = db.getNodePropertiesInTxn(txn, node_id) catch return null;
+    defer db.freePropertyEntries(props);
+
+    var buf = std.ArrayListUnmanaged(u8).empty;
+    const priority_keys = [_][]const u8{ "title", "name", "text", "body", "content", "summary", "description" };
+    for (priority_keys) |pk| {
+        for (props) |p| {
+            if (p.value == .string_val and p.value.string_val.len > 0 and std.ascii.eqlIgnoreCase(p.key, pk)) {
+                if (buf.items.len > 0) buf.appendSlice(arena_alloc, " — ") catch return null;
+                const rem = 1024 -| buf.items.len;
+                if (rem == 0) break;
+                const slice = p.value.string_val[0..@min(p.value.string_val.len, rem)];
+                buf.appendSlice(arena_alloc, slice) catch return null;
+            }
+        }
+    }
+    if (buf.items.len == 0) {
+        for (props) |p| {
+            if (p.value == .string_val and p.value.string_val.len > 0) {
+                if (buf.items.len > 0) buf.appendSlice(arena_alloc, "; ") catch return null;
+                const rem = 1024 -| buf.items.len;
+                if (rem == 0) break;
+                const slice = p.value.string_val[0..@min(p.value.string_val.len, rem)];
+                buf.appendSlice(arena_alloc, slice) catch return null;
+            }
+        }
+    }
+    if (buf.items.len == 0) return null;
+    return buf.items;
 }
 
 /// Forward-Push Local Personalized PageRank (Andersen-Chung-Lang).
@@ -774,7 +828,10 @@ pub fn retrieveContextInTxn(
         options.importance_property.?.len > 0 and
         options.importance_weight != 0.0 and
         std.math.isFinite(options.importance_weight);
-    const ppr_pool: u32 = if (has_recency or has_importance) max_nodes * 4 else max_nodes * 2;
+    const has_rerank = (options.use_local_rerank or options.rerank_model != null) and
+        options.query_text != null and
+        options.query_text.?.len > 0;
+    const ppr_pool: u32 = if (has_recency or has_importance or has_rerank) max_nodes * 4 else max_nodes * 2;
 
     const ppr_ranked = try personalizedPageRankInTxn(a, db, txn, seeds_list.items, .{
         .damping = options.damping,
@@ -812,6 +869,41 @@ pub fn retrieveContextInTxn(
                 return lhs.node_id < rhs.node_id;
             }
         }.desc);
+    }
+
+    // 4b. Optional second-stage native GGUF cross-encoder reranking over top PPR finalists
+    if (has_rerank and ppr_ranked.len > 1) {
+        const rerank_cap = @min(ppr_ranked.len, @max(@as(usize, max_nodes) * 2, 16));
+        var doc_texts = a.alloc([]const u8, rerank_cap) catch return DatabaseError.OutOfMemory;
+        var has_doc = a.alloc(bool, rerank_cap) catch return DatabaseError.OutOfMemory;
+        var any_text = false;
+        for (0..rerank_cap) |idx| {
+            if (extractNodeRerankTextInTxn(a, db, txn, ppr_ranked[idx].node_id, options.rerank_property)) |txt| {
+                doc_texts[idx] = txt;
+                has_doc[idx] = true;
+                any_text = true;
+            } else {
+                doc_texts[idx] = "";
+                has_doc[idx] = false;
+            }
+        }
+        if (any_text) {
+            const ce_scores = a.alloc(f32, rerank_cap) catch return DatabaseError.OutOfMemory;
+            if (model_registry_mod.rerankBatchGlobal(a, options.query_text.?, doc_texts, ce_scores, options.rerank_model)) |_| {
+                for (0..rerank_cap) |idx| {
+                    if (has_doc[idx]) {
+                        ppr_ranked[idx].score *= (0.15 + 1.85 * @as(f64, ce_scores[idx]));
+                    }
+                }
+                std.mem.sort(PprNode, ppr_ranked[0..rerank_cap], {}, struct {
+                    fn desc(_: void, lhs: PprNode, rhs: PprNode) bool {
+                        if (lhs.score != rhs.score) return lhs.score > rhs.score;
+                        if (lhs.hop != rhs.hop) return lhs.hop < rhs.hop;
+                        return lhs.node_id < rhs.node_id;
+                    }
+                }.desc);
+            } else |_| {}
+        }
     }
 
     // 5. Pack top-ranked nodes within max_nodes and max_tokens, hydrating labels & properties

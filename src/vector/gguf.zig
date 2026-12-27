@@ -411,6 +411,197 @@ pub const BertTokenizer = struct {
         count += 1;
         return count;
     }
+
+    /// Helper: tokenize a single segment into `dst_ids` without adding `[CLS]`/`[SEP]`.
+    pub fn encodeContentOnly(
+        self: *const BertTokenizer,
+        allocator: Allocator,
+        text: []const u8,
+        dst_ids: []u32,
+    ) GgufError!usize {
+        if (dst_ids.len == 0) return 0;
+
+        var norm_buf = std.ArrayListUnmanaged(u8).empty;
+        defer norm_buf.deinit(allocator);
+        norm_buf.ensureTotalCapacity(allocator, text.len + 16) catch return GgufError.OutOfMemory;
+        try normalizeText(allocator, text, self.do_lower_case, &norm_buf);
+
+        const norm = norm_buf.items;
+        var count: usize = 0;
+        var i: usize = 0;
+        var piece_buf: [256]u8 = undefined;
+
+        while (i < norm.len and count < dst_ids.len) {
+            const cp_len = std.unicode.utf8ByteSequenceLength(norm[i]) catch {
+                i += 1;
+                continue;
+            };
+            if (i + cp_len > norm.len) break;
+            const cp = std.unicode.utf8Decode(norm[i .. i + cp_len]) catch {
+                i += 1;
+                continue;
+            };
+
+            if (isBertWhitespace(cp) or isBertControl(cp)) {
+                i += cp_len;
+                continue;
+            }
+
+            var word_end = i + cp_len;
+            if (!isBertPunctuation(cp) and !isCjkChar(cp)) {
+                while (word_end < norm.len) {
+                    const next_len = std.unicode.utf8ByteSequenceLength(norm[word_end]) catch break;
+                    if (word_end + next_len > norm.len) break;
+                    const next_cp = std.unicode.utf8Decode(norm[word_end .. word_end + next_len]) catch break;
+                    if (isBertWhitespace(next_cp) or isBertControl(next_cp) or isBertPunctuation(next_cp) or isCjkChar(next_cp)) {
+                        break;
+                    }
+                    word_end += next_len;
+                }
+            }
+
+            const word = norm[i..word_end];
+            i = word_end;
+
+            if (word.len > 200) {
+                dst_ids[count] = self.unk_token_id;
+                count += 1;
+                continue;
+            }
+
+            var sub_ids: [128]u32 = undefined;
+            var sub_count: usize = 0;
+            var start: usize = 0;
+            var is_bad = false;
+
+            while (start < word.len) {
+                var end: usize = word.len;
+                var matched_id: ?u32 = null;
+
+                while (end > start) {
+                    const slice = word[start..end];
+                    const prefix: []const u8 = if (start == 0)
+                        (if (self.uses_spm_prefix) SPM_SPACE else "")
+                    else
+                        (if (self.uses_spm_prefix) "" else "##");
+
+                    if (prefix.len + slice.len <= piece_buf.len) {
+                        @memcpy(piece_buf[0..prefix.len], prefix);
+                        @memcpy(piece_buf[prefix.len .. prefix.len + slice.len], slice);
+                        const candidate = piece_buf[0 .. prefix.len + slice.len];
+                        if (self.vocab.get(candidate)) |tid| {
+                            matched_id = tid;
+                            break;
+                        }
+                    }
+                    end -= 1;
+                    while (end > start and (word[end] & 0xC0) == 0x80) {
+                        end -= 1;
+                    }
+                }
+
+                if (matched_id) |tid| {
+                    if (sub_count < sub_ids.len) {
+                        sub_ids[sub_count] = tid;
+                        sub_count += 1;
+                    }
+                    start = end;
+                } else {
+                    is_bad = true;
+                    break;
+                }
+            }
+
+            if (is_bad) {
+                dst_ids[count] = self.unk_token_id;
+                count += 1;
+            } else {
+                for (sub_ids[0..sub_count]) |tid| {
+                    if (count >= dst_ids.len) break;
+                    dst_ids[count] = tid;
+                    count += 1;
+                }
+            }
+        }
+        return count;
+    }
+
+    /// Encode a `(query, doc)` pair for cross-encoder sequence classification:
+    /// - BERT/WordPiece: `[CLS] query [SEP] doc [SEP]` with `out_types = 0..0` for `[CLS] query [SEP]`
+    ///   and `1..1` for `doc [SEP]`.
+    /// - RoBERTa/XLM-R (`<s>` / `</s>` special tokens): `<s> query </s> </s> doc </s>` with `out_types = 0`.
+    pub fn encodePair(
+        self: *const BertTokenizer,
+        allocator: Allocator,
+        query: []const u8,
+        doc: []const u8,
+        out_ids: []u32,
+        out_types: []u8,
+    ) GgufError!usize {
+        const cap = @min(@min(out_ids.len, out_types.len), @as(usize, self.max_seq_len));
+        if (cap < 4) return 0;
+
+        const is_roberta = self.cls_token_id < self.tokens.len and
+            self.sep_token_id < self.tokens.len and
+            std.mem.eql(u8, self.tokens[self.cls_token_id], "<s>") and
+            std.mem.eql(u8, self.tokens[self.sep_token_id], "</s>");
+        const special_overhead: usize = if (is_roberta and cap >= 5) 4 else 3;
+        const budget = cap - special_overhead;
+
+        const q_tmp = allocator.alloc(u32, cap) catch return GgufError.OutOfMemory;
+        defer allocator.free(q_tmp);
+        const d_tmp = allocator.alloc(u32, cap) catch return GgufError.OutOfMemory;
+        defer allocator.free(d_tmp);
+
+        var q_len = try self.encodeContentOnly(allocator, query, q_tmp);
+        var d_len = try self.encodeContentOnly(allocator, doc, d_tmp);
+
+        if (q_len + d_len > budget) {
+            const half = budget / 2;
+            if (q_len <= half) {
+                d_len = budget - q_len;
+            } else if (d_len <= budget - half) {
+                q_len = budget - d_len;
+            } else {
+                q_len = half;
+                d_len = budget - half;
+            }
+        }
+
+        var pos: usize = 0;
+        out_ids[pos] = self.cls_token_id;
+        out_types[pos] = 0;
+        pos += 1;
+
+        for (q_tmp[0..q_len]) |tid| {
+            out_ids[pos] = tid;
+            out_types[pos] = 0;
+            pos += 1;
+        }
+
+        out_ids[pos] = self.sep_token_id;
+        out_types[pos] = 0;
+        pos += 1;
+
+        if (special_overhead == 4) {
+            out_ids[pos] = self.sep_token_id;
+            out_types[pos] = 0;
+            pos += 1;
+        }
+
+        const seg1_type: u8 = if (is_roberta) 0 else 1;
+        for (d_tmp[0..d_len]) |tid| {
+            out_ids[pos] = tid;
+            out_types[pos] = seg1_type;
+            pos += 1;
+        }
+
+        out_ids[pos] = self.sep_token_id;
+        out_types[pos] = seg1_type;
+        pos += 1;
+
+        return pos;
+    }
 };
 
 fn normalizeText(
@@ -1021,6 +1212,206 @@ pub fn buildSyntheticBertGguf(allocator: Allocator) ![]u8 {
                 }
             },
             else => unreachable,
+        }
+    }
+
+    while (buf.items.len % 32 != 0) {
+        try buf.append(allocator, 0);
+    }
+    try buf.appendSlice(allocator, data_section.items);
+    return buf.toOwnedSlice(allocator);
+}
+
+/// Build a deterministic synthetic 1-layer BERT Cross-Encoder GGUF v3 model
+/// (`cls.weight`/`cls.bias` pooler + `cls_out.weight`/`cls_out.bias` sequence-classification head)
+/// for offline unit and integration tests.
+pub fn buildSyntheticCrossEncoderGguf(allocator: Allocator) ![]u8 {
+    var buf = std.ArrayListUnmanaged(u8).empty;
+    errdefer buf.deinit(allocator);
+
+    const Helper = struct {
+        fn wBytes(a: Allocator, b: *std.ArrayListUnmanaged(u8), s: []const u8) !void {
+            try b.appendSlice(a, s);
+        }
+        fn wU32(a: Allocator, b: *std.ArrayListUnmanaged(u8), v: u32) !void {
+            var tmp: [4]u8 = undefined;
+            std.mem.writeInt(u32, &tmp, v, .little);
+            try b.appendSlice(a, &tmp);
+        }
+        fn wU64(a: Allocator, b: *std.ArrayListUnmanaged(u8), v: u64) !void {
+            var tmp: [8]u8 = undefined;
+            std.mem.writeInt(u64, &tmp, v, .little);
+            try b.appendSlice(a, &tmp);
+        }
+        fn wF32(a: Allocator, b: *std.ArrayListUnmanaged(u8), v: f32) !void {
+            try wU32(a, b, @bitCast(v));
+        }
+        fn wStr(a: Allocator, b: *std.ArrayListUnmanaged(u8), s: []const u8) !void {
+            try wU64(a, b, s.len);
+            try b.appendSlice(a, s);
+        }
+        fn kvStr(a: Allocator, b: *std.ArrayListUnmanaged(u8), k: []const u8, v: []const u8) !void {
+            try wStr(a, b, k);
+            try wU32(a, b, 8);
+            try wStr(a, b, v);
+        }
+        fn kvU32(a: Allocator, b: *std.ArrayListUnmanaged(u8), k: []const u8, v: u32) !void {
+            try wStr(a, b, k);
+            try wU32(a, b, 4);
+            try wU32(a, b, v);
+        }
+        fn kvF32(a: Allocator, b: *std.ArrayListUnmanaged(u8), k: []const u8, v: f32) !void {
+            try wStr(a, b, k);
+            try wU32(a, b, 6);
+            try wF32(a, b, v);
+        }
+    };
+
+    const vocab = [_][]const u8{
+        "[PAD]",
+        "[UNK]",
+        "[CLS]",
+        "[SEP]",
+        "\xe2\x96\x81graph",
+        "\xe2\x96\x81database",
+        "\xe2\x96\x81vector",
+        "\xe2\x96\x81search",
+        "\xe2\x96\x81recipe",
+        "\xe2\x96\x81pasta",
+    };
+
+    const Spec = struct {
+        name: []const u8,
+        d0: u64,
+        d1: ?u64 = null,
+    };
+    const specs = [_]Spec{
+        .{ .name = "token_embd.weight", .d0 = 16, .d1 = vocab.len },
+        .{ .name = "position_embd.weight", .d0 = 16, .d1 = 32 },
+        .{ .name = "token_types.weight", .d0 = 16, .d1 = 2 },
+        .{ .name = "token_embd_norm.weight", .d0 = 16 },
+        .{ .name = "token_embd_norm.bias", .d0 = 16 },
+        .{ .name = "blk.0.attn_q.weight", .d0 = 16, .d1 = 16 },
+        .{ .name = "blk.0.attn_q.bias", .d0 = 16 },
+        .{ .name = "blk.0.attn_k.weight", .d0 = 16, .d1 = 16 },
+        .{ .name = "blk.0.attn_k.bias", .d0 = 16 },
+        .{ .name = "blk.0.attn_v.weight", .d0 = 16, .d1 = 16 },
+        .{ .name = "blk.0.attn_v.bias", .d0 = 16 },
+        .{ .name = "blk.0.attn_output.weight", .d0 = 16, .d1 = 16 },
+        .{ .name = "blk.0.attn_output.bias", .d0 = 16 },
+        .{ .name = "blk.0.attn_output_norm.weight", .d0 = 16 },
+        .{ .name = "blk.0.attn_output_norm.bias", .d0 = 16 },
+        .{ .name = "blk.0.ffn_up.weight", .d0 = 16, .d1 = 32 },
+        .{ .name = "blk.0.ffn_up.bias", .d0 = 32 },
+        .{ .name = "blk.0.ffn_down.weight", .d0 = 32, .d1 = 16 },
+        .{ .name = "blk.0.ffn_down.bias", .d0 = 16 },
+        .{ .name = "blk.0.layer_output_norm.weight", .d0 = 16 },
+        .{ .name = "blk.0.layer_output_norm.bias", .d0 = 16 },
+        .{ .name = "cls.weight", .d0 = 16, .d1 = 16 },
+        .{ .name = "cls.bias", .d0 = 16 },
+        .{ .name = "cls_out.weight", .d0 = 16, .d1 = 1 },
+        .{ .name = "cls_out.bias", .d0 = 1 },
+    };
+
+    try Helper.wBytes(allocator, &buf, "GGUF");
+    try Helper.wU32(allocator, &buf, 3);
+    try Helper.wU64(allocator, &buf, specs.len);
+    try Helper.wU64(allocator, &buf, 14);
+
+    try Helper.kvStr(allocator, &buf, "general.architecture", "bert");
+    try Helper.kvStr(allocator, &buf, "general.name", "synthetic-cross-encoder");
+    try Helper.kvU32(allocator, &buf, "bert.block_count", 1);
+    try Helper.kvU32(allocator, &buf, "bert.context_length", 32);
+    try Helper.kvU32(allocator, &buf, "bert.embedding_length", 16);
+    try Helper.kvU32(allocator, &buf, "bert.feed_forward_length", 32);
+    try Helper.kvU32(allocator, &buf, "bert.attention.head_count", 2);
+    try Helper.kvF32(allocator, &buf, "bert.attention.layer_norm_epsilon", 1e-12);
+    try Helper.kvU32(allocator, &buf, "bert.pooling_type", 2); // CLS
+    try Helper.kvU32(allocator, &buf, "tokenizer.ggml.cls_token_id", 2);
+    try Helper.kvU32(allocator, &buf, "tokenizer.ggml.seperator_token_id", 3);
+    try Helper.kvU32(allocator, &buf, "tokenizer.ggml.unknown_token_id", 1);
+    try Helper.kvU32(allocator, &buf, "tokenizer.ggml.padding_token_id", 0);
+
+    try Helper.wStr(allocator, &buf, "tokenizer.ggml.tokens");
+    try Helper.wU32(allocator, &buf, 9);
+    try Helper.wU32(allocator, &buf, 8);
+    try Helper.wU64(allocator, &buf, vocab.len);
+    for (vocab) |tok| {
+        try Helper.wStr(allocator, &buf, tok);
+    }
+
+    var data_section = std.ArrayListUnmanaged(u8).empty;
+    defer data_section.deinit(allocator);
+
+    // Construct weights so tokens 4..7 ("graph database vector search") activate positive
+    // dim 0 while tokens 8..9 ("recipe pasta") activate negative dim 0, making the
+    // cross-encoder score relevant graph/vector docs > 0.7 and pasta docs < 0.3!
+    for (specs, 0..) |sp, s_idx| {
+        while (data_section.items.len % 32 != 0) {
+            try data_section.append(allocator, 0);
+        }
+        const rel_off: u64 = data_section.items.len;
+        try Helper.wStr(allocator, &buf, sp.name);
+        if (sp.d1) |d1| {
+            try Helper.wU32(allocator, &buf, 2);
+            try Helper.wU64(allocator, &buf, sp.d0);
+            try Helper.wU64(allocator, &buf, d1);
+        } else {
+            try Helper.wU32(allocator, &buf, 1);
+            try Helper.wU64(allocator, &buf, sp.d0);
+        }
+        try Helper.wU32(allocator, &buf, 0); // F32
+        try Helper.wU64(allocator, &buf, rel_off);
+
+        const rows: usize = @intCast(sp.d1 orelse 1);
+        const cols: usize = @intCast(sp.d0);
+        const is_norm_w = std.mem.endsWith(u8, sp.name, "norm.weight");
+        const is_bias = std.mem.endsWith(u8, sp.name, ".bias");
+
+        for (0..rows) |r| {
+            for (0..cols) |c| {
+                var val: f32 = 0.0;
+                if (is_norm_w) {
+                    val = 1.0;
+                } else if (is_bias) {
+                    val = 0.0;
+                } else if (std.mem.eql(u8, sp.name, "token_embd.weight")) {
+                    if (r == 2) {
+                        // [CLS] marker on dim 2
+                        val = if (c == 2) 4.0 else 0.0;
+                    } else if (r == 3) {
+                        // [SEP] suppresses segment-1 key on dim 3
+                        val = if (c == 3) -8.0 else 0.0;
+                    } else if (r >= 4 and r <= 7) {
+                        val = if (c == 0) 3.0 else if (c == 1) -2.0 else 0.05 * @sin(@as(f32, @floatFromInt(r * 17 + c)));
+                    } else if (r >= 8) {
+                        val = if (c == 0) -3.0 else if (c == 1) 2.0 else 0.05 * @sin(@as(f32, @floatFromInt(r * 17 + c)));
+                    } else {
+                        val = 0.02 * @cos(@as(f32, @floatFromInt(r * 13 + c)));
+                    }
+                } else if (std.mem.eql(u8, sp.name, "token_types.weight")) {
+                    // Segment 1 (document) activates dim 3 positively; segment 0 negatively
+                    if (c == 3) {
+                        val = if (r == 1) 4.0 else -4.0;
+                    } else {
+                        val = 0.0;
+                    }
+                } else if (std.mem.eql(u8, sp.name, "blk.0.attn_q.weight")) {
+                    val = if (r == 2 and c == 2) 4.0 else 0.0;
+                } else if (std.mem.eql(u8, sp.name, "blk.0.attn_k.weight")) {
+                    val = if (r == 2 and c == 3) 4.0 else 0.0;
+                } else if (std.mem.eql(u8, sp.name, "blk.0.attn_v.weight") or
+                    std.mem.eql(u8, sp.name, "blk.0.attn_output.weight") or
+                    std.mem.eql(u8, sp.name, "cls.weight"))
+                {
+                    val = if (r == c) 2.0 else 0.0;
+                } else if (std.mem.eql(u8, sp.name, "cls_out.weight")) {
+                    val = if (c == 0) 3.0 else if (c == 1) -3.0 else 0.0;
+                } else {
+                    val = 0.01 * @sin(@as(f32, @floatFromInt(s_idx * 41 + r * cols + c)));
+                }
+                try Helper.wF32(allocator, &data_section, val);
+            }
         }
     }
 

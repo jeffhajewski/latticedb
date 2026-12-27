@@ -11,6 +11,7 @@ from latticedb._bindings import (
     LATTICE_ERROR_UNSUPPORTED,
     LatticeContextOptions,
     LatticeContextOptionsV2,
+    LatticeContextOptionsV3,
     LatticeNodeId,
     LatticeUnsupportedError,
     check_error,
@@ -136,6 +137,11 @@ def exec_retrieve_context(
     recency_property: Optional[str] = None,
     importance_property: Optional[str] = None,
     importance_weight: float = 0.0,
+    use_local_embed: bool = False,
+    embed_model: Optional[str] = None,
+    use_local_rerank: bool = False,
+    rerank_model: Optional[str] = None,
+    rerank_property: Optional[str] = None,
 ) -> ContextResult:
     lib = get_lib()
     if not getattr(lib, "_has_context_retrieval", False):
@@ -144,11 +150,17 @@ def exec_retrieve_context(
             LATTICE_ERROR_UNSUPPORTED,
         )
 
+    use_v3 = bool(getattr(lib, "_has_context_retrieval_v3", False))
     use_v2 = bool(getattr(lib, "_has_context_retrieval_v2", False))
     keepalive: List[Any] = []
-    opts: Any = LatticeContextOptionsV2() if use_v2 else LatticeContextOptions()
-    if use_v2:
+    if use_v3:
+        opts: Any = LatticeContextOptionsV3()
+        opts.struct_size = ctypes.sizeof(LatticeContextOptionsV3)
+    elif use_v2:
+        opts = LatticeContextOptionsV2()
         opts.struct_size = ctypes.sizeof(LatticeContextOptionsV2)
+    else:
+        opts = LatticeContextOptions()
 
     if query is not None:
         q_bytes = query.encode("utf-8")
@@ -202,7 +214,7 @@ def exec_retrieve_context(
     opts.has_as_of_ms = as_of_ms is not None
     opts.as_of_ms = int(as_of_ms) if as_of_ms is not None else 0
 
-    if use_v2:
+    if use_v3 or use_v2:
         opts.recency_half_life_ms = max(0, int(recency_half_life_ms))
         opts.has_reference_time_ms = reference_time_ms is not None
         opts.reference_time_ms = int(reference_time_ms) if reference_time_ms is not None else 0
@@ -216,8 +228,30 @@ def exec_retrieve_context(
             opts.importance_property = ip_bytes
         opts.importance_weight = float(importance_weight)
 
+    if use_v3:
+        opts.use_local_embed = bool(use_local_embed)
+        if embed_model is not None:
+            em_bytes = embed_model.encode("utf-8")
+            keepalive.append(em_bytes)
+            opts.embed_model = em_bytes
+        opts.use_local_rerank = bool(use_local_rerank)
+        if rerank_model is not None:
+            rm_bytes = rerank_model.encode("utf-8")
+            keepalive.append(rm_bytes)
+            opts.rerank_model = rm_bytes
+        if rerank_property is not None:
+            rprop_bytes = rerank_property.encode("utf-8")
+            keepalive.append(rprop_bytes)
+            opts.rerank_property = rprop_bytes
+
     result_ptr = c_void_p()
-    if use_v2:
+    if use_v3:
+        fn = (
+            lib._lib.lattice_retrieve_context_txn_v3
+            if is_txn
+            else lib._lib.lattice_retrieve_context_v3
+        )
+    elif use_v2:
         fn = (
             lib._lib.lattice_retrieve_context_txn_v2
             if is_txn

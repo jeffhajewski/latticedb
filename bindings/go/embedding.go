@@ -40,6 +40,11 @@ func NativeEmbedInfo(model string, pullIfMissing bool) (NativeEmbedModelInfo, er
 	}, nil
 }
 
+func NativeRerank(query string, docs []string, model string) ([]float32, error) {
+	scores, err := cgobridge.LocalRerank(query, docs, model)
+	return scores, wrapError(err)
+}
+
 // Deprecated: use package github.com/jeffhajewski/latticedb/bindings/go/embedding.
 func NewEmbeddingClient(config EmbeddingConfig) (*EmbeddingClient, error) {
 	raw, err := cgobridge.NewEmbeddingClient(cgobridge.EmbeddingConfig{

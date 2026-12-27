@@ -46,6 +46,12 @@ func NativeInfo(model string, pullIfMissing bool) (ModelInfo, error) {
 	return latticedb.NativeEmbedInfo(model, pullIfMissing)
 }
 
+// NativeRerank scores candidate documents against query in [0.0, 1.0] locally
+// using LatticeDB's built-in GGUF cross-encoder reranker (or bi-encoder fallback).
+func NativeRerank(query string, docs []string, model string) ([]float32, error) {
+	return latticedb.NativeRerank(query, docs, model)
+}
+
 func NewClient(config Config) (*Client, error) {
 	return latticedb.NewEmbeddingClient(config)
 }

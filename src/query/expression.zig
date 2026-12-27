@@ -131,6 +131,7 @@ pub const builtin_functions = [_]FunctionSpec{
     .{ .name = "exists", .min_args = 1, .max_args = 1, .signature = "(any)" },
     .{ .name = "rrf", .min_args = 1, .max_args = FunctionSpec.ANY_COUNT, .signature = "(rank[, ...])" },
     .{ .name = "embed", .min_args = 1, .max_args = 2, .signature = "(text[, model])" },
+    .{ .name = "rerank", .min_args = 2, .max_args = 3, .signature = "(query, text[, model])" },
     .{ .name = "hashEmbed", .min_args = 1, .max_args = 2, .signature = "(text[, dimensions])" },
 };
 
@@ -1808,6 +1809,48 @@ pub const ExpressionEvaluator = struct {
                 ),
             };
             return .{ .vector_val = vec };
+        }
+
+        // rerank(query, text[, model]): native local GGUF cross-encoder relevance
+        // score in [0.0, 1.0] (or bi-encoder cosine fallback when given an embedding GGUF).
+        if (std.ascii.eqlIgnoreCase(f.name, "rerank")) {
+            if (f.arguments.len < 2 or f.arguments.len > 3) return EvalError.InvalidArgumentCount;
+            const query_val = try self.evaluate(f.arguments[0], row, ctx);
+            switch (query_val) {
+                .null_val => return .{ .null_val = {} },
+                .string_val => {},
+                else => return EvalError.TypeError,
+            }
+            const doc_val = try self.evaluate(f.arguments[1], row, ctx);
+            switch (doc_val) {
+                .null_val => return .{ .null_val = {} },
+                .string_val => {},
+                else => return EvalError.TypeError,
+            }
+            var model_spec: ?[]const u8 = null;
+            if (f.arguments.len == 3) {
+                const m_val = try self.evaluate(f.arguments[2], row, ctx);
+                switch (m_val) {
+                    .null_val => {},
+                    .string_val => |s| model_spec = s,
+                    else => return EvalError.TypeError,
+                }
+            }
+            const score = model_registry.rerankPairGlobal(
+                self.allocator,
+                query_val.string_val,
+                doc_val.string_val,
+                model_spec,
+            ) catch |err| return switch (err) {
+                error.OutOfMemory => EvalError.OutOfMemory,
+                else => ctx.fail(
+                    EvalError.InvalidOperation,
+                    f.location,
+                    "rerank() failed ({s}) for model '{s}'",
+                    .{ @errorName(err), model_registry.effectiveRerankModelSpec(model_spec) },
+                ),
+            };
+            return .{ .float_val = @floatCast(score) };
         }
 
         // hashEmbed(text[, dimensions]): deterministic zero-model feature-hashed

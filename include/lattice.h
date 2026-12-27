@@ -1424,6 +1424,22 @@ lattice_error lattice_local_embed_info(
     char** path_out
 );
 
+/* Score `count` UTF-8 candidate documents against `query` in [0.0, 1.0] using
+ * LatticeDB's native GGUF cross-encoder sequence-classification engine (Apple
+ * Accelerate AMX / Metal GPU / SIMD), falling back to bi-encoder cosine similarity
+ * when `model` is a bi-encoder GGUF. Writes `count` relevance scores directly into
+ * caller-allocated `scores_out[0..count]`. `doc_lens` may be NULL if `docs[i]` are
+ * NUL-terminated. */
+lattice_error lattice_local_rerank(
+    const char* query,
+    size_t query_len,
+    const char* const* docs,
+    const size_t* doc_lens,
+    size_t count,
+    const char* model,
+    float* scores_out
+);
+
 /* Create an HTTP embedding client. The strings in `config` are copied; the
  * caller's buffers need not outlive this call. */
 lattice_error lattice_embedding_client_create(
@@ -1865,6 +1881,44 @@ typedef struct {
     double importance_weight;
 } lattice_context_options_v2;
 
+/* Extended GraphRAG context retrieval options v3 adding native local GGUF
+ * embeddings and second-stage GGUF cross-encoder reranking. Set
+ * `struct_size = sizeof(lattice_context_options_v3)`. */
+typedef struct {
+    size_t struct_size;
+    const char* query_text;
+    size_t query_text_len;
+    const char* fts_label;
+    const char* fts_property;
+    const float* query_vector;
+    uint32_t query_vector_dims;
+    const char* vector_label;
+    const char* vector_property;
+    const lattice_node_id* seed_node_ids;
+    size_t seed_count;
+    double damping;
+    double epsilon;
+    uint16_t max_hops;
+    uint32_t max_nodes;
+    uint32_t max_tokens;
+    bool penalize_hubs;
+    bool use_hash_embed;
+    bool active_only;
+    bool has_as_of_ms;
+    int64_t as_of_ms;
+    uint64_t recency_half_life_ms;
+    bool has_reference_time_ms;
+    int64_t reference_time_ms;
+    const char* recency_property;
+    const char* importance_property;
+    double importance_weight;
+    bool use_local_embed;
+    const char* embed_model;
+    bool use_local_rerank;
+    const char* rerank_model;
+    const char* rerank_property;
+} lattice_context_options_v3;
+
 /* Forward-Push Local Personalized PageRank (Andersen-Chung-Lang) */
 lattice_error lattice_graph_ppr(
     lattice_database* db,
@@ -1927,6 +1981,18 @@ lattice_error lattice_retrieve_context_v2(
 lattice_error lattice_retrieve_context_txn_v2(
     lattice_txn* txn,
     const lattice_context_options_v2* options,
+    lattice_context_result** result_out
+);
+
+lattice_error lattice_retrieve_context_v3(
+    lattice_database* db,
+    const lattice_context_options_v3* options,
+    lattice_context_result** result_out
+);
+
+lattice_error lattice_retrieve_context_txn_v3(
+    lattice_txn* txn,
+    const lattice_context_options_v3* options,
     lattice_context_result** result_out
 );
 

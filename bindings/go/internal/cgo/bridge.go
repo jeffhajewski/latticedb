@@ -1969,6 +1969,68 @@ func LocalEmbedInfo(model string, pullIfMissing bool) (NativeEmbedModelInfo, err
 	return info, nil
 }
 
+func LocalRerank(query string, docs []string, model string) ([]float32, error) {
+	if len(docs) == 0 {
+		return []float32{}, nil
+	}
+	alloc := &cAlloc{}
+	defer alloc.freeAll()
+
+	var queryPtr unsafe.Pointer
+	if len(query) > 0 {
+		queryPtr = C.CBytes([]byte(query))
+		alloc.ptrs = append(alloc.ptrs, queryPtr)
+	}
+
+	count := len(docs)
+	ptrArray := C.malloc(C.size_t(count) * C.size_t(unsafe.Sizeof((*C.char)(nil))))
+	if ptrArray == nil {
+		return nil, &Error{Code: ErrorOutOfMemory, Message: errorMessage(ErrorOutOfMemory)}
+	}
+	alloc.ptrs = append(alloc.ptrs, ptrArray)
+	lenArray := C.malloc(C.size_t(count) * C.size_t(unsafe.Sizeof(C.size_t(0))))
+	if lenArray == nil {
+		return nil, &Error{Code: ErrorOutOfMemory, Message: errorMessage(ErrorOutOfMemory)}
+	}
+	alloc.ptrs = append(alloc.ptrs, lenArray)
+
+	cPtrs := unsafe.Slice((**C.char)(ptrArray), count)
+	cLens := unsafe.Slice((*C.size_t)(lenArray), count)
+	for i, d := range docs {
+		cLens[i] = C.size_t(len(d))
+		if len(d) > 0 {
+			raw := C.CBytes([]byte(d))
+			alloc.ptrs = append(alloc.ptrs, raw)
+			cPtrs[i] = (*C.char)(raw)
+		} else {
+			cPtrs[i] = nil
+		}
+	}
+
+	var modelPtr *C.char
+	if model != "" {
+		mp, err := alloc.cString(model)
+		if err != nil {
+			return nil, err
+		}
+		modelPtr = mp
+	}
+
+	scores := make([]float32, count)
+	if err := errorFromCode(ErrorCode(C.lattice_local_rerank(
+		(*C.char)(queryPtr),
+		C.size_t(len(query)),
+		(**C.char)(ptrArray),
+		(*C.size_t)(lenArray),
+		C.size_t(count),
+		modelPtr,
+		(*C.float)(unsafe.Pointer(&scores[0])),
+	))); err != nil {
+		return nil, err
+	}
+	return scores, nil
+}
+
 func NewEmbeddingClient(config EmbeddingConfig) (*EmbeddingClient, error) {
 	if config.Model == "" {
 		config.Model = "nomic-embed-text"
@@ -2536,6 +2598,11 @@ type ContextOptions struct {
 	RecencyProperty    string
 	ImportanceProperty string
 	ImportanceWeight   float64
+	UseLocalEmbed      bool
+	EmbedModel         string
+	UseLocalRerank     bool
+	RerankModel        string
+	RerankProperty     string
 }
 
 type ContextNode struct {
@@ -2743,8 +2810,8 @@ func decodeContextResult(res *C.lattice_context_result) (ContextResult, error) {
 	}, nil
 }
 
-func buildCContextOptionsV2(opts ContextOptions, alloc *cAlloc) (C.lattice_context_options_v2, error) {
-	var cOpts C.lattice_context_options_v2
+func buildCContextOptionsV3(opts ContextOptions, alloc *cAlloc) (C.lattice_context_options_v3, error) {
+	var cOpts C.lattice_context_options_v3
 	cOpts.struct_size = C.size_t(unsafe.Sizeof(cOpts))
 	if len(opts.Query) > 0 {
 		ptr := C.CBytes([]byte(opts.Query))
@@ -2833,6 +2900,29 @@ func buildCContextOptionsV2(opts ContextOptions, alloc *cAlloc) (C.lattice_conte
 		cOpts.importance_property = ptr
 	}
 	cOpts.importance_weight = C.double(opts.ImportanceWeight)
+	cOpts.use_local_embed = C.bool(opts.UseLocalEmbed)
+	if opts.EmbedModel != "" {
+		ptr, err := alloc.cString(opts.EmbedModel)
+		if err != nil {
+			return cOpts, err
+		}
+		cOpts.embed_model = ptr
+	}
+	cOpts.use_local_rerank = C.bool(opts.UseLocalRerank)
+	if opts.RerankModel != "" {
+		ptr, err := alloc.cString(opts.RerankModel)
+		if err != nil {
+			return cOpts, err
+		}
+		cOpts.rerank_model = ptr
+	}
+	if opts.RerankProperty != "" {
+		ptr, err := alloc.cString(opts.RerankProperty)
+		if err != nil {
+			return cOpts, err
+		}
+		cOpts.rerank_property = ptr
+	}
 	return cOpts, nil
 }
 
@@ -2843,13 +2933,13 @@ func (db *DB) RetrieveContext(opts ContextOptions) (ContextResult, error) {
 	alloc := &cAlloc{}
 	defer alloc.freeAll()
 
-	cOpts, err := buildCContextOptionsV2(opts, alloc)
+	cOpts, err := buildCContextOptionsV3(opts, alloc)
 	if err != nil {
 		return ContextResult{}, err
 	}
 
 	var res *C.lattice_context_result
-	rc := C.lattice_retrieve_context_v2(db.ptr, &cOpts, &res)
+	rc := C.lattice_retrieve_context_v3(db.ptr, &cOpts, &res)
 	if err := errorFromCode(ErrorCode(rc)); err != nil {
 		return ContextResult{}, err
 	}
@@ -2864,13 +2954,13 @@ func (tx *Tx) RetrieveContext(opts ContextOptions) (ContextResult, error) {
 	alloc := &cAlloc{}
 	defer alloc.freeAll()
 
-	cOpts, err := buildCContextOptionsV2(opts, alloc)
+	cOpts, err := buildCContextOptionsV3(opts, alloc)
 	if err != nil {
 		return ContextResult{}, err
 	}
 
 	var res *C.lattice_context_result
-	rc := C.lattice_retrieve_context_txn_v2(tx.ptr, &cOpts, &res)
+	rc := C.lattice_retrieve_context_txn_v3(tx.ptr, &cOpts, &res)
 	if err := errorFromCode(ErrorCode(rc)); err != nil {
 		return ContextResult{}, err
 	}

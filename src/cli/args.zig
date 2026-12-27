@@ -59,9 +59,10 @@ pub const Command = enum {
     mcp,
     studio,
 
-    // Local Neural Embeddings
+    // Local Neural Embeddings & Cross-Encoder Reranking
     models,
     embed,
+    rerank,
 
     // Utility
     update,
@@ -92,6 +93,7 @@ pub const Command = enum {
         if (std.mem.eql(u8, s, "studio")) return .studio;
         if (std.mem.eql(u8, s, "models")) return .models;
         if (std.mem.eql(u8, s, "embed")) return .embed;
+        if (std.mem.eql(u8, s, "rerank")) return .rerank;
         if (std.mem.eql(u8, s, "update")) return .update;
         if (std.mem.eql(u8, s, "version") or std.mem.eql(u8, s, "-v") or std.mem.eql(u8, s, "--version")) return .version;
         if (std.mem.eql(u8, s, "help") or std.mem.eql(u8, s, "-h") or std.mem.eql(u8, s, "--help")) return .help;
@@ -100,7 +102,7 @@ pub const Command = enum {
 
     pub fn requiresPath(self: Command) bool {
         return switch (self) {
-            .models, .embed, .update, .version, .help => false,
+            .models, .embed, .rerank, .update, .version, .help => false,
             else => true,
         };
     }
@@ -128,8 +130,9 @@ pub const Command = enum {
             .metrics => "Export engine observability metrics and consumer lag",
             .mcp => "Run Model Context Protocol (MCP) server over stdio",
             .studio => "Launch local visual graph and query inspector in a browser",
-            .models => "List or pull local GGUF embedding models",
+            .models => "List or pull local GGUF embedding and reranker models",
             .embed => "Generate an embedding vector with the native local engine",
+            .rerank => "Score candidate documents against a query with the native cross-encoder",
             .update => "Update the local LatticeDB installation",
             .version => "Show version information",
             .help => "Show help message",

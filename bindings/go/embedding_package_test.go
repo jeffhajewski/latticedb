@@ -61,4 +61,12 @@ func TestDeprecatedEmbeddingCompatibilityAliases(t *testing.T) {
 	if _, err := client.Embed("hello"); err == nil {
 		t.Fatalf("expected embed on closed deprecated alias client to fail")
 	}
+
+	emptyScores, err := latticeembedding.NativeRerank("hello", nil, "")
+	if err != nil {
+		t.Fatalf("empty NativeRerank: %v", err)
+	}
+	if len(emptyScores) != 0 {
+		t.Fatalf("expected 0 scores, got %d", len(emptyScores))
+	}
 }

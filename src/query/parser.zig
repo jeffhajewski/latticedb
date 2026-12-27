@@ -554,10 +554,21 @@ pub const Parser = struct {
             }
         }
 
+        var as_of: ?*ast.Expression = null;
+        if (self.match(.kw_as)) {
+            if (!self.checkWord("of")) {
+                self.errorAtCurrent("Expected OF after AS in MATCH clause");
+                return null;
+            }
+            self.advance();
+            as_of = self.parseExpression() orelse return null;
+        }
+
         const clause = self.arena.allocator().create(ast.MatchClause) catch return null;
         clause.* = .{
             .patterns = patterns.toOwnedSlice(self.arena.allocator()) catch return null,
             .location = loc,
+            .as_of = as_of,
         };
 
         return .{ .match = clause };

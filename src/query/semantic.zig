@@ -238,6 +238,9 @@ pub const SemanticAnalyzer = struct {
     // ========================================================================
 
     fn analyzeMatchClause(self: *Self, clause: *const ast.MatchClause) void {
+        if (clause.as_of) |as_of| {
+            self.analyzeExpression(as_of);
+        }
         for (clause.patterns) |pattern| {
             if (pattern.shortest != .none) self.checkShortestPattern(pattern);
             for (pattern.elements) |element| {

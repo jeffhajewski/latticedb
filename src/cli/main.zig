@@ -276,6 +276,7 @@ fn runCommand(
         .studio => try cmdStudio(io, allocator, stdout, stderr, parsed_args),
         .models => try cmdModels(allocator, stdout, stderr, parsed_args),
         .embed => try cmdEmbed(allocator, stdout, stderr, parsed_args),
+        .rerank => try cmdRerank(allocator, stdout, stderr, parsed_args),
     }
 }
 
@@ -2718,10 +2719,11 @@ fn cmdModels(
                 const is_cached = cpath.len > 0 and registry.fileExistsNonEmpty(cpath);
                 try w.writeAll("{\"name\":");
                 try mcp_mod.writeJsonString(w, p.canonical_name);
-                try w.print(",\"dimensions\":{d},\"size_bytes\":{d},\"cached\":{},\"path\":", .{
+                try w.print(",\"dimensions\":{d},\"size_bytes\":{d},\"cached\":{},\"is_reranker\":{},\"path\":", .{
                     p.dimensions,
                     p.approx_bytes,
                     is_cached,
+                    p.is_reranker,
                 });
                 try mcp_mod.writeJsonString(w, cpath);
                 try w.writeAll(",\"hf_repo\":");
@@ -2878,6 +2880,108 @@ fn cmdEmbed(
     }
 }
 
+fn cmdRerank(
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    stderr: anytype,
+    parsed_args: *const Args,
+) !void {
+    const query: []const u8 = if (parsed_args.query_string) |q|
+        q
+    else if (parsed_args.positional.len >= 2)
+        parsed_args.positional[0]
+    else
+        return failCommand(stderr, "Usage: lattice rerank \"<query>\" \"<doc1>\" [\"<doc2>\" ...] [--model=<spec>]", .{});
+
+    const docs: []const []const u8 = if (parsed_args.query_string != null)
+        parsed_args.positional
+    else
+        parsed_args.positional[1..];
+    if (docs.len == 0) {
+        return failCommand(stderr, "Provide at least one candidate document to rerank.", .{});
+    }
+
+    const registry = lattice.vector.model_registry;
+    const effective = registry.effectiveRerankModelSpec(parsed_args.embed_model);
+    const acquired = registry.acquireGlobalRerankEngine(parsed_args.embed_model) catch |err| {
+        return failCommand(stderr, "Failed to load reranker model '{s}': {s}", .{ effective, @errorName(err) });
+    };
+
+    const scores = try allocator.alloc(f32, docs.len);
+    defer allocator.free(scores);
+    acquired.engine.rerankBatch(allocator, query, docs, scores) catch |err| {
+        return failCommand(stderr, "Cross-encoder reranking failed: {s}", .{@errorName(err)});
+    };
+
+    const RankedIdx = struct {
+        index: usize,
+        score: f32,
+    };
+    const order = try allocator.alloc(RankedIdx, docs.len);
+    defer allocator.free(order);
+    for (scores, 0..) |s, i| {
+        order[i] = .{ .index = i, .score = s };
+    }
+    std.mem.sort(RankedIdx, order, {}, struct {
+        fn desc(_: void, a: RankedIdx, b: RankedIdx) bool {
+            if (a.score != b.score) return a.score > b.score;
+            return a.index < b.index;
+        }
+    }.desc);
+
+    switch (parsed_args.format) {
+        .json => {
+            var jbuf = mcp_mod.JsonBuf.init(allocator);
+            defer jbuf.deinit();
+            const w = &jbuf;
+            try w.writeAll("{\"model\":");
+            try mcp_mod.writeJsonString(w, effective);
+            try w.writeAll(",\"backend\":");
+            try mcp_mod.writeJsonString(w, acquired.engine.backendName());
+            try w.print(",\"cross_encoder\":{},\"results\":[", .{acquired.engine.isCrossEncoder()});
+            for (order, 0..) |item, rank| {
+                if (rank > 0) try w.writeByte(',');
+                try w.print("{{\"rank\":{d},\"index\":{d},\"score\":{d:.6},\"text\":", .{
+                    rank + 1,
+                    item.index,
+                    item.score,
+                });
+                try mcp_mod.writeJsonString(w, docs[item.index]);
+                try w.writeByte('}');
+            }
+            try w.writeAll("]}\n");
+            try stdout.writeAll(jbuf.list.items);
+        },
+        .csv => {
+            try stdout.writeAll("rank,index,score,text\n");
+            for (order, 0..) |item, rank| {
+                try stdout.print("{d},{d},{d:.6},{f}\n", .{
+                    rank + 1,
+                    item.index,
+                    item.score,
+                    std.json.fmt(docs[item.index], .{}),
+                });
+            }
+        },
+        .table => {
+            try stdout.print("Model:   {s} ({s}, {s})\n", .{
+                effective,
+                acquired.engine.backendName(),
+                if (acquired.engine.isCrossEncoder()) "cross-encoder" else "bi-encoder fallback",
+            });
+            try stdout.print("Query:   {s}\n\n", .{query});
+            for (order, 0..) |item, rank| {
+                try stdout.print("  #{d:<2} [{d:.4}] (doc {d}) {s}\n", .{
+                    rank + 1,
+                    item.score,
+                    item.index,
+                    docs[item.index],
+                });
+            }
+        },
+    }
+}
+
 // ============================================
 // Help and Version
 // ============================================
@@ -2925,9 +3029,10 @@ fn printUsage(writer: anytype) void {
         \\    mcp <path>          Run Model Context Protocol (MCP) server over stdio
         \\    studio <path>       Launch local visual inspector in your browser
         \\
-        \\  Local Embeddings:
-        \\    models [list|pull]  List or pull native GGUF embedding models
+        \\  Local Embeddings & Reranking:
+        \\    models [list|pull]  List or pull native GGUF embedding/reranker models
         \\    embed "<text>"      Generate a vector embedding locally (Accelerate/Metal/SIMD)
+        \\    rerank "<q>" "<d>"  Score candidate texts locally with native cross-encoder
         \\
         \\  Utility:
         \\    update              Update the local LatticeDB installation
@@ -3069,6 +3174,23 @@ fn printCommandHelp(writer: anytype, command: Command) void {
             \\Examples:
             \\  lattice embed "write-ahead log crash recovery"
             \\  lattice embed "graph personalized pagerank" --model=minilm --format=json
+            \\
+        ) catch {},
+        .rerank => writer.writeAll(
+            \\Usage: lattice rerank "<query>" "<doc1>" ["<doc2>" ...] [options]
+            \\
+            \\Score and rank candidate texts against a query locally in [0.0, 1.0]
+            \\using LatticeDB's native GGUF cross-encoder sequence-classification engine
+            \\(Apple Accelerate AMX, Metal GPU, or SIMD).
+            \\
+            \\Options:
+            \\  --model=<spec>        Model alias (default: ms-marco-minilm or $LATTICE_RERANK_MODEL),
+            \\                        hf://..., or local .gguf path
+            \\  --format=<fmt>        Output format: table (default), json, or csv
+            \\
+            \\Examples:
+            \\  lattice rerank "how does crash recovery work?" "ARIES WAL redo pass" "pasta recipe"
+            \\  lattice rerank "graph pagerank" "Forward-Push PPR" "B+Tree split" --format=json
             \\
         ) catch {},
         .studio => writer.writeAll(
@@ -3684,6 +3806,7 @@ fn runForTest(allocator: std.mem.Allocator, argv: []const []const u8, out: *std.
         .metrics => try cmdMetrics(allocator, &out.writer, &err_buf.writer, &parsed),
         .models => try cmdModels(allocator, &out.writer, &err_buf.writer, &parsed),
         .embed => try cmdEmbed(allocator, &out.writer, &err_buf.writer, &parsed),
+        .rerank => try cmdRerank(allocator, &out.writer, &err_buf.writer, &parsed),
         else => unreachable,
     }
 }

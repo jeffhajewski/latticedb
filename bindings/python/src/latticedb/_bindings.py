@@ -680,6 +680,43 @@ class LatticeContextOptionsV2(Structure):
     ]
 
 
+class LatticeContextOptionsV3(Structure):
+    _fields_ = [
+        ("struct_size", c_size_t),
+        ("query_text", c_char_p),
+        ("query_text_len", c_size_t),
+        ("fts_label", c_char_p),
+        ("fts_property", c_char_p),
+        ("query_vector", POINTER(ctypes.c_float)),
+        ("query_vector_dims", c_uint32),
+        ("vector_label", c_char_p),
+        ("vector_property", c_char_p),
+        ("seed_node_ids", POINTER(LatticeNodeId)),
+        ("seed_count", c_size_t),
+        ("damping", c_double),
+        ("epsilon", c_double),
+        ("max_hops", c_uint16),
+        ("max_nodes", c_uint32),
+        ("max_tokens", c_uint32),
+        ("penalize_hubs", c_bool),
+        ("use_hash_embed", c_bool),
+        ("active_only", c_bool),
+        ("has_as_of_ms", c_bool),
+        ("as_of_ms", c_int64),
+        ("recency_half_life_ms", c_uint64),
+        ("has_reference_time_ms", c_bool),
+        ("reference_time_ms", c_int64),
+        ("recency_property", c_char_p),
+        ("importance_property", c_char_p),
+        ("importance_weight", c_double),
+        ("use_local_embed", c_bool),
+        ("embed_model", c_char_p),
+        ("use_local_rerank", c_bool),
+        ("rerank_model", c_char_p),
+        ("rerank_property", c_char_p),
+    ]
+
+
 class LatticeResolveEntityOptions(Structure):
     _fields_ = [
         ("struct_size", c_size_t),
@@ -765,11 +802,13 @@ class LatticeLib:
         self._has_metrics = hasattr(self._lib, "lattice_database_metrics_json")
         self._has_context_retrieval = hasattr(self._lib, "lattice_retrieve_context")
         self._has_context_retrieval_v2 = hasattr(self._lib, "lattice_retrieve_context_v2")
+        self._has_context_retrieval_v3 = hasattr(self._lib, "lattice_retrieve_context_v3")
         self._has_resolve_entity = hasattr(self._lib, "lattice_resolve_entity")
         self._has_batch_insert_nodes = hasattr(self._lib, "lattice_batch_insert_nodes")
         self._has_batch_insert_edges = hasattr(self._lib, "lattice_batch_insert_edges")
         self._has_cli_run = hasattr(self._lib, "lattice_cli_run")
         self._has_local_embed = hasattr(self._lib, "lattice_local_embed")
+        self._has_local_rerank = hasattr(self._lib, "lattice_local_rerank")
         self._setup_functions()
 
     def _setup_functions(self) -> None:
@@ -1874,6 +1913,21 @@ class LatticeLib:
             ]
             self._lib.lattice_retrieve_context_txn_v2.restype = c_int
 
+        if self._has_context_retrieval_v3:
+            self._lib.lattice_retrieve_context_v3.argtypes = [
+                LatticeDatabase,
+                POINTER(LatticeContextOptionsV3),
+                POINTER(LatticeContextResult),
+            ]
+            self._lib.lattice_retrieve_context_v3.restype = c_int
+
+            self._lib.lattice_retrieve_context_txn_v3.argtypes = [
+                LatticeTxn,
+                POINTER(LatticeContextOptionsV3),
+                POINTER(LatticeContextResult),
+            ]
+            self._lib.lattice_retrieve_context_txn_v3.restype = c_int
+
         if self._has_resolve_entity:
             self._lib.lattice_resolve_entity.argtypes = [
                 LatticeTxn,
@@ -1914,6 +1968,18 @@ class LatticeLib:
                 POINTER(c_void_p),
             ]
             self._lib.lattice_local_embed_info.restype = c_int
+
+        if self._has_local_rerank:
+            self._lib.lattice_local_rerank.argtypes = [
+                c_char_p,
+                c_size_t,
+                POINTER(c_char_p),
+                POINTER(c_size_t),
+                c_size_t,
+                c_char_p,
+                POINTER(ctypes.c_float),
+            ]
+            self._lib.lattice_local_rerank.restype = c_int
 
 
 # Global library instance (lazy loaded)

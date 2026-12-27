@@ -15,6 +15,7 @@ import {
   nativeEmbed,
   nativeEmbedBatch,
   nativeEmbedInfo,
+  nativeRerank,
 } from '../src/embedding';
 
 const describeIfLib = isLibraryAvailable() ? describe : describe.skip;
@@ -268,6 +269,65 @@ describeIfLib('LocalEmbedder, AgentMemoryToolkit, and SnapshotSession', () => {
       } else {
         process.env.LATTICE_EMBED_MODEL = prevEnv;
       }
+    }
+  });
+
+  it('supports nativeRerank, retrieveContext v3 local reranking, and Temporal Cypher MATCH ... AS OF', async () => {
+    const ggufPath = path.join(tmpDir, 'synthetic_rerank.gguf');
+    writeSyntheticBertGguf(ggufPath);
+
+    expect(nativeRerank('hello world', [])).toEqual([]);
+    const scores = nativeRerank('hello world', ['hello world', 'graph vector'], ggufPath);
+    expect(scores.length).toBe(2);
+    expect(scores[0]!).toBeGreaterThan(scores[1]!);
+
+    const db = new Database(':memory:', { create: true });
+    await db.open();
+    try {
+      await db.createNodeFtsIndex('Fact', 'text');
+      await db.query(
+        "CREATE (a:Person {name: 'Alice', valid_from: 1000}), " +
+          "(c1:Company {name: 'OldCorp', valid_from: 500}), " +
+          "(c2:Company {name: 'NewCorp', valid_from: 1500}), " +
+          '(a)-[:WORKS_AT {valid_from: 1000, valid_to: 2000}]->(c1), ' +
+          '(a)-[:WORKS_AT {valid_from: 2000}]->(c2), ' +
+          "(f1:Fact {text: 'hello world', valid_from: 1000}), " +
+          "(f2:Fact {text: 'graph vector', valid_from: 1000})"
+      );
+
+      const cypherRanked = await db.query(
+        "MATCH (f:Fact) RETURN f.text AS t, rerank('hello world', f.text, $m) AS s ORDER BY s DESC",
+        { m: ggufPath }
+      );
+      expect(cypherRanked.rows.length).toBe(2);
+      expect(cypherRanked.rows[0]?.t).toBe('hello world');
+
+      const fRows = await db.query('MATCH (f:Fact) RETURN id(f) AS id ORDER BY id');
+      const seedIds = fRows.rows.map((r) => BigInt(r.id as bigint));
+
+      const ctx = await db.retrieveContext({
+        query: 'hello world',
+        seeds: seedIds,
+        useLocalRerank: true,
+        rerankModel: ggufPath,
+        rerankProperty: 'text',
+      });
+      expect(ctx.nodes.length).toBe(2);
+      expect(ctx.nodes[0]?.properties.text).toBe('hello world');
+
+      const past = await db.query(
+        "MATCH (p:Person {name: 'Alice'})-[:WORKS_AT]->(c:Company) AS OF $ts RETURN c.name AS c",
+        { ts: 1500 }
+      );
+      expect(past.rows.map((r) => r.c)).toEqual(['OldCorp']);
+
+      const current = await db.query(
+        "MATCH (p:Person {name: 'Alice'})-[:WORKS_AT]->(c:Company) AS OF $ts RETURN c.name AS c",
+        { ts: 2000 }
+      );
+      expect(current.rows.map((r) => r.c)).toEqual(['NewCorp']);
+    } finally {
+      await db.close();
     }
   });
 });

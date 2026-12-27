@@ -335,6 +335,11 @@ type ContextOptions struct {
 	RecencyProperty    string
 	ImportanceProperty string
 	ImportanceWeight   float64
+	UseLocalEmbed      bool
+	EmbedModel         string
+	UseLocalRerank     bool
+	RerankModel        string
+	RerankProperty     string
 }
 
 type BatchEdgeSpec struct {

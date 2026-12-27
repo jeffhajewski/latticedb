@@ -18,7 +18,11 @@ const NodeId = core_types.NodeId;
 const EdgeId = core_types.EdgeId;
 
 const edge_mod = @import("../../graph/edge.zig");
-const EvalResult = @import("../expression.zig").EvalResult;
+const ast = @import("../ast.zig");
+const expression = @import("../expression.zig");
+const EvalResult = expression.EvalResult;
+const ExpressionEvaluator = expression.ExpressionEvaluator;
+const filter_ops = @import("filter.zig");
 
 const symbols = @import("../../graph/symbols.zig");
 const SymbolId = symbols.SymbolId;
@@ -146,6 +150,12 @@ pub const VariableLengthExpand = struct {
     bfs_source_id: NodeId = 0,
     /// Visited target nodes for the current input row in BFS mode.
     visited_nodes: std.AutoHashMapUnmanaged(NodeId, void) = .{},
+    /// Optional point-in-time `AS OF` expression pruning expired edges and
+    /// intermediate nodes inline during variable-length traversal.
+    as_of_expr: ?*const ast.Expression = null,
+    temporal_keys: filter_ops.TemporalKeys = .{},
+    active_as_of_ms: ?i64 = null,
+    eval_arena: std.heap.ArenaAllocator,
 
     const Self = @This();
 
@@ -179,6 +189,7 @@ pub const VariableLengthExpand = struct {
             .pending_result = null,
             .opened = false,
             .allocator = allocator,
+            .eval_arena = std.heap.ArenaAllocator.init(allocator),
         };
         return self;
     }
@@ -208,6 +219,9 @@ pub const VariableLengthExpand = struct {
         try self.input.open(ctx);
         errdefer self.input.close(ctx);
         try self.constraints.resolvePending(self.database, ctx);
+        if (self.as_of_expr != null) {
+            self.temporal_keys = try filter_ops.TemporalKeys.resolve(self.database, ctx);
+        }
         self.opened = true;
     }
 
@@ -223,7 +237,7 @@ pub const VariableLengthExpand = struct {
                 }
                 self.resetTraversal();
                 self.current_input = try self.input.next(ctx) orelse return null;
-                try self.startTraversal();
+                try self.startTraversal(ctx);
             }
         }
 
@@ -237,7 +251,7 @@ pub const VariableLengthExpand = struct {
                 // Need a new input row
                 self.resetTraversal();
                 self.current_input = try self.input.next(ctx) orelse return null;
-                try self.startTraversal();
+                try self.startTraversal(ctx);
                 continue;
             }
 
@@ -286,9 +300,14 @@ pub const VariableLengthExpand = struct {
             defer self.database.allocator.free(edges);
 
             const next_depth = curr.depth + 1;
+            const scratch = self.eval_arena.allocator();
             for (edges) |edge| {
                 if (!self.constraints.acceptsType(edge.edge_type)) continue;
                 const neighbor = if (incoming) edge.source else edge.target;
+                if (self.active_as_of_ms) |as_of_ms| {
+                    if (!try self.temporal_keys.edgeValid(self.database, ctx, scratch, edge.id, as_of_ms)) continue;
+                    if (!try self.temporal_keys.nodeValid(self.database, ctx, scratch, neighbor, as_of_ms)) continue;
+                }
                 const gop = self.visited_nodes.getOrPut(self.allocator, neighbor) catch return OperatorError.OutOfMemory;
                 if (gop.found_existing) continue;
                 self.bfs_queue.append(self.allocator, .{
@@ -314,7 +333,7 @@ pub const VariableLengthExpand = struct {
             if (top.outgoing_edges == null and top.incoming_edges == null) {
                 try self.loadEdges(ctx, top);
             }
-            if (self.nextCandidate(top, input_row)) |candidate| {
+            if (try self.nextCandidate(ctx, top, input_row)) |candidate| {
                 const new_depth = top.depth + 1;
                 self.used_edges.put(self.allocator, candidate.edge_id, {}) catch return OperatorError.OutOfMemory;
                 self.path_stack.append(self.allocator, .{
@@ -342,12 +361,17 @@ pub const VariableLengthExpand = struct {
     const Candidate = struct { edge_id: EdgeId, node_id: NodeId };
 
     /// The next edge from `frame` the path may take.
-    fn nextCandidate(self: *Self, frame: *PathFrame, input_row: *const Row) ?Candidate {
+    fn nextCandidate(self: *Self, ctx: *ExecutionContext, frame: *PathFrame, input_row: *const Row) OperatorError!?Candidate {
+        const scratch = self.eval_arena.allocator();
         if (frame.outgoing_edges) |edges| {
             while (frame.outgoing_index < edges.len) {
                 const edge = edges[frame.outgoing_index];
                 frame.outgoing_index += 1;
                 if (!self.usable(edge, input_row)) continue;
+                if (self.active_as_of_ms) |as_of_ms| {
+                    if (!try self.temporal_keys.edgeValid(self.database, ctx, scratch, edge.id, as_of_ms)) continue;
+                    if (!try self.temporal_keys.nodeValid(self.database, ctx, scratch, edge.target, as_of_ms)) continue;
+                }
                 return .{ .edge_id = edge.id, .node_id = edge.target };
             }
         }
@@ -359,6 +383,10 @@ pub const VariableLengthExpand = struct {
                 // An undirected walk sees a self-loop from both ends; it is
                 // one relationship, taken once, from the outgoing side.
                 if (self.direction == .both and edge.source == edge.target) continue;
+                if (self.active_as_of_ms) |as_of_ms| {
+                    if (!try self.temporal_keys.edgeValid(self.database, ctx, scratch, edge.id, as_of_ms)) continue;
+                    if (!try self.temporal_keys.nodeValid(self.database, ctx, scratch, edge.source, as_of_ms)) continue;
+                }
                 return .{ .edge_id = edge.id, .node_id = edge.source };
             }
         }
@@ -464,7 +492,7 @@ pub const VariableLengthExpand = struct {
         return path;
     }
 
-    fn startTraversal(self: *Self) OperatorError!void {
+    fn startTraversal(self: *Self, ctx: *ExecutionContext) OperatorError!void {
         const input_row = self.current_input orelse return;
         const source_val = input_row.getSlot(self.source_slot) orelse return OperatorError.UnboundVariable;
         // A null end, as an OPTIONAL MATCH that found nothing leaves, matches
@@ -472,6 +500,17 @@ pub const VariableLengthExpand = struct {
         if (source_val.isNull() or self.constraints.targetIsNull(input_row, self.target_slot)) return;
         const source_id = source_val.asNodeId() orelse return OperatorError.TypeError;
         self.bound_target = try self.constraints.boundTarget(input_row, self.target_slot);
+
+        if (self.as_of_expr) |expr| {
+            const scratch = self.eval_arena.allocator();
+            var evaluator = ExpressionEvaluator.init(scratch);
+            const ts = (try filter_ops.evaluateTemporalAsOfMs(&evaluator, expr, input_row, ctx)) orelse return;
+            if (!try self.temporal_keys.nodeValid(self.database, ctx, scratch, source_id, ts)) return;
+            if (self.bound_target) |bt| {
+                if (!try self.temporal_keys.nodeValid(self.database, ctx, scratch, bt, ts)) return;
+            }
+            self.active_as_of_ms = ts;
+        }
 
         if (self.unique_targets_per_input) {
             self.bfs_source_id = source_id;
@@ -515,6 +554,8 @@ pub const VariableLengthExpand = struct {
         self.visited_nodes.clearRetainingCapacity();
         self.pending_result = null;
         self.bound_target = null;
+        self.active_as_of_ms = null;
+        _ = self.eval_arena.reset(.retain_capacity);
     }
 
     fn close(ptr: *anyopaque, ctx: *ExecutionContext) void {
@@ -538,6 +579,7 @@ pub const VariableLengthExpand = struct {
         self.used_edges.deinit(self.allocator);
         self.bfs_queue.deinit(self.allocator);
         self.visited_nodes.deinit(self.allocator);
+        self.eval_arena.deinit();
 
         // Deinit input operator
         self.input.deinit(allocator);

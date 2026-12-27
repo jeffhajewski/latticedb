@@ -282,6 +282,16 @@ export interface ContextOptions {
   importanceProperty?: string;
   /** Multiplier weight applied as `1 + importanceWeight * max(0, propValue)` */
   importanceWeight?: number;
+  /** Generate query embedding locally via LatticeDB's built-in GGUF engine when `queryVector` is omitted */
+  useLocalEmbed?: boolean;
+  /** Optional local GGUF embedding model alias, path, or URL */
+  embedModel?: string;
+  /** Rerank retrieved candidate entities using LatticeDB's native GGUF cross-encoder engine */
+  useLocalRerank?: boolean;
+  /** Optional local GGUF cross-encoder reranker alias (`'ms-marco-minilm'`), path, or URL */
+  rerankModel?: string;
+  /** Optional string property name preferred when assembling candidate text for reranking */
+  rerankProperty?: string;
 }
 
 /**

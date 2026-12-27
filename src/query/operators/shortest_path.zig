@@ -30,7 +30,11 @@ const symbols = @import("../../graph/symbols.zig");
 const SymbolId = symbols.SymbolId;
 
 const Database = @import("../../storage/database.zig").Database;
-const EvalResult = @import("../expression.zig").EvalResult;
+const ast = @import("../ast.zig");
+const expression = @import("../expression.zig");
+const EvalResult = expression.EvalResult;
+const ExpressionEvaluator = expression.ExpressionEvaluator;
+const filter_ops = @import("filter.zig");
 
 const expand_ops = @import("expand.zig");
 const ExpandDirection = expand_ops.ExpandDirection;
@@ -116,6 +120,10 @@ pub const ShortestPath = struct {
     path_slot: ?u8 = null,
     /// Where the list of its relationships goes, for `-[r*]->`.
     rels_slot: ?u8 = null,
+    /// Optional point-in-time `AS OF` expression pruning expired edges and
+    /// intermediate nodes inline during bidirectional shortest-path BFS.
+    as_of_expr: ?*const ast.Expression = null,
+    temporal_keys: filter_ops.TemporalKeys = .{},
 
     allocator: Allocator,
     /// The search for the current input row.
@@ -185,6 +193,9 @@ pub const ShortestPath = struct {
         try self.input.open(ctx);
         errdefer self.input.close(ctx);
         try self.constraints.resolvePending(self.database, ctx);
+        if (self.as_of_expr != null) {
+            self.temporal_keys = try filter_ops.TemporalKeys.resolve(self.database, ctx);
+        }
         self.opened = true;
     }
 
@@ -222,6 +233,18 @@ pub const ShortestPath = struct {
         const source = source_val.asNodeId() orelse return OperatorError.TypeError;
         const target = target_val.asNodeId() orelse return OperatorError.TypeError;
 
+        var as_of_opt: ?i64 = null;
+        if (self.as_of_expr) |expr| {
+            const arena = self.search.allocator();
+            var evaluator = ExpressionEvaluator.init(arena);
+            const ts = (try filter_ops.evaluateTemporalAsOfMs(&evaluator, expr, row, ctx)) orelse return;
+            if (!try self.temporal_keys.nodeValid(self.database, ctx, arena, source, ts)) return;
+            if (target != source) {
+                if (!try self.temporal_keys.nodeValid(self.database, ctx, arena, target, ts)) return;
+            }
+            as_of_opt = ts;
+        }
+
         if (source == target) {
             // The shortest path from a node to itself has no relationships;
             // with a minimum of one there is none.
@@ -229,7 +252,7 @@ pub const ShortestPath = struct {
             return;
         }
 
-        const found = self.meet(ctx, source, target) catch |err| switch (err) {
+        const found = self.meet(ctx, source, target, as_of_opt) catch |err| switch (err) {
             error.OutOfMemory => return OperatorError.OutOfMemory,
             else => |e| return e,
         };
@@ -240,7 +263,7 @@ pub const ShortestPath = struct {
 
     /// The two-sided search. Fills `meetings` and returns whether the ends
     /// are connected within the bounds.
-    fn meet(self: *Self, ctx: *ExecutionContext, source: NodeId, target: NodeId) (OperatorError || error{OutOfMemory})!bool {
+    fn meet(self: *Self, ctx: *ExecutionContext, source: NodeId, target: NodeId, as_of_opt: ?i64) (OperatorError || error{OutOfMemory})!bool {
         const arena = self.search.allocator();
         try self.forward.put(arena, source, .{ .depth = 0, .parents = .empty });
         try self.backward.put(arena, target, .{ .depth = 0, .parents = .empty });
@@ -281,6 +304,10 @@ pub const ShortestPath = struct {
                         if (!self.constraints.acceptsType(edge.edge_type)) continue;
                         const neighbour = if (incoming) edge.source else edge.target;
                         if (neighbour == node) continue;
+                        if (as_of_opt) |ts| {
+                            if (!try self.temporal_keys.edgeValid(self.database, ctx, arena, edge.id, ts)) continue;
+                            if (!try self.temporal_keys.nodeValid(self.database, ctx, arena, neighbour, ts)) continue;
+                        }
                         const entry = try mine.getOrPut(arena, neighbour);
                         if (!entry.found_existing) {
                             entry.value_ptr.* = .{ .depth = new_depth, .parents = .empty };

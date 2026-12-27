@@ -177,6 +177,18 @@ fn describeOperator(
         return .{ .name = "Filter", .details = "predicate" };
     }
 
+    if (castOp(filter_ops.TemporalAsOfFilter, op)) |tf| {
+        return .{
+            .name = "TemporalAsOfFilter",
+            .details = try std.fmt.allocPrint(arena, "AS OF ({d} node{s}, {d} rel{s})", .{
+                tf.node_slots.len,
+                if (tf.node_slots.len == 1) "" else "s",
+                tf.edge_slots.len,
+                if (tf.edge_slots.len == 1) "" else "s",
+            }),
+        };
+    }
+
     if (castOp(filter_ops.LabelFilter, op)) |lf| {
         const target = try formatSlot(arena, planner, lf.node_slot);
         const lname = lf.label_name orelse "?";
@@ -378,7 +390,7 @@ fn describeOperator(
             false;
         return .{
             .name = "VarLengthExpand",
-            .details = try std.fmt.allocPrint(arena, "({s}){s}{s}*{d}..{s}{s}({s}){s}{s}", .{
+            .details = try std.fmt.allocPrint(arena, "({s}){s}{s}*{d}..{s}{s}({s}){s}{s}{s}", .{
                 src,
                 arrow_l,
                 types,
@@ -388,6 +400,7 @@ fn describeOperator(
                 dst,
                 if (ve.reverse_walk_output) " [reversed]" else "",
                 if (has_unique_bfs) " [bfs distinct]" else "",
+                if (ve.as_of_expr != null) " [temporal AS OF]" else "",
             }),
         };
     }
@@ -397,7 +410,11 @@ fn describeOperator(
         const dst = try formatSlot(arena, planner, sp.target_slot);
         return .{
             .name = if (sp.all) "AllShortestPaths" else "ShortestPath",
-            .details = try std.fmt.allocPrint(arena, "({s})..({s})", .{ src, dst }),
+            .details = try std.fmt.allocPrint(arena, "({s})..({s}){s}", .{
+                src,
+                dst,
+                if (sp.as_of_expr != null) " [temporal AS OF]" else "",
+            }),
         };
     }
 
@@ -590,6 +607,7 @@ fn collectExplainRows(
     if (castOp(limit_ops.Limit, op)) |l| return collectExplainRows(arena, l.input, next_depth, null, planner, rows);
     if (castOp(limit_ops.Skip, op)) |s| return collectExplainRows(arena, s.input, next_depth, null, planner, rows);
     if (castOp(filter_ops.Filter, op)) |f| return collectExplainRows(arena, f.input, next_depth, null, planner, rows);
+    if (castOp(filter_ops.TemporalAsOfFilter, op)) |tf| return collectExplainRows(arena, tf.input, next_depth, null, planner, rows);
     if (castOp(filter_ops.LabelFilter, op)) |lf| return collectExplainRows(arena, lf.input, next_depth, null, planner, rows);
     if (castOp(fts_ops.FtsSearchWithInput, op)) |fw| return collectExplainRows(arena, fw.input, next_depth, null, planner, rows);
     if (castOp(vector_ops.VectorSearchWithInput, op)) |vw| return collectExplainRows(arena, vw.input, next_depth, null, planner, rows);
@@ -702,6 +720,8 @@ fn instrumentNode(
         s.input = try instrumentNode(arena, s.input, next_depth, null, entry, planner, entries);
     } else if (castOp(filter_ops.Filter, op)) |f| {
         f.input = try instrumentNode(arena, f.input, next_depth, null, entry, planner, entries);
+    } else if (castOp(filter_ops.TemporalAsOfFilter, op)) |tf| {
+        tf.input = try instrumentNode(arena, tf.input, next_depth, null, entry, planner, entries);
     } else if (castOp(filter_ops.LabelFilter, op)) |lf| {
         lf.input = try instrumentNode(arena, lf.input, next_depth, null, entry, planner, entries);
     } else if (castOp(fts_ops.FtsSearchWithInput, op)) |fw| {

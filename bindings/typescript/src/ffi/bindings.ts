@@ -121,6 +121,44 @@ const LatticeContextOptionsV2 = defineNamedType(
   })
 );
 
+const LatticeContextOptionsV3 = defineNamedType(
+  'lattice_context_options_v3',
+  () => koffi.struct('lattice_context_options_v3', {
+    struct_size: 'uintptr_t',
+    query_text: 'const uint8_t*',
+    query_text_len: 'uintptr_t',
+    fts_label: 'const char*',
+    fts_property: 'const char*',
+    query_vector: 'const float*',
+    query_vector_dims: 'uint32',
+    vector_label: 'const char*',
+    vector_property: 'const char*',
+    seed_node_ids: 'const uint64_t*',
+    seed_count: 'uintptr_t',
+    damping: 'double',
+    epsilon: 'double',
+    max_hops: 'uint16',
+    max_nodes: 'uint32',
+    max_tokens: 'uint32',
+    penalize_hubs: 'bool',
+    use_hash_embed: 'bool',
+    active_only: 'bool',
+    has_as_of_ms: 'bool',
+    as_of_ms: 'int64',
+    recency_half_life_ms: 'uint64',
+    has_reference_time_ms: 'bool',
+    reference_time_ms: 'int64',
+    recency_property: 'const char*',
+    importance_property: 'const char*',
+    importance_weight: 'double',
+    use_local_embed: 'bool',
+    embed_model: 'const char*',
+    use_local_rerank: 'bool',
+    rerank_model: 'const char*',
+    rerank_property: 'const char*',
+  })
+);
+
 const LatticeResolveEntityOptions = defineNamedType(
   'lattice_resolve_entity_options',
   () => koffi.struct('lattice_resolve_entity_options', {
@@ -1049,6 +1087,16 @@ export interface LatticeBindings {
     options: unknown,
     result_out: unknown[]
   ) => number;
+  lattice_retrieve_context_v3?: (
+    db: unknown,
+    options: unknown,
+    result_out: unknown[]
+  ) => number;
+  lattice_retrieve_context_txn_v3?: (
+    txn: unknown,
+    options: unknown,
+    result_out: unknown[]
+  ) => number;
   lattice_resolve_entity?: (
     txn: unknown,
     options: unknown,
@@ -1110,6 +1158,15 @@ export interface LatticeBindings {
     dims_out: Buffer,
     backend_out: unknown[],
     path_out: unknown[]
+  ) => number;
+  lattice_local_rerank?: (
+    query: Buffer,
+    query_len: number,
+    docs: string[],
+    doc_lens: unknown,
+    count: number,
+    model: string | null,
+    scores_out: Buffer
   ) => number;
   lattice_embedding_client_create: (
     config: unknown,
@@ -1200,6 +1257,7 @@ function createBindings(): LatticeBindings {
   const ContextResultPtrPtr = koffi.pointer(ContextResultPtr);
   const ContextOptionsPtr = koffi.pointer(LatticeContextOptions);
   const ContextOptionsV2Ptr = koffi.pointer(LatticeContextOptionsV2);
+  const ContextOptionsV3Ptr = koffi.pointer(LatticeContextOptionsV3);
   const ResolveEntityOptionsPtr = koffi.pointer(LatticeResolveEntityOptions);
   const ResolveEntityResultPtr = koffi.pointer(LatticeResolveEntityResult);
 
@@ -1988,6 +2046,17 @@ function createBindings(): LatticeBindings {
       'int',
       [TxnPtr, ContextOptionsV2Ptr, koffi.out(ContextResultPtrPtr)]
     ),
+    lattice_retrieve_context_v3: tryOptionalFunc(lib, 'lattice_retrieve_context_v3', 'int', [
+      DatabasePtr,
+      ContextOptionsV3Ptr,
+      koffi.out(ContextResultPtrPtr),
+    ]),
+    lattice_retrieve_context_txn_v3: tryOptionalFunc(
+      lib,
+      'lattice_retrieve_context_txn_v3',
+      'int',
+      [TxnPtr, ContextOptionsV3Ptr, koffi.out(ContextResultPtrPtr)]
+    ),
     lattice_resolve_entity: tryOptionalFunc(lib, 'lattice_resolve_entity', 'int', [
       TxnPtr,
       ResolveEntityOptionsPtr,
@@ -2074,6 +2143,15 @@ function createBindings(): LatticeBindings {
       koffi.out(koffi.pointer('uint32')),
       koffi.out(koffi.pointer('void*')),
       koffi.out(koffi.pointer('void*')),
+    ]),
+    lattice_local_rerank: tryOptionalFunc(lib, 'lattice_local_rerank', 'int', [
+      'const uint8_t*',
+      'uintptr_t',
+      koffi.pointer('const char*'),
+      'const size_t*',
+      'size_t',
+      'str',
+      koffi.out(koffi.pointer('float')),
     ]),
     lattice_embedding_client_create: tryFunc(lib, 'lattice_embedding_client_create', 'int', [
       EmbeddingConfigPtr, // config

@@ -1141,3 +1141,154 @@ test "expression: floats outside the i64 range do not convert to integers" {
     const huge: expression.EvalResult = .{ .float_val = 1e300 };
     try std.testing.expectEqual(@as(?i64, null), huge.toInt());
 }
+
+// ============================================================================
+// First-Class Temporal Cypher (`MATCH ... AS OF <expr>`)
+// ============================================================================
+
+test "temporal cypher: MATCH ... AS OF enforces half-open [valid_from, valid_to) across nodes, edges, var-length, shortestPath, OPTIONAL MATCH, and ISO-8601" {
+    const allocator = std.testing.allocator;
+    const Database = lattice.storage.database.Database;
+    const PropertyValue = lattice.core.types.PropertyValue;
+
+    const db = try Database.open(allocator, ":memory:", .{ .create = true });
+    defer db.close();
+
+    // 1. Employment history with half-open intervals [1000, 2000) -> [2000, null)
+    {
+        var r = try db.query(
+            \\CREATE (alice:Person {name: 'Alice', valid_from: 1000}),
+            \\       (bob:Person {name: 'Bob', valid_from: 1000, valid_to: 1800}),
+            \\       (acme:Company {name: 'Acme', valid_from: 500}),
+            \\       (beta:Company {name: 'Beta', valid_from: 1500}),
+            \\       (alice)-[:WORKS_AT {role: 'Engineer', valid_from: 1000, valid_to: 2000}]->(acme),
+            \\       (alice)-[:WORKS_AT {role: 'CTO', valid_from: 2000}]->(beta)
+        );
+        defer r.deinit();
+    }
+
+    // Boundary checks on anonymous relationship pattern:
+    // At t = 999: Alice not yet valid -> 0 rows
+    {
+        var r999 = try db.query("MATCH (p:Person {name: 'Alice'})-[:WORKS_AT]->(c:Company) AS OF 999 RETURN c.name");
+        defer r999.deinit();
+        try std.testing.expectEqual(@as(usize, 0), r999.rows.len);
+    }
+    // At t = 1000: [1000, 2000) includes 1000 -> Acme
+    {
+        var r1000 = try db.query("MATCH (p:Person {name: 'Alice'})-[:WORKS_AT]->(c:Company) AS OF 1000 RETURN c.name");
+        defer r1000.deinit();
+        try std.testing.expectEqual(@as(usize, 1), r1000.rows.len);
+        try std.testing.expectEqualStrings("Acme", r1000.rows[0].values[0].string_val);
+    }
+    // At t = 1999: still Acme
+    {
+        var r1999 = try db.query("MATCH (p:Person {name: 'Alice'})-[r:WORKS_AT]->(c:Company) AS OF 1999 RETURN c.name, r.role");
+        defer r1999.deinit();
+        try std.testing.expectEqual(@as(usize, 1), r1999.rows.len);
+        try std.testing.expectEqualStrings("Acme", r1999.rows[0].values[0].string_val);
+        try std.testing.expectEqualStrings("Engineer", r1999.rows[0].values[1].string_val);
+    }
+    // At t = 2000: [1000, 2000) expired cleanly, [2000, inf) active -> Beta
+    {
+        var params = std.StringHashMap(PropertyValue).init(allocator);
+        defer params.deinit();
+        try params.put("ts", .{ .int_val = 2000 });
+
+        var r2000 = try db.queryWithParams(
+            "MATCH (p:Person {name: 'Alice'})-[r:WORKS_AT]->(c:Company) AS OF $ts RETURN c.name, r.role",
+            &params,
+        );
+        defer r2000.deinit();
+        try std.testing.expectEqual(@as(usize, 1), r2000.rows.len);
+        try std.testing.expectEqualStrings("Beta", r2000.rows[0].values[0].string_val);
+        try std.testing.expectEqualStrings("CTO", r2000.rows[0].values[1].string_val);
+    }
+
+    // 2. OPTIONAL MATCH ... AS OF preserves outer row with null when expired
+    {
+        var ropt = try db.query(
+            \\MATCH (p:Person {name: 'Alice'})
+            \\OPTIONAL MATCH (p)-[:WORKS_AT]->(c:Company) AS OF 950
+            \\RETURN p.name, c.name
+        );
+        defer ropt.deinit();
+        try std.testing.expectEqual(@as(usize, 1), ropt.rows.len);
+        try std.testing.expectEqualStrings("Alice", ropt.rows[0].values[0].string_val);
+        try std.testing.expect(ropt.rows[0].values[1] == .null_val);
+    }
+
+    // 3. Variable-length traversal & shortestPath prune expired intermediate shortcuts inline!
+    // Graph:
+    //   n1 -> mid_expired (valid_to: 1500) -> n4   (2 hops, expired at t=1600)
+    //   n1 -> n2 -> n3 -> n4                        (3 hops, active at t=1600; n2->n3 edge valid_from: 1200)
+    {
+        var rc = try db.query(
+            \\CREATE (n1:Hop {code: 'S'}),
+            \\       (me:Hop {code: 'EXP', valid_from: 1000, valid_to: 1500}),
+            \\       (n2:Hop {code: 'A', valid_from: 1000}),
+            \\       (n3:Hop {code: 'B', valid_from: 1000}),
+            \\       (n4:Hop {code: 'T', valid_from: 1000}),
+            \\       (n1)-[:ROUTE {valid_from: 1000}]->(me),
+            \\       (me)-[:ROUTE {valid_from: 1000}]->(n4),
+            \\       (n1)-[:ROUTE {valid_from: 1000}]->(n2),
+            \\       (n2)-[:ROUTE {valid_from: 1200}]->(n3),
+            \\       (n3)-[:ROUTE {valid_from: 1000}]->(n4)
+        );
+        defer rc.deinit();
+
+        // At t = 1100: 2-hop via EXP is valid (3-hop n2->n3 not yet valid)
+        var sp1100 = try db.query(
+            "MATCH p = shortestPath((s:Hop {code: 'S'})-[:ROUTE*]->(t:Hop {code: 'T'})) AS OF 1100 RETURN length(p)",
+        );
+        defer sp1100.deinit();
+        try std.testing.expectEqual(@as(usize, 1), sp1100.rows.len);
+        try std.testing.expectEqual(@as(i64, 2), sp1100.rows[0].values[0].int_val);
+
+        // At t = 1600: 2-hop via EXP is pruned during BFS, so shortestPath finds the 3-hop path!
+        var sp1600 = try db.query(
+            "MATCH p = shortestPath((s:Hop {code: 'S'})-[:ROUTE*]->(t:Hop {code: 'T'})) AS OF 1600 RETURN length(p)",
+        );
+        defer sp1600.deinit();
+        try std.testing.expectEqual(@as(usize, 1), sp1600.rows.len);
+        try std.testing.expectEqual(@as(i64, 3), sp1600.rows[0].values[0].int_val);
+
+        // Variable-length *1..2 at t = 1600 cannot reach T (since 2-hop is expired and active path is 3 hops)
+        var vl2 = try db.query(
+            "MATCH (s:Hop {code: 'S'})-[:ROUTE*1..2]->(x:Hop) AS OF 1600 RETURN DISTINCT x.code ORDER BY x.code",
+        );
+        defer vl2.deinit();
+        try std.testing.expectEqual(@as(usize, 2), vl2.rows.len);
+        try std.testing.expectEqualStrings("A", vl2.rows[0].values[0].string_val);
+        try std.testing.expectEqualStrings("B", vl2.rows[1].values[0].string_val);
+    }
+
+    // 4. ISO-8601 strings work in both stored properties and AS OF expressions + EXPLAIN
+    {
+        var ri = try db.query(
+            \\CREATE (f1:IsoFact {val: 'v1', valid_from: '2025-01-01T00:00:00Z', valid_to: '2026-01-01T00:00:00Z'}),
+            \\       (f2:IsoFact {val: 'v2', valid_from: '2026-01-01T00:00:00Z'})
+        );
+        defer ri.deinit();
+
+        var q2025 = try db.query("MATCH (f:IsoFact) AS OF '2025-06-15' RETURN f.val");
+        defer q2025.deinit();
+        try std.testing.expectEqual(@as(usize, 1), q2025.rows.len);
+        try std.testing.expectEqualStrings("v1", q2025.rows[0].values[0].string_val);
+
+        var q2026 = try db.query("MATCH (f:IsoFact) AS OF '2026-01-01T02:00:00+02:00' RETURN f.val");
+        defer q2026.deinit();
+        try std.testing.expectEqual(@as(usize, 1), q2026.rows.len);
+        try std.testing.expectEqualStrings("v2", q2026.rows[0].values[0].string_val);
+
+        var exp = try db.query("EXPLAIN MATCH (f:IsoFact) AS OF '2026-01-01' RETURN f.val");
+        defer exp.deinit();
+        var saw_temporal_op = false;
+        for (exp.rows) |row| {
+            if (std.mem.indexOf(u8, row.values[0].string_val, "TemporalAsOfFilter") != null) {
+                saw_temporal_op = true;
+            }
+        }
+        try std.testing.expect(saw_temporal_op);
+    }
+}

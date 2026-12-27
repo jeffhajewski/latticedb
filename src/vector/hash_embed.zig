@@ -47,7 +47,7 @@ pub fn hashEmbed(allocator: Allocator, text: []const u8, config: HashEmbedConfig
         } else token.text;
 
         const hash = Wyhash.hash(0, token_text);
-        const bucket = hash % dims;
+        const bucket: usize = @intCast(hash % dims);
         const sign: f32 = if ((hash >> 63) == 0) 1.0 else -1.0;
         vector[bucket] += sign;
         token_count += 1;

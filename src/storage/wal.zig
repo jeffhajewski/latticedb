@@ -4,6 +4,7 @@
 //! The WAL is append-only and organized into fixed-size frames.
 
 const std = @import("std");
+const compat = @import("compat");
 const lattice = @import("lattice");
 
 const Allocator = std.mem.Allocator;
@@ -376,10 +377,10 @@ pub const WalManager = struct {
     durable_frames: u64 = 0,
 
     // Lock-free WAL telemetry counters
-    records_appended: std.atomic.Value(u64) = .init(0),
-    frames_flushed: std.atomic.Value(u64) = .init(0),
-    bytes_written: std.atomic.Value(u64) = .init(0),
-    syncs: std.atomic.Value(u64) = .init(0),
+    records_appended: compat.Atomic(u64) = .init(0),
+    frames_flushed: compat.Atomic(u64) = .init(0),
+    bytes_written: compat.Atomic(u64) = .init(0),
+    syncs: compat.Atomic(u64) = .init(0),
 
     const Self = @This();
 

@@ -1,13 +1,91 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const is_wasi = builtin.os.tag == .wasi;
+
+/// Portable atomic value wrapper: uses hardware `std.atomic.Value(T)` on
+/// native multi-threaded builds and zero-cost single-threaded operations when
+/// `builtin.single_threaded` is true and `@bitSizeOf(T) > @bitSizeOf(usize)`
+/// (such as 64-bit telemetry counters on 32-bit `wasm32-wasi`).
+pub fn Atomic(comptime T: type) type {
+    if (!builtin.single_threaded or @bitSizeOf(T) <= @bitSizeOf(usize)) {
+        return std.atomic.Value(T);
+    }
+    return struct {
+        raw: T,
+
+        const Self = @This();
+
+        pub fn init(value: T) Self {
+            return .{ .raw = value };
+        }
+
+        pub fn load(self: *const Self, comptime order: std.builtin.AtomicOrder) T {
+            _ = order;
+            return self.raw;
+        }
+
+        pub fn store(self: *Self, value: T, comptime order: std.builtin.AtomicOrder) void {
+            _ = order;
+            self.raw = value;
+        }
+
+        pub fn swap(self: *Self, operand: T, comptime order: std.builtin.AtomicOrder) T {
+            _ = order;
+            const prev = self.raw;
+            self.raw = operand;
+            return prev;
+        }
+
+        pub fn fetchAdd(self: *Self, operand: T, comptime order: std.builtin.AtomicOrder) T {
+            _ = order;
+            const prev = self.raw;
+            self.raw +%= operand;
+            return prev;
+        }
+
+        pub fn fetchSub(self: *Self, operand: T, comptime order: std.builtin.AtomicOrder) T {
+            _ = order;
+            const prev = self.raw;
+            self.raw -%= operand;
+            return prev;
+        }
+
+        pub fn cmpxchgWeak(
+            self: *Self,
+            expected_value: T,
+            new_value: T,
+            comptime success_order: std.builtin.AtomicOrder,
+            comptime fail_order: std.builtin.AtomicOrder,
+        ) ?T {
+            _ = success_order;
+            _ = fail_order;
+            if (self.raw == expected_value) {
+                self.raw = new_value;
+                return null;
+            }
+            return self.raw;
+        }
+
+        pub fn cmpxchgStrong(
+            self: *Self,
+            expected_value: T,
+            new_value: T,
+            comptime success_order: std.builtin.AtomicOrder,
+            comptime fail_order: std.builtin.AtomicOrder,
+        ) ?T {
+            return self.cmpxchgWeak(expected_value, new_value, success_order, fail_order);
+        }
+    };
+}
 
 pub const io = std.Options.debug_io;
 
 const has_io_fs = @hasDecl(std.Io, "Dir");
-const has_thread_condition = @hasDecl(std.Thread, "Condition");
-const has_io_mutex = @hasDecl(std.Io, "Mutex");
-const has_io_rwlock = @hasDecl(std.Io, "RwLock");
-const MutexState = if (has_io_mutex) std.Io.Mutex else std.Thread.Mutex;
-const RwLockState = if (has_io_rwlock) std.Io.RwLock else std.Thread.RwLock;
+const has_thread_condition = !is_wasi and @hasDecl(std.Thread, "Condition");
+const has_io_mutex = !is_wasi and @hasDecl(std.Io, "Mutex");
+const has_io_rwlock = !is_wasi and @hasDecl(std.Io, "RwLock");
+const MutexState = if (is_wasi) void else if (has_io_mutex) std.Io.Mutex else std.Thread.Mutex;
+const RwLockState = if (is_wasi) void else if (has_io_rwlock) std.Io.RwLock else std.Thread.RwLock;
 const ConditionState = if (has_thread_condition) std.Thread.Condition else void;
 
 /// A blocking mutex. Uncontended, lock and unlock are one atomic operation
@@ -15,9 +93,10 @@ const ConditionState = if (has_thread_condition) std.Thread.Condition else void;
 /// calls into a database another thread is using does not burn a core for
 /// the length of the other thread's query.
 pub const Mutex = struct {
-    state: MutexState = if (has_io_mutex) .init else .{},
+    state: MutexState = if (is_wasi) {} else if (has_io_mutex) .init else .{},
 
     pub fn lock(self: *Mutex) void {
+        if (is_wasi) return;
         if (has_io_mutex) {
             self.state.lockUncancelable(io);
         } else {
@@ -26,6 +105,7 @@ pub const Mutex = struct {
     }
 
     pub fn unlock(self: *Mutex) void {
+        if (is_wasi) return;
         if (has_io_mutex) {
             self.state.unlock(io);
         } else {
@@ -38,9 +118,10 @@ pub const Mutex = struct {
 /// concurrently under `lockShared`; writers take exclusive access under `lock`
 /// without starving behind continuous read traffic.
 pub const RwLock = struct {
-    state: RwLockState = if (has_io_rwlock) .init else .{},
+    state: RwLockState = if (is_wasi) {} else if (has_io_rwlock) .init else .{},
 
     pub fn lock(self: *RwLock) void {
+        if (is_wasi) return;
         if (has_io_rwlock) {
             self.state.lockUncancelable(io);
         } else {
@@ -49,6 +130,7 @@ pub const RwLock = struct {
     }
 
     pub fn tryLock(self: *RwLock) bool {
+        if (is_wasi) return true;
         if (has_io_rwlock) {
             return self.state.tryLock(io);
         } else {
@@ -57,6 +139,7 @@ pub const RwLock = struct {
     }
 
     pub fn unlock(self: *RwLock) void {
+        if (is_wasi) return;
         if (has_io_rwlock) {
             self.state.unlock(io);
         } else {
@@ -65,6 +148,7 @@ pub const RwLock = struct {
     }
 
     pub fn lockShared(self: *RwLock) void {
+        if (is_wasi) return;
         if (has_io_rwlock) {
             self.state.lockSharedUncancelable(io);
         } else {
@@ -73,6 +157,7 @@ pub const RwLock = struct {
     }
 
     pub fn tryLockShared(self: *RwLock) bool {
+        if (is_wasi) return true;
         if (has_io_rwlock) {
             return self.state.tryLockShared(io);
         } else {
@@ -81,6 +166,7 @@ pub const RwLock = struct {
     }
 
     pub fn unlockShared(self: *RwLock) void {
+        if (is_wasi) return;
         if (has_io_rwlock) {
             self.state.unlockShared(io);
         } else {
@@ -118,7 +204,16 @@ pub const Condition = struct {
     }
 };
 
+fn wasiRealtimeNs() u64 {
+    var ts: std.os.wasi.timestamp_t = 0;
+    _ = std.os.wasi.clock_time_get(.REALTIME, 1_000_000, &ts);
+    return ts;
+}
+
 pub fn timestamp() i64 {
+    if (is_wasi) {
+        return @intCast(wasiRealtimeNs() / std.time.ns_per_s);
+    }
     if (@hasDecl(std.Io, "Clock")) {
         return @intCast(std.Io.Clock.real.now(io).toSeconds());
     }
@@ -126,6 +221,9 @@ pub fn timestamp() i64 {
 }
 
 pub fn milliTimestamp() i64 {
+    if (is_wasi) {
+        return @intCast(wasiRealtimeNs() / std.time.ns_per_ms);
+    }
     if (@hasDecl(std.Io, "Clock")) {
         return std.Io.Clock.real.now(io).toMilliseconds();
     }
@@ -133,6 +231,9 @@ pub fn milliTimestamp() i64 {
 }
 
 pub fn nanoTimestamp() i128 {
+    if (is_wasi) {
+        return @intCast(wasiRealtimeNs());
+    }
     if (@hasDecl(std.Io, "Clock")) {
         return @intCast(std.Io.Clock.boot.now(io).toNanoseconds());
     }
@@ -140,6 +241,9 @@ pub fn nanoTimestamp() i128 {
 }
 
 pub fn sleep(ns: u64) void {
+    if (is_wasi) {
+        return;
+    }
     if (@hasDecl(std.Io, "Clock")) {
         std.Io.Clock.Duration.sleep(.{
             .clock = .boot,
@@ -177,12 +281,14 @@ pub const env = struct {
     };
 
     pub fn set(name: [*:0]const u8, value: [*:0]const u8) void {
+        if (is_wasi) return;
         const rc = if (is_windows) windows._putenv_s(name, value) else posix.setenv(name, value, 1);
         std.debug.assert(rc == 0);
     }
 
     /// Clearing a variable that is not set is not an error.
     pub fn unset(name: [*:0]const u8) void {
+        if (is_wasi) return;
         _ = if (is_windows) windows._putenv_s(name, "") else posix.unsetenv(name);
     }
 };

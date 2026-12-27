@@ -142,7 +142,7 @@ pub fn indexDirectory(
     root_dir: []const u8,
     options: IndexOptions,
 ) DatabaseError!IndexStats {
-    if (is_wasi) return DatabaseError.Unsupported;
+    if (is_wasi) return DatabaseError.IoError;
     if (db.isReadOnly()) return DatabaseError.PermissionDenied;
     const trimmed_root = std.mem.trim(u8, root_dir, " \t\r\n");
     if (trimmed_root.len == 0) return DatabaseError.InvalidArgument;

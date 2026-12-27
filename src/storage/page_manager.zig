@@ -4,6 +4,7 @@
 //! goes through this module, which handles checksums and the freelist.
 
 const std = @import("std");
+const compat = @import("compat");
 const lattice = @import("lattice");
 
 const Allocator = std.mem.Allocator;
@@ -117,11 +118,11 @@ pub const PageManager = struct {
     header_dirty: bool = false,
 
     // Lock-free I/O telemetry counters
-    disk_reads: std.atomic.Value(u64) = .init(0),
-    disk_writes: std.atomic.Value(u64) = .init(0),
-    disk_syncs: std.atomic.Value(u64) = .init(0),
-    pages_allocated: std.atomic.Value(u64) = .init(0),
-    pages_freed: std.atomic.Value(u64) = .init(0),
+    disk_reads: compat.Atomic(u64) = .init(0),
+    disk_writes: compat.Atomic(u64) = .init(0),
+    disk_syncs: compat.Atomic(u64) = .init(0),
+    pages_allocated: compat.Atomic(u64) = .init(0),
+    pages_freed: compat.Atomic(u64) = .init(0),
 
     const Self = @This();
 

@@ -205,7 +205,7 @@ const Backing = union(enum) {
             .borrowed => {},
             .owned => |b| allocator.free(b),
             .mapped => |b| {
-                if (builtin.os.tag != .windows) {
+                if (builtin.os.tag != .windows and builtin.os.tag != .wasi) {
                     _ = std.c.munmap(@ptrCast(@constCast(b.ptr)), b.len);
                 }
             },
@@ -726,7 +726,7 @@ pub const GgufModel = struct {
         const size: usize = @intCast(st.size);
         if (size < 24) return GgufError.UnexpectedEof;
 
-        if (builtin.os.tag != .windows) {
+        if (builtin.os.tag != .windows and builtin.os.tag != .wasi) {
             const ptr = std.c.mmap(
                 null,
                 size,

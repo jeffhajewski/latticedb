@@ -12,6 +12,7 @@
 //! change into the one copy recovery starts from.
 
 const std = @import("std");
+const compat = @import("compat");
 const lattice = @import("lattice");
 
 const Allocator = std.mem.Allocator;
@@ -132,13 +133,13 @@ pub const BufferPool = struct {
     last_cold_frame: FrameId = INVALID_FRAME,
 
     // Lock-free telemetry counters
-    hits: std.atomic.Value(u64) = .init(0),
-    misses: std.atomic.Value(u64) = .init(0),
-    evictions: std.atomic.Value(u64) = .init(0),
-    cold_recycles: std.atomic.Value(u64) = .init(0),
-    overflow_allocs: std.atomic.Value(u64) = .init(0),
-    flushes: std.atomic.Value(u64) = .init(0),
-    pages_flushed: std.atomic.Value(u64) = .init(0),
+    hits: compat.Atomic(u64) = .init(0),
+    misses: compat.Atomic(u64) = .init(0),
+    evictions: compat.Atomic(u64) = .init(0),
+    cold_recycles: compat.Atomic(u64) = .init(0),
+    overflow_allocs: compat.Atomic(u64) = .init(0),
+    flushes: compat.Atomic(u64) = .init(0),
+    pages_flushed: compat.Atomic(u64) = .init(0),
 
     pub const MetricsSnapshot = struct {
         capacity_frames: u64,

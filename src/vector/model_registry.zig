@@ -323,6 +323,9 @@ fn downloadVerifiedGguf(
     dest_path: []const u8,
     expected_sha256_hex: ?[]const u8,
 ) RegistryError!void {
+    if (comptime builtin.os.tag == .wasi) {
+        return RegistryError.DownloadFailed;
+    }
     var client = compat.httpClient(allocator);
     defer client.deinit();
 

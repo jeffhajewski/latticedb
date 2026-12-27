@@ -262,7 +262,7 @@ pub const PosixVfs = struct {
     /// disk and still missing from its directory. Best effort: a directory
     /// that cannot be opened or synced is not a reason to fail the open.
     pub fn syncParentDir(path: []const u8) void {
-        if (builtin.os.tag == .windows) return;
+        if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
         const dir = std.fs.path.dirname(path) orelse ".";
         var buf: [std.fs.max_path_bytes:0]u8 = undefined;
         if (dir.len >= buf.len) return;

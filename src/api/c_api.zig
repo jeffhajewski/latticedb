@@ -62,7 +62,9 @@ var gpa: std.heap.DebugAllocator(.{ .thread_safe = true }) = .init;
 /// Zig 0.16's `SmpAllocator` relies on PE implicit `.tls` (`threadlocal`) and
 /// `PageAllocator` (`NtAllocateVirtualMemory`), whereas `c_allocator` delegates
 /// directly to the linked UCRT thread-safe heap across any foreign thread pool.
-const global_allocator: Allocator = if (builtin.mode == .Debug)
+const global_allocator: Allocator = if (builtin.cpu.arch.isWasm())
+    std.heap.wasm_allocator
+else if (builtin.mode == .Debug)
     gpa.allocator()
 else if (builtin.os.tag == .windows)
     std.heap.c_allocator
@@ -7423,8 +7425,588 @@ pub export fn lattice_cli_run(
         }
     }
 
+    if (comptime builtin.os.tag == .wasi) {
+        return 1;
+    }
     const code = lattice.cli.runArgv(compat.io, global_allocator, slices) catch return 1;
     return @intCast(code);
+}
+
+// ============================================================================
+// WebAssembly / Edge Linear-Memory & Hydrated JSON Bridge
+// ============================================================================
+
+pub export fn lattice_wasm_alloc(len: usize) ?[*]u8 {
+    if (len == 0) return null;
+    const slice = global_allocator.alloc(u8, len) catch return null;
+    return slice.ptr;
+}
+
+pub export fn lattice_wasm_free(ptr: ?[*]u8, len: usize) void {
+    const p = ptr orelse return;
+    if (len == 0) return;
+    global_allocator.free(p[0..len]);
+}
+
+pub export fn lattice_wasm_open_memory(enable_vector: bool, vector_dims: u16) ?*lattice_database {
+    var opts = lattice_open_options{
+        .create = true,
+        .read_only = false,
+        .cache_size_mb = 16,
+        .page_size = 4096,
+        .enable_vector = enable_vector,
+        .vector_dimensions = if (vector_dims == 0) 64 else vector_dims,
+    };
+    var db_out: ?*lattice_database = null;
+    if (lattice_open(":memory:", &opts, &db_out) != .ok) return null;
+    return db_out;
+}
+
+pub export fn lattice_wasm_deserialize(
+    bytes_ptr: ?[*]const u8,
+    bytes_len: usize,
+    enable_vector: bool,
+    vector_dims: u16,
+) ?*lattice_database {
+    const ptr = bytes_ptr orelse return null;
+    if (bytes_len == 0) return null;
+    var opts = lattice_open_options_v4{
+        .cache_size_mb = 16,
+        .enable_vector = enable_vector,
+        .vector_dimensions = if (vector_dims == 0) 64 else vector_dims,
+    };
+    var db_out: ?*lattice_database = null;
+    if (lattice_deserialize(ptr, bytes_len, &opts, &db_out) != .ok) return null;
+    return db_out;
+}
+
+pub export fn lattice_wasm_serialize(
+    db: ?*lattice_database,
+    out_ptr: ?*?[*]u8,
+    out_len: ?*usize,
+) lattice_error {
+    return lattice_serialize(db, out_ptr, out_len);
+}
+
+pub export fn lattice_wasm_fork(db: ?*lattice_database) ?*lattice_database {
+    var fork_out: ?*lattice_database = null;
+    if (lattice_database_fork(db, &fork_out) != .ok) return null;
+    return fork_out;
+}
+
+fn wasmAppendJsonEscaped(buf: *std.ArrayList(u8), alloc: Allocator, s: []const u8) !void {
+    try buf.append(alloc, '"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try buf.appendSlice(alloc, "\\\""),
+            '\\' => try buf.appendSlice(alloc, "\\\\"),
+            '\x08' => try buf.appendSlice(alloc, "\\b"),
+            '\x0c' => try buf.appendSlice(alloc, "\\f"),
+            '\n' => try buf.appendSlice(alloc, "\\n"),
+            '\r' => try buf.appendSlice(alloc, "\\r"),
+            '\t' => try buf.appendSlice(alloc, "\\t"),
+            else => {
+                if (c < 0x20) {
+                    var esc: [6]u8 = undefined;
+                    const rendered = try std.fmt.bufPrint(&esc, "\\u00{x:0>2}", .{c});
+                    try buf.appendSlice(alloc, rendered);
+                } else {
+                    try buf.append(alloc, c);
+                }
+            },
+        }
+    }
+    try buf.append(alloc, '"');
+}
+
+fn wasmAppendPropertyValueJson(
+    buf: *std.ArrayList(u8),
+    alloc: Allocator,
+    val: PropertyValue,
+    include_vectors: bool,
+) !void {
+    var num_buf: [64]u8 = undefined;
+    switch (val) {
+        .null_val => try buf.appendSlice(alloc, "null"),
+        .bool_val => |b| try buf.appendSlice(alloc, if (b) "true" else "false"),
+        .int_val => |i| {
+            const s = try std.fmt.bufPrint(&num_buf, "{d}", .{i});
+            try buf.appendSlice(alloc, s);
+        },
+        .float_val => |f| {
+            if (std.math.isFinite(f)) {
+                const s = try std.fmt.bufPrint(&num_buf, "{d}", .{f});
+                try buf.appendSlice(alloc, s);
+            } else {
+                try buf.appendSlice(alloc, "null");
+            }
+        },
+        .string_val => |s| try wasmAppendJsonEscaped(buf, alloc, s),
+        .bytes_val => |b| {
+            const s = try std.fmt.bufPrint(&num_buf, "{{\"_type\":\"bytes\",\"length\":{d}}}", .{b.len});
+            try buf.appendSlice(alloc, s);
+        },
+        .vector_val => |v| {
+            if (include_vectors) {
+                try buf.append(alloc, '[');
+                for (v, 0..) |elem, idx| {
+                    if (idx > 0) try buf.append(alloc, ',');
+                    if (std.math.isFinite(elem)) {
+                        const s = try std.fmt.bufPrint(&num_buf, "{d:.5}", .{elem});
+                        try buf.appendSlice(alloc, s);
+                    } else {
+                        try buf.append(alloc, '0');
+                    }
+                }
+                try buf.append(alloc, ']');
+            } else {
+                const s = try std.fmt.bufPrint(&num_buf, "{{\"_type\":\"vector\",\"dimensions\":{d}}}", .{v.len});
+                try buf.appendSlice(alloc, s);
+            }
+        },
+        .list_val => |items| {
+            try buf.append(alloc, '[');
+            for (items, 0..) |item, idx| {
+                if (idx > 0) try buf.append(alloc, ',');
+                try wasmAppendPropertyValueJson(buf, alloc, item, include_vectors);
+            }
+            try buf.append(alloc, ']');
+        },
+        .map_val => |entries| {
+            try buf.append(alloc, '{');
+            for (entries, 0..) |entry, idx| {
+                if (idx > 0) try buf.append(alloc, ',');
+                try wasmAppendJsonEscaped(buf, alloc, entry.key);
+                try buf.append(alloc, ':');
+                try wasmAppendPropertyValueJson(buf, alloc, entry.value, include_vectors);
+            }
+            try buf.append(alloc, '}');
+        },
+    }
+}
+
+fn wasmAppendHydratedNodeJson(
+    buf: *std.ArrayList(u8),
+    alloc: Allocator,
+    db: *Database,
+    node_id: types.NodeId,
+) !void {
+    var num_buf: [64]u8 = undefined;
+    try buf.appendSlice(alloc, "{\"_type\":\"node\",\"id\":");
+    try buf.appendSlice(alloc, try std.fmt.bufPrint(&num_buf, "{d}", .{node_id}));
+    try buf.appendSlice(alloc, ",\"labels\":[");
+
+    if (db.getNodeLabelsInTxn(null, node_id)) |labels| {
+        defer {
+            for (labels) |l| db.allocator.free(l);
+            db.allocator.free(labels);
+        }
+        for (labels, 0..) |lbl, idx| {
+            if (idx > 0) try buf.append(alloc, ',');
+            try wasmAppendJsonEscaped(buf, alloc, lbl);
+        }
+    } else |_| {}
+
+    try buf.appendSlice(alloc, "],\"properties\":{");
+    if (db.getNodePropertiesInTxn(null, node_id)) |props| {
+        defer db.freePropertyEntries(props);
+        for (props, 0..) |p, idx| {
+            if (idx > 0) try buf.append(alloc, ',');
+            try wasmAppendJsonEscaped(buf, alloc, p.key);
+            try buf.append(alloc, ':');
+            try wasmAppendPropertyValueJson(buf, alloc, p.value, false);
+        }
+    } else |_| {}
+    try buf.appendSlice(alloc, "}}");
+}
+
+fn wasmAppendHydratedEdgeJson(
+    buf: *std.ArrayList(u8),
+    alloc: Allocator,
+    db: *Database,
+    edge_id: types.EdgeId,
+) !void {
+    var num_buf: [96]u8 = undefined;
+    if (db.getEdgeInTxn(null, edge_id)) |maybe_edge| {
+        var edge_opt = maybe_edge;
+        if (edge_opt) |*edge| {
+            defer edge.deinit(db.allocator);
+            const type_name = db.symbol_table.resolve(edge.edge_type) catch (db.allocator.dupe(u8, "UNKNOWN") catch return error.OutOfMemory);
+            defer db.allocator.free(type_name);
+            try buf.appendSlice(alloc, try std.fmt.bufPrint(
+                &num_buf,
+                "{{\"_type\":\"edge\",\"id\":{d},\"source\":{d},\"target\":{d},\"type\":",
+                .{ edge_id, edge.source, edge.target },
+            ));
+            try wasmAppendJsonEscaped(buf, alloc, type_name);
+            try buf.appendSlice(alloc, ",\"properties\":{");
+            if (db.getEdgePropertiesInTxn(null, edge_id)) |props| {
+                defer db.freePropertyEntries(props);
+                for (props, 0..) |p, idx| {
+                    if (idx > 0) try buf.append(alloc, ',');
+                    try wasmAppendJsonEscaped(buf, alloc, p.key);
+                    try buf.append(alloc, ':');
+                    try wasmAppendPropertyValueJson(buf, alloc, p.value, false);
+                }
+            } else |_| {}
+            try buf.appendSlice(alloc, "}}");
+            return;
+        }
+    } else |_| {}
+    try buf.appendSlice(alloc, try std.fmt.bufPrint(&num_buf, "{{\"_type\":\"edge\",\"id\":{d}}}", .{edge_id}));
+}
+
+fn wasmAppendResultValueJson(
+    buf: *std.ArrayList(u8),
+    alloc: Allocator,
+    db: *Database,
+    val: ResultValue,
+) !void {
+    var num_buf: [64]u8 = undefined;
+    switch (val) {
+        .null_val => try buf.appendSlice(alloc, "null"),
+        .bool_val => |b| try buf.appendSlice(alloc, if (b) "true" else "false"),
+        .int_val => |i| try buf.appendSlice(alloc, try std.fmt.bufPrint(&num_buf, "{d}", .{i})),
+        .float_val => |f| {
+            if (std.math.isFinite(f)) {
+                try buf.appendSlice(alloc, try std.fmt.bufPrint(&num_buf, "{d}", .{f}));
+            } else {
+                try buf.appendSlice(alloc, "null");
+            }
+        },
+        .string_val => |s| try wasmAppendJsonEscaped(buf, alloc, s),
+        .node_id => |nid| try wasmAppendHydratedNodeJson(buf, alloc, db, nid),
+        .edge_id => |eid| try wasmAppendHydratedEdgeJson(buf, alloc, db, eid),
+        .bytes_val => |b| try buf.appendSlice(
+            alloc,
+            try std.fmt.bufPrint(&num_buf, "{{\"_type\":\"bytes\",\"length\":{d}}}", .{b.len}),
+        ),
+        .vector_val => |v| {
+            try buf.append(alloc, '[');
+            for (v, 0..) |elem, idx| {
+                if (idx > 0) try buf.append(alloc, ',');
+                if (std.math.isFinite(elem)) {
+                    try buf.appendSlice(alloc, try std.fmt.bufPrint(&num_buf, "{d:.5}", .{elem}));
+                } else {
+                    try buf.append(alloc, '0');
+                }
+            }
+            try buf.append(alloc, ']');
+        },
+        .list_val => |items| {
+            try buf.append(alloc, '[');
+            for (items, 0..) |item, idx| {
+                if (idx > 0) try buf.append(alloc, ',');
+                try wasmAppendResultValueJson(buf, alloc, db, item);
+            }
+            try buf.append(alloc, ']');
+        },
+        .map_val => |entries| {
+            try buf.append(alloc, '{');
+            for (entries, 0..) |entry, idx| {
+                if (idx > 0) try buf.append(alloc, ',');
+                try wasmAppendJsonEscaped(buf, alloc, entry.key);
+                try buf.append(alloc, ':');
+                try wasmAppendResultValueJson(buf, alloc, db, entry.value);
+            }
+            try buf.append(alloc, '}');
+        },
+    }
+}
+
+pub export fn lattice_wasm_query_json(
+    db: ?*lattice_database,
+    cypher_ptr: ?[*]const u8,
+    cypher_len: usize,
+    out_ptr: ?*?[*]u8,
+    out_len: ?*usize,
+) lattice_error {
+    const p_out = out_ptr orelse return .err_invalid_arg;
+    const l_out = out_len orelse return .err_invalid_arg;
+    p_out.* = null;
+    l_out.* = 0;
+
+    const c_ptr = cypher_ptr orelse return .err_invalid_arg;
+    const cypher = c_ptr[0..cypher_len];
+
+    const handle = acquireDb(db) orelse return .err_invalid_arg;
+    defer releaseDb(handle);
+
+    handle.rwlock.lock();
+    defer handle.rwlock.unlock();
+    const active = ensureActiveDbLocked(handle);
+    if (active != .ok) return active;
+
+    const start_ns = compat.nanoTimestamp();
+    var detailed = handle.db.queryDetailed(cypher) catch |err| {
+        return mapAnyError(err);
+    };
+    defer detailed.deinit();
+    const end_ns = compat.nanoTimestamp();
+    const elapsed_us: u64 = if (end_ns > start_ns) @intCast(@divTrunc(end_ns - start_ns, 1000)) else 0;
+
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(global_allocator);
+    var num_buf: [96]u8 = undefined;
+
+    switch (detailed) {
+        .success => |res| {
+            buf.appendSlice(global_allocator, "{\"ok\":true,\"columns\":[") catch return .err_out_of_memory;
+            for (res.columns, 0..) |col, idx| {
+                if (idx > 0) buf.append(global_allocator, ',') catch return .err_out_of_memory;
+                wasmAppendJsonEscaped(&buf, global_allocator, col) catch return .err_out_of_memory;
+            }
+            buf.appendSlice(global_allocator, "],\"rows\":[") catch return .err_out_of_memory;
+            for (res.rows, 0..) |row, r_idx| {
+                if (r_idx > 0) buf.append(global_allocator, ',') catch return .err_out_of_memory;
+                buf.append(global_allocator, '[') catch return .err_out_of_memory;
+                for (row.values, 0..) |val, c_idx| {
+                    if (c_idx > 0) buf.append(global_allocator, ',') catch return .err_out_of_memory;
+                    wasmAppendResultValueJson(&buf, global_allocator, handle.db, val) catch return .err_out_of_memory;
+                }
+                buf.append(global_allocator, ']') catch return .err_out_of_memory;
+            }
+            const tail = std.fmt.bufPrint(&num_buf, "],\"row_count\":{d},\"elapsed_us\":{d}}}", .{
+                res.rows.len,
+                elapsed_us,
+            }) catch return .err_out_of_memory;
+            buf.appendSlice(global_allocator, tail) catch return .err_out_of_memory;
+        },
+        .failure => |fail| {
+            buf.appendSlice(global_allocator, "{\"ok\":false,\"stage\":") catch return .err_out_of_memory;
+            wasmAppendJsonEscaped(&buf, global_allocator, @tagName(fail.stage)) catch return .err_out_of_memory;
+            buf.appendSlice(global_allocator, ",\"message\":") catch return .err_out_of_memory;
+            wasmAppendJsonEscaped(&buf, global_allocator, fail.message) catch return .err_out_of_memory;
+            if (fail.code) |code_str| {
+                buf.appendSlice(global_allocator, ",\"code\":") catch return .err_out_of_memory;
+                wasmAppendJsonEscaped(&buf, global_allocator, code_str) catch return .err_out_of_memory;
+            }
+            if (fail.location) |loc| {
+                const loc_json = std.fmt.bufPrint(
+                    &num_buf,
+                    ",\"line\":{d},\"column\":{d},\"length\":{d}",
+                    .{ loc.line, loc.column, loc.length },
+                ) catch return .err_out_of_memory;
+                buf.appendSlice(global_allocator, loc_json) catch return .err_out_of_memory;
+            }
+            buf.append(global_allocator, '}') catch return .err_out_of_memory;
+        },
+    }
+
+    const owned = buf.toOwnedSlice(global_allocator) catch return .err_out_of_memory;
+    p_out.* = owned.ptr;
+    l_out.* = owned.len;
+    return .ok;
+}
+
+pub export fn lattice_wasm_graph_json(
+    db: ?*lattice_database,
+    max_nodes: u32,
+    out_ptr: ?*?[*]u8,
+    out_len: ?*usize,
+) lattice_error {
+    const p_out = out_ptr orelse return .err_invalid_arg;
+    const l_out = out_len orelse return .err_invalid_arg;
+    p_out.* = null;
+    l_out.* = 0;
+
+    const handle = acquireDb(db) orelse return .err_invalid_arg;
+    defer releaseDb(handle);
+
+    handle.rwlock.lockShared();
+    defer handle.rwlock.unlockShared();
+    const active = ensureActiveDbLocked(handle);
+    if (active != .ok) return active;
+
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(global_allocator);
+    var num_buf: [96]u8 = undefined;
+
+    const total_nodes = handle.db.nodeCount();
+    const total_edges = handle.db.edgeCount();
+    const head = std.fmt.bufPrint(
+        &num_buf,
+        "{{\"node_count\":{d},\"edge_count\":{d},\"labels\":[",
+        .{ total_nodes, total_edges },
+    ) catch return .err_out_of_memory;
+    buf.appendSlice(global_allocator, head) catch return .err_out_of_memory;
+
+    const cap: usize = if (max_nodes == 0) 250 else @intCast(max_nodes);
+    var node_set = std.AutoHashMap(types.NodeId, void).init(global_allocator);
+    defer node_set.deinit();
+    var node_order: std.ArrayList(types.NodeId) = .empty;
+    defer node_order.deinit(global_allocator);
+
+    if (handle.db.getAllLabels()) |labels| {
+        defer handle.db.freeLabelInfos(labels);
+        for (labels, 0..) |info, idx| {
+            if (idx > 0) buf.append(global_allocator, ',') catch return .err_out_of_memory;
+            buf.appendSlice(global_allocator, "{\"name\":") catch return .err_out_of_memory;
+            wasmAppendJsonEscaped(&buf, global_allocator, info.name) catch return .err_out_of_memory;
+            const c_str = std.fmt.bufPrint(&num_buf, ",\"count\":{d}}}", .{info.count}) catch return .err_out_of_memory;
+            buf.appendSlice(global_allocator, c_str) catch return .err_out_of_memory;
+
+            if (node_order.items.len < cap) {
+                if (handle.db.getNodesByLabelInTxn(null, info.name)) |ids| {
+                    defer handle.db.allocator.free(ids);
+                    for (ids) |nid| {
+                        if (node_order.items.len >= cap) break;
+                        const gop = node_set.getOrPut(nid) catch return .err_out_of_memory;
+                        if (!gop.found_existing) {
+                            node_order.append(global_allocator, nid) catch return .err_out_of_memory;
+                        }
+                    }
+                } else |_| {}
+            }
+        }
+    } else |_| {}
+
+    buf.appendSlice(global_allocator, "],\"edge_types\":[") catch return .err_out_of_memory;
+    if (handle.db.getAllEdgeTypes()) |etypes| {
+        defer handle.db.freeEdgeTypeInfos(etypes);
+        for (etypes, 0..) |info, idx| {
+            if (idx > 0) buf.append(global_allocator, ',') catch return .err_out_of_memory;
+            buf.appendSlice(global_allocator, "{\"name\":") catch return .err_out_of_memory;
+            wasmAppendJsonEscaped(&buf, global_allocator, info.name) catch return .err_out_of_memory;
+            const c_str = std.fmt.bufPrint(&num_buf, ",\"count\":{d}}}", .{info.count}) catch return .err_out_of_memory;
+            buf.appendSlice(global_allocator, c_str) catch return .err_out_of_memory;
+        }
+    } else |_| {}
+
+    buf.appendSlice(global_allocator, "],\"nodes\":[") catch return .err_out_of_memory;
+    for (node_order.items, 0..) |nid, idx| {
+        if (idx > 0) buf.append(global_allocator, ',') catch return .err_out_of_memory;
+        wasmAppendHydratedNodeJson(&buf, global_allocator, handle.db, nid) catch return .err_out_of_memory;
+    }
+
+    buf.appendSlice(global_allocator, "],\"edges\":[") catch return .err_out_of_memory;
+    var seen_edges = std.AutoHashMap(types.EdgeId, void).init(global_allocator);
+    defer seen_edges.deinit();
+    var emitted_edges: usize = 0;
+
+    for (node_order.items) |nid| {
+        const out_edges = handle.db.getOutgoingEdgesInTxn(null, nid, 256) catch continue;
+        defer handle.db.freeEdgeInfos(out_edges);
+        for (out_edges) |e| {
+            if (!node_set.contains(e.target)) continue;
+            const gop = seen_edges.getOrPut(e.id) catch return .err_out_of_memory;
+            if (gop.found_existing) continue;
+            if (emitted_edges > 0) buf.append(global_allocator, ',') catch return .err_out_of_memory;
+            wasmAppendHydratedEdgeJson(&buf, global_allocator, handle.db, e.id) catch return .err_out_of_memory;
+            emitted_edges += 1;
+        }
+    }
+
+    buf.appendSlice(global_allocator, "]}") catch return .err_out_of_memory;
+    const owned = buf.toOwnedSlice(global_allocator) catch return .err_out_of_memory;
+    p_out.* = owned.ptr;
+    l_out.* = owned.len;
+    return .ok;
+}
+
+pub export fn lattice_wasm_retrieve_context_json(
+    db: ?*lattice_database,
+    query_ptr: ?[*]const u8,
+    query_len: usize,
+    max_hops: u16,
+    max_nodes: u32,
+    max_tokens: u32,
+    use_hash_embed: bool,
+    active_only: bool,
+    has_as_of: bool,
+    as_of_ms: i64,
+    out_ptr: ?*?[*]u8,
+    out_len: ?*usize,
+) lattice_error {
+    const p_out = out_ptr orelse return .err_invalid_arg;
+    const l_out = out_len orelse return .err_invalid_arg;
+    p_out.* = null;
+    l_out.* = 0;
+
+    const handle = acquireDb(db) orelse return .err_invalid_arg;
+    defer releaseDb(handle);
+
+    handle.rwlock.lockShared();
+    defer handle.rwlock.unlockShared();
+    const active = ensureActiveDbLocked(handle);
+    if (active != .ok) return active;
+
+    const q_opt: ?[]const u8 = if (query_ptr) |qp|
+        (if (query_len > 0) qp[0..query_len] else null)
+    else
+        null;
+
+    var ctx = handle.db.retrieveContext(global_allocator, .{
+        .query_text = q_opt,
+        .max_hops = if (max_hops == 0) 2 else max_hops,
+        .max_nodes = if (max_nodes == 0) 15 else max_nodes,
+        .max_tokens = if (max_tokens == 0) 1500 else max_tokens,
+        .use_hash_embed = use_hash_embed,
+        .active_only = active_only,
+        .as_of_ms = if (has_as_of) as_of_ms else null,
+    }) catch |err| return mapDatabaseError(err);
+    defer ctx.deinit();
+
+    const copy = global_allocator.dupe(u8, ctx.json) catch return .err_out_of_memory;
+    p_out.* = copy.ptr;
+    l_out.* = copy.len;
+    return .ok;
+}
+
+pub export fn lattice_wasm_diff_json(
+    branch_db: ?*lattice_database,
+    base_db: ?*lattice_database,
+    out_ptr: ?*?[*]u8,
+    out_len: ?*usize,
+) lattice_error {
+    const p_out = out_ptr orelse return .err_invalid_arg;
+    const l_out = out_len orelse return .err_invalid_arg;
+    p_out.* = null;
+    l_out.* = 0;
+
+    var raw_c: [*c]u8 = null;
+    var raw_len: usize = 0;
+    const rc = lattice_database_diff_json(branch_db, base_db, &raw_c, &raw_len);
+    if (rc != .ok) return rc;
+    defer if (raw_c != null) lattice_free_string(raw_c);
+
+    if (raw_c == null or raw_len == 0) return .ok;
+    const copy = global_allocator.dupe(u8, raw_c[0..raw_len]) catch return .err_out_of_memory;
+    p_out.* = copy.ptr;
+    l_out.* = copy.len;
+    return .ok;
+}
+
+pub export fn lattice_wasm_merge_json(
+    target_db: ?*lattice_database,
+    branch_db: ?*lattice_database,
+    out_ptr: ?*?[*]u8,
+    out_len: ?*usize,
+) lattice_error {
+    const p_out = out_ptr orelse return .err_invalid_arg;
+    const l_out = out_len orelse return .err_invalid_arg;
+    p_out.* = null;
+    l_out.* = 0;
+
+    var stats = lattice_merge_stats{};
+    const rc = lattice_database_merge_fork(target_db, branch_db, &stats);
+    if (rc != .ok) return rc;
+
+    const json = std.fmt.allocPrint(
+        global_allocator,
+        "{{\"nodes_added\":{d},\"nodes_modified\":{d},\"nodes_deleted\":{d},\"edges_added\":{d},\"edges_modified\":{d},\"edges_deleted\":{d}}}",
+        .{
+            stats.nodes_added,
+            stats.nodes_modified,
+            stats.nodes_deleted,
+            stats.edges_added,
+            stats.edges_modified,
+            stats.edges_deleted,
+        },
+    ) catch return .err_out_of_memory;
+    p_out.* = json.ptr;
+    l_out.* = json.len;
+    return .ok;
 }
 
 // ============================================================================

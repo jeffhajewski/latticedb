@@ -75,3 +75,4 @@ dist/release/
 :memory:-wal
 .zig-cache-global/
 .zig-global-cache/
+website/assets/lattice.wasm

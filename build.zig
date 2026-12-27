@@ -569,4 +569,47 @@ pub fn build(b: *std.Build) void {
 
     const run_step = b.step("run", "Run the CLI");
     run_step.dependOn(&run_cli.step);
+
+    // Standalone WebAssembly engine reactor (`wasm32-wasi` + SIMD128) for
+    // zero-backend browsers, OPFS/IndexedDB apps, and Cloudflare/Edge workers.
+    const wasm_target = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = .wasi,
+        .cpu_features_add = std.Target.wasm.featureSet(&.{.simd128}),
+    });
+    const wasm_compat_module = b.createModule(.{
+        .root_source_file = b.path("src/compat.zig"),
+        .target = wasm_target,
+        .optimize = .ReleaseSmall,
+        .single_threaded = true,
+    });
+    const wasm_lib_module = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = wasm_target,
+        .optimize = .ReleaseSmall,
+        .single_threaded = true,
+        .strip = true,
+        .unwind_tables = .none,
+        .omit_frame_pointer = true,
+    });
+    wasm_lib_module.addImport("lattice", wasm_lib_module);
+    wasm_lib_module.addImport("compat", wasm_compat_module);
+    wasm_lib_module.link_libc = true;
+
+    const wasm_exe = b.addExecutable(.{
+        .name = "lattice",
+        .root_module = wasm_lib_module,
+    });
+    wasm_exe.entry = .disabled;
+    wasm_exe.rdynamic = true;
+
+    const install_wasm = b.addInstallArtifact(wasm_exe, .{});
+    const install_website_wasm = b.addInstallFileWithDir(
+        wasm_exe.getEmittedBin(),
+        .{ .custom = "../website/assets" },
+        "lattice.wasm",
+    );
+    const wasm_step = b.step("wasm", "Build standalone WebAssembly engine module (wasm32-wasi + simd128)");
+    wasm_step.dependOn(&install_wasm.step);
+    wasm_step.dependOn(&install_website_wasm.step);
 }

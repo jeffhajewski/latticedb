@@ -62,30 +62,33 @@ pub const EmbeddingError = error{
 /// HTTP-based embedding client
 pub const EmbeddingClient = struct {
     const Self = @This();
+    const is_wasi = builtin.os.tag == .wasi;
 
     allocator: Allocator,
     config: Config,
-    http_client: std.http.Client,
+    http_client: if (is_wasi) void else std.http.Client,
 
     /// Initialize an embedding client with the given configuration
     pub fn init(allocator: Allocator, config: Config) Self {
         return Self{
             .allocator = allocator,
             .config = config,
-            .http_client = @import("compat").httpClient(allocator),
+            .http_client = if (is_wasi) {} else @import("compat").httpClient(allocator),
         };
     }
 
     /// Clean up resources
     pub fn deinit(self: *Self) void {
-        self.http_client.deinit();
+        if (!is_wasi) {
+            self.http_client.deinit();
+        }
     }
 
     /// Wait until the socket has something to read. False if nothing arrived
     /// in time. A failed or interrupted wait counts as ready, and the read
     /// that follows reports whatever is wrong.
-    fn responseStartsWithin(handle: std.posix.socket_t, timeout_ms: u32) bool {
-        if (builtin.os.tag == .windows) return true;
+    fn responseStartsWithin(handle: if (is_wasi) i32 else std.posix.socket_t, timeout_ms: u32) bool {
+        if (is_wasi or builtin.os.tag == .windows) return true;
         var fds = [_]std.posix.pollfd{.{ .fd = handle, .events = std.posix.POLL.IN, .revents = 0 }};
         const wait: c_int = @intCast(@min(timeout_ms, std.math.maxInt(c_int)));
         return std.c.poll(&fds, 1, wait) != 0;
@@ -94,6 +97,9 @@ pub const EmbeddingClient = struct {
     /// Generate an embedding vector for the given text
     /// Caller owns the returned slice and must free it with the same allocator
     pub fn embed(self: *Self, text: []const u8) EmbeddingError![]f32 {
+        if (comptime is_wasi) {
+            return EmbeddingError.ConnectionFailed;
+        }
         // Build request body based on API format
         const body = self.buildRequestBody(text) catch return EmbeddingError.OutOfMemory;
         defer self.allocator.free(body);

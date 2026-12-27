@@ -1,0 +1,1697 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LatticeDB WASM Playground — Embedded Graph, Vector &amp; BM25 in Your Browser</title>
+<meta name="description" content="Run LatticeDB directly in your browser via WebAssembly + SIMD128. Live Cypher, Temporal AS OF time-travel, BM25 + HNSW hybrid search, Personalized PageRank, and Copy-on-Write branching with zero backend.">
+<link rel="canonical" href="https://latticedb.org/playground.html">
+<meta name="theme-color" content="#4a90d9">
+<style>
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+:root {
+  --bg: #ffffff;
+  --bg-subtle: #f7f9fc;
+  --bg-canvas: #f5f8fc;
+  --ink: #171b21;
+  --ink-secondary: #525d6b;
+  --ink-muted: #8491a1;
+  --border: #e3e9f0;
+  --border-strong: #cdd7e3;
+  --accent: #3b82d6;
+  --accent-dark: #286bb8;
+  --accent-soft: #eef5fd;
+  --success: #16804a;
+  --success-bg: #eaf7f0;
+  --warn: #b45309;
+  --warn-bg: #fef4e6;
+  --danger: #c82829;
+  --danger-bg: #fdeeee;
+  --branch: #7c3aed;
+  --branch-bg: #f3effe;
+  --mono: "SFMono-Regular", ui-monospace, "Cascadia Code", "JetBrains Mono", Menlo, Consolas, monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+}
+
+html, body {
+  height: 100%;
+  font-family: var(--sans);
+  color: var(--ink);
+  background: var(--bg-subtle);
+  -webkit-font-smoothing: antialiased;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+/* Header */
+header {
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+  padding: 0 20px;
+  height: 54px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-shrink: 0;
+}
+
+.brand-group {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.logo {
+  font-size: 19px;
+  font-weight: 700;
+  color: var(--ink);
+  letter-spacing: -0.5px;
+  text-decoration: none !important;
+}
+.logo span { color: var(--accent); }
+
+.wasm-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-dark);
+  border: 1px solid #cfe2f8;
+  font-variant-numeric: tabular-nums;
+}
+.wasm-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #9aa6b5;
+}
+.wasm-dot.ready { background: var(--success); }
+.wasm-dot.error { background: var(--danger); }
+
+.branch-indicator {
+  display: none;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--branch-bg);
+  color: var(--branch);
+  border: 1px solid #ddd2fc;
+}
+.branch-indicator.active { display: inline-flex; }
+
+.header-right {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  font-size: 14px;
+}
+.header-right a { color: var(--ink-secondary); }
+.header-right a:hover { color: var(--accent); text-decoration: none; }
+
+/* Action Toolbar */
+.toolbar {
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+  padding: 8px 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.toolbar-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.toolbar-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin-right: 2px;
+}
+
+button, select, .btn-label {
+  font-family: var(--sans);
+  font-size: 13px;
+  font-weight: 500;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  color: var(--ink);
+  padding: 5px 11px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+  line-height: 1.3;
+}
+button:hover:not(:disabled), select:hover:not(:disabled), .btn-label:hover {
+  border-color: var(--accent);
+  color: var(--accent-dark);
+}
+button:disabled, select:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+  font-weight: 600;
+}
+button.primary:hover:not(:disabled) {
+  background: var(--accent-dark);
+  border-color: var(--accent-dark);
+  color: #ffffff;
+}
+
+button.branch-btn {
+  border-color: #d6c8fb;
+  background: var(--branch-bg);
+  color: var(--branch);
+}
+button.branch-btn:hover:not(:disabled) {
+  border-color: var(--branch);
+  background: #eae3fd;
+}
+
+.divider {
+  width: 1px;
+  height: 20px;
+  background: var(--border);
+  margin: 0 2px;
+}
+
+/* Main Split Workspace */
+.workspace {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(420px, 47%) 1fr;
+  gap: 0;
+}
+
+.left-pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--bg);
+  border-right: 1px solid var(--border);
+}
+
+.editor-section {
+  padding: 14px 16px 12px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.chips-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.chip {
+  font-size: 12px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+.chip:hover {
+  border-color: var(--accent);
+  color: var(--accent-dark);
+  background: var(--accent-soft);
+}
+
+textarea#cypher-input {
+  width: 100%;
+  min-height: 142px;
+  max-height: 260px;
+  resize: vertical;
+  font-family: var(--mono);
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ink);
+  background: #fafcfe;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  padding: 11px 13px;
+  outline: none;
+  tab-size: 2;
+}
+textarea#cypher-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(59, 130, 214, 0.13);
+  background: #ffffff;
+}
+
+.editor-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.rag-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 210px;
+}
+.rag-bar input {
+  flex: 1;
+  font-family: var(--sans);
+  font-size: 12.5px;
+  padding: 5px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  outline: none;
+  background: var(--bg);
+}
+.rag-bar input:focus {
+  border-color: var(--accent);
+}
+
+.shortcut-hint {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  font-family: var(--mono);
+}
+
+/* Results Panel */
+.results-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 16px;
+  height: 38px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-subtle);
+  flex-shrink: 0;
+}
+
+.tabs {
+  display: flex;
+  gap: 4px;
+  height: 100%;
+}
+.tab-btn {
+  border: none;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  padding: 0 10px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  height: 100%;
+}
+.tab-btn:hover:not(:disabled) {
+  color: var(--ink);
+  border-color: transparent;
+}
+.tab-btn.active {
+  color: var(--accent-dark);
+  border-bottom-color: var(--accent);
+}
+
+.exec-meta {
+  font-size: 12px;
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.results-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 14px 16px;
+  font-size: 13px;
+}
+
+.error-box {
+  background: var(--danger-bg);
+  border: 1px solid #f5c2c2;
+  color: #8f1d1e;
+  border-radius: 7px;
+  padding: 12px 14px;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  white-space: pre-wrap;
+}
+
+.empty-state {
+  color: var(--ink-muted);
+  font-size: 13px;
+  padding: 18px 4px;
+}
+
+table.res-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+table.res-table th {
+  text-align: left;
+  padding: 7px 10px;
+  border-bottom: 2px solid var(--border);
+  color: var(--ink-secondary);
+  font-weight: 600;
+  background: #fbfcfe;
+  position: sticky;
+  top: 0;
+}
+table.res-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--ink);
+}
+table.res-table tr:hover td {
+  background: #f8fbff;
+}
+
+.entity-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 5px;
+  background: var(--accent-soft);
+  border: 1px solid #cfe2f8;
+  color: var(--accent-dark);
+  cursor: pointer;
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+.entity-pill:hover {
+  background: #dfeeff;
+}
+
+pre.json-out {
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  color: #1f2937;
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 12px;
+  overflow-x: auto;
+  white-space: pre-wrap;
+}
+
+/* Right Pane: Force-Directed Graph Canvas */
+.right-pane {
+  position: relative;
+  min-height: 0;
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.canvas-topbar {
+  position: absolute;
+  top: 12px;
+  left: 14px;
+  right: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  pointer-events: none;
+  z-index: 5;
+  gap: 10px;
+}
+
+.legend-pills, .canvas-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  pointer-events: auto;
+}
+
+.legend-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  cursor: pointer;
+}
+.legend-swatch {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+}
+
+canvas#graph-canvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+  cursor: grab;
+}
+canvas#graph-canvas:active {
+  cursor: grabbing;
+}
+
+.inspector-card {
+  position: absolute;
+  bottom: 14px;
+  right: 14px;
+  width: 320px;
+  max-width: calc(100% - 28px);
+  max-height: 52%;
+  overflow: auto;
+  background: rgba(255, 255, 255, 0.97);
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.09);
+  padding: 13px 15px;
+  z-index: 6;
+  display: none;
+}
+.inspector-card.open { display: block; }
+.inspector-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+.inspector-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.inspector-close {
+  border: none;
+  background: transparent;
+  padding: 2px 6px;
+  font-size: 15px;
+  color: var(--ink-muted);
+}
+.kv-list {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 5px 10px;
+  font-size: 12px;
+}
+.kv-key {
+  color: var(--ink-muted);
+  font-family: var(--mono);
+}
+.kv-val {
+  color: var(--ink);
+  font-family: var(--mono);
+  word-break: break-word;
+}
+
+.toast {
+  position: fixed;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: #171b21;
+  color: #ffffff;
+  font-size: 12.5px;
+  padding: 8px 16px;
+  border-radius: 999px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.18s ease;
+  z-index: 30;
+}
+.toast.visible { opacity: 1; }
+
+@media (max-width: 980px) {
+  body { overflow: auto; }
+  .workspace {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto 480px;
+  }
+  .left-pane { border-right: none; border-bottom: 1px solid var(--border); }
+}
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand-group">
+    <a href="./index.html" class="logo">Lattice<span>DB</span></a>
+    <div class="wasm-badge" id="wasm-status">
+      <span class="wasm-dot" id="wasm-dot"></span>
+      <span id="wasm-status-text">Loading lattice.wasm&hellip;</span>
+    </div>
+    <div class="branch-indicator" id="branch-badge">
+      <span>CoW Branch Active</span>
+    </div>
+  </div>
+  <div class="header-right">
+    <span id="graph-counts" style="font-size:12.5px;color:var(--ink-muted);font-variant-numeric:tabular-nums;">0 nodes &middot; 0 edges</span>
+    <a href="./index.html">Home</a>
+    <a href="https://docs.latticedb.org">Docs</a>
+    <a href="https://github.com/jeffhajewski/latticedb">GitHub</a>
+  </div>
+</header>
+
+<div class="toolbar">
+  <div class="toolbar-group">
+    <span class="toolbar-label">Dataset</span>
+    <select id="preset-select" aria-label="Preset knowledge graph">
+      <option value="agent_rag">1. Agent Memory + Hybrid GraphRAG (BM25 + HNSW + PPR)</option>
+      <option value="temporal">2. Temporal Knowledge Graph (MATCH &hellip; AS OF Time-Travel)</option>
+      <option value="code_repo">3. Indexed Codebase &amp; Markdown Vault (:Document / :Symbol)</option>
+    </select>
+    <button id="btn-reset-preset" title="Reload selected preset">Reset Preset</button>
+    <div class="divider"></div>
+    <span class="toolbar-label">Speculative CoW</span>
+    <button id="btn-fork" class="branch-btn" title="Create instant Copy-on-Write branch">Fork Branch</button>
+    <button id="btn-diff" class="branch-btn" style="display:none;">Inspect Diff</button>
+    <button id="btn-merge" class="primary" style="display:none;">Merge into Main</button>
+    <button id="btn-discard" style="display:none;">Discard Fork</button>
+  </div>
+
+  <div class="toolbar-group">
+    <button id="btn-save-browser" title="Persist .ltdb snapshot to browser OPFS / IndexedDB">Save in Browser</button>
+    <button id="btn-export" title="Download binary .ltdb file (compatible with CLI, Studio, Python, TS, Go)">Export .ltdb</button>
+    <label class="btn-label" title="Open any local .ltdb file directly in WebAssembly">
+      Import .ltdb
+      <input type="file" id="file-import" accept=".ltdb,.lattice,.db" style="display:none;">
+    </label>
+  </div>
+</div>
+
+<div class="workspace">
+  <!-- Left: Cypher Editor + Results -->
+  <section class="left-pane">
+    <div class="editor-section">
+      <div class="chips-row" id="query-chips"></div>
+      <textarea id="cypher-input" spellcheck="false" placeholder="Enter a Cypher query..."></textarea>
+      <div class="editor-controls">
+        <div style="display:flex;align-items:center;gap:6px;">
+          <button id="btn-run" class="primary">Run Cypher</button>
+          <button id="btn-explain" title="Inspect physical query execution plan">EXPLAIN</button>
+          <span class="shortcut-hint">&#8984;/Ctrl+Enter</span>
+        </div>
+        <div class="rag-bar">
+          <input type="text" id="rag-query" placeholder="GraphRAG PPR recall prompt (e.g. crash recovery)..." value="write-ahead log durability">
+          <button id="btn-rag" title="Run hybrid BM25 + HNSW + Personalized PageRank context retrieval">Recall Context</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="results-header">
+      <div class="tabs">
+        <button class="tab-btn active" data-tab="table">Table</button>
+        <button class="tab-btn" data-tab="json">JSON</button>
+        <button class="tab-btn" data-tab="rag">GraphRAG Context</button>
+        <button class="tab-btn" data-tab="diff">CoW Diff</button>
+      </div>
+      <div class="exec-meta" id="exec-meta">Ready</div>
+    </div>
+
+    <div class="results-body" id="results-body">
+      <div class="empty-state">Initializing WebAssembly engine&hellip;</div>
+    </div>
+  </section>
+
+  <!-- Right: Interactive Force-Directed Graph Canvas -->
+  <section class="right-pane">
+    <div class="canvas-topbar">
+      <div class="legend-pills" id="legend-pills"></div>
+      <div class="canvas-actions">
+        <button id="btn-fit" style="background:rgba(255,255,255,0.92);">Fit View</button>
+        <button id="btn-relayout" style="background:rgba(255,255,255,0.92);">Re-layout</button>
+      </div>
+    </div>
+    <canvas id="graph-canvas"></canvas>
+    <div class="inspector-card" id="inspector-card">
+      <div class="inspector-head">
+        <div class="inspector-title" id="inspector-title">Entity</div>
+        <button class="inspector-close" id="inspector-close" aria-label="Close">&times;</button>
+      </div>
+      <div class="kv-list" id="inspector-kv"></div>
+    </div>
+  </section>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script type="module">
+import {
+  LatticeWasmEngine,
+  saveSnapshotToBrowser,
+  loadSnapshotFromBrowser,
+} from './assets/lattice-wasm.js';
+
+const LABEL_PALETTE = [
+  '#3b82d6', // Cobalt
+  '#0d9488', // Teal
+  '#7c3aed', // Violet
+  '#d97706', // Amber
+  '#e11d48', // Rose
+  '#2563eb', // Royal
+  '#059669', // Emerald
+  '#4f46e5', // Indigo
+];
+
+const PRESETS = {
+  agent_rag: {
+    ragDefault: 'write-ahead log crash recovery',
+    setup(db) {
+      db.createNodeFtsIndex('Memory', 'text');
+      db.createNodeVectorIndex('Memory', 'vec', 64);
+      db.createNodePropertyIndex('Entity', 'name');
+      db.query(`
+        CREATE (ag:Agent {name: 'Atlas', role: 'Systems Architect'}),
+               (e1:Entity {name: 'ARIES Recovery', domain: 'Storage'}),
+               (e2:Entity {name: 'Two-Tier HNSW', domain: 'Vector'}),
+               (e3:Entity {name: 'Personalized PageRank', domain: 'GraphRAG'}),
+               (e4:Entity {name: 'Copy-on-Write Fork', domain: 'Concurrency'}),
+               (m1:Memory {title: 'WAL Checksums', text: 'ARIES write-ahead log replays committed frames with CRC32C page verification', importance: 1.8, valid_from: 1710000000000}),
+               (m2:Memory {title: 'SQ8 Quantization', text: 'Two-tier HNSW traverses SQ8 8-bit vectors in RAM and rescores exact f32 candidates', importance: 1.5, valid_from: 1720000000000}),
+               (m3:Memory {title: 'Forward-Push PPR', text: 'Andersen-Chung-Lang Personalized PageRank expands BM25 and vector seeds with hub penalty', importance: 1.7, valid_from: 1730000000000}),
+               (m4:Memory {title: 'Speculative Branches', text: 'Copy-on-Write database forks isolate agent hypotheses and three-way merge clean deltas', importance: 1.4, valid_from: 1735000000000}),
+               (ag)-[:RECORDED]->(m1),
+               (ag)-[:RECORDED]->(m2),
+               (ag)-[:RECORDED]->(m3),
+               (ag)-[:RECORDED]->(m4),
+               (m1)-[:MENTIONS]->(e1),
+               (m2)-[:MENTIONS]->(e2),
+               (m3)-[:MENTIONS]->(e3),
+               (m3)-[:CONNECTS_WITH]->(e2),
+               (m4)-[:MENTIONS]->(e4),
+               (e1)-[:PROTECTS]->(e4),
+               (e3)-[:FUSES]->(e2)
+      `);
+      db.query('MATCH (m:Memory) SET m.vec = hashEmbed(m.text, 64)');
+    },
+    queries: [
+      {
+        label: 'Hybrid BM25 + HNSW + RRF',
+        cypher: `MATCH (m:Memory)-[:MENTIONS]->(e:Entity)
+WHERE m.text @@ 'HNSW OR PageRank'
+RETURN m.title AS memory,
+       e.name AS entity,
+       m.vec <=> hashEmbed('SQ8 vector search graph', 64) AS vec_dist
+ORDER BY vec_dist ASC`,
+      },
+      {
+        label: '2-Hop Knowledge Neighborhood',
+        cypher: `MATCH (a:Agent)-[:RECORDED]->(m:Memory)-[:MENTIONS]->(e:Entity)
+RETURN a.name AS agent, m.title AS note, e.name AS concept, e.domain AS domain`,
+      },
+      {
+        label: 'Add New Memory Live',
+        cypher: `MATCH (e:Entity {name: 'Two-Tier HNSW'})
+CREATE (m:Memory {
+  title: 'WASM SIMD128',
+  text: 'LatticeDB runs client-side in WebAssembly with 128-bit SIMD vector distance kernels'
+})-[:MENTIONS]->(e)
+SET m.vec = hashEmbed(m.text, 64)
+RETURN m`,
+      },
+    ],
+  },
+  temporal: {
+    ragDefault: 'single-file LatticeDB GraphRAG',
+    setup(db) {
+      db.createNodeFtsIndex('Decision', 'text');
+      db.query(`
+        CREATE (alice:Engineer {name: 'Alice Chen', valid_from: '2024-01-01'}),
+               (ben:Engineer {name: 'Ben Ortiz', valid_from: '2024-06-01'}),
+               (pg:System {name: 'Postgres + pgvector', valid_from: '2024-01-01'}),
+               (lat:System {name: 'LatticeDB Embedded', valid_from: '2025-06-01'}),
+               (team:Team {name: 'Agent Runtime', valid_from: '2024-01-01'}),
+               (d1:Decision {title: 'ADR-01', text: 'Initial cloud vector prototype on Postgres', valid_from: '2024-02-01', valid_to: '2025-06-01'}),
+               (d2:Decision {title: 'ADR-02', text: 'Adopted single-file LatticeDB for local GraphRAG and temporal AS OF', valid_from: '2025-06-01'}),
+               (alice)-[:LEADS {valid_from: '2024-01-01', valid_to: '2025-06-01'}]->(team),
+               (ben)-[:LEADS {valid_from: '2025-06-01'}]->(team),
+               (team)-[:RUNS_ON {valid_from: '2024-01-01', valid_to: '2025-06-01'}]->(pg),
+               (team)-[:RUNS_ON {valid_from: '2025-06-01'}]->(lat),
+               (team)-[:GOVERNED_BY {valid_from: '2024-02-01', valid_to: '2025-06-01'}]->(d1),
+               (team)-[:GOVERNED_BY {valid_from: '2025-06-01'}]->(d2)
+      `);
+    },
+    queries: [
+      {
+        label: "Time-Travel: AS OF '2024-09-01'",
+        cypher: `MATCH (eng:Engineer)-[:LEADS]->(t:Team)-[:RUNS_ON]->(sys:System)
+AS OF '2024-09-01'
+RETURN eng.name AS lead, t.name AS team, sys.name AS stack`,
+      },
+      {
+        label: "Time-Travel: AS OF '2026-01-15'",
+        cypher: `MATCH (eng:Engineer)-[:LEADS]->(t:Team)-[:RUNS_ON]->(sys:System)
+AS OF '2026-01-15'
+RETURN eng.name AS lead, t.name AS team, sys.name AS stack`,
+      },
+      {
+        label: 'Temporal Shortest Path',
+        cypher: `MATCH p = shortestPath((b:Engineer {name: 'Ben Ortiz'})-[*1..3]->(s:System))
+AS OF '2026-01-15'
+RETURN length(p) AS hops, s.name AS active_system`,
+      },
+      {
+        label: 'Full Historical Audit (All Epochs)',
+        cypher: `MATCH (t:Team)-[r:RUNS_ON]->(s:System)
+RETURN s.name AS system, r.valid_from AS from_date, r.valid_to AS retired_date
+ORDER BY from_date`,
+      },
+    ],
+  },
+  code_repo: {
+    ragDefault: 'TemporalAsOfFilter query planner',
+    setup(db) {
+      db.createNodeFtsIndex('Section', 'text');
+      db.createNodeFtsIndex('Symbol', 'signature');
+      db.createNodePropertyIndex('Document', 'path');
+      db.createNodePropertyIndex('Symbol', 'name');
+      db.query(`
+        CREATE (d1:Document {path: 'docs/temporal-cypher.md', title: 'Temporal Cypher Guide', kind: 'markdown', language: 'markdown'}),
+               (d2:Document {path: 'src/query/planner.zig', title: 'planner.zig', kind: 'code', language: 'zig'}),
+               (d3:Document {path: 'src/query/operators/filter.zig', title: 'filter.zig', kind: 'code', language: 'zig'}),
+               (s1:Section {doc_path: 'docs/temporal-cypher.md', heading: 'AS OF Semantics', text: 'MATCH patterns AS OF expr wraps operators in TemporalAsOfFilter enforcing half-open [valid_from, valid_to)', ordinal: 0}),
+               (s2:Section {doc_path: 'src/query/planner.zig', heading: 'planMatch', text: 'Wraps single-hop, variable-length, and shortestPath operators with TemporalAsOfFilter', ordinal: 0}),
+               (sym1:Symbol {name: 'QueryPlanner', kind: 'struct', language: 'zig', signature: 'pub const QueryPlanner = struct'}),
+               (sym2:Symbol {name: 'TemporalAsOfFilter', kind: 'struct', language: 'zig', signature: 'pub const TemporalAsOfFilter = struct'}),
+               (sym3:Symbol {name: 'parseIso8601Ms', kind: 'function', language: 'zig', signature: 'pub fn parseIso8601Ms(raw: []const u8) ?i64'}),
+               (d1)-[:HAS_SECTION {ordinal: 0}]->(s1),
+               (d1)-[:LINKS_TO {target: '../src/query/planner.zig'}]->(d2),
+               (d2)-[:HAS_SECTION {ordinal: 0}]->(s2),
+               (d2)-[:IMPORTS {specifier: 'operators/filter.zig'}]->(d3),
+               (d2)-[:DEFINES]->(sym1),
+               (d3)-[:DEFINES]->(sym2),
+               (d3)-[:DEFINES]->(sym3),
+               (s1)-[:MENTIONS]->(sym2),
+               (sym1)-[:DEFINED_IN]->(s2)
+      `);
+    },
+    queries: [
+      {
+        label: 'Docs Mentioning Code Symbols',
+        cypher: `MATCH (doc:Document)-[:HAS_SECTION]->(sec:Section)-[:MENTIONS]->(sym:Symbol)<-[:DEFINES]-(src:Document)
+RETURN doc.path AS markdown_doc, sym.name AS symbol, src.path AS defined_in`,
+      },
+      {
+        label: 'Transitive Import & Link Graph',
+        cypher: `MATCH (a:Document)-[r]->(b:Document)
+RETURN a.path AS from_file, type(r) AS edge, b.path AS to_file`,
+      },
+      {
+        label: 'BM25 Search Over Sections',
+        cypher: `MATCH (s:Section)
+WHERE s.text @@ 'TemporalAsOfFilter'
+RETURN s.doc_path AS file, s.heading AS section, s.text AS snippet`,
+      },
+    ],
+  },
+};
+
+let engine = null;
+let mainDb = null;
+let branchDb = null;
+let activeTab = 'table';
+let lastQueryResult = null;
+let lastRagResult = null;
+let lastDiffResult = null;
+
+// Graph Canvas State
+const labelColors = new Map();
+let graphNodes = [];
+let graphEdges = [];
+let highlightedNodeIds = new Set();
+let selectedEntity = null;
+let camX = 0;
+let camY = 0;
+let camScale = 1;
+let draggingNode = null;
+let panning = false;
+let panStartX = 0;
+let panStartY = 0;
+let simAlpha = 0;
+
+const elStatusDot = document.getElementById('wasm-dot');
+const elStatusText = document.getElementById('wasm-status-text');
+const elBranchBadge = document.getElementById('branch-badge');
+const elGraphCounts = document.getElementById('graph-counts');
+const elPresetSelect = document.getElementById('preset-select');
+const elChips = document.getElementById('query-chips');
+const elCypher = document.getElementById('cypher-input');
+const elRagInput = document.getElementById('rag-query');
+const elResultsBody = document.getElementById('results-body');
+const elExecMeta = document.getElementById('exec-meta');
+const elLegend = document.getElementById('legend-pills');
+const elCanvas = document.getElementById('graph-canvas');
+const ctx2d = elCanvas.getContext('2d');
+const elInspector = document.getElementById('inspector-card');
+const elInspectorTitle = document.getElementById('inspector-title');
+const elInspectorKv = document.getElementById('inspector-kv');
+const elToast = document.getElementById('toast');
+
+const btnFork = document.getElementById('btn-fork');
+const btnDiff = document.getElementById('btn-diff');
+const btnMerge = document.getElementById('btn-merge');
+const btnDiscard = document.getElementById('btn-discard');
+
+function activeDb() {
+  return branchDb || mainDb;
+}
+
+function showToast(msg) {
+  elToast.textContent = msg;
+  elToast.classList.add('visible');
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => elToast.classList.remove('visible'), 2600);
+}
+
+function colorForLabel(lbl) {
+  if (!lbl) return '#64748b';
+  if (!labelColors.has(lbl)) {
+    labelColors.set(lbl, LABEL_PALETTE[labelColors.size % LABEL_PALETTE.length]);
+  }
+  return labelColors.get(lbl);
+}
+
+function updateBranchUi() {
+  const onBranch = Boolean(branchDb);
+  elBranchBadge.classList.toggle('active', onBranch);
+  btnFork.style.display = onBranch ? 'none' : 'inline-flex';
+  btnDiff.style.display = onBranch ? 'inline-flex' : 'none';
+  btnMerge.style.display = onBranch ? 'inline-flex' : 'none';
+  btnDiscard.style.display = onBranch ? 'inline-flex' : 'none';
+}
+
+function renderPresetChips(presetKey) {
+  const preset = PRESETS[presetKey];
+  elChips.innerHTML = '';
+  if (!preset) return;
+  elRagInput.value = preset.ragDefault || '';
+  preset.queries.forEach((q, idx) => {
+    const chip = document.createElement('button');
+    chip.className = 'chip';
+    chip.textContent = q.label;
+    chip.addEventListener('click', () => {
+      elCypher.value = q.cypher;
+      executeCurrentQuery();
+    });
+    elChips.appendChild(chip);
+    if (idx === 0) {
+      elCypher.value = q.cypher;
+    }
+  });
+}
+
+function loadPreset(presetKey) {
+  if (!engine) return;
+  if (branchDb) {
+    branchDb.close();
+    branchDb = null;
+  }
+  if (mainDb) {
+    mainDb.close();
+    mainDb = null;
+  }
+  updateBranchUi();
+  selectedEntity = null;
+  elInspector.classList.remove('open');
+  highlightedNodeIds.clear();
+
+  mainDb = engine.openMemory({ enableVectors: false });
+  const preset = PRESETS[presetKey] || PRESETS.agent_rag;
+  preset.setup(mainDb);
+  renderPresetChips(presetKey);
+  refreshGraph(true);
+  executeCurrentQuery();
+}
+
+function refreshGraph(resetPositions = false) {
+  const db = activeDb();
+  if (!db) return;
+  const snap = db.graphSnapshot(250);
+  elGraphCounts.textContent = `${snap.node_count} nodes · ${snap.edge_count} edges`;
+
+  const prevById = new Map(graphNodes.map((n) => [n.id, n]));
+  const count = snap.nodes.length || 1;
+  const radius = Math.min(220, 48 * Math.sqrt(count));
+
+  graphNodes = snap.nodes.map((n, i) => {
+    const prev = !resetPositions ? prevById.get(n.id) : null;
+    const angle = (2 * Math.PI * i) / count;
+    const primaryLabel = n.labels[0] || 'Node';
+    colorForLabel(primaryLabel);
+    const props = n.properties || {};
+    const caption =
+      props.name || props.title || props.heading || props.path || `${primaryLabel} #${n.id}`;
+    return {
+      id: n.id,
+      labels: n.labels,
+      properties: props,
+      caption: String(caption),
+      color: colorForLabel(primaryLabel),
+      x: prev ? prev.x : Math.cos(angle) * radius + (Math.random() - 0.5) * 24,
+      y: prev ? prev.y : Math.sin(angle) * radius + (Math.random() - 0.5) * 24,
+      vx: 0,
+      vy: 0,
+    };
+  });
+
+  const nodeMap = new Map(graphNodes.map((n) => [n.id, n]));
+  graphEdges = snap.edges
+    .filter((e) => nodeMap.has(e.source) && nodeMap.has(e.target))
+    .map((e) => ({
+      id: e.id,
+      source: nodeMap.get(e.source),
+      target: nodeMap.get(e.target),
+      type: e.type,
+      properties: e.properties || {},
+    }));
+
+  // Render legend
+  elLegend.innerHTML = '';
+  for (const linfo of snap.labels) {
+    const pill = document.createElement('span');
+    pill.className = 'legend-pill';
+    const sw = document.createElement('span');
+    sw.className = 'legend-swatch';
+    sw.style.background = colorForLabel(linfo.name);
+    const txt = document.createElement('span');
+    txt.textContent = `${linfo.name} (${linfo.count})`;
+    pill.append(sw, txt);
+    pill.addEventListener('click', () => {
+      elCypher.value = `MATCH (n:${linfo.name}) RETURN n LIMIT 25`;
+      executeCurrentQuery();
+    });
+    elLegend.appendChild(pill);
+  }
+
+  simAlpha = resetPositions ? 1.0 : 0.45;
+  if (resetPositions) {
+    camX = 0;
+    camY = 0;
+    camScale = 1;
+  }
+}
+
+function setActiveTab(tab) {
+  activeTab = tab;
+  document.querySelectorAll('.tab-btn').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.tab === tab);
+  });
+  renderResultsPane();
+}
+
+function escapeHtml(s) {
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function formatCellHtml(val) {
+  if (val === null || val === undefined) {
+    return '<span style="color:var(--ink-muted);">null</span>';
+  }
+  if (typeof val === 'object' && !Array.isArray(val)) {
+    if (val._type === 'node') {
+      const lbl = (val.labels && val.labels[0]) ? `:${val.labels[0]}` : '';
+      const name =
+        val.properties?.name ||
+        val.properties?.title ||
+        val.properties?.heading ||
+        val.properties?.path ||
+        `#${val.id}`;
+      return `<span class="entity-pill" data-node-id="${val.id}">(${escapeHtml(lbl)} ${escapeHtml(name)})</span>`;
+    }
+    if (val._type === 'edge') {
+      return `<span class="entity-pill" data-edge-id="${val.id}">[:${escapeHtml(val.type || 'EDGE')} #${val.id}]</span>`;
+    }
+    return `<code>${escapeHtml(JSON.stringify(val))}</code>`;
+  }
+  if (Array.isArray(val)) {
+    return `<code>${escapeHtml(JSON.stringify(val))}</code>`;
+  }
+  if (typeof val === 'number' && !Number.isInteger(val)) {
+    return escapeHtml(Number(val.toFixed(4)));
+  }
+  if (typeof val === 'string' && val.includes('\n')) {
+    return `<pre style="white-space:pre-wrap;font-family:var(--mono);font-size:12px;">${escapeHtml(val)}</pre>`;
+  }
+  return escapeHtml(val);
+}
+
+function renderResultsPane() {
+  if (activeTab === 'table') {
+    if (!lastQueryResult) {
+      elResultsBody.innerHTML = '<div class="empty-state">Run a Cypher query to inspect results.</div>';
+      return;
+    }
+    if (!lastQueryResult.ok) {
+      const loc =
+        lastQueryResult.line !== undefined
+          ? ` (line ${lastQueryResult.line}, col ${lastQueryResult.column})`
+          : '';
+      elResultsBody.innerHTML = `<div class="error-box">[${escapeHtml(lastQueryResult.stage)}${loc}] ${escapeHtml(lastQueryResult.message)}</div>`;
+      return;
+    }
+    if (lastQueryResult.columns.length === 0 || lastQueryResult.rows.length === 0) {
+      elResultsBody.innerHTML = '<div class="empty-state">Query succeeded (0 rows returned).</div>';
+      return;
+    }
+    let html = '<table class="res-table"><thead><tr>';
+    for (const col of lastQueryResult.columns) {
+      html += `<th>${escapeHtml(col)}</th>`;
+    }
+    html += '</tr></thead><tbody>';
+    for (const row of lastQueryResult.rows) {
+      html += '<tr>';
+      for (const cell of row) {
+        html += `<td>${formatCellHtml(cell)}</td>`;
+      }
+      html += '</tr>';
+    }
+    html += '</tbody></table>';
+    elResultsBody.innerHTML = html;
+
+    elResultsBody.querySelectorAll('[data-node-id]').forEach((pill) => {
+      pill.addEventListener('click', () => {
+        const nid = Number(pill.dataset.nodeId);
+        const target = graphNodes.find((n) => n.id === nid);
+        if (target) {
+          selectEntity({ kind: 'node', data: target });
+          camX = -target.x * camScale;
+          camY = -target.y * camScale;
+        }
+      });
+    });
+    return;
+  }
+
+  if (activeTab === 'json') {
+    const payload = lastQueryResult ?? { info: 'No query run yet' };
+    elResultsBody.innerHTML = `<pre class="json-out">${escapeHtml(JSON.stringify(payload, null, 2))}</pre>`;
+    return;
+  }
+
+  if (activeTab === 'rag') {
+    if (!lastRagResult) {
+      elResultsBody.innerHTML =
+        '<div class="empty-state">Enter a prompt above and click <strong>Recall Context</strong> to run hybrid BM25 + HNSW + Forward-Push Personalized PageRank.</div>';
+      return;
+    }
+    let html = `<div style="margin-bottom:10px;font-size:12.5px;color:var(--ink-secondary);">
+      Ranked <strong>${lastRagResult.nodes.length}</strong> nodes &amp; <strong>${lastRagResult.edges.length}</strong> induced relationships
+      (<strong>${lastRagResult.estimated_tokens}</strong> est. tokens)
+    </div>`;
+    html += `<pre class="json-out">${escapeHtml(lastRagResult.rendered_text || JSON.stringify(lastRagResult, null, 2))}</pre>`;
+    elResultsBody.innerHTML = html;
+    return;
+  }
+
+  if (activeTab === 'diff') {
+    if (branchDb && mainDb) {
+      lastDiffResult = branchDb.diff(mainDb);
+    }
+    if (!lastDiffResult) {
+      elResultsBody.innerHTML =
+        '<div class="empty-state">Click <strong>Fork Branch</strong> in the toolbar to create a Copy-on-Write speculative branch, mutate it with Cypher, and inspect the 3-way structural graph diff here.</div>';
+      return;
+    }
+    elResultsBody.innerHTML = `<pre class="json-out">${escapeHtml(JSON.stringify(lastDiffResult, null, 2))}</pre>`;
+  }
+}
+
+function executeCypher(cypherText) {
+  const db = activeDb();
+  if (!db) return;
+  const trimmed = cypherText.trim();
+  if (!trimmed) return;
+
+  const res = db.query(trimmed);
+  lastQueryResult = res;
+
+  highlightedNodeIds.clear();
+  if (res.ok) {
+    for (const row of res.rows) {
+      for (const cell of row) {
+        if (cell && typeof cell === 'object' && cell._type === 'node') {
+          highlightedNodeIds.add(cell.id);
+        }
+      }
+    }
+    const ms = (res.elapsed_us / 1000).toFixed(2);
+    elExecMeta.textContent = `${res.row_count} row${res.row_count === 1 ? '' : 's'} · ${ms} ms (WASM)`;
+    refreshGraph(false);
+    if (branchDb && mainDb) {
+      lastDiffResult = branchDb.diff(mainDb);
+    }
+  } else {
+    elExecMeta.textContent = `Error (${res.stage})`;
+  }
+  if (activeTab !== 'table' && activeTab !== 'json') {
+    setActiveTab('table');
+  } else {
+    renderResultsPane();
+  }
+}
+
+function executeCurrentQuery() {
+  executeCypher(elCypher.value);
+}
+
+function selectEntity(ent) {
+  selectedEntity = ent;
+  if (!ent) {
+    elInspector.classList.remove('open');
+    return;
+  }
+  elInspector.classList.add('open');
+  if (ent.kind === 'node') {
+    const n = ent.data;
+    elInspectorTitle.textContent = `(:${n.labels.join(':')} #${n.id})`;
+    const entries = Object.entries(n.properties || {});
+    elInspectorKv.innerHTML = entries.length
+      ? entries
+          .map(([k, v]) => `<div class="kv-key">${escapeHtml(k)}</div><div class="kv-val">${escapeHtml(typeof v === 'object' ? JSON.stringify(v) : v)}</div>`)
+          .join('')
+      : '<div class="kv-key">properties</div><div class="kv-val">{}</div>';
+  } else {
+    const e = ent.data;
+    elInspectorTitle.textContent = `[:${e.type} #${e.id}] (${e.source.id} → ${e.target.id})`;
+    const entries = Object.entries(e.properties || {});
+    elInspectorKv.innerHTML = entries.length
+      ? entries
+          .map(([k, v]) => `<div class="kv-key">${escapeHtml(k)}</div><div class="kv-val">${escapeHtml(typeof v === 'object' ? JSON.stringify(v) : v)}</div>`)
+          .join('')
+      : '<div class="kv-key">properties</div><div class="kv-val">{}</div>';
+  }
+}
+
+// ============================================================================
+// Force-Directed Canvas Simulation & HiDPI Renderer
+// ============================================================================
+
+function stepPhysics() {
+  if (simAlpha < 0.005 || graphNodes.length === 0) return;
+
+  const n = graphNodes.length;
+  const repulsion = 4200;
+  const springK = 0.038;
+  const idealLen = 118;
+  const centerGravity = 0.009;
+
+  for (let i = 0; i < n; i++) {
+    const a = graphNodes[i];
+    for (let j = i + 1; j < n; j++) {
+      const b = graphNodes[j];
+      let dx = b.x - a.x;
+      let dy = b.y - a.y;
+      let distSq = dx * dx + dy * dy;
+      if (distSq < 4) {
+        dx = (Math.random() - 0.5) * 2;
+        dy = (Math.random() - 0.5) * 2;
+        distSq = 4;
+      }
+      const dist = Math.sqrt(distSq);
+      const force = (repulsion / distSq) * simAlpha;
+      const fx = (dx / dist) * force;
+      const fy = (dy / dist) * force;
+      a.vx -= fx;
+      a.vy -= fy;
+      b.vx += fx;
+      b.vy += fy;
+    }
+  }
+
+  for (const e of graphEdges) {
+    const dx = e.target.x - e.source.x;
+    const dy = e.target.y - e.source.y;
+    const dist = Math.hypot(dx, dy) || 1;
+    const disp = (dist - idealLen) * springK * simAlpha;
+    const fx = (dx / dist) * disp;
+    const fy = (dy / dist) * disp;
+    e.source.vx += fx;
+    e.source.vy += fy;
+    e.target.vx -= fx;
+    e.target.vy -= fy;
+  }
+
+  for (const node of graphNodes) {
+    if (node === draggingNode) {
+      node.vx = 0;
+      node.vy = 0;
+      continue;
+    }
+    node.vx -= node.x * centerGravity * simAlpha;
+    node.vy -= node.y * centerGravity * simAlpha;
+    node.vx *= 0.76;
+    node.vy *= 0.76;
+    node.x += node.vx;
+    node.y += node.vy;
+  }
+
+  simAlpha *= 0.965;
+}
+
+function resizeCanvas() {
+  const rect = elCanvas.parentElement.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.max(1, Math.floor(rect.width * dpr));
+  const h = Math.max(1, Math.floor(rect.height * dpr));
+  if (elCanvas.width !== w || elCanvas.height !== h) {
+    elCanvas.width = w;
+    elCanvas.height = h;
+  }
+}
+
+function screenToWorld(sx, sy) {
+  const rect = elCanvas.getBoundingClientRect();
+  const cx = rect.width / 2;
+  const cy = rect.height / 2;
+  return {
+    x: (sx - cx - camX) / camScale,
+    y: (sy - cy - camY) / camScale,
+  };
+}
+
+function drawGraph(nowMs) {
+  resizeCanvas();
+  stepPhysics();
+
+  const dpr = window.devicePixelRatio || 1;
+  const w = elCanvas.width / dpr;
+  const h = elCanvas.height / dpr;
+
+  ctx2d.save();
+  ctx2d.scale(dpr, dpr);
+  ctx2d.clearRect(0, 0, w, h);
+
+  // Subtle blueprint dot grid
+  const gridStep = 28;
+  ctx2d.fillStyle = '#dfe7f1';
+  for (let gx = (camX % gridStep + gridStep) % gridStep; gx < w; gx += gridStep) {
+    for (let gy = (camY % gridStep + gridStep) % gridStep; gy < h; gy += gridStep) {
+      ctx2d.fillRect(gx, gy, 1.3, 1.3);
+    }
+  }
+
+  ctx2d.translate(w / 2 + camX, h / 2 + camY);
+  ctx2d.scale(camScale, camScale);
+
+  const hasHighlight = highlightedNodeIds.size > 0;
+  const nodeRadius = 17;
+
+  // Edges
+  for (const e of graphEdges) {
+    const sx = e.source.x;
+    const sy = e.source.y;
+    const tx = e.target.x;
+    const ty = e.target.y;
+    const dx = tx - sx;
+    const dy = ty - sy;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 1) continue;
+
+    const ux = dx / dist;
+    const uy = dy / dist;
+    const startX = sx + ux * nodeRadius;
+    const startY = sy + uy * nodeRadius;
+    const endX = tx - ux * (nodeRadius + 5);
+    const endY = ty - uy * (nodeRadius + 5);
+
+    const activeEdge =
+      (selectedEntity && selectedEntity.kind === 'edge' && selectedEntity.data.id === e.id) ||
+      (hasHighlight && highlightedNodeIds.has(e.source.id) && highlightedNodeIds.has(e.target.id));
+
+    ctx2d.strokeStyle = activeEdge ? '#3b82d6' : hasHighlight ? 'rgba(148, 163, 184, 0.35)' : '#b9c6d6';
+    ctx2d.lineWidth = activeEdge ? 2.1 : 1.35;
+    ctx2d.beginPath();
+    ctx2d.moveTo(startX, startY);
+    ctx2d.lineTo(endX, endY);
+    ctx2d.stroke();
+
+    // Arrowhead
+    const ah = 6.5;
+    ctx2d.fillStyle = ctx2d.strokeStyle;
+    ctx2d.beginPath();
+    ctx2d.moveTo(tx - ux * nodeRadius, ty - uy * nodeRadius);
+    ctx2d.lineTo(endX - uy * (ah * 0.52), endY + ux * (ah * 0.52));
+    ctx2d.lineTo(endX + uy * (ah * 0.52), endY - ux * (ah * 0.52));
+    ctx2d.closePath();
+    ctx2d.fill();
+
+    // Constant-velocity flow pulse on active edges
+    if (activeEdge && dist > 36) {
+      const speedPxPerSec = 72;
+      const travel = ((nowMs / 1000) * speedPxPerSec) % dist;
+      const px = sx + ux * travel;
+      const py = sy + uy * travel;
+      ctx2d.fillStyle = '#2563eb';
+      ctx2d.beginPath();
+      ctx2d.arc(px, py, 2.7, 0, Math.PI * 2);
+      ctx2d.fill();
+    }
+
+    // Edge type label
+    if (camScale >= 0.68) {
+      const mx = (sx + tx) / 2;
+      const my = (sy + ty) / 2;
+      ctx2d.font = '500 9.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+      ctx2d.textAlign = 'center';
+      ctx2d.textBaseline = 'middle';
+      const tw = ctx2d.measureText(e.type).width + 8;
+      ctx2d.fillStyle = 'rgba(245, 248, 252, 0.88)';
+      ctx2d.fillRect(mx - tw / 2, my - 7, tw, 14);
+      ctx2d.fillStyle = activeEdge ? '#1d4ed8' : '#64748b';
+      ctx2d.fillText(e.type, mx, my);
+    }
+  }
+
+  // Nodes
+  for (const node of graphNodes) {
+    const isSelected =
+      selectedEntity && selectedEntity.kind === 'node' && selectedEntity.data.id === node.id;
+    const isHighlighted = !hasHighlight || highlightedNodeIds.has(node.id);
+
+    ctx2d.save();
+    ctx2d.globalAlpha = isHighlighted ? 1.0 : 0.34;
+
+    if (isSelected || (hasHighlight && highlightedNodeIds.has(node.id))) {
+      ctx2d.beginPath();
+      ctx2d.arc(node.x, node.y, nodeRadius + 5, 0, Math.PI * 2);
+      ctx2d.fillStyle = isSelected ? 'rgba(59, 130, 214, 0.24)' : 'rgba(59, 130, 214, 0.14)';
+      ctx2d.fill();
+    }
+
+    ctx2d.beginPath();
+    ctx2d.arc(node.x, node.y, nodeRadius, 0, Math.PI * 2);
+    ctx2d.fillStyle = node.color;
+    ctx2d.fill();
+    ctx2d.lineWidth = isSelected ? 2.8 : 2.0;
+    ctx2d.strokeStyle = '#ffffff';
+    ctx2d.stroke();
+
+    // Short inner glyph
+    const glyph = (node.labels[0] || 'N').slice(0, 2).toUpperCase();
+    ctx2d.fillStyle = '#ffffff';
+    ctx2d.font = '700 10px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    ctx2d.textAlign = 'center';
+    ctx2d.textBaseline = 'middle';
+    ctx2d.fillText(glyph, node.x, node.y + 0.5);
+
+    // Caption below node
+    const label = node.caption.length > 26 ? node.caption.slice(0, 24) + '…' : node.caption;
+    ctx2d.font = '600 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    const lw = ctx2d.measureText(label).width + 10;
+    ctx2d.fillStyle = 'rgba(255, 255, 255, 0.9)';
+    ctx2d.fillRect(node.x - lw / 2, node.y + nodeRadius + 4, lw, 16);
+    ctx2d.fillStyle = '#171b21';
+    ctx2d.fillText(label, node.x, node.y + nodeRadius + 12);
+
+    ctx2d.restore();
+  }
+
+  ctx2d.restore();
+  requestAnimationFrame(drawGraph);
+}
+
+// Canvas Pointer Interactions
+elCanvas.addEventListener('mousedown', (ev) => {
+  const rect = elCanvas.getBoundingClientRect();
+  const sx = ev.clientX - rect.left;
+  const sy = ev.clientY - rect.top;
+  const world = screenToWorld(sx, sy);
+
+  let hit = null;
+  for (let i = graphNodes.length - 1; i >= 0; i--) {
+    const n = graphNodes[i];
+    if (Math.hypot(world.x - n.x, world.y - n.y) <= 19) {
+      hit = n;
+      break;
+    }
+  }
+
+  if (hit) {
+    draggingNode = hit;
+    selectEntity({ kind: 'node', data: hit });
+    simAlpha = Math.max(simAlpha, 0.25);
+  } else {
+    panning = true;
+    panStartX = ev.clientX - camX;
+    panStartY = ev.clientY - camY;
+  }
+});
+
+window.addEventListener('mousemove', (ev) => {
+  if (draggingNode) {
+    const rect = elCanvas.getBoundingClientRect();
+    const world = screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
+    draggingNode.x = world.x;
+    draggingNode.y = world.y;
+    simAlpha = Math.max(simAlpha, 0.18);
+  } else if (panning) {
+    camX = ev.clientX - panStartX;
+    camY = ev.clientY - panStartY;
+  }
+});
+
+window.addEventListener('mouseup', () => {
+  draggingNode = null;
+  panning = false;
+});
+
+elCanvas.addEventListener(
+  'wheel',
+  (ev) => {
+    ev.preventDefault();
+    const factor = ev.deltaY < 0 ? 1.09 : 0.92;
+    camScale = Math.min(2.8, Math.max(0.32, camScale * factor));
+  },
+  { passive: false }
+);
+
+document.getElementById('btn-fit').addEventListener('click', () => {
+  if (graphNodes.length === 0) return;
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const n of graphNodes) {
+    minX = Math.min(minX, n.x);
+    maxX = Math.max(maxX, n.x);
+    minY = Math.min(minY, n.y);
+    maxY = Math.max(maxY, n.y);
+  }
+  const rect = elCanvas.getBoundingClientRect();
+  const spanX = Math.max(120, maxX - minX + 120);
+  const spanY = Math.max(120, maxY - minY + 120);
+  camScale = Math.min(1.6, Math.max(0.4, Math.min(rect.width / spanX, rect.height / spanY)));
+  camX = -((minX + maxX) / 2) * camScale;
+  camY = -((minY + maxY) / 2) * camScale;
+});
+
+document.getElementById('btn-relayout').addEventListener('click', () => {
+  simAlpha = 1.0;
+});
+
+document.getElementById('inspector-close').addEventListener('click', () => {
+  selectEntity(null);
+});
+
+// UI Controls
+document.querySelectorAll('.tab-btn').forEach((btn) => {
+  btn.addEventListener('click', () => setActiveTab(btn.dataset.tab));
+});
+
+document.getElementById('btn-run').addEventListener('click', executeCurrentQuery);
+document.getElementById('btn-explain').addEventListener('click', () => {
+  const raw = elCypher.value.trim().replace(/^(EXPLAIN|PROFILE)\s+/i, '');
+  if (!raw) return;
+  executeCypher('EXPLAIN ' + raw);
+});
+
+elCypher.addEventListener('keydown', (ev) => {
+  if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') {
+    ev.preventDefault();
+    executeCurrentQuery();
+  }
+});
+
+document.getElementById('btn-rag').addEventListener('click', () => {
+  const db = activeDb();
+  if (!db) return;
+  const q = elRagInput.value.trim();
+  if (!q) return;
+  const t0 = performance.now();
+  lastRagResult = db.retrieveContext(q, { maxHops: 2, maxNodes: 12, useHashEmbed: false });
+  const elapsed = (performance.now() - t0).toFixed(2);
+  highlightedNodeIds = new Set(lastRagResult.nodes.map((n) => n.id));
+  elExecMeta.textContent = `GraphRAG PPR · ${lastRagResult.nodes.length} nodes · ${elapsed} ms`;
+  setActiveTab('rag');
+});
+
+elPresetSelect.addEventListener('change', () => loadPreset(elPresetSelect.value));
+document.getElementById('btn-reset-preset').addEventListener('click', () => {
+  loadPreset(elPresetSelect.value);
+  showToast('Reset preset graph');
+});
+
+// Speculative Copy-on-Write Controls
+btnFork.addEventListener('click', () => {
+  if (!mainDb || branchDb) return;
+  branchDb = mainDb.fork();
+  lastDiffResult = branchDb.diff(mainDb);
+  updateBranchUi();
+  showToast('Created instant Copy-on-Write branch — edits are isolated from main');
+});
+
+btnDiff.addEventListener('click', () => {
+  if (!branchDb || !mainDb) return;
+  lastDiffResult = branchDb.diff(mainDb);
+  setActiveTab('diff');
+});
+
+btnMerge.addEventListener('click', () => {
+  if (!branchDb || !mainDb) return;
+  const stats = mainDb.merge(branchDb);
+  branchDb.close();
+  branchDb = null;
+  lastDiffResult = null;
+  updateBranchUi();
+  refreshGraph(false);
+  executeCurrentQuery();
+  showToast(`Merged CoW branch (+${stats.nodes_added} nodes, ~${stats.nodes_modified} modified, +${stats.edges_added} edges)`);
+});
+
+btnDiscard.addEventListener('click', () => {
+  if (!branchDb) return;
+  branchDb.close();
+  branchDb = null;
+  lastDiffResult = null;
+  updateBranchUi();
+  refreshGraph(false);
+  executeCurrentQuery();
+  showToast('Discarded CoW branch; main database untouched');
+});
+
+// Persistence & .ltdb File Import/Export
+document.getElementById('btn-save-browser').addEventListener('click', async () => {
+  const db = activeDb();
+  if (!db) return;
+  const bytes = db.serialize();
+  const backend = await saveSnapshotToBrowser('playground_default', bytes);
+  showToast(`Saved ${(bytes.byteLength / 1024).toFixed(1)} KB .ltdb snapshot to browser ${backend.toUpperCase()}`);
+});
+
+document.getElementById('btn-export').addEventListener('click', () => {
+  const db = activeDb();
+  if (!db) return;
+  const bytes = db.serialize();
+  const blob = new Blob([bytes], { type: 'application/octet-stream' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `playground-${elPresetSelect.value}.ltdb`;
+  a.click();
+  URL.revokeObjectURL(url);
+  showToast(`Exported ${(bytes.byteLength / 1024).toFixed(1)} KB .ltdb file`);
+});
+
+document.getElementById('file-import').addEventListener('change', async (ev) => {
+  const file = ev.target.files?.[0];
+  if (!file || !engine) return;
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const loaded = engine.deserialize(bytes, { enableVectors: false });
+    if (branchDb) {
+      branchDb.close();
+      branchDb = null;
+    }
+    if (mainDb) mainDb.close();
+    mainDb = loaded;
+    updateBranchUi();
+    highlightedNodeIds.clear();
+    refreshGraph(true);
+    elCypher.value = 'MATCH (n) RETURN n LIMIT 25';
+    executeCurrentQuery();
+    showToast(`Imported ${file.name} (${(bytes.byteLength / 1024).toFixed(1)} KB)`);
+  } catch (err) {
+    showToast(`Import failed: ${err.message}`);
+  } finally {
+    ev.target.value = '';
+  }
+});
+
+// Boot WebAssembly Engine
+(async () => {
+  requestAnimationFrame(drawGraph);
+  try {
+    const t0 = performance.now();
+    engine = await LatticeWasmEngine.load('./assets/lattice.wasm');
+    const bootMs = (performance.now() - t0).toFixed(0);
+    elStatusDot.classList.add('ready');
+    elStatusText.textContent = `WASM + SIMD128 · v${engine.version()} · ${bootMs} ms boot`;
+
+    const saved = await loadSnapshotFromBrowser('playground_default');
+    if (saved && saved.bytes.byteLength > 0) {
+      try {
+        mainDb = engine.deserialize(saved.bytes, { enableVectors: false });
+        renderPresetChips('agent_rag');
+        refreshGraph(true);
+        elCypher.value = 'MATCH (n) RETURN n LIMIT 25';
+        executeCurrentQuery();
+        showToast(`Restored saved database from browser ${saved.backend.toUpperCase()}`);
+        return;
+      } catch {
+        // Fall back to fresh preset if saved format differs
+      }
+    }
+    loadPreset('agent_rag');
+  } catch (err) {
+    elStatusDot.classList.add('error');
+    elStatusText.textContent = 'WASM load failed';
+    elResultsBody.innerHTML = `<div class="error-box">Failed to load ./assets/lattice.wasm: ${escapeHtml(err.message)}\n\nRun "zig build wasm" locally to generate website/assets/lattice.wasm.</div>`;
+  }
+})();
+</script>
+</body>
+</html>

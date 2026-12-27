@@ -91,10 +91,10 @@ pub const HistogramSnapshot = struct {
 
 /// Lock-free atomic latency histogram with 20 fixed microsecond buckets.
 pub const LatencyHistogram = struct {
-    buckets: [NUM_BUCKETS]std.atomic.Value(u64) = [_]std.atomic.Value(u64){std.atomic.Value(u64).init(0)} ** NUM_BUCKETS,
-    count: std.atomic.Value(u64) = .init(0),
-    sum_ns: std.atomic.Value(u64) = .init(0),
-    max_ns: std.atomic.Value(u64) = .init(0),
+    buckets: [NUM_BUCKETS]compat.Atomic(u64) = [_]compat.Atomic(u64){compat.Atomic(u64).init(0)} ** NUM_BUCKETS,
+    count: compat.Atomic(u64) = .init(0),
+    sum_ns: compat.Atomic(u64) = .init(0),
+    max_ns: compat.Atomic(u64) = .init(0),
 
     pub fn bucketIndexForNs(duration_ns: u64) usize {
         const duration_us = duration_ns / 1000;
@@ -200,8 +200,8 @@ pub const SlowQueryEntry = struct {
 /// Bounded circular buffer capturing slow (or all, when `threshold_us == 0`) queries.
 pub const SlowQueryRecorder = struct {
     /// Default slow-query threshold: 10,000 µs (10 ms). Set to 0 to record every query.
-    threshold_us: std.atomic.Value(u64) = .init(10_000),
-    total_recorded: std.atomic.Value(u64) = .init(0),
+    threshold_us: compat.Atomic(u64) = .init(10_000),
+    total_recorded: compat.Atomic(u64) = .init(0),
     mutex: compat.Mutex = .{},
     next_id: u64 = 1,
     head: usize = 0,
@@ -312,31 +312,31 @@ pub const DatabaseMetrics = struct {
     opened_at_ns: i128 = 0,
 
     // Live gauges
-    active_readers: std.atomic.Value(u64) = .init(0),
-    active_writers: std.atomic.Value(u64) = .init(0),
+    active_readers: compat.Atomic(u64) = .init(0),
+    active_writers: compat.Atomic(u64) = .init(0),
 
     // Query & retrieval counters
-    queries_total: std.atomic.Value(u64) = .init(0),
-    queries_read_total: std.atomic.Value(u64) = .init(0),
-    queries_write_total: std.atomic.Value(u64) = .init(0),
-    queries_failed_total: std.atomic.Value(u64) = .init(0),
-    queries_prepared_total: std.atomic.Value(u64) = .init(0),
-    vector_searches_total: std.atomic.Value(u64) = .init(0),
-    fts_searches_total: std.atomic.Value(u64) = .init(0),
-    ppr_runs_total: std.atomic.Value(u64) = .init(0),
-    context_retrievals_total: std.atomic.Value(u64) = .init(0),
+    queries_total: compat.Atomic(u64) = .init(0),
+    queries_read_total: compat.Atomic(u64) = .init(0),
+    queries_write_total: compat.Atomic(u64) = .init(0),
+    queries_failed_total: compat.Atomic(u64) = .init(0),
+    queries_prepared_total: compat.Atomic(u64) = .init(0),
+    vector_searches_total: compat.Atomic(u64) = .init(0),
+    fts_searches_total: compat.Atomic(u64) = .init(0),
+    ppr_runs_total: compat.Atomic(u64) = .init(0),
+    context_retrievals_total: compat.Atomic(u64) = .init(0),
 
     // Transaction & storage lifecycle counters
-    txns_begun_read_total: std.atomic.Value(u64) = .init(0),
-    txns_begun_write_total: std.atomic.Value(u64) = .init(0),
-    txns_committed_total: std.atomic.Value(u64) = .init(0),
-    txns_aborted_total: std.atomic.Value(u64) = .init(0),
-    txns_conflicted_total: std.atomic.Value(u64) = .init(0),
-    checkpoints_total: std.atomic.Value(u64) = .init(0),
-    checkpoint_pages_flushed_total: std.atomic.Value(u64) = .init(0),
-    checkpoint_wal_truncations_total: std.atomic.Value(u64) = .init(0),
-    backups_total: std.atomic.Value(u64) = .init(0),
-    forks_total: std.atomic.Value(u64) = .init(0),
+    txns_begun_read_total: compat.Atomic(u64) = .init(0),
+    txns_begun_write_total: compat.Atomic(u64) = .init(0),
+    txns_committed_total: compat.Atomic(u64) = .init(0),
+    txns_aborted_total: compat.Atomic(u64) = .init(0),
+    txns_conflicted_total: compat.Atomic(u64) = .init(0),
+    checkpoints_total: compat.Atomic(u64) = .init(0),
+    checkpoint_pages_flushed_total: compat.Atomic(u64) = .init(0),
+    checkpoint_wal_truncations_total: compat.Atomic(u64) = .init(0),
+    backups_total: compat.Atomic(u64) = .init(0),
+    forks_total: compat.Atomic(u64) = .init(0),
 
     // Operation latency histograms
     query_latency: LatencyHistogram = .{},

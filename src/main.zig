@@ -125,8 +125,8 @@ pub const graph = struct {
     pub const indexer = @import("graph/indexer.zig");
 };
 
-// Embedded CLI runner (also exported via lattice_cli_run for package CLIs)
-pub const cli = @import("cli/main.zig");
+// Embedded CLI runner (also exported via lattice_cli_run for package CLIs; omitted on WASI reactor builds)
+pub const cli = if (@import("builtin").os.tag == .wasi) struct {} else @import("cli/main.zig");
 
 // C API - explicitly export all C API functions for shared library
 pub const c_api = @import("api/c_api.zig");
@@ -238,6 +238,17 @@ comptime {
     _ = &c_api.lattice_context_result_stats;
     _ = &c_api.lattice_context_result_free;
     _ = &c_api.lattice_cli_run;
+    _ = &c_api.lattice_wasm_alloc;
+    _ = &c_api.lattice_wasm_free;
+    _ = &c_api.lattice_wasm_open_memory;
+    _ = &c_api.lattice_wasm_deserialize;
+    _ = &c_api.lattice_wasm_serialize;
+    _ = &c_api.lattice_wasm_query_json;
+    _ = &c_api.lattice_wasm_graph_json;
+    _ = &c_api.lattice_wasm_retrieve_context_json;
+    _ = &c_api.lattice_wasm_fork;
+    _ = &c_api.lattice_wasm_diff_json;
+    _ = &c_api.lattice_wasm_merge_json;
 }
 
 // Re-export common types at top level

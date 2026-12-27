@@ -1145,6 +1145,10 @@ fn simdLinearBias(
     if (m == 0 or n == 0) return;
 
     // Spawn multi-core worker threads when batch matrix work is large enough (>= 64 rows)
+    if (builtin.os.tag == .wasi or builtin.single_threaded) {
+        simdLinearRowsRange(x, w, bias, y, 0, m, n, k, apply_gelu);
+        return;
+    }
     const cpu_count = std.Thread.getCpuCount() catch 1;
     const worker_count = @min(@min(cpu_count, 8), m / 32);
     if (worker_count <= 1) {

@@ -8,6 +8,7 @@
 //! - Search proceeds from top layer down, using greedy traversal
 
 const std = @import("std");
+const compat = @import("compat");
 const lattice = @import("lattice");
 
 const Allocator = std.mem.Allocator;
@@ -996,8 +997,8 @@ pub const HnswIndex = struct {
     /// evaluated vs cold exact `f32` finalists rescored. Accumulated on the
     /// caller's stack during traversal and published once per search so
     /// concurrent multi-core searches do not contend on a shared cache line.
-    last_sq8_evaluated: std.atomic.Value(u64) = .init(0),
-    last_f32_rescored: std.atomic.Value(u64) = .init(0),
+    last_sq8_evaluated: compat.Atomic(u64) = .init(0),
+    last_f32_rescored: compat.Atomic(u64) = .init(0),
 
     pub fn lastSq8Evaluated(self: *const Self) u64 {
         return self.last_sq8_evaluated.load(.acquire);
@@ -2692,15 +2693,22 @@ pub const HnswIndex = struct {
                 .next_idx = .init(0),
             };
 
-            const num_threads = @min(max_workers, (wave_len + 3) / 4);
+            const num_threads = if (@import("builtin").os.tag == .wasi or @import("builtin").single_threaded)
+                @as(usize, 1)
+            else
+                @min(max_workers, (wave_len + 3) / 4);
             var threads: [8]std.Thread = undefined;
             var spawned: usize = 0;
-            while (spawned + 1 < num_threads) : (spawned += 1) {
-                threads[spawned] = std.Thread.spawn(.{}, waveSearchWorker, .{&worker_ctx}) catch break;
+            if (comptime @import("builtin").os.tag != .wasi and !@import("builtin").single_threaded) {
+                while (spawned + 1 < num_threads) : (spawned += 1) {
+                    threads[spawned] = std.Thread.spawn(.{}, waveSearchWorker, .{&worker_ctx}) catch break;
+                }
             }
             // Participating main thread avoids idle wait and guarantees progress even if spawn fails.
             waveSearchWorker(&worker_ctx);
-            for (threads[0..spawned]) |t| t.join();
+            if (comptime @import("builtin").os.tag != .wasi and !@import("builtin").single_threaded) {
+                for (threads[0..spawned]) |t| t.join();
+            }
 
             for (slots[0..wave_len]) |slot| {
                 if (slot.err) |err| return err;

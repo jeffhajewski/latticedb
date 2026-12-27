@@ -1482,7 +1482,8 @@ pub const Database = struct {
         replay.* = .{ .allocator = allocator, .posix = PosixVfs.init(allocator), .overlay = undefined };
         const overlay_base = external orelse replay.posix.vfs();
         const budget = read_only_recovery_budget_for_testing orelse READ_ONLY_RECOVERY_BASE_BUDGET +| (pending *| 4);
-        replay.overlay = overlay_vfs_mod.OverlayVfs.init(allocator, overlay_base, budget);
+        const budget_usize: usize = @intCast(@min(@as(u64, budget), @as(u64, std.math.maxInt(usize))));
+        replay.overlay = overlay_vfs_mod.OverlayVfs.init(allocator, overlay_base, budget_usize);
         var exceeded = false;
         replay.overlay.exceeded_out = &exceeded;
 
@@ -6789,7 +6790,7 @@ pub const Database = struct {
         if (overlay.changefeed.count() > 0) {
             const trees = try self.streamTreesForWrite();
             const last = changefeed_mod.lastSequence(trees) catch |err| return mapChangefeedError(err);
-            if (last > std.math.maxInt(u64) - overlay.changefeed.count()) return DatabaseError.ValueTooLarge;
+            if (last > std.math.maxInt(u64) - @as(u64, overlay.changefeed.count())) return DatabaseError.ValueTooLarge;
             overlay.changefeed.first_sequence = last + 1;
         }
         for (overlay.stream_appends.items) |*append| {
@@ -7263,7 +7264,7 @@ pub const Database = struct {
     }
 
     fn intValueFromSize(size: usize) PropertyValue {
-        const capped = @min(size, @as(usize, @intCast(std.math.maxInt(i64))));
+        const capped: u64 = @min(@as(u64, size), @as(u64, std.math.maxInt(i64)));
         return .{ .int_val = @intCast(capped) };
     }
 

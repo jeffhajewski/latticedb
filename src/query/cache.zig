@@ -19,6 +19,7 @@
 //! - Pinning: ref_count prevents eviction during execution
 
 const std = @import("std");
+const compat = @import("compat");
 const Allocator = std.mem.Allocator;
 
 const lattice = @import("lattice");
@@ -47,7 +48,7 @@ pub const CacheEntry = struct {
     /// Schema version at time of caching (entry is stale if mismatched).
     schema_version: u64,
     /// LRU access counter value at last access.
-    last_access: std.atomic.Value(u64),
+    last_access: compat.Atomic(u64),
     /// Reference count: pinned during execution to prevent eviction.
     ref_count: std.atomic.Value(u32),
 
@@ -73,10 +74,10 @@ pub const QueryCache = struct {
     entries: []?CacheEntry,
     max_entries: u32,
     count: u32,
-    access_counter: std.atomic.Value(u64),
-    schema_version: std.atomic.Value(u64),
-    stats_hits: std.atomic.Value(u64),
-    stats_misses: std.atomic.Value(u64),
+    access_counter: compat.Atomic(u64),
+    schema_version: compat.Atomic(u64),
+    stats_hits: compat.Atomic(u64),
+    stats_misses: compat.Atomic(u64),
     latch: RwLatch,
 
     const Self = @This();
@@ -99,10 +100,10 @@ pub const QueryCache = struct {
         self.allocator = allocator;
         self.max_entries = effective_max;
         self.count = 0;
-        self.access_counter = std.atomic.Value(u64).init(0);
-        self.schema_version = std.atomic.Value(u64).init(0);
-        self.stats_hits = std.atomic.Value(u64).init(0);
-        self.stats_misses = std.atomic.Value(u64).init(0);
+        self.access_counter = compat.Atomic(u64).init(0);
+        self.schema_version = compat.Atomic(u64).init(0);
+        self.stats_hits = compat.Atomic(u64).init(0);
+        self.stats_misses = compat.Atomic(u64).init(0);
         self.latch = .{};
 
         return self;
@@ -211,7 +212,7 @@ pub const QueryCache = struct {
             .query_hash = hash,
             .query_text = owned_text,
             .schema_version = current_schema,
-            .last_access = std.atomic.Value(u64).init(access),
+            .last_access = compat.Atomic(u64).init(access),
             .ref_count = std.atomic.Value(u32).init(1),
         };
         self.count += 1;

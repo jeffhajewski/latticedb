@@ -56,6 +56,7 @@ pub const Command = enum {
     metrics,
 
     // Agent & Studio Servers
+    index,
     mcp,
     studio,
 
@@ -89,6 +90,7 @@ pub const Command = enum {
         if (std.mem.eql(u8, s, "schema")) return .schema;
         if (std.mem.eql(u8, s, "count")) return .count;
         if (std.mem.eql(u8, s, "metrics")) return .metrics;
+        if (std.mem.eql(u8, s, "index")) return .index;
         if (std.mem.eql(u8, s, "mcp")) return .mcp;
         if (std.mem.eql(u8, s, "studio")) return .studio;
         if (std.mem.eql(u8, s, "models")) return .models;
@@ -102,7 +104,7 @@ pub const Command = enum {
 
     pub fn requiresPath(self: Command) bool {
         return switch (self) {
-            .models, .embed, .rerank, .update, .version, .help => false,
+            .index, .models, .embed, .rerank, .update, .version, .help => false,
             else => true,
         };
     }
@@ -128,6 +130,7 @@ pub const Command = enum {
             .schema => "Show inferred schema",
             .count => "Show node/edge counts",
             .metrics => "Export engine observability metrics and consumer lag",
+            .index => "Incrementally index a directory, repo, or Markdown vault into a knowledge graph",
             .mcp => "Run Model Context Protocol (MCP) server over stdio",
             .studio => "Launch local visual graph and query inspector in a browser",
             .models => "List or pull local GGUF embedding and reranker models",
@@ -324,6 +327,12 @@ pub const Args = struct {
     host: []const u8 = "127.0.0.1",
     open_browser: bool = false,
     embed_model: ?[]const u8 = null,
+    dir_path: ?[]const u8 = null,
+    watch: bool = false,
+    watch_dir: ?[]const u8 = null,
+    use_hash_embed: bool = false,
+    use_local_embed: bool = false,
+    no_prune: bool = false,
 
     // Remaining positional args
     positional: []const []const u8 = &.{},
@@ -479,6 +488,26 @@ pub const Args = struct {
                 } else if (std.mem.eql(u8, arg, "--embed-model") and i + 1 < argv.len) {
                     i += 1;
                     if (argv[i].len > 0) args.embed_model = argv[i];
+                } else if (std.mem.startsWith(u8, arg, "--dir=")) {
+                    const value = arg["--dir=".len..];
+                    if (value.len > 0) args.dir_path = value;
+                } else if (std.mem.eql(u8, arg, "--dir") and i + 1 < argv.len) {
+                    i += 1;
+                    if (argv[i].len > 0) args.dir_path = argv[i];
+                } else if (std.mem.eql(u8, arg, "--watch")) {
+                    args.watch = true;
+                } else if (std.mem.startsWith(u8, arg, "--watch=")) {
+                    const value = arg["--watch=".len..];
+                    if (value.len > 0) {
+                        args.watch = true;
+                        args.watch_dir = value;
+                    }
+                } else if (std.mem.eql(u8, arg, "--hash-embed")) {
+                    args.use_hash_embed = true;
+                } else if (std.mem.eql(u8, arg, "--local-embed")) {
+                    args.use_local_embed = true;
+                } else if (std.mem.eql(u8, arg, "--no-prune")) {
+                    args.no_prune = true;
                 } else if (std.mem.startsWith(u8, arg, "--at=")) {
                     args.at_ms = parseTimestamp(arg["--at=".len..]) orelse {
                         return error.InvalidTimestamp;
@@ -535,7 +564,7 @@ pub const Args = struct {
         {
             return error.VectorOptionWithoutEnableVector;
         }
-        if (args.interval_set and !args.follow) return error.IntervalWithoutFollow;
+        if (args.interval_set and !args.follow and !args.watch and args.watch_dir == null) return error.IntervalWithoutFollow;
         if (args.apply and !args.upgrade_id_keys) return error.ApplyWithoutUpgradeIdKeys;
         if (args.prometheus_format and args.command != null and args.command.? != .metrics) {
             return error.InvalidFormat;

@@ -3182,3 +3182,70 @@ func (db *DB) ClearSlowQueries() error {
 	}
 	return errorFromCode(ErrorCode(C.lattice_database_clear_slow_queries(db.ptr)))
 }
+
+type IndexOptions struct {
+	MaxFileBytes        uint64
+	ChunkMaxChars       uint64
+	EmbedModel          string
+	HashEmbedDims       uint16
+	DisablePruneDeleted bool
+	DisableGitignore    bool
+	UseHashEmbed        bool
+	UseLocalEmbed       bool
+}
+
+type IndexStats struct {
+	FilesScanned       uint64
+	FilesAdded         uint64
+	FilesUpdated       uint64
+	FilesUnchanged     uint64
+	FilesDeleted       uint64
+	FilesSkipped       uint64
+	SectionsCreated    uint64
+	SymbolsCreated     uint64
+	LinksCreated       uint64
+	EmbeddingsComputed uint64
+	DurationNS         uint64
+}
+
+func (db *DB) IndexDirectory(dirPath string, opts IndexOptions) (IndexStats, error) {
+	if db == nil || db.ptr == nil {
+		return IndexStats{}, &Error{Code: ErrorInvalidArg, Message: "database is closed"}
+	}
+	cDir := C.CString(dirPath)
+	defer C.free(unsafe.Pointer(cDir))
+
+	var cOpts C.lattice_index_options
+	cOpts.struct_size = C.size_t(unsafe.Sizeof(cOpts))
+	cOpts.max_file_bytes = C.size_t(opts.MaxFileBytes)
+	cOpts.chunk_max_chars = C.size_t(opts.ChunkMaxChars)
+	cOpts.hash_embed_dims = C.uint16_t(opts.HashEmbedDims)
+	cOpts.disable_prune_deleted = C.bool(opts.DisablePruneDeleted)
+	cOpts.disable_gitignore = C.bool(opts.DisableGitignore)
+	cOpts.use_hash_embed = C.bool(opts.UseHashEmbed)
+	cOpts.use_local_embed = C.bool(opts.UseLocalEmbed || opts.EmbedModel != "")
+	if opts.EmbedModel != "" {
+		cModel := C.CString(opts.EmbedModel)
+		defer C.free(unsafe.Pointer(cModel))
+		cOpts.embed_model = cModel
+	}
+
+	var cStats C.lattice_index_stats
+	rc := C.lattice_index_directory(db.ptr, cDir, &cOpts, &cStats)
+	if err := errorFromCode(ErrorCode(rc)); err != nil {
+		return IndexStats{}, err
+	}
+	return IndexStats{
+		FilesScanned:       uint64(cStats.files_scanned),
+		FilesAdded:         uint64(cStats.files_added),
+		FilesUpdated:       uint64(cStats.files_updated),
+		FilesUnchanged:     uint64(cStats.files_unchanged),
+		FilesDeleted:       uint64(cStats.files_deleted),
+		FilesSkipped:       uint64(cStats.files_skipped),
+		SectionsCreated:    uint64(cStats.sections_created),
+		SymbolsCreated:     uint64(cStats.symbols_created),
+		LinksCreated:       uint64(cStats.links_created),
+		EmbeddingsComputed: uint64(cStats.embeddings_computed),
+		DurationNS:         uint64(cStats.duration_ns),
+	}, nil
+}

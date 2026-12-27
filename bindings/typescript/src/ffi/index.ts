@@ -38,6 +38,8 @@ import type {
   ResolveEntityOptions,
   ResolveEntityResult,
   StreamRecord,
+  IndexOptions,
+  IndexStats,
 } from '../types';
 
 export {
@@ -3581,6 +3583,47 @@ export class LatticeFFI {
       nodeId: BigInt((rawOut.node_id as bigint | number | undefined) ?? 0n),
       matchKind: kindMap[matchCode] ?? 'none',
       confidence: Number(rawOut.confidence ?? 0),
+    };
+  }
+
+  indexDirectory(db: DatabaseHandle, dirPath: string, options: IndexOptions = {}): IndexStats {
+    if (!this.bindings.lattice_index_directory) {
+      throw new LatticeError(
+        'the native library does not support indexDirectory',
+        LatticeErrorCode.Unsupported
+      );
+    }
+
+    const wantLocal = Boolean(
+      options.useLocalEmbed || (options.embedModel && options.embedModel.length > 0)
+    );
+    const cOpts = {
+      struct_size: koffi.sizeof('lattice_index_options'),
+      max_file_bytes: options.maxFileBytes ?? 0,
+      chunk_max_chars: options.chunkMaxChars ?? 0,
+      embed_model: options.embedModel ?? null,
+      hash_embed_dims: options.hashEmbedDims ?? 0,
+      disable_prune_deleted: options.pruneDeleted === false,
+      disable_gitignore: options.respectGitignore === false,
+      use_hash_embed: Boolean(options.useHashEmbed),
+      use_local_embed: wantLocal,
+    };
+
+    const rawOut: Record<string, unknown> = {};
+    this.checkError(this.bindings.lattice_index_directory(db, dirPath, cOpts, rawOut));
+
+    return {
+      filesScanned: Number(rawOut.files_scanned ?? 0),
+      filesAdded: Number(rawOut.files_added ?? 0),
+      filesUpdated: Number(rawOut.files_updated ?? 0),
+      filesUnchanged: Number(rawOut.files_unchanged ?? 0),
+      filesDeleted: Number(rawOut.files_deleted ?? 0),
+      filesSkipped: Number(rawOut.files_skipped ?? 0),
+      sectionsCreated: Number(rawOut.sections_created ?? 0),
+      symbolsCreated: Number(rawOut.symbols_created ?? 0),
+      linksCreated: Number(rawOut.links_created ?? 0),
+      embeddingsComputed: Number(rawOut.embeddings_computed ?? 0),
+      durationNs: Number(rawOut.duration_ns ?? 0),
     };
   }
 }

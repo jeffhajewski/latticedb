@@ -912,6 +912,44 @@ func (db *DB) ClearSlowQueries() error {
 	return wrapError(db.raw.ClearSlowQueries())
 }
 
+// IndexDirectory incrementally indexes a local directory, codebase, or Markdown
+// vault into the database knowledge graph (:Document, :Section, :Symbol).
+func (db *DB) IndexDirectory(dirPath string, opts ...IndexOptions) (IndexStats, error) {
+	if db == nil || db.raw == nil {
+		return IndexStats{}, ErrDatabaseClosed
+	}
+	var opt IndexOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	raw, err := db.raw.IndexDirectory(dirPath, cgobridge.IndexOptions{
+		MaxFileBytes:        opt.MaxFileBytes,
+		ChunkMaxChars:       opt.ChunkMaxChars,
+		EmbedModel:          opt.EmbedModel,
+		HashEmbedDims:       opt.HashEmbedDims,
+		DisablePruneDeleted: opt.DisablePruneDeleted,
+		DisableGitignore:    opt.DisableGitignore,
+		UseHashEmbed:        opt.UseHashEmbed,
+		UseLocalEmbed:       opt.UseLocalEmbed,
+	})
+	if err != nil {
+		return IndexStats{}, wrapError(err)
+	}
+	return IndexStats{
+		FilesScanned:       raw.FilesScanned,
+		FilesAdded:         raw.FilesAdded,
+		FilesUpdated:       raw.FilesUpdated,
+		FilesUnchanged:     raw.FilesUnchanged,
+		FilesDeleted:       raw.FilesDeleted,
+		FilesSkipped:       raw.FilesSkipped,
+		SectionsCreated:    raw.SectionsCreated,
+		SymbolsCreated:     raw.SymbolsCreated,
+		LinksCreated:       raw.LinksCreated,
+		EmbeddingsComputed: raw.EmbeddingsComputed,
+		DurationNS:         raw.DurationNS,
+	}, nil
+}
+
 func toCGOContextOptions(opts ContextOptions) cgobridge.ContextOptions {
 	seeds := make([]uint64, len(opts.Seeds))
 	for i, id := range opts.Seeds {

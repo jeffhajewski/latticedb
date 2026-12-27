@@ -83,6 +83,8 @@ export {
   EntityMatchKind,
   ResolveEntityOptions,
   ResolveEntityResult,
+  IndexOptions,
+  IndexStats,
 } from './types';
 import {
   hashEmbed as embeddingHashEmbed,

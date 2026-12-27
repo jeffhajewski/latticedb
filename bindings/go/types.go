@@ -428,3 +428,28 @@ type GraphDiff struct {
 	EdgesModified []map[string]any `json:"edges_modified"`
 	EdgesDeleted  []map[string]any `json:"edges_deleted"`
 }
+
+type IndexOptions struct {
+	MaxFileBytes        uint64
+	ChunkMaxChars       uint64
+	EmbedModel          string
+	HashEmbedDims       uint16
+	DisablePruneDeleted bool
+	DisableGitignore    bool
+	UseHashEmbed        bool
+	UseLocalEmbed       bool
+}
+
+type IndexStats struct {
+	FilesScanned       uint64
+	FilesAdded         uint64
+	FilesUpdated       uint64
+	FilesUnchanged     uint64
+	FilesDeleted       uint64
+	FilesSkipped       uint64
+	SectionsCreated    uint64
+	SymbolsCreated     uint64
+	LinksCreated       uint64
+	EmbeddingsComputed uint64
+	DurationNS         uint64
+}

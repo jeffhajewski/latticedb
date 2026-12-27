@@ -306,3 +306,20 @@ class EntityResolutionResult:
     node_id: int
     match_kind: str
     confidence: float
+
+
+@dataclass(frozen=True)
+class IndexStats:
+    """Summary statistics returned by :meth:`Database.index_directory`."""
+
+    files_scanned: int
+    files_added: int
+    files_updated: int
+    files_unchanged: int
+    files_deleted: int
+    files_skipped: int
+    sections_created: int
+    symbols_created: int
+    links_created: int
+    embeddings_computed: int
+    duration_ns: int

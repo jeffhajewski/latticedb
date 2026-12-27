@@ -36,6 +36,7 @@ from latticedb.types import (
     ContextEdge,
     ContextResult,
     EntityResolutionResult,
+    IndexStats,
 )
 from latticedb.embedding import (
     hash_embed as _hash_embed,
@@ -134,6 +135,7 @@ __all__ = [
     "ContextEdge",
     "ContextResult",
     "EntityResolutionResult",
+    "IndexStats",
     # Exceptions
     "LatticeError",
     "LatticeIOError",

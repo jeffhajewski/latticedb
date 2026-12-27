@@ -36,6 +36,7 @@ const apple_accel_mod = lattice.vector.apple_accel;
 const node_mod = lattice.graph.node;
 const context_mod = lattice.graph.context;
 const entity_resolution_mod = lattice.graph.entity_resolution;
+const indexer_mod = lattice.graph.indexer;
 const changefeed_mod = lattice.stream.changefeed;
 const txn_mod = lattice.transaction.manager;
 const Transaction = txn_mod.Transaction;
@@ -579,6 +580,32 @@ pub const lattice_resolve_entity_result = extern struct {
     node_id: lattice_node_id = 0,
     match_kind: lattice_entity_match_kind = .none,
     confidence: f64 = 0.0,
+};
+
+pub const lattice_index_options = extern struct {
+    struct_size: usize = @sizeOf(lattice_index_options),
+    max_file_bytes: usize = 0,
+    chunk_max_chars: usize = 0,
+    embed_model: [*c]const u8 = null,
+    hash_embed_dims: u16 = 0,
+    disable_prune_deleted: bool = false,
+    disable_gitignore: bool = false,
+    use_hash_embed: bool = false,
+    use_local_embed: bool = false,
+};
+
+pub const lattice_index_stats = extern struct {
+    files_scanned: u64 = 0,
+    files_added: u64 = 0,
+    files_updated: u64 = 0,
+    files_unchanged: u64 = 0,
+    files_deleted: u64 = 0,
+    files_skipped: u64 = 0,
+    sections_created: u64 = 0,
+    symbols_created: u64 = 0,
+    links_created: u64 = 0,
+    embeddings_computed: u64 = 0,
+    duration_ns: u64 = 0,
 };
 
 /// Named query parameter for one-shot packed query execution
@@ -6600,6 +6627,62 @@ pub export fn lattice_resolve_entity(
         },
         .confidence = res.confidence,
     };
+    return .ok;
+}
+
+pub export fn lattice_index_directory(
+    db: ?*lattice_database,
+    dir_path: [*c]const u8,
+    options: ?*const lattice_index_options,
+    stats_out: ?*lattice_index_stats,
+) lattice_error {
+    if (stats_out) |out| out.* = .{};
+    const root_dir = cStrToSlice(dir_path) orelse return .err_invalid_arg;
+    if (root_dir.len == 0) return .err_invalid_arg;
+
+    var zig_opts: indexer_mod.IndexOptions = .{};
+    if (options) |opts| {
+        if (opts.struct_size != 0 and opts.struct_size < @sizeOf(lattice_index_options)) {
+            return .err_invalid_arg;
+        }
+        if (opts.max_file_bytes > 0) zig_opts.max_file_bytes = opts.max_file_bytes;
+        if (opts.chunk_max_chars > 0) zig_opts.chunk_max_chars = opts.chunk_max_chars;
+        if (opts.hash_embed_dims > 0) zig_opts.hash_embed_dims = opts.hash_embed_dims;
+        zig_opts.prune_deleted = !opts.disable_prune_deleted;
+        zig_opts.respect_gitignore = !opts.disable_gitignore;
+        zig_opts.use_hash_embed = opts.use_hash_embed;
+        zig_opts.use_local_embed = opts.use_local_embed;
+        if (cStrToSlice(opts.embed_model)) |m| {
+            if (m.len > 0) zig_opts.embed_model = m;
+        }
+    }
+
+    const db_handle = acquireDb(db) orelse return .err_invalid_arg;
+    defer releaseDb(db_handle);
+
+    db_handle.rwlock.lock();
+    defer db_handle.rwlock.unlock();
+    const active = ensureActiveDbLocked(db_handle);
+    if (active != .ok) return active;
+
+    const stats = db_handle.db.indexDirectory(global_allocator, root_dir, zig_opts) catch |err| {
+        return mapDatabaseError(err);
+    };
+    if (stats_out) |out| {
+        out.* = .{
+            .files_scanned = stats.files_scanned,
+            .files_added = stats.files_added,
+            .files_updated = stats.files_updated,
+            .files_unchanged = stats.files_unchanged,
+            .files_deleted = stats.files_deleted,
+            .files_skipped = stats.files_skipped,
+            .sections_created = stats.sections_created,
+            .symbols_created = stats.symbols_created,
+            .links_created = stats.links_created,
+            .embeddings_computed = stats.embeddings_computed,
+            .duration_ns = stats.duration_ns,
+        };
+    }
     return .ok;
 }
 

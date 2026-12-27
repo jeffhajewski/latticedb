@@ -272,6 +272,7 @@ fn runCommand(
         .import => try cmdImport(allocator, stdout, stderr, parsed_args),
         .@"export" => try cmdExport(allocator, stdout, stderr, parsed_args),
         .dump => try cmdDump(allocator, stdout, stderr, parsed_args),
+        .index => try cmdIndex(io, allocator, stdout, stderr, parsed_args),
         .mcp => try cmdMcp(io, allocator, stdout, stderr, parsed_args),
         .studio => try cmdStudio(io, allocator, stdout, stderr, parsed_args),
         .models => try cmdModels(allocator, stdout, stderr, parsed_args),
@@ -2610,6 +2611,37 @@ fn cmdMcp(
     var bg_studio: ?*studio_mod.BackgroundStudio = null;
     defer if (bg_studio) |bg| bg.stop();
 
+    var bg_watcher: ?*BackgroundDirWatcher = null;
+    defer if (bg_watcher) |bw| bw.stop();
+
+    if (parsed_args.watch_dir) |wdir| {
+        if (effective_read_only) {
+            return failCommand(stderr, "Cannot use --watch on a read-only database", .{});
+        }
+        const idx_opts = buildCliIndexOptions(parsed_args);
+        if (db.indexDirectory(allocator, wdir, idx_opts)) |st| {
+            stderr.print(
+                "Indexed '{s}': +{d} added, ~{d} updated, ={d} unchanged, -{d} deleted ({d} sections, {d} symbols, {d} links)\n",
+                .{ wdir, st.files_added, st.files_updated, st.files_unchanged, st.files_deleted, st.sections_created, st.symbols_created, st.links_created },
+            ) catch {};
+            stderr.flush() catch {};
+        } else |err| {
+            return failCommand(stderr, "Failed initial index of '{s}': {s}", .{ wdir, @errorName(err) });
+        }
+
+        const watch_secs: u32 = if (parsed_args.interval_set) parsed_args.interval_secs else 5;
+        bg_watcher = BackgroundDirWatcher.start(
+            allocator,
+            db,
+            wdir,
+            idx_opts,
+            watch_secs,
+            &shared_rwlock,
+        ) catch |err| {
+            return failCommand(stderr, "Failed to start directory watcher for '{s}': {s}", .{ wdir, @errorName(err) });
+        };
+    }
+
     if (parsed_args.studio_enabled) {
         // Log Studio's listening URL to stderr so MCP JSON-RPC frames on stdout remain uncorrupted.
         bg_studio = studio_mod.BackgroundStudio.start(
@@ -2639,7 +2671,7 @@ fn cmdMcp(
     var input = mcp_mod.InputStream.fromIoFile(&file_ctx);
     try mcp_mod.serve(allocator, db, &input, stdout, stderr, .{
         .read_only = effective_read_only,
-        .rwlock = if (bg_studio != null) &shared_rwlock else null,
+        .rwlock = if (bg_studio != null or bg_watcher != null) &shared_rwlock else null,
         .embed_model = parsed_args.embed_model,
     });
 }
@@ -2983,6 +3015,282 @@ fn cmdRerank(
 }
 
 // ============================================
+// Incremental Directory / Repo Graph Indexer
+// ============================================
+
+const BackgroundDirWatcher = struct {
+    allocator: std.mem.Allocator,
+    db: *Database,
+    dir_path: []u8,
+    options: lattice.graph.indexer.IndexOptions,
+    interval_secs: u32,
+    rwlock: *compat.RwLock,
+    stop_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    thread: ?std.Thread = null,
+
+    fn start(
+        allocator: std.mem.Allocator,
+        db: *Database,
+        dir_path: []const u8,
+        options: lattice.graph.indexer.IndexOptions,
+        interval_secs: u32,
+        rwlock: *compat.RwLock,
+    ) !*BackgroundDirWatcher {
+        const self = try allocator.create(BackgroundDirWatcher);
+        errdefer allocator.destroy(self);
+        const dir_copy = try allocator.dupe(u8, dir_path);
+        errdefer allocator.free(dir_copy);
+
+        self.* = .{
+            .allocator = allocator,
+            .db = db,
+            .dir_path = dir_copy,
+            .options = options,
+            .interval_secs = if (interval_secs > 0) interval_secs else 3,
+            .rwlock = rwlock,
+        };
+        self.thread = try std.Thread.spawn(.{}, workerLoop, .{self});
+        return self;
+    }
+
+    fn stop(self: *BackgroundDirWatcher) void {
+        self.stop_flag.store(true, .release);
+        if (self.thread) |t| t.join();
+        self.allocator.free(self.dir_path);
+        self.allocator.destroy(self);
+    }
+
+    fn workerLoop(self: *BackgroundDirWatcher) void {
+        const step_ns: u64 = 100 * std.time.ns_per_ms;
+        const total_steps: u64 = @as(u64, self.interval_secs) * 10;
+        while (!self.stop_flag.load(.acquire)) {
+            var s: u64 = 0;
+            while (s < total_steps and !self.stop_flag.load(.acquire)) : (s += 1) {
+                compat.sleep(step_ns);
+            }
+            if (self.stop_flag.load(.acquire)) break;
+            self.rwlock.lock();
+            _ = self.db.indexDirectory(self.allocator, self.dir_path, self.options) catch {};
+            self.rwlock.unlock();
+        }
+    }
+};
+
+fn buildCliIndexOptions(parsed_args: *const Args) lattice.graph.indexer.IndexOptions {
+    const want_local = parsed_args.use_local_embed or parsed_args.embed_model != null;
+    return .{
+        .prune_deleted = !parsed_args.no_prune,
+        .use_hash_embed = !want_local and parsed_args.use_hash_embed,
+        .use_local_embed = want_local,
+        .embed_model = parsed_args.embed_model,
+    };
+}
+
+fn pathIsExistingDir(path: []const u8) bool {
+    if (@hasDecl(std.Io, "Dir")) {
+        var d = std.Io.Dir.cwd().openDir(compat.io, path, .{}) catch return false;
+        d.close(compat.io);
+        return true;
+    } else {
+        var d = std.fs.cwd().openDir(path, .{}) catch return false;
+        d.close();
+        return true;
+    }
+}
+
+fn resolveIndexCliPaths(parsed_args: *const Args) ?struct { dir: []const u8, db_path: []const u8 } {
+    if (parsed_args.dir_path) |dp| {
+        if (parsed_args.positional.len >= 1) {
+            return .{ .dir = dp, .db_path = parsed_args.positional[0] };
+        }
+        return null;
+    }
+    if (parsed_args.watch_dir) |wd| {
+        if (parsed_args.positional.len >= 1) {
+            return .{ .dir = wd, .db_path = parsed_args.positional[0] };
+        }
+        return null;
+    }
+    if (parsed_args.positional.len >= 2) {
+        const a0 = parsed_args.positional[0];
+        const a1 = parsed_args.positional[1];
+        if (pathIsExistingDir(a0) and !pathIsExistingDir(a1)) {
+            return .{ .dir = a0, .db_path = a1 };
+        }
+        if (pathIsExistingDir(a1) and !pathIsExistingDir(a0)) {
+            return .{ .dir = a1, .db_path = a0 };
+        }
+        return .{ .dir = a0, .db_path = a1 };
+    }
+    return null;
+}
+
+fn writeIndexStatsOutput(
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    format: args_mod.OutputFormat,
+    dir_path: []const u8,
+    db_path: []const u8,
+    stats: lattice.graph.indexer.IndexStats,
+) !void {
+    const ms: f64 = @as(f64, @floatFromInt(stats.duration_ns)) / 1_000_000.0;
+    switch (format) {
+        .json => {
+            var jbuf = mcp_mod.JsonBuf.init(allocator);
+            defer jbuf.deinit();
+            const w = &jbuf;
+            try w.writeAll("{\"directory\":");
+            try mcp_mod.writeJsonString(w, dir_path);
+            try w.writeAll(",\"database\":");
+            try mcp_mod.writeJsonString(w, db_path);
+            try w.print(
+                ",\"files_scanned\":{d},\"files_added\":{d},\"files_updated\":{d},\"files_unchanged\":{d},\"files_deleted\":{d},\"files_skipped\":{d},\"sections_created\":{d},\"symbols_created\":{d},\"links_created\":{d},\"embeddings_computed\":{d},\"duration_ms\":{d:.2}}}\n",
+                .{
+                    stats.files_scanned,
+                    stats.files_added,
+                    stats.files_updated,
+                    stats.files_unchanged,
+                    stats.files_deleted,
+                    stats.files_skipped,
+                    stats.sections_created,
+                    stats.symbols_created,
+                    stats.links_created,
+                    stats.embeddings_computed,
+                    ms,
+                },
+            );
+            try stdout.writeAll(jbuf.list.items);
+        },
+        .csv => {
+            try stdout.writeAll("files_scanned,files_added,files_updated,files_unchanged,files_deleted,files_skipped,sections_created,symbols_created,links_created,embeddings_computed,duration_ms\n");
+            try stdout.print(
+                "{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d:.2}\n",
+                .{
+                    stats.files_scanned,
+                    stats.files_added,
+                    stats.files_updated,
+                    stats.files_unchanged,
+                    stats.files_deleted,
+                    stats.files_skipped,
+                    stats.sections_created,
+                    stats.symbols_created,
+                    stats.links_created,
+                    stats.embeddings_computed,
+                    ms,
+                },
+            );
+        },
+        .table => {
+            try stdout.print("Indexed {s} -> {s} ({d:.1} ms)\n", .{ dir_path, db_path, ms });
+            try stdout.print("  Files:      {d} scanned (+{d} added, ~{d} updated, ={d} unchanged, -{d} deleted, {d} skipped)\n", .{
+                stats.files_scanned,
+                stats.files_added,
+                stats.files_updated,
+                stats.files_unchanged,
+                stats.files_deleted,
+                stats.files_skipped,
+            });
+            try stdout.print("  Graph:      +{d} sections, +{d} symbols, +{d} cross-links", .{
+                stats.sections_created,
+                stats.symbols_created,
+                stats.links_created,
+            });
+            if (stats.embeddings_computed > 0) {
+                try stdout.print(", {d} embeddings\n", .{stats.embeddings_computed});
+            } else {
+                try stdout.writeByte('\n');
+            }
+        },
+    }
+    stdout.flush() catch {};
+}
+
+fn cmdIndex(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    stderr: anytype,
+    parsed_args: *const Args,
+) !void {
+    const resolved = resolveIndexCliPaths(parsed_args) orelse {
+        return failCommand(
+            stderr,
+            "Usage: lattice index <directory> <db_path> [--watch] [--embed-model=<spec>] [--hash-embed] [--studio]",
+            .{},
+        );
+    };
+
+    var opts = openOptions(parsed_args, .read_write);
+    opts.create = true;
+    const db = Database.open(allocator, resolved.db_path, opts) catch |err| {
+        return failOpen(stderr, resolved.db_path, err, parsed_args.enable_vector);
+    };
+    defer db.close();
+    applyAutoCheckpoint(db, parsed_args);
+
+    const idx_opts = buildCliIndexOptions(parsed_args);
+    const initial_stats = db.indexDirectory(allocator, resolved.dir, idx_opts) catch |err| {
+        return failCommand(stderr, "Failed to index directory '{s}': {s}", .{ resolved.dir, @errorName(err) });
+    };
+
+    try writeIndexStatsOutput(allocator, stdout, parsed_args.format, resolved.dir, resolved.db_path, initial_stats);
+
+    const watch_active = parsed_args.watch or parsed_args.follow;
+    if (!watch_active and !parsed_args.studio_enabled) return;
+
+    var shared_rwlock: compat.RwLock = .{};
+    var bg_studio: ?*studio_mod.BackgroundStudio = null;
+    defer if (bg_studio) |bg| bg.stop();
+
+    if (parsed_args.studio_enabled and watch_active) {
+        bg_studio = studio_mod.BackgroundStudio.start(
+            io,
+            allocator,
+            db,
+            stderr,
+            stderr,
+            .{
+                .host = parsed_args.host,
+                .port = parsed_args.studio_port orelse parsed_args.port,
+                .read_only = false,
+                .open_browser = parsed_args.open_browser,
+                .db_path = resolved.db_path,
+                .embed_model = parsed_args.embed_model,
+            },
+            &shared_rwlock,
+        ) catch |err| {
+            return failCommand(stderr, "Failed to start co-hosted Lattice Studio: {s}", .{@errorName(err)});
+        };
+    } else if (parsed_args.studio_enabled) {
+        try studio_mod.serve(io, allocator, db, stdout, stderr, .{
+            .host = parsed_args.host,
+            .port = parsed_args.studio_port orelse parsed_args.port,
+            .read_only = false,
+            .open_browser = parsed_args.open_browser,
+            .db_path = resolved.db_path,
+            .embed_model = parsed_args.embed_model,
+        });
+        return;
+    }
+
+    const watch_secs: u32 = if (parsed_args.interval_set) parsed_args.interval_secs else 3;
+    try stderr.print("Watching '{s}' for changes every {d}s (Ctrl-C to stop)...\n", .{ resolved.dir, watch_secs });
+    stderr.flush() catch {};
+
+    while (true) {
+        compat.sleep(@as(u64, watch_secs) * std.time.ns_per_s);
+        shared_rwlock.lock();
+        const pass_res = db.indexDirectory(allocator, resolved.dir, idx_opts);
+        shared_rwlock.unlock();
+        if (pass_res) |st| {
+            if (st.files_added > 0 or st.files_updated > 0 or st.files_deleted > 0) {
+                try writeIndexStatsOutput(allocator, stdout, parsed_args.format, resolved.dir, resolved.db_path, st);
+            }
+        } else |_| {}
+    }
+}
+
+// ============================================
 // Help and Version
 // ============================================
 
@@ -3026,6 +3334,7 @@ fn printUsage(writer: anytype) void {
         \\    metrics <path>      Export engine metrics (table, json, prometheus)
         \\
         \\  Agents & Studio:
+        \\    index <dir> <path>  Incrementally index a repo or Markdown vault into a graph
         \\    mcp <path>          Run Model Context Protocol (MCP) server over stdio
         \\    studio <path>       Launch local visual inspector in your browser
         \\
@@ -3191,6 +3500,33 @@ fn printCommandHelp(writer: anytype, command: Command) void {
             \\Examples:
             \\  lattice rerank "how does crash recovery work?" "ARIES WAL redo pass" "pasta recipe"
             \\  lattice rerank "graph pagerank" "Forward-Push PPR" "B+Tree split" --format=json
+            \\
+        ) catch {},
+        .index => writer.writeAll(
+            \\Usage: lattice index <directory> <db_path> [options]
+            \\
+            \\Incrementally index a directory, multi-language codebase, or Markdown/Obsidian
+            \\vault into a LatticeDB knowledge graph (:Document, :Section, :Symbol) with
+            \\automatic BM25 full-text indexes, cross-file :LINKS_TO / :IMPORTS / :MENTIONS
+            \\relationships, and optional HNSW vector embeddings.
+            \\
+            \\Unchanged files are skipped in O(1) via SHA-256 content digests.
+            \\
+            \\Options:
+            \\  --embed-model=<spec>  Compute native GGUF embeddings (bge-small, minilm, or .gguf)
+            \\  --local-embed         Enable native GGUF embeddings with the default model
+            \\  --hash-embed          Compute zero-model deterministic hash embeddings
+            \\  --no-prune            Keep Document nodes whose files were deleted on disk
+            \\  --watch               Re-index incrementally on an interval
+            \\  --interval=<seconds>  Polling interval for --watch (default: 3)
+            \\  --studio              Co-host Lattice Studio visual graph inspector
+            \\  --studio-port=<n>     HTTP port for co-hosted Lattice Studio (default: 7474)
+            \\  --open                Open Lattice Studio automatically in your browser
+            \\  --format=<fmt>        Output format: table (default), json, or csv
+            \\
+            \\Examples:
+            \\  lattice index ./docs knowledge.ltdb --hash-embed
+            \\  lattice index ./src repo.ltdb --embed-model=bge-small --watch --studio --open
             \\
         ) catch {},
         .studio => writer.writeAll(
@@ -3807,6 +4143,7 @@ fn runForTest(allocator: std.mem.Allocator, argv: []const []const u8, out: *std.
         .models => try cmdModels(allocator, &out.writer, &err_buf.writer, &parsed),
         .embed => try cmdEmbed(allocator, &out.writer, &err_buf.writer, &parsed),
         .rerank => try cmdRerank(allocator, &out.writer, &err_buf.writer, &parsed),
+        .index => try cmdIndex(compat.io, allocator, &out.writer, &err_buf.writer, &parsed),
         else => unreachable,
     }
 }

@@ -379,3 +379,81 @@ def test_native_rerank_and_temporal_cypher_as_of(tmp_path: Path) -> None:
             )
         )
         assert [r["company"] for r in r_now] == ["NewCorp"]
+
+
+def test_incremental_directory_indexer(tmp_path: Path) -> None:
+    repo = tmp_path / "vault"
+    (repo / "notes").mkdir(parents=True)
+    (repo / "pkg").mkdir(parents=True)
+
+    (repo / "notes" / "guide.md").write_text(
+        "---\ntitle: Query Guide\ntags: [cypher, rag]\n---\n"
+        "# Guide\nUses `run_pipeline` and links to [[roadmap]].\n",
+        encoding="utf-8",
+    )
+    (repo / "notes" / "roadmap.md").write_text(
+        "# Roadmap\nIncremental graph indexing and temporal queries.\n",
+        encoding="utf-8",
+    )
+    (repo / "pkg" / "engine.py").write_text(
+        "from .helpers import format_node\n\n"
+        "def run_pipeline(query: str) -> str:\n"
+        "    return format_node(query)\n",
+        encoding="utf-8",
+    )
+    (repo / "pkg" / "helpers.py").write_text(
+        "def format_node(name: str) -> str:\n    return name.strip()\n",
+        encoding="utf-8",
+    )
+
+    with latticedb.Database(tmp_path / "indexed.ltdb", create=True) as db:
+        st1 = db.index_directory(repo, use_hash_embed=True, hash_embed_dims=64)
+        assert st1.files_added == 4
+        assert st1.files_unchanged == 0
+        assert st1.symbols_created == 2
+        assert st1.embeddings_computed == st1.sections_created
+
+        # Verify Python relative import edge & Markdown WikiLink + backtick symbol mention
+        imp = list(
+            db.query(
+                "MATCH (:Document {path: 'pkg/engine.py'})-[:IMPORTS]->(d:Document) "
+                "RETURN d.path AS p"
+            )
+        )
+        assert [r["p"] for r in imp] == ["pkg/helpers.py"]
+
+        men = list(
+            db.query(
+                "MATCH (:Document {path: 'notes/guide.md'})-[:HAS_SECTION]->(:Section)"
+                "-[:MENTIONS]->(s:Symbol) RETURN s.name AS name"
+            )
+        )
+        assert [r["name"] for r in men] == ["run_pipeline"]
+
+        # Unchanged pass skips all 4 files
+        st2 = db.index_directory(repo, use_hash_embed=True, hash_embed_dims=64)
+        assert st2.files_unchanged == 4
+        assert st2.files_added == 0
+        assert st2.files_updated == 0
+
+        # Modify roadmap.md and delete helpers.py
+        (repo / "notes" / "roadmap.md").write_text(
+            "# Roadmap Updated\nWebAssembly playground shipped.\n",
+            encoding="utf-8",
+        )
+        (repo / "pkg" / "helpers.py").unlink()
+
+        st3 = db.index_directory(repo, use_hash_embed=True, hash_embed_dims=64)
+        assert st3.files_updated == 1
+        assert st3.files_deleted == 1
+        assert st3.files_unchanged == 2
+
+        ctx = db.retrieve_context(
+            "WebAssembly playground",
+            fts_label="Section",
+            fts_property="text",
+            use_hash_embed=True,
+            vector_label="Section",
+            vector_property="embedding",
+        )
+        assert len(ctx.nodes) >= 1

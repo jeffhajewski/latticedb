@@ -330,6 +330,73 @@ describeIfLib('LocalEmbedder, AgentMemoryToolkit, and SnapshotSession', () => {
       await db.close();
     }
   });
+
+  it('incrementally indexes a Markdown + TypeScript directory into a knowledge graph', async () => {
+    const repoDir = path.join(tmpDir, 'sample_repo');
+    fs.mkdirSync(path.join(repoDir, 'docs'), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, 'src'), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(repoDir, 'docs', 'overview.md'),
+      '# System Overview\nConnects `GraphPlanner` with [[design]].\n'
+    );
+    fs.writeFileSync(
+      path.join(repoDir, 'docs', 'design.md'),
+      '# Design Notes\nPersonalized PageRank over code and docs.\n'
+    );
+    fs.writeFileSync(
+      path.join(repoDir, 'src', 'planner.ts'),
+      "import { formatPlan } from './explain.js';\n\nexport class GraphPlanner {\n  run(): string { return formatPlan(); }\n}\n"
+    );
+    fs.writeFileSync(
+      path.join(repoDir, 'src', 'explain.ts'),
+      "export function formatPlan(): string {\n  return 'ok';\n}\n"
+    );
+
+    const db = new Database(path.join(tmpDir, 'repo_index.ltdb'), { create: true });
+    await db.open();
+    try {
+      const st1 = await db.indexDirectory(repoDir, {
+        useHashEmbed: true,
+        hashEmbedDims: 64,
+      });
+      expect(st1.filesAdded).toBe(4);
+      expect(st1.filesUnchanged).toBe(0);
+      expect(st1.symbolsCreated).toBe(2);
+      expect(st1.embeddingsComputed).toBe(st1.sectionsCreated);
+
+      // TypeScript ESM `.js` import resolves to `.ts` target file!
+      const imp = await db.query(
+        "MATCH (:Document {path: 'src/planner.ts'})-[:IMPORTS]->(d:Document) RETURN d.path AS p"
+      );
+      expect(imp.rows.map((r) => r.p)).toEqual(['src/explain.ts']);
+
+      // Second pass skips unchanged files
+      const st2 = await db.indexDirectory(repoDir, {
+        useHashEmbed: true,
+        hashEmbedDims: 64,
+      });
+      expect(st2.filesUnchanged).toBe(4);
+      expect(st2.filesAdded).toBe(0);
+
+      // Modify design.md and delete explain.ts
+      fs.writeFileSync(
+        path.join(repoDir, 'docs', 'design.md'),
+        '# Design Notes v2\nCross-encoder reranking added.\n'
+      );
+      fs.unlinkSync(path.join(repoDir, 'src', 'explain.ts'));
+
+      const st3 = await db.indexDirectory(repoDir, {
+        useHashEmbed: true,
+        hashEmbedDims: 64,
+      });
+      expect(st3.filesUpdated).toBe(1);
+      expect(st3.filesDeleted).toBe(1);
+      expect(st3.filesUnchanged).toBe(2);
+    } finally {
+      await db.close();
+    }
+  });
 });
 
 function writeSyntheticBertGguf(destPath: string): void {

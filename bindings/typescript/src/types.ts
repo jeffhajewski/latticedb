@@ -519,3 +519,42 @@ export interface EmbeddingConfig {
   /** Request timeout in milliseconds (0 = default 30s) */
   timeoutMs?: number;
 }
+
+/**
+ * Options for incremental directory, codebase, and Markdown vault indexing.
+ */
+export interface IndexOptions {
+  /** Skip files exceeding this byte count (0 / undefined = default 2 MiB) */
+  maxFileBytes?: number;
+  /** Target maximum character count per Section chunk (0 / undefined = default 1600) */
+  chunkMaxChars?: number;
+  /** Prune Document/Section/Symbol nodes deleted on disk (default: true) */
+  pruneDeleted?: boolean;
+  /** Respect root .gitignore patterns if present (default: true) */
+  respectGitignore?: boolean;
+  /** Compute zero-model deterministic hash embeddings on Section(embedding) */
+  useHashEmbed?: boolean;
+  /** Compute native local GGUF embeddings on Section(embedding) */
+  useLocalEmbed?: boolean;
+  /** Model alias ('bge-small', 'minilm'), 'hf://...', or local '.gguf' path */
+  embedModel?: string;
+  /** Hash embedding dimensions when useHashEmbed is true (default: 128) */
+  hashEmbedDims?: number;
+}
+
+/**
+ * Summary statistics returned by {@link Database.indexDirectory}.
+ */
+export interface IndexStats {
+  filesScanned: number;
+  filesAdded: number;
+  filesUpdated: number;
+  filesUnchanged: number;
+  filesDeleted: number;
+  filesSkipped: number;
+  sectionsCreated: number;
+  symbolsCreated: number;
+  linksCreated: number;
+  embeddingsComputed: number;
+  durationNs: number;
+}

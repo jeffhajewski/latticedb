@@ -919,6 +919,11 @@ fn handleToolsList(
         try w.writeAll(
             \\,{"name":"lattice_forget","description":"Invalidate a memory node temporally (sets valid_to so history remains auditable) or permanently detach-delete it when hard_delete is true.","inputSchema":{"type":"object","properties":{"node_id":{"type":"integer","description":"Target node ID"},"hard_delete":{"type":"boolean","description":"Permanently detach-delete node and its edges instead of setting valid_to (default false)"},"valid_to":{"type":"integer","description":"Optional Unix ms invalidation timestamp (default now)"}},"required":["node_id"]}}
         );
+
+        // 8. lattice_index_directory
+        try w.writeAll(
+            \\,{"name":"lattice_index_directory","description":"Incrementally index a local directory, codebase, or Markdown/Obsidian vault into LatticeDB (:Document, :Section, :Symbol with :HAS_SECTION, :NEXT_SECTION, :DEFINES, :DEFINED_IN, :LINKS_TO, :IMPORTS, and :MENTIONS edges, plus automatic BM25 and optional HNSW vector indexes). Unchanged files are skipped in O(1) via SHA-256 digests.","inputSchema":{"type":"object","properties":{"dir":{"type":"string","description":"Directory path on disk to index"},"use_local_embed":{"type":"boolean","description":"Compute native local GGUF embeddings on Section(embedding)"},"embed_model":{"type":"string","description":"Optional GGUF embedding model alias or file path"},"use_hash_embed":{"type":"boolean","description":"Compute zero-model deterministic hash embeddings on Section(embedding)"},"prune_deleted":{"type":"boolean","description":"Remove stale Document/Section/Symbol nodes deleted on disk (default true)"}},"required":["dir"]}}
+        );
     }
 
     try w.writeAll("]}");
@@ -981,6 +986,11 @@ fn handleToolsCall(
         lockExclusive(options.rwlock);
         defer unlockExclusive(options.rwlock);
         return try toolForget(allocator, db, id_val, args_val);
+    } else if (std.mem.eql(u8, tool_name, "lattice_index_directory")) {
+        if (options.read_only) return try buildToolTextResult(allocator, id_val, "Database is opened read-only", true);
+        lockExclusive(options.rwlock);
+        defer unlockExclusive(options.rwlock);
+        return try toolIndexDirectory(allocator, db, id_val, args_val, options);
     } else {
         return try buildJsonRpcError(allocator, id_val, -32602, "Unknown tool name");
     }
@@ -1819,6 +1829,59 @@ fn toolRerank(
         try w.writeByte('}');
     }
     try w.writeAll("]}");
+    return try buildToolTextResult(allocator, id_val, out.list.items, false);
+}
+
+fn toolIndexDirectory(
+    allocator: Allocator,
+    db: *Database,
+    id_val: std.json.Value,
+    args_opt: ?std.json.ObjectMap,
+    options: ServeOptions,
+) ![]u8 {
+    const args = args_opt orelse return try buildToolTextResult(allocator, id_val, "Missing arguments: dir is required", true);
+    const dir_val = args.get("dir") orelse return try buildToolTextResult(allocator, id_val, "Missing required argument 'dir'", true);
+    if (dir_val != .string or dir_val.string.len == 0) {
+        return try buildToolTextResult(allocator, id_val, "'dir' must be a non-empty string", true);
+    }
+
+    const use_local = if (args.get("use_local_embed")) |v| (if (v == .bool) v.bool else false) else false;
+    const use_hash = if (args.get("use_hash_embed")) |v| (if (v == .bool) v.bool else false) else false;
+    const prune = if (args.get("prune_deleted")) |v| (if (v == .bool) v.bool else true) else true;
+    const model_opt: ?[]const u8 = if (args.get("embed_model")) |mv|
+        (if (mv == .string and mv.string.len > 0) mv.string else options.embed_model)
+    else
+        options.embed_model;
+
+    const stats = db.indexDirectory(allocator, dir_val.string, .{
+        .prune_deleted = prune,
+        .use_hash_embed = use_hash,
+        .use_local_embed = use_local or (args.get("embed_model") != null),
+        .embed_model = if (use_local or args.get("embed_model") != null) model_opt else null,
+    }) catch |err| {
+        return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+    };
+
+    var out = JsonBuf.init(allocator);
+    const w = &out;
+    try w.writeAll("{\"dir\":");
+    try writeJsonString(w, dir_val.string);
+    try w.print(
+        ",\"files_scanned\":{d},\"files_added\":{d},\"files_updated\":{d},\"files_unchanged\":{d},\"files_deleted\":{d},\"files_skipped\":{d},\"sections_created\":{d},\"symbols_created\":{d},\"links_created\":{d},\"embeddings_computed\":{d},\"duration_ms\":{d:.2}}}",
+        .{
+            stats.files_scanned,
+            stats.files_added,
+            stats.files_updated,
+            stats.files_unchanged,
+            stats.files_deleted,
+            stats.files_skipped,
+            stats.sections_created,
+            stats.symbols_created,
+            stats.links_created,
+            stats.embeddings_computed,
+            @as(f64, @floatFromInt(stats.duration_ns)) / 1_000_000.0,
+        },
+    );
     return try buildToolTextResult(allocator, id_val, out.list.items, false);
 }
 

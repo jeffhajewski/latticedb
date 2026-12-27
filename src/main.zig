@@ -122,6 +122,7 @@ pub const graph = struct {
     pub const context = @import("graph/context.zig");
     pub const diff = @import("graph/diff.zig");
     pub const entity_resolution = @import("graph/entity_resolution.zig");
+    pub const indexer = @import("graph/indexer.zig");
 };
 
 // Embedded CLI runner (also exported via lattice_cli_run for package CLIs)
@@ -227,6 +228,7 @@ comptime {
     _ = &c_api.lattice_retrieve_context_v3;
     _ = &c_api.lattice_retrieve_context_txn_v3;
     _ = &c_api.lattice_resolve_entity;
+    _ = &c_api.lattice_index_directory;
     _ = &c_api.lattice_context_result_node_count;
     _ = &c_api.lattice_context_result_get_node;
     _ = &c_api.lattice_context_result_edge_count;

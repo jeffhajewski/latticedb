@@ -191,6 +191,38 @@ const LatticeResolveEntityResult = defineNamedType(
   })
 );
 
+const LatticeIndexOptions = defineNamedType(
+  'lattice_index_options',
+  () => koffi.struct('lattice_index_options', {
+    struct_size: 'uintptr_t',
+    max_file_bytes: 'uintptr_t',
+    chunk_max_chars: 'uintptr_t',
+    embed_model: 'const char*',
+    hash_embed_dims: 'uint16',
+    disable_prune_deleted: 'bool',
+    disable_gitignore: 'bool',
+    use_hash_embed: 'bool',
+    use_local_embed: 'bool',
+  })
+);
+
+const LatticeIndexStats = defineNamedType(
+  'lattice_index_stats',
+  () => koffi.struct('lattice_index_stats', {
+    files_scanned: 'uint64',
+    files_added: 'uint64',
+    files_updated: 'uint64',
+    files_unchanged: 'uint64',
+    files_deleted: 'uint64',
+    files_skipped: 'uint64',
+    sections_created: 'uint64',
+    symbols_created: 'uint64',
+    links_created: 'uint64',
+    embeddings_computed: 'uint64',
+    duration_ns: 'uint64',
+  })
+);
+
 // Define struct for embedding config
 const LatticeEmbeddingConfig = defineNamedType('lattice_embedding_config', () => koffi.struct('lattice_embedding_config', {
   endpoint: 'const char*',
@@ -1102,6 +1134,12 @@ export interface LatticeBindings {
     options: unknown,
     result_out: Record<string, unknown>
   ) => number;
+  lattice_index_directory?: (
+    db: unknown,
+    dir_path: string,
+    options: unknown,
+    stats_out: Record<string, unknown>
+  ) => number;
   lattice_context_result_node_count?: (result: unknown) => number;
   lattice_context_result_get_node?: (
     result: unknown,
@@ -1260,6 +1298,8 @@ function createBindings(): LatticeBindings {
   const ContextOptionsV3Ptr = koffi.pointer(LatticeContextOptionsV3);
   const ResolveEntityOptionsPtr = koffi.pointer(LatticeResolveEntityOptions);
   const ResolveEntityResultPtr = koffi.pointer(LatticeResolveEntityResult);
+  const IndexOptionsPtr = koffi.pointer(LatticeIndexOptions);
+  const IndexStatsPtr = koffi.pointer(LatticeIndexStats);
 
   return {
     // Database operations
@@ -2061,6 +2101,12 @@ function createBindings(): LatticeBindings {
       TxnPtr,
       ResolveEntityOptionsPtr,
       koffi.out(ResolveEntityResultPtr),
+    ]),
+    lattice_index_directory: tryOptionalFunc(lib, 'lattice_index_directory', 'int', [
+      DatabasePtr,
+      'str',
+      IndexOptionsPtr,
+      koffi.out(IndexStatsPtr),
     ]),
     lattice_context_result_node_count: tryOptionalFunc(
       lib,

@@ -43,6 +43,8 @@ from latticedb._bindings import (
     LATTICE_CHECKPOINT_TRUNCATE,
     LatticeBackupStats,
     LatticeCheckpointStats,
+    LatticeIndexOptions,
+    LatticeIndexStats,
     LatticeMergeStats,
     LATTICE_OK,
     LATTICE_ERROR_IO,
@@ -65,6 +67,7 @@ from latticedb.types import (
     ChangefeedStatus,
     CheckpointStats,
     ContextResult,
+    IndexStats,
     MergeStats,
     PprNode,
     QueryResult,
@@ -1804,6 +1807,65 @@ class Database:
             use_local_rerank=use_local_rerank,
             rerank_model=rerank_model,
             rerank_property=rerank_property,
+        )
+
+    def index_directory(
+        self,
+        directory: Union[str, Path],
+        *,
+        max_file_bytes: int = 0,
+        chunk_max_chars: int = 0,
+        prune_deleted: bool = True,
+        respect_gitignore: bool = True,
+        use_hash_embed: bool = False,
+        use_local_embed: bool = False,
+        embed_model: Optional[str] = None,
+        hash_embed_dims: int = 0,
+    ) -> IndexStats:
+        """Incrementally index a directory, codebase, or Markdown vault into the graph."""
+        if self._handle is None:
+            raise RuntimeError("Database is not open")
+        lib = get_lib()
+        if not getattr(lib, "_has_index_directory", False):
+            raise LatticeUnsupportedError(
+                "lattice_index_directory is not available in the native library",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+
+        dir_bytes = str(directory).encode("utf-8")
+        model_bytes = embed_model.encode("utf-8") if embed_model else None
+
+        opts = LatticeIndexOptions(
+            struct_size=ctypes.sizeof(LatticeIndexOptions),
+            max_file_bytes=max(0, int(max_file_bytes)),
+            chunk_max_chars=max(0, int(chunk_max_chars)),
+            embed_model=model_bytes,
+            hash_embed_dims=max(0, int(hash_embed_dims)),
+            disable_prune_deleted=not prune_deleted,
+            disable_gitignore=not respect_gitignore,
+            use_hash_embed=bool(use_hash_embed),
+            use_local_embed=bool(use_local_embed or bool(embed_model)),
+        )
+        raw_stats = LatticeIndexStats()
+        code = lib._lib.lattice_index_directory(
+            self._handle,
+            dir_bytes,
+            byref(opts),
+            byref(raw_stats),
+        )
+        check_error(code)
+        return IndexStats(
+            files_scanned=int(raw_stats.files_scanned),
+            files_added=int(raw_stats.files_added),
+            files_updated=int(raw_stats.files_updated),
+            files_unchanged=int(raw_stats.files_unchanged),
+            files_deleted=int(raw_stats.files_deleted),
+            files_skipped=int(raw_stats.files_skipped),
+            sections_created=int(raw_stats.sections_created),
+            symbols_created=int(raw_stats.symbols_created),
+            links_created=int(raw_stats.links_created),
+            embeddings_computed=int(raw_stats.embeddings_computed),
+            duration_ns=int(raw_stats.duration_ns),
         )
 
 

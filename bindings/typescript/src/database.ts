@@ -22,6 +22,8 @@ import {
   PprNode,
   ContextOptions,
   ContextResult,
+  IndexOptions,
+  IndexStats,
 } from './types';
 import {
   getFFI,
@@ -828,6 +830,14 @@ export class Database {
   async retrieveContext(options: ContextOptions = {}): Promise<ContextResult> {
     this.ensureOpen();
     return this.ffi!.retrieveContext(this.dbHandle!, false, options);
+  }
+
+  /**
+   * Incrementally index a directory, codebase, or Markdown vault into the graph.
+   */
+  async indexDirectory(dirPath: string, options: IndexOptions = {}): Promise<IndexStats> {
+    this.ensureOpen();
+    return this.ffi!.indexDirectory(this.dbHandle!, dirPath, options);
   }
 
   /**

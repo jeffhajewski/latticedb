@@ -746,6 +746,36 @@ class LatticeResolveEntityResult(Structure):
         ("confidence", c_double),
     ]
 
+
+class LatticeIndexOptions(Structure):
+    _fields_ = [
+        ("struct_size", c_size_t),
+        ("max_file_bytes", c_size_t),
+        ("chunk_max_chars", c_size_t),
+        ("embed_model", c_char_p),
+        ("hash_embed_dims", c_uint16),
+        ("disable_prune_deleted", c_bool),
+        ("disable_gitignore", c_bool),
+        ("use_hash_embed", c_bool),
+        ("use_local_embed", c_bool),
+    ]
+
+
+class LatticeIndexStats(Structure):
+    _fields_ = [
+        ("files_scanned", c_uint64),
+        ("files_added", c_uint64),
+        ("files_updated", c_uint64),
+        ("files_unchanged", c_uint64),
+        ("files_deleted", c_uint64),
+        ("files_skipped", c_uint64),
+        ("sections_created", c_uint64),
+        ("symbols_created", c_uint64),
+        ("links_created", c_uint64),
+        ("embeddings_computed", c_uint64),
+        ("duration_ns", c_uint64),
+    ]
+
 LATTICE_PACKED_RESULT_MAGIC = 0x4C505231
 LATTICE_PACKED_RESULT_VERSION = 1
 
@@ -809,6 +839,7 @@ class LatticeLib:
         self._has_cli_run = hasattr(self._lib, "lattice_cli_run")
         self._has_local_embed = hasattr(self._lib, "lattice_local_embed")
         self._has_local_rerank = hasattr(self._lib, "lattice_local_rerank")
+        self._has_index_directory = hasattr(self._lib, "lattice_index_directory")
         self._setup_functions()
 
     def _setup_functions(self) -> None:
@@ -1980,6 +2011,15 @@ class LatticeLib:
                 POINTER(ctypes.c_float),
             ]
             self._lib.lattice_local_rerank.restype = c_int
+
+        if self._has_index_directory:
+            self._lib.lattice_index_directory.argtypes = [
+                LatticeDatabase,
+                c_char_p,
+                POINTER(LatticeIndexOptions),
+                POINTER(LatticeIndexStats),
+            ]
+            self._lib.lattice_index_directory.restype = c_int
 
 
 # Global library instance (lazy loaded)

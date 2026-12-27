@@ -69,6 +69,7 @@ pub const CompactStats = page_manager.TruncateStats;
 const context_mod = lattice.graph.context;
 const diff_mod = lattice.graph.diff;
 const entity_resolution_mod = lattice.graph.entity_resolution;
+const indexer_mod = lattice.graph.indexer;
 
 /// What a backup did.
 pub const BackupStats = struct {
@@ -12761,6 +12762,17 @@ pub const Database = struct {
         options: entity_resolution_mod.ResolveEntityOptions,
     ) DatabaseError!entity_resolution_mod.ResolveEntityResult {
         return entity_resolution_mod.resolveEntityInTxn(allocator, self, txn, options);
+    }
+
+    /// Incrementally index a directory of Markdown/text notes and source code
+    /// into a unified LatticeDB knowledge graph (`:Document`, `:Section`, `:Symbol`).
+    pub fn indexDirectory(
+        self: *Self,
+        allocator: Allocator,
+        root_dir: []const u8,
+        options: indexer_mod.IndexOptions,
+    ) DatabaseError!indexer_mod.IndexStats {
+        return indexer_mod.indexDirectory(allocator, self, root_dir, options);
     }
 
     /// A query parsed and analysed once, held for repeated execution.

@@ -1,6 +1,8 @@
 package latticedb_test
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -68,5 +70,41 @@ func TestDeprecatedEmbeddingCompatibilityAliases(t *testing.T) {
 	}
 	if len(emptyScores) != 0 {
 		t.Fatalf("expected 0 scores, got %d", len(emptyScores))
+	}
+}
+
+func TestIndexDirectory(t *testing.T) {
+	tmp := t.TempDir()
+	vault := filepath.Join(tmp, "vault")
+	if err := os.MkdirAll(filepath.Join(vault, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vault, "README.md"), []byte("# Indexer\nUses `RunPipeline`.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vault, "src", "pipe.go"), []byte("package src\n\nfunc RunPipeline() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := latticedb.Open(filepath.Join(tmp, "idx.ltdb"), latticedb.OpenOptions{Create: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	st1, err := db.IndexDirectory(vault, latticedb.IndexOptions{UseHashEmbed: true, HashEmbedDims: 64})
+	if err != nil {
+		t.Fatalf("IndexDirectory pass 1: %v", err)
+	}
+	if st1.FilesAdded != 2 || st1.SymbolsCreated != 1 {
+		t.Fatalf("unexpected pass 1 stats: %+v", st1)
+	}
+
+	st2, err := db.IndexDirectory(vault, latticedb.IndexOptions{UseHashEmbed: true, HashEmbedDims: 64})
+	if err != nil {
+		t.Fatalf("IndexDirectory pass 2: %v", err)
+	}
+	if st2.FilesUnchanged != 2 || st2.FilesAdded != 0 {
+		t.Fatalf("unexpected pass 2 stats: %+v", st2)
 	}
 }

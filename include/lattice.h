@@ -2085,6 +2085,43 @@ lattice_error lattice_resolve_entity(
 );
 
 /*
+ * Incremental directory, codebase, and Markdown knowledge-graph indexer
+ */
+
+typedef struct {
+    size_t struct_size;
+    size_t max_file_bytes;      /* 0 = default 2 MiB */
+    size_t chunk_max_chars;     /* 0 = default 1600 */
+    const char* embed_model;    /* NULL = default when use_local_embed is true */
+    uint16_t hash_embed_dims;   /* 0 = default 128 */
+    bool disable_prune_deleted; /* false = prune deleted files */
+    bool disable_gitignore;     /* false = respect root .gitignore */
+    bool use_hash_embed;
+    bool use_local_embed;
+} lattice_index_options;
+
+typedef struct {
+    uint64_t files_scanned;
+    uint64_t files_added;
+    uint64_t files_updated;
+    uint64_t files_unchanged;
+    uint64_t files_deleted;
+    uint64_t files_skipped;
+    uint64_t sections_created;
+    uint64_t symbols_created;
+    uint64_t links_created;
+    uint64_t embeddings_computed;
+    uint64_t duration_ns;
+} lattice_index_stats;
+
+lattice_error lattice_index_directory(
+    lattice_database* db,
+    const char* dir_path,
+    const lattice_index_options* options,
+    lattice_index_stats* stats_out
+);
+
+/*
  * Query cache operations
  */
 

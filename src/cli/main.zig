@@ -4283,10 +4283,14 @@ test "cli json output escapes backslashes in Windows-style paths" {
     const allocator = std.testing.allocator;
     const path = "/tmp/lattice_cli_win\\U\\test.ltdb";
     const dest = "/tmp/lattice_cli_win\\U\\backup.ltdb";
+    try compat.fs.cwd().makePath("/tmp/lattice_cli_win/U");
     cleanupTestDatabaseFiles(path);
     cleanupTestDatabaseFiles(dest);
-    defer cleanupTestDatabaseFiles(path);
-    defer cleanupTestDatabaseFiles(dest);
+    defer {
+        cleanupTestDatabaseFiles(path);
+        cleanupTestDatabaseFiles(dest);
+        compat.fs.cwd().deleteTree("/tmp/lattice_cli_win") catch {};
+    }
 
     {
         var db = try Database.open(allocator, path, .{

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import importlib
 import json
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -18,6 +21,7 @@ from typing import (
     Tuple,
     TypeVar,
     Union,
+    cast,
 )
 
 from latticedb._bindings import LatticeAlreadyExistsError
@@ -567,3 +571,602 @@ def sync_snapshot(
                 session.rebase(latest_bytes)
             token = latest_token
             rebases += 1
+
+
+# ============================================================================
+# Drop-in Framework Adapters (LangChain, LlamaIndex, Persistent Chat Memory)
+# ============================================================================
+
+
+@dataclass
+class LatticeDocument:
+    """LangChain ``Document``-compatible container returned when ``langchain_core`` is absent."""
+
+    page_content: str
+    metadata: Dict[str, Any] = field(default_factory=dict)
+    id: Optional[str] = None
+
+
+@dataclass
+class LatticeTextNode:
+    """LlamaIndex ``TextNode``-compatible container returned when ``llama_index`` is absent."""
+
+    text: str
+    id_: str
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def node_id(self) -> str:
+        return self.id_
+
+    def get_content(self) -> str:
+        return self.text
+
+
+@dataclass
+class LatticeScoredNode:
+    """LlamaIndex ``NodeWithScore``-compatible container returned when ``llama_index`` is absent."""
+
+    node: LatticeTextNode
+    score: float
+
+    @property
+    def text(self) -> str:
+        return self.node.text
+
+    @property
+    def node_id(self) -> str:
+        return self.node.node_id
+
+    @property
+    def metadata(self) -> Dict[str, Any]:
+        return self.node.metadata
+
+    def get_content(self) -> str:
+        return self.node.get_content()
+
+
+@dataclass(frozen=True)
+class ChatMessage:
+    """A single persisted conversational turn from :class:`LatticeChatMemory`."""
+
+    node_id: int
+    session_id: str
+    role: str
+    content: str
+    turn_index: int
+    timestamp_ms: int
+
+
+def _extract_node_page_content(
+    props: Mapping[str, Any],
+    preferred_property: Optional[str],
+) -> str:
+    if preferred_property and isinstance(props.get(preferred_property), str):
+        val = str(props[preferred_property]).strip()
+        if val:
+            return val
+    for candidate in ("text", "content", "body", "summary", "signature", "title", "name"):
+        raw = props.get(candidate)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return json.dumps(dict(props), ensure_ascii=False, default=str)
+
+
+def _build_node_metadata(
+    ctx: ContextResult,
+    node_idx: int,
+) -> Dict[str, Any]:
+    cnode = ctx.nodes[node_idx]
+    incident_edges: List[Dict[str, Any]] = []
+    for edge in ctx.edges:
+        if edge.source_id == cnode.id or edge.target_id == cnode.id:
+            incident_edges.append(
+                {
+                    "id": edge.id,
+                    "source_id": edge.source_id,
+                    "target_id": edge.target_id,
+                    "type": edge.edge_type,
+                }
+            )
+    meta: Dict[str, Any] = {}
+    for k, v in cnode.properties.items():
+        if type(v).__name__ == "ndarray":
+            continue
+        meta[k] = v
+    meta["node_id"] = cnode.id
+    meta["labels"] = list(cnode.labels)
+    meta["score"] = float(cnode.score)
+    meta["hop"] = int(cnode.hop)
+    meta["is_seed"] = bool(cnode.is_seed)
+    if incident_edges:
+        meta["relationships"] = incident_edges
+    return meta
+
+
+class LatticeLangChainRetriever:
+    """Drop-in LangChain retriever backed by LatticeDB hybrid BM25 + HNSW + PPR + Reranker.
+
+    Works with zero third-party dependencies installed (implementing ``invoke``, ``ainvoke``,
+    ``get_relevant_documents``, and ``aget_relevant_documents``). When ``langchain-core`` is
+    installed, returns native ``langchain_core.documents.Document`` instances and provides
+    :meth:`as_langchain_retriever` for strict Pydantic ``BaseRetriever`` pipelines.
+    """
+
+    def __init__(
+        self,
+        db: Database,
+        *,
+        text_property: str = "text",
+        fts_label: Optional[str] = None,
+        fts_property: Optional[str] = None,
+        vector_label: Optional[str] = None,
+        vector_property: Optional[str] = None,
+        embedder: Optional[EmbedSource] = None,
+        use_hash_embed: bool = False,
+        use_local_embed: bool = False,
+        embed_model: Optional[str] = None,
+        use_local_rerank: bool = False,
+        rerank_model: Optional[str] = None,
+        rerank_property: Optional[str] = None,
+        max_nodes: int = 10,
+        max_hops: int = 2,
+        max_tokens: int = 2000,
+        active_only: bool = False,
+        recency_half_life_ms: int = 0,
+        importance_property: Optional[str] = None,
+        importance_weight: float = 0.0,
+    ) -> None:
+        self._db = db
+        self._text_property = text_property
+        self._fts_label = fts_label
+        self._fts_property = fts_property
+        self._vector_label = vector_label
+        self._vector_property = vector_property
+        self._embedder = embedder
+        self._use_hash_embed = use_hash_embed
+        self._use_local_embed = use_local_embed
+        self._embed_model = embed_model
+        self._use_local_rerank = use_local_rerank
+        self._rerank_model = rerank_model
+        self._rerank_property = rerank_property or text_property
+        self._max_nodes = max_nodes
+        self._max_hops = max_hops
+        self._max_tokens = max_tokens
+        self._active_only = active_only
+        self._recency_half_life_ms = recency_half_life_ms
+        self._importance_property = importance_property
+        self._importance_weight = importance_weight
+
+    def _retrieve_ctx(self, query: str) -> ContextResult:
+        qvec: Any = None
+        if self._embedder is not None:
+            if isinstance(self._embedder, (EmbeddingClient, LocalEmbedder)):
+                qvec = self._embedder.embed(query)
+            else:
+                qvec = self._embedder(query)
+
+        return self._db.retrieve_context(
+            query,
+            query_vector=qvec,
+            fts_label=self._fts_label,
+            fts_property=self._fts_property,
+            vector_label=self._vector_label,
+            vector_property=self._vector_property,
+            use_hash_embed=self._use_hash_embed,
+            use_local_embed=self._use_local_embed,
+            embed_model=self._embed_model,
+            use_local_rerank=self._use_local_rerank,
+            rerank_model=self._rerank_model,
+            rerank_property=self._rerank_property if self._use_local_rerank else None,
+            max_nodes=self._max_nodes,
+            max_hops=self._max_hops,
+            max_tokens=self._max_tokens,
+            active_only=self._active_only,
+            recency_half_life_ms=self._recency_half_life_ms,
+            importance_property=self._importance_property,
+            importance_weight=self._importance_weight,
+        )
+
+    def get_relevant_documents(self, query: str) -> List[Any]:
+        """Retrieve ranked graph documents for ``query``."""
+        ctx = self._retrieve_ctx(query)
+        lc_doc_cls: Any = None
+        try:
+            lc_docs = importlib.import_module("langchain_core.documents")
+            lc_doc_cls = getattr(lc_docs, "Document", None)
+        except ImportError:
+            lc_doc_cls = None
+
+        docs: List[Any] = []
+        for idx, cnode in enumerate(ctx.nodes):
+            content = _extract_node_page_content(cnode.properties, self._text_property)
+            meta = _build_node_metadata(ctx, idx)
+            doc_id = str(cnode.id)
+            if lc_doc_cls is not None:
+                docs.append(lc_doc_cls(page_content=content, metadata=meta, id=doc_id))
+            else:
+                docs.append(LatticeDocument(page_content=content, metadata=meta, id=doc_id))
+        return docs
+
+    async def aget_relevant_documents(self, query: str) -> List[Any]:
+        """Asynchronously retrieve ranked graph documents for ``query``."""
+        return await asyncio.to_thread(self.get_relevant_documents, query)
+
+    def invoke(
+        self,
+        input: Union[str, Mapping[str, Any]],
+        config: Optional[Mapping[str, Any]] = None,
+        **kwargs: Any,
+    ) -> List[Any]:
+        """LangChain LCEL ``Runnable.invoke`` entrypoint."""
+        _ = (config, kwargs)
+        query = input if isinstance(input, str) else str(input.get("query", ""))
+        return self.get_relevant_documents(query)
+
+    async def ainvoke(
+        self,
+        input: Union[str, Mapping[str, Any]],
+        config: Optional[Mapping[str, Any]] = None,
+        **kwargs: Any,
+    ) -> List[Any]:
+        """LangChain LCEL ``Runnable.ainvoke`` entrypoint."""
+        _ = (config, kwargs)
+        query = input if isinstance(input, str) else str(input.get("query", ""))
+        return await self.aget_relevant_documents(query)
+
+
+class LatticeLlamaIndexRetriever:
+    """Drop-in LlamaIndex retriever backed by LatticeDB hybrid BM25 + HNSW + PPR + Reranker.
+
+    Accepts either a plain query string or a LlamaIndex ``QueryBundle`` (``.query_str``).
+    Returns native ``llama_index.core.schema.NodeWithScore`` objects when ``llama-index-core``
+    is installed, or :class:`LatticeScoredNode` objects with an identical surface otherwise.
+    """
+
+    def __init__(
+        self,
+        db: Database,
+        *,
+        text_property: str = "text",
+        fts_label: Optional[str] = None,
+        fts_property: Optional[str] = None,
+        vector_label: Optional[str] = None,
+        vector_property: Optional[str] = None,
+        embedder: Optional[EmbedSource] = None,
+        use_hash_embed: bool = False,
+        use_local_embed: bool = False,
+        embed_model: Optional[str] = None,
+        use_local_rerank: bool = False,
+        rerank_model: Optional[str] = None,
+        rerank_property: Optional[str] = None,
+        similarity_top_k: int = 10,
+        max_hops: int = 2,
+        max_tokens: int = 2000,
+    ) -> None:
+        self._inner = LatticeLangChainRetriever(
+            db,
+            text_property=text_property,
+            fts_label=fts_label,
+            fts_property=fts_property,
+            vector_label=vector_label,
+            vector_property=vector_property,
+            embedder=embedder,
+            use_hash_embed=use_hash_embed,
+            use_local_embed=use_local_embed,
+            embed_model=embed_model,
+            use_local_rerank=use_local_rerank,
+            rerank_model=rerank_model,
+            rerank_property=rerank_property,
+            max_nodes=similarity_top_k,
+            max_hops=max_hops,
+            max_tokens=max_tokens,
+        )
+        self._text_property = text_property
+
+    def retrieve(self, str_or_query_bundle: Any) -> List[Any]:
+        """Retrieve ranked ``NodeWithScore`` items for a string or ``QueryBundle``."""
+        if isinstance(str_or_query_bundle, str):
+            query = str_or_query_bundle
+        else:
+            query = str(getattr(str_or_query_bundle, "query_str", str_or_query_bundle))
+
+        ctx = self._inner._retrieve_ctx(query)
+        li_text_node: Any = None
+        li_node_with_score: Any = None
+        try:
+            li_schema = importlib.import_module("llama_index.core.schema")
+            li_text_node = getattr(li_schema, "TextNode", None)
+            li_node_with_score = getattr(li_schema, "NodeWithScore", None)
+        except ImportError:
+            pass
+
+        results: List[Any] = []
+        for idx, cnode in enumerate(ctx.nodes):
+            text = _extract_node_page_content(cnode.properties, self._text_property)
+            meta = _build_node_metadata(ctx, idx)
+            nid = str(cnode.id)
+            score = float(cnode.score)
+            if li_text_node is not None and li_node_with_score is not None:
+                tnode = li_text_node(text=text, id_=nid, metadata=meta)
+                results.append(li_node_with_score(node=tnode, score=score))
+            else:
+                results.append(
+                    LatticeScoredNode(
+                        node=LatticeTextNode(text=text, id_=nid, metadata=meta),
+                        score=score,
+                    )
+                )
+        return results
+
+    async def aretrieve(self, str_or_query_bundle: Any) -> List[Any]:
+        """Asynchronously retrieve ranked ``NodeWithScore`` items."""
+        return await asyncio.to_thread(self.retrieve, str_or_query_bundle)
+
+
+class LatticeChatMemory:
+    """Graph-native persistent conversational memory with entity linking & temporal recall.
+
+    Models multi-turn conversations as:
+      ``(:ChatSession {session_id})-[:HAS_TURN]->(:ChatTurn {role, text, turn_index, valid_from})``
+      ``(:ChatTurn)-[:NEXT_TURN]->(:ChatTurn)``
+      ``(:ChatTurn)-[:MENTIONS]->(:Entity {name})``
+    """
+
+    def __init__(
+        self,
+        db: Database,
+        *,
+        session_id: str = "default",
+        entity_label: str = "Entity",
+        embedder: Optional[EmbedSource] = None,
+        vector_dimensions: Optional[int] = None,
+    ) -> None:
+        self._db = db
+        self._session_id = session_id
+        self._entity_label = entity_label
+        self._embedder = embedder
+        self._vector_dimensions = vector_dimensions
+        if self._vector_dimensions is None and isinstance(embedder, LocalEmbedder):
+            self._vector_dimensions = embedder.dimensions
+        self._ensure_schema()
+
+    @property
+    def session_id(self) -> str:
+        return self._session_id
+
+    def _ensure_schema(self) -> None:
+        for fn, args in (
+            (self._db.create_node_property_index, ("ChatSession", "session_id")),
+            (self._db.create_node_property_index, ("ChatTurn", "session_id")),
+            (self._db.create_node_property_index, (self._entity_label, "name")),
+            (self._db.create_node_fts_index, ("ChatTurn", "text")),
+            (self._db.create_node_fts_index, (self._entity_label, "name")),
+        ):
+            try:
+                fn(*args)
+            except LatticeAlreadyExistsError:
+                pass
+
+        if self._embedder is not None and self._vector_dimensions is not None:
+            if not self._db.has_node_vector_index("ChatTurn", "embedding"):
+                self._db.create_node_vector_index(
+                    "ChatTurn",
+                    "embedding",
+                    dimensions=self._vector_dimensions,
+                )
+
+    def _embed_text(self, text: str) -> Optional["NDArray[np.float32]"]:
+        if self._embedder is None:
+            return None
+        import numpy as np
+
+        if isinstance(self._embedder, (EmbeddingClient, LocalEmbedder)):
+            raw: Any = self._embedder.embed(text)
+        else:
+            raw = self._embedder(text)
+        vec = np.ascontiguousarray(raw, dtype=np.float32).reshape(-1)
+        if self._vector_dimensions is None:
+            self._vector_dimensions = int(vec.shape[0])
+            if not self._db.has_node_vector_index("ChatTurn", "embedding"):
+                self._db.create_node_vector_index(
+                    "ChatTurn",
+                    "embedding",
+                    dimensions=self._vector_dimensions,
+                )
+        return vec
+
+    def add_message(
+        self,
+        role: str,
+        content: str,
+        *,
+        entities: Sequence[str] = (),
+        importance: float = 1.0,
+        metadata: Optional[Mapping[str, PropertyValue]] = None,
+        timestamp_ms: Optional[int] = None,
+    ) -> int:
+        """Append a conversational turn, link to the previous turn, and resolve entities."""
+        now_ms = int(time.time() * 1000) if timestamp_ms is None else int(timestamp_ms)
+        rendered = f"{role}: {content}"
+        vec = self._embed_text(rendered)
+
+        existing = list(
+            self._db.query(
+                "MATCH (s:ChatSession {session_id: $sid}) "
+                "OPTIONAL MATCH (s)-[:HAS_TURN]->(t:ChatTurn) "
+                "RETURN id(s) AS sid_node, id(t) AS tid, t.turn_index AS idx "
+                "ORDER BY idx DESC LIMIT 1",
+                parameters={"sid": self._session_id},
+            )
+        )
+
+        session_node_id: Optional[int] = None
+        prev_turn_id: Optional[int] = None
+        next_idx = 0
+        if existing and existing[0]["sid_node"] is not None:
+            session_node_id = int(cast(Any, existing[0]["sid_node"]))
+            if existing[0]["tid"] is not None:
+                prev_turn_id = int(cast(Any, existing[0]["tid"]))
+                next_idx = int(cast(Any, existing[0]["idx"] or 0)) + 1
+
+        props: Dict[str, PropertyValue] = {
+            "session_id": self._session_id,
+            "role": role,
+            "content": content,
+            "text": rendered,
+            "turn_index": next_idx,
+            "importance": float(importance),
+            "valid_from": now_ms,
+        }
+        if metadata:
+            for k, v in metadata.items():
+                if k not in props:
+                    props[k] = v
+
+        with self._db.write() as txn:
+            if session_node_id is None:
+                s_ids = txn.batch_insert_nodes(
+                    [
+                        {
+                            "labels": ["ChatSession"],
+                            "properties": {
+                                "session_id": self._session_id,
+                                "created_at": now_ms,
+                            },
+                        }
+                    ]
+                )
+                session_node_id = s_ids[0]
+
+            t_ids = txn.batch_insert_nodes([{"labels": ["ChatTurn"], "properties": props}])
+            turn_id = t_ids[0]
+            if vec is not None:
+                txn.set_vector(turn_id, "embedding", vec)
+
+            edges: List[Dict[str, Any]] = [
+                {
+                    "source_id": session_node_id,
+                    "target_id": turn_id,
+                    "edge_type": "HAS_TURN",
+                    "properties": {"turn_index": next_idx, "valid_from": now_ms},
+                }
+            ]
+            if prev_turn_id is not None:
+                edges.append(
+                    {
+                        "source_id": prev_turn_id,
+                        "target_id": turn_id,
+                        "edge_type": "NEXT_TURN",
+                    }
+                )
+
+            seen_ent = set()
+            for raw_ent in entities:
+                clean = raw_ent.strip()
+                if not clean:
+                    continue
+                res = txn.resolve_entity(self._entity_label, clean)
+                if res.node_id not in seen_ent:
+                    seen_ent.add(res.node_id)
+                    edges.append(
+                        {
+                            "source_id": turn_id,
+                            "target_id": res.node_id,
+                            "edge_type": "MENTIONS",
+                        }
+                    )
+
+            txn.batch_insert_edges(edges)
+            txn.commit()
+        return turn_id
+
+    def add_user_message(self, content: str, *, entities: Sequence[str] = ()) -> int:
+        """Append a ``user`` message turn."""
+        return self.add_message("user", content, entities=entities)
+
+    def add_ai_message(self, content: str, *, entities: Sequence[str] = ()) -> int:
+        """Append an ``assistant`` message turn."""
+        return self.add_message("assistant", content, entities=entities)
+
+    def get_messages(
+        self,
+        *,
+        limit: Optional[int] = None,
+        as_of_ms: Optional[int] = None,
+    ) -> List[ChatMessage]:
+        """Return chronological messages for this session (optionally point-in-time ``as_of_ms``)."""
+        if as_of_ms is not None:
+            cypher = (
+                "MATCH (:ChatSession {session_id: $sid})-[:HAS_TURN]->(t:ChatTurn) AS OF $ts "
+                "RETURN id(t) AS id, t.role AS role, t.content AS content, "
+                "t.turn_index AS idx, t.valid_from AS ts ORDER BY idx ASC"
+            )
+            params: Dict[str, PropertyValue] = {"sid": self._session_id, "ts": int(as_of_ms)}
+        else:
+            cypher = (
+                "MATCH (:ChatSession {session_id: $sid})-[:HAS_TURN]->(t:ChatTurn) "
+                "RETURN id(t) AS id, t.role AS role, t.content AS content, "
+                "t.turn_index AS idx, t.valid_from AS ts ORDER BY idx ASC"
+            )
+            params = {"sid": self._session_id}
+
+        rows = list(self._db.query(cypher, parameters=params))
+        if limit is not None and limit >= 0 and len(rows) > limit:
+            rows = rows[-limit:]
+
+        return [
+            ChatMessage(
+                node_id=int(cast(Any, r["id"])),
+                session_id=self._session_id,
+                role=str(r["role"]),
+                content=str(r["content"]),
+                turn_index=int(cast(Any, r["idx"])),
+                timestamp_ms=int(cast(Any, r["ts"] or 0)),
+            )
+            for r in rows
+        ]
+
+    def to_openai_messages(self, *, limit: Optional[int] = None) -> List[Dict[str, str]]:
+        """Format conversation history as OpenAI / Anthropic ``[{"role", "content"}]`` dicts."""
+        return [
+            {"role": m.role, "content": m.content} for m in self.get_messages(limit=limit)
+        ]
+
+    def recall(
+        self,
+        query: str,
+        *,
+        max_tokens: int = 2000,
+        max_nodes: int = 15,
+        max_hops: int = 2,
+        use_local_rerank: bool = False,
+        rerank_model: Optional[str] = None,
+    ) -> ContextResult:
+        """Retrieve relevant historical turns and linked entities via hybrid PPR."""
+        vec = self._embed_text(query)
+        has_vec = vec is not None and self._db.has_node_vector_index("ChatTurn", "embedding")
+        return self._db.retrieve_context(
+            query,
+            fts_label="ChatTurn",
+            fts_property="text",
+            query_vector=vec if has_vec else None,
+            vector_label="ChatTurn" if has_vec else None,
+            vector_property="embedding" if has_vec else None,
+            max_tokens=max_tokens,
+            max_nodes=max_nodes,
+            max_hops=max_hops,
+            use_local_rerank=use_local_rerank,
+            rerank_model=rerank_model,
+            rerank_property="text" if use_local_rerank else None,
+        )
+
+    def clear(self) -> int:
+        """Delete all turns in this session and return the number of deleted turn nodes."""
+        rows = list(
+            self._db.query(
+                "MATCH (t:ChatTurn {session_id: $sid}) DETACH DELETE t RETURN count(t) AS c",
+                parameters={"sid": self._session_id},
+            )
+        )
+        return int(cast(Any, rows[0]["c"])) if rows else 0

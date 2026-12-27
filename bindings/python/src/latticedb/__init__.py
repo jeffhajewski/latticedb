@@ -16,7 +16,17 @@ if TYPE_CHECKING:
 from latticedb.auto_embed import AutoEmbedder
 from latticedb._cli import run_cli
 from latticedb.database import Database, deserialize
-from latticedb.integrations import AgentMemoryToolkit, SnapshotSession, sync_snapshot
+from latticedb.integrations import (
+    AgentMemoryToolkit,
+    ChatMessage,
+    LatticeChatMemory,
+    LatticeDocument,
+    LatticeLangChainRetriever,
+    LatticeLlamaIndexRetriever,
+    LatticeScoredNode,
+    SnapshotSession,
+    sync_snapshot,
+)
 from latticedb.transaction import Transaction
 from latticedb.worker import ChangefeedWorker
 from latticedb.types import (
@@ -117,6 +127,12 @@ __all__ = [
     "ChangefeedWorker",
     "AutoEmbedder",
     "AgentMemoryToolkit",
+    "ChatMessage",
+    "LatticeChatMemory",
+    "LatticeDocument",
+    "LatticeLangChainRetriever",
+    "LatticeLlamaIndexRetriever",
+    "LatticeScoredNode",
     "SnapshotSession",
     "sync_snapshot",
     "Node",

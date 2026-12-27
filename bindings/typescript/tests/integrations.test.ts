@@ -4,8 +4,11 @@ import * as path from 'path';
 
 import {
   Database,
+  LatticeChatMemory,
+  LatticeRetriever,
   SnapshotSession,
   createAgentMemoryToolkit,
+  createVercelAiTools,
   deserialize,
   isLibraryAvailable,
   syncSnapshot,
@@ -393,6 +396,74 @@ describeIfLib('LocalEmbedder, AgentMemoryToolkit, and SnapshotSession', () => {
       expect(st3.filesUpdated).toBe(1);
       expect(st3.filesDeleted).toBe(1);
       expect(st3.filesUnchanged).toBe(2);
+    } finally {
+      await db.close();
+    }
+  });
+
+  it('supports createVercelAiTools, LatticeRetriever, and LatticeChatMemory', async () => {
+    const db = new Database(path.join(tmpDir, 'adapters.ltdb'), { create: true });
+    await db.open();
+    try {
+      const tools = await createVercelAiTools(db);
+      expect(Object.keys(tools)).toEqual(
+        expect.arrayContaining([
+          'lattice_remember',
+          'lattice_recall',
+          'lattice_link_entities',
+          'lattice_resolve_entity',
+          'lattice_query',
+          'lattice_index_directory',
+        ])
+      );
+      await tools.lattice_remember!.execute({
+        text: 'ARIES write-ahead log ensures crash recovery durability.',
+        entities: ['ARIES', 'WAL'],
+        importance: 1.5,
+      });
+      const recalledTool = await tools.lattice_recall!.execute({ query: 'ARIES' });
+      expect(Number(recalledTool.nodeCount)).toBeGreaterThanOrEqual(1);
+
+      const retriever = new LatticeRetriever(db, {
+        ftsLabel: 'Memory',
+        ftsProperty: 'text',
+        maxNodes: 5,
+      });
+      const docs = await retriever.invoke('ARIES');
+      expect(docs.length).toBeGreaterThanOrEqual(1);
+      expect(docs[0]?.pageContent).toContain('ARIES');
+      expect(docs[0]?.metadata.labels).toEqual(['Memory']);
+
+      const chat = new LatticeChatMemory(db, { sessionId: 'ts-session-1' });
+      await chat.addMessage({
+        role: 'user',
+        content: 'Switching from Postgre-SQL to LatticeDB.',
+        entities: ['Postgre-SQL', 'LatticeDB'],
+        timestampMs: 1000,
+      });
+      await chat.addMessage({
+        role: 'assistant',
+        content: 'PostgreSQL migration recorded.',
+        entities: ['PostgreSQL'],
+        timestampMs: 2000,
+      });
+
+      const msgs = await chat.getMessages();
+      expect(msgs.map((m) => [m.role, m.turnIndex])).toEqual([
+        ['user', 0],
+        ['assistant', 1],
+      ]);
+
+      const pastMsgs = await chat.getMessages({ asOfMs: 1500 });
+      expect(pastMsgs.length).toBe(1);
+      expect(pastMsgs[0]?.role).toBe('user');
+
+      const chatCtx = await chat.recall('migration');
+      expect(chatCtx.nodes.length).toBeGreaterThanOrEqual(1);
+
+      const deleted = await chat.clear();
+      expect(deleted).toBe(2);
+      expect(await chat.getMessages()).toEqual([]);
     } finally {
       await db.close();
     }

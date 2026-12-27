@@ -457,3 +457,86 @@ def test_incremental_directory_indexer(tmp_path: Path) -> None:
             vector_property="embedding",
         )
         assert len(ctx.nodes) >= 1
+
+
+def test_framework_retrievers_and_chat_memory(tmp_path: Path) -> None:
+    with latticedb.Database(tmp_path / "adapters.ltdb", create=True) as db:
+        db.create_node_fts_index("Article", "text")
+        db.query(
+            "CREATE (a:Article {title: 'WAL', text: 'ARIES write-ahead log crash recovery'}), "
+            "(b:Article {title: 'HNSW', text: 'Two-tier SQ8 vector search graph'}), "
+            "(a)-[:RELATES_TO]->(b)"
+        )
+
+        # 1. LangChain drop-in retriever (sync + async + dict LCEL input)
+        lc = latticedb.LatticeLangChainRetriever(
+            db,
+            fts_label="Article",
+            fts_property="text",
+            max_nodes=5,
+        )
+        docs = lc.invoke("ARIES crash recovery")
+        assert len(docs) >= 1
+        assert "ARIES" in docs[0].page_content
+        assert docs[0].metadata["labels"] == ["Article"]
+        assert "score" in docs[0].metadata
+
+        import asyncio
+
+        async_docs = asyncio.run(lc.ainvoke({"query": "SQ8 vector"}))
+        assert len(async_docs) >= 1
+        assert "SQ8" in async_docs[0].page_content
+
+        # 2. LlamaIndex drop-in retriever (string + QueryBundle duck-type)
+        li = latticedb.LatticeLlamaIndexRetriever(
+            db,
+            fts_label="Article",
+            fts_property="text",
+            similarity_top_k=5,
+        )
+
+        class FakeQueryBundle:
+            query_str = "ARIES crash recovery"
+
+        nodes = li.retrieve(FakeQueryBundle())
+        assert len(nodes) >= 1
+        assert "ARIES" in nodes[0].get_content()
+        assert nodes[0].score > 0.0
+
+        # 3. Persistent graph-native conversational memory + temporal AS OF + entity dedup
+        mem = latticedb.LatticeChatMemory(db, session_id="sess-42")
+        mem.add_message(
+            "user",
+            "We are migrating Postgre-SQL to LatticeDB.",
+            entities=["Postgre-SQL", "LatticeDB"],
+            timestamp_ms=1000,
+        )
+        mem.add_message(
+            "assistant",
+            "PostgreSQL migration plan recorded.",
+            entities=["PostgreSQL"],
+            timestamp_ms=2000,
+        )
+
+        all_msgs = mem.get_messages()
+        assert [(m.role, m.turn_index) for m in all_msgs] == [
+            ("user", 0),
+            ("assistant", 1),
+        ]
+        assert len(mem.to_openai_messages(limit=1)) == 1
+
+        # Point-in-time temporal history via `AS OF`
+        past_msgs = mem.get_messages(as_of_ms=1500)
+        assert len(past_msgs) == 1
+        assert past_msgs[0].role == "user"
+
+        # Verify Postgre-SQL and PostgreSQL deduplicated to a single Entity node
+        ent_count = list(db.query("MATCH (e:Entity) RETURN count(e) AS c"))
+        assert ent_count[0]["c"] == 2
+
+        recalled = mem.recall("migration")
+        assert len(recalled.nodes) >= 1
+
+        removed = mem.clear()
+        assert removed == 2
+        assert mem.get_messages() == []

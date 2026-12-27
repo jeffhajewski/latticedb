@@ -628,3 +628,449 @@ export async function syncSnapshot<T>(
     await session.close();
   }
 }
+
+// ============================================================================
+// Drop-in Framework Adapters (Vercel AI SDK, LangChain.js, Chat Memory)
+// ============================================================================
+
+export interface VercelAiToolEntry {
+  description: string;
+  /** JSON Schema accepted by Vercel AI SDK `jsonSchema()`, OpenAI, and MCP. */
+  parameters: Record<string, unknown>;
+  /** Alias matching Vercel AI SDK v4/v5 `inputSchema`. */
+  inputSchema: Record<string, unknown>;
+  execute: (args: Record<string, unknown>) => Promise<Record<string, unknown>>;
+}
+
+/**
+ * Build a ready-to-use tool map for Vercel AI SDK (`generateText` / `streamText`),
+ * LangGraph.js, or custom agent tool loops without hard third-party dependencies.
+ */
+export async function createVercelAiTools(
+  dbOrToolkit: Database | AgentMemoryToolkit,
+  options: AgentMemoryToolkitOptions = {}
+): Promise<Record<string, VercelAiToolEntry>> {
+  const toolkit =
+    dbOrToolkit instanceof AgentMemoryToolkit
+      ? dbOrToolkit
+      : await createAgentMemoryToolkit(dbOrToolkit, options);
+  await toolkit.ensureSchema();
+
+  const out: Record<string, VercelAiToolEntry> = {};
+  for (const def of toolkit.tools) {
+    const fnName = def.function.name;
+    out[fnName] = {
+      description: def.function.description,
+      parameters: def.function.parameters,
+      inputSchema: def.function.parameters,
+      execute: async (args: Record<string, unknown>) => toolkit.executeTool(fnName, args),
+    };
+  }
+
+  const indexSchema: Record<string, unknown> = {
+    type: 'object',
+    properties: {
+      dir: { type: 'string', description: 'Local directory path to index into LatticeDB.' },
+      useHashEmbed: {
+        type: 'boolean',
+        description: 'Populate Section(embedding) with deterministic hash embeddings.',
+      },
+      useLocalEmbed: {
+        type: 'boolean',
+        description: 'Populate Section(embedding) with native GGUF embeddings.',
+      },
+      embedModel: {
+        type: 'string',
+        description: 'Optional GGUF model alias or path.',
+      },
+    },
+    required: ['dir'],
+  };
+  out.lattice_index_directory = {
+    description:
+      'Incrementally index a local codebase or Markdown vault into LatticeDB (:Document, :Section, :Symbol).',
+    parameters: indexSchema,
+    inputSchema: indexSchema,
+    execute: async (args: Record<string, unknown>) => {
+      const stats = await toolkit.db.indexDirectory(String(args.dir ?? ''), {
+        useHashEmbed: Boolean(args.useHashEmbed),
+        useLocalEmbed: Boolean(args.useLocalEmbed),
+        embedModel: args.embedModel !== undefined ? String(args.embedModel) : undefined,
+      });
+      return serializeJsonValue(stats) as Record<string, unknown>;
+    },
+  };
+
+  return out;
+}
+
+export interface RetrievedDocument {
+  pageContent: string;
+  metadata: Record<string, unknown>;
+  id: string;
+}
+
+export interface LatticeRetrieverOptions extends Omit<ContextOptions, 'query'> {
+  /** Preferred property used as `pageContent` (default: `'text'`). */
+  textProperty?: string;
+  /** Optional local or HTTP embedder for semantic vector queries. */
+  embedder?: ToolkitEmbedder;
+}
+
+/**
+ * LangChain.js (`Runnable` / `BaseRetriever`) compatible GraphRAG retriever
+ * fusing BM25, HNSW vector search, Personalized PageRank, and optional GGUF reranking.
+ */
+export class LatticeRetriever {
+  readonly db: Database;
+  private readonly options: LatticeRetrieverOptions;
+
+  constructor(db: Database, options: LatticeRetrieverOptions = {}) {
+    this.db = db;
+    this.options = options;
+  }
+
+  private async embedQuery(query: string): Promise<Float32Array | undefined> {
+    const emb = this.options.embedder;
+    if (!emb) {
+      return undefined;
+    }
+    const raw =
+      emb instanceof EmbeddingClient
+        ? emb.embed(query)
+        : emb instanceof LocalEmbedder
+          ? await emb.embed(query)
+          : await emb(query);
+    return raw instanceof Float32Array ? raw : new Float32Array(raw);
+  }
+
+  async getRelevantDocuments(query: string): Promise<RetrievedDocument[]> {
+    const textProp = this.options.textProperty ?? 'text';
+    const qvec =
+      this.options.queryVector !== undefined
+        ? this.options.queryVector
+        : await this.embedQuery(query);
+
+    const ctx = await this.db.retrieveContext({
+      ...this.options,
+      query,
+      queryVector: qvec,
+      rerankProperty:
+        this.options.rerankProperty ?? (this.options.useLocalRerank ? textProp : undefined),
+    });
+
+    return ctx.nodes.map((node) => {
+      const props = node.properties;
+      let pageContent = '';
+      for (const key of [
+        textProp,
+        'text',
+        'content',
+        'body',
+        'summary',
+        'signature',
+        'title',
+        'name',
+      ]) {
+        const v = props[key];
+        if (typeof v === 'string' && v.trim().length > 0) {
+          pageContent = v.trim();
+          break;
+        }
+      }
+      if (!pageContent) {
+        pageContent = JSON.stringify(serializeJsonValue(props));
+      }
+
+      const relationships = ctx.edges
+        .filter((e) => e.sourceId === node.id || e.targetId === node.id)
+        .map((e) => ({
+          id: serializeJsonValue(e.id),
+          sourceId: serializeJsonValue(e.sourceId),
+          targetId: serializeJsonValue(e.targetId),
+          type: e.type,
+        }));
+
+      const cleanProps: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(props)) {
+        if (!(v instanceof Float32Array)) {
+          cleanProps[k] = serializeJsonValue(v);
+        }
+      }
+
+      return {
+        id: node.id.toString(),
+        pageContent,
+        metadata: {
+          ...cleanProps,
+          nodeId: serializeJsonValue(node.id),
+          labels: node.labels,
+          score: node.score,
+          hop: node.hop,
+          isSeed: node.isSeed,
+          ...(relationships.length > 0 ? { relationships } : {}),
+        },
+      };
+    });
+  }
+
+  /** LangChain.js `Runnable.invoke` entrypoint. */
+  async invoke(input: string | { query: string }): Promise<RetrievedDocument[]> {
+    const query = typeof input === 'string' ? input : String(input.query ?? '');
+    return this.getRelevantDocuments(query);
+  }
+}
+
+export interface ChatMessage {
+  nodeId: bigint;
+  sessionId: string;
+  role: string;
+  content: string;
+  turnIndex: number;
+  timestampMs: number;
+}
+
+export interface LatticeChatMemoryOptions {
+  sessionId?: string;
+  entityLabel?: string;
+  embedder?: ToolkitEmbedder;
+  vectorDimensions?: number;
+}
+
+export interface AddChatMessageOptions {
+  role: string;
+  content: string;
+  entities?: string[];
+  importance?: number;
+  properties?: Record<string, PropertyValue | undefined>;
+  timestampMs?: number;
+}
+
+/**
+ * Graph-native persistent conversational memory storing ordered turns,
+ * deduplicated entity mentions, and temporal validity (`AS OF` point-in-time history).
+ */
+export class LatticeChatMemory {
+  readonly db: Database;
+  readonly sessionId: string;
+  private readonly entityLabel: string;
+  private readonly embedder: ToolkitEmbedder | undefined;
+  private vectorDimensions: number | undefined;
+  private schemaReady = false;
+
+  constructor(db: Database, options: LatticeChatMemoryOptions = {}) {
+    this.db = db;
+    this.sessionId = options.sessionId ?? 'default';
+    this.entityLabel = options.entityLabel ?? 'Entity';
+    this.embedder = options.embedder;
+    this.vectorDimensions =
+      options.vectorDimensions ??
+      (options.embedder instanceof LocalEmbedder ? options.embedder.dimensions : undefined);
+  }
+
+  async ensureSchema(): Promise<void> {
+    if (this.schemaReady) {
+      return;
+    }
+    const ignoreExists = async (fn: () => Promise<void>): Promise<void> => {
+      try {
+        await fn();
+      } catch (err) {
+        if (!(err instanceof LatticeError) || err.code !== LatticeErrorCode.AlreadyExists) {
+          throw err;
+        }
+      }
+    };
+
+    await ignoreExists(() => this.db.createNodePropertyIndex('ChatSession', 'session_id'));
+    await ignoreExists(() => this.db.createNodePropertyIndex('ChatTurn', 'session_id'));
+    await ignoreExists(() => this.db.createNodePropertyIndex(this.entityLabel, 'name'));
+    if (!(await this.db.hasNodeFtsIndex('ChatTurn', 'text'))) {
+      await ignoreExists(() => this.db.createNodeFtsIndex('ChatTurn', 'text'));
+    }
+    if (!(await this.db.hasNodeFtsIndex(this.entityLabel, 'name'))) {
+      await ignoreExists(() => this.db.createNodeFtsIndex(this.entityLabel, 'name'));
+    }
+    if (this.embedder && this.vectorDimensions !== undefined) {
+      if (!(await this.db.hasNodeVectorIndex('ChatTurn', 'embedding'))) {
+        await ignoreExists(() =>
+          this.db.createNodeVectorIndex('ChatTurn', 'embedding', this.vectorDimensions!)
+        );
+      }
+    }
+    this.schemaReady = true;
+  }
+
+  private async embedText(text: string): Promise<Float32Array | undefined> {
+    if (!this.embedder) {
+      return undefined;
+    }
+    const raw =
+      this.embedder instanceof EmbeddingClient
+        ? this.embedder.embed(text)
+        : this.embedder instanceof LocalEmbedder
+          ? await this.embedder.embed(text)
+          : await this.embedder(text);
+    const vec = raw instanceof Float32Array ? raw : new Float32Array(raw);
+    if (this.vectorDimensions === undefined) {
+      this.vectorDimensions = vec.length;
+      if (!(await this.db.hasNodeVectorIndex('ChatTurn', 'embedding'))) {
+        await this.db.createNodeVectorIndex('ChatTurn', 'embedding', vec.length);
+      }
+    }
+    return vec;
+  }
+
+  async addMessage(options: AddChatMessageOptions): Promise<bigint> {
+    await this.ensureSchema();
+    const nowMs = options.timestampMs ?? Date.now();
+    const rendered = `${options.role}: ${options.content}`;
+    const vec = await this.embedText(rendered);
+
+    const existing = await this.db.query(
+      'MATCH (s:ChatSession {session_id: $sid}) ' +
+        'OPTIONAL MATCH (s)-[:HAS_TURN]->(t:ChatTurn) ' +
+        'RETURN id(s) AS sid_node, id(t) AS tid, t.turn_index AS idx ' +
+        'ORDER BY idx DESC LIMIT 1',
+      { sid: this.sessionId }
+    );
+
+    let sessionNodeId: bigint | undefined;
+    let prevTurnId: bigint | undefined;
+    let nextIdx = 0;
+    const head = existing.rows[0];
+    if (head && head.sid_node !== null && head.sid_node !== undefined) {
+      sessionNodeId = BigInt(head.sid_node as bigint | number);
+      if (head.tid !== null && head.tid !== undefined) {
+        prevTurnId = BigInt(head.tid as bigint | number);
+        nextIdx = Number((head.idx as bigint | number | null) ?? 0) + 1;
+      }
+    }
+
+    const props: Record<string, PropertyValue | undefined> = {
+      ...(options.properties ?? {}),
+      session_id: this.sessionId,
+      role: options.role,
+      content: options.content,
+      text: rendered,
+      turn_index: nextIdx,
+      importance: options.importance ?? 1.0,
+      valid_from: nowMs,
+    };
+
+    return this.db.write(async (txn) => {
+      if (sessionNodeId === undefined) {
+        const sIds = await txn.batchInsertNodes([
+          {
+            labels: ['ChatSession'],
+            properties: { session_id: this.sessionId, created_at: nowMs },
+          },
+        ]);
+        sessionNodeId = sIds[0]!;
+      }
+
+      const tIds = await txn.batchInsertNodes([{ labels: ['ChatTurn'], properties: props }]);
+      const turnId = tIds[0]!;
+      if (vec !== undefined) {
+        await txn.setVector(turnId, 'embedding', vec);
+      }
+
+      const edges: BatchEdgeSpec[] = [
+        {
+          sourceId: sessionNodeId,
+          targetId: turnId,
+          type: 'HAS_TURN',
+          properties: { turn_index: nextIdx, valid_from: nowMs },
+        },
+      ];
+      if (prevTurnId !== undefined) {
+        edges.push({ sourceId: prevTurnId, targetId: turnId, type: 'NEXT_TURN' });
+      }
+
+      const seen = new Set<bigint>();
+      for (const rawName of options.entities ?? []) {
+        const clean = rawName.trim();
+        if (!clean) {
+          continue;
+        }
+        const res = await txn.resolveEntity({
+          label: this.entityLabel,
+          name: clean,
+          createIfMissing: true,
+        });
+        if (!seen.has(res.nodeId)) {
+          seen.add(res.nodeId);
+          edges.push({ sourceId: turnId, targetId: res.nodeId, type: 'MENTIONS' });
+        }
+      }
+
+      await txn.batchInsertEdges(edges);
+      return turnId;
+    });
+  }
+
+  async addUserMessage(content: string, entities: string[] = []): Promise<bigint> {
+    return this.addMessage({ role: 'user', content, entities });
+  }
+
+  async addAssistantMessage(content: string, entities: string[] = []): Promise<bigint> {
+    return this.addMessage({ role: 'assistant', content, entities });
+  }
+
+  async getMessages(options: { limit?: number; asOfMs?: number } = {}): Promise<ChatMessage[]> {
+    await this.ensureSchema();
+    const cypher =
+      options.asOfMs !== undefined
+        ? 'MATCH (:ChatSession {session_id: $sid})-[:HAS_TURN]->(t:ChatTurn) AS OF $ts ' +
+          'RETURN id(t) AS id, t.role AS role, t.content AS content, ' +
+          't.turn_index AS idx, t.valid_from AS ts ORDER BY idx ASC'
+        : 'MATCH (:ChatSession {session_id: $sid})-[:HAS_TURN]->(t:ChatTurn) ' +
+          'RETURN id(t) AS id, t.role AS role, t.content AS content, ' +
+          't.turn_index AS idx, t.valid_from AS ts ORDER BY idx ASC';
+
+    const params: Record<string, PropertyValue> =
+      options.asOfMs !== undefined
+        ? { sid: this.sessionId, ts: Math.trunc(options.asOfMs) }
+        : { sid: this.sessionId };
+
+    const res = await this.db.query(cypher, params);
+    let rows = res.rows;
+    if (options.limit !== undefined && options.limit >= 0 && rows.length > options.limit) {
+      rows = rows.slice(rows.length - options.limit);
+    }
+
+    return rows.map((r) => ({
+      nodeId: BigInt(r.id as bigint | number),
+      sessionId: this.sessionId,
+      role: String(r.role ?? ''),
+      content: String(r.content ?? ''),
+      turnIndex: Number((r.idx as bigint | number | null) ?? 0),
+      timestampMs: Number((r.ts as bigint | number | null) ?? 0),
+    }));
+  }
+
+  async recall(query: string, options: Omit<ContextOptions, 'query'> = {}): Promise<ContextResult> {
+    await this.ensureSchema();
+    const vec = await this.embedText(query);
+    const hasVec =
+      vec !== undefined && (await this.db.hasNodeVectorIndex('ChatTurn', 'embedding'));
+    return this.db.retrieveContext({
+      ...options,
+      query,
+      ftsLabel: options.ftsLabel ?? 'ChatTurn',
+      ftsProperty: options.ftsProperty ?? 'text',
+      queryVector: hasVec ? vec : options.queryVector,
+      vectorLabel: hasVec ? 'ChatTurn' : options.vectorLabel,
+      vectorProperty: hasVec ? 'embedding' : options.vectorProperty,
+    });
+  }
+
+  async clear(): Promise<number> {
+    await this.ensureSchema();
+    const res = await this.db.query(
+      'MATCH (t:ChatTurn {session_id: $sid}) DETACH DELETE t RETURN count(t) AS c',
+      { sid: this.sessionId }
+    );
+    return Number((res.rows[0]?.c as bigint | number | undefined) ?? 0);
+  }
+}

@@ -39,15 +39,24 @@ export {
 } from './worker';
 export { AutoEmbedder, AutoEmbedderOptions, EmbedFunction } from './auto_embed';
 export {
+  AddChatMessageOptions,
   AgentMemoryToolkit,
   AgentMemoryToolkitOptions,
   AgentToolDefinition,
+  ChatMessage,
+  LatticeChatMemory,
+  LatticeChatMemoryOptions,
+  LatticeRetriever,
+  LatticeRetrieverOptions,
   LinkEntitiesOptions,
   RememberOptions,
+  RetrievedDocument,
   SnapshotSession,
   SyncSnapshotOptions,
   ToolkitEmbedder,
+  VercelAiToolEntry,
   createAgentMemoryToolkit,
+  createVercelAiTools,
   syncSnapshot,
 } from './integrations';
 export {

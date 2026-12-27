@@ -218,3 +218,57 @@ RETURN a.name, b.name, c.name
 
 The last hop never reuses a relationship of the path before it, so this returns
 two rows, not four. Separate `MATCH` clauses may reuse a relationship.
+
+## Temporal Point-in-Time Queries (`AS OF`)
+
+Append `AS OF <timestamp>` to any `MATCH` or `OPTIONAL MATCH` clause to evaluate
+its entire pattern at a specific point in valid time:
+
+```cypher
+// Query who led each project on 2025-06-01 UTC
+MATCH (e:Engineer)-[r:LEADS]->(p:Project) AS OF "2025-06-01T00:00:00Z"
+RETURN e.name, p.name, r.valid_from, r.valid_to
+```
+
+The `AS OF` expression accepts:
+
+- **Integer epoch milliseconds** (`1748736000000`)
+- **ISO-8601 UTC date or timestamp strings** (`"2025-06-01"`, `"2025-06-01T00:00:00Z"`, or `"2025-06-01 00:00:00"`)
+- **Parameters or scalar expressions** (`AS OF $snapshot_ms`)
+
+### Half-Open Validity Semantics (`[valid_from, valid_to)`)
+
+Every node and relationship bound in an `AS OF t` clause is checked against the
+half-open validity interval `[valid_from, valid_to)`:
+
+- `valid_from` (integer milliseconds or ISO-8601 string): inclusive start time. If
+  absent or `null`, the entity is treated as valid from the beginning of time ($-\infty$).
+- `valid_to` (integer milliseconds or ISO-8601 string): exclusive end time. If
+  absent or `null`, the entity is treated as still active ($+\infty$).
+
+An entity is visible at timestamp $t$ if and only if:
+
+$$\text{valid\_from} \le t \quad \text{and} \quad (\text{valid\_to IS NULL} \;\lor\; t < \text{valid\_to})$$
+
+Because the upper bound is exclusive, closing an older fact with `SET r_old.valid_to = $t`
+and inserting its replacement with `valid_from: $t` in the same transaction leaves
+zero overlap and zero gap at exact boundary $t$.
+
+### Multi-Hop, Variable-Length, and `shortestPath` Pruning
+
+`AS OF` applies uniformly across every physical operator generated for that `MATCH`
+clause — including label/property index scans, single-hop expansions, variable-length
+traversals (`*1..5`), and `shortestPath(...)`. During variable-length expansion and
+BFS shortest-path search, expired intermediate relationships and expired intermediate
+nodes are pruned immediately before traversing onward, so paths never bridge through
+historical relationships that were inactive at $t$.
+
+Separate `MATCH` clauses in the same query can inspect different moments in time to
+compare historical and current graph state side by side:
+
+```cypher
+MATCH (p:Project {name: "Storage Engine"})<-[:LEADS]-(then_lead:Engineer) AS OF $t_before
+MATCH (p)<-[:LEADS]-(now_lead:Engineer) AS OF $t_after
+WHERE then_lead <> now_lead
+RETURN p.name, then_lead.name AS previous_lead, now_lead.name AS current_lead
+```

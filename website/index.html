@@ -35,7 +35,7 @@
       "name": "LatticeDB",
       "applicationCategory": "DeveloperApplication",
       "applicationSubCategory": "Database",
-      "operatingSystem": "Linux, macOS, Windows",
+      "operatingSystem": "Linux, macOS, Windows, WebAssembly",
       "url": "https://latticedb.org/",
       "description": "Single-file embedded property-graph database with native vector search, BM25 full-text search, durable streams, and graph changefeeds. Relationship traversal, vector similarity, text search, and ACID transactions in one local engine behind one Cypher query layer.",
       "programmingLanguage": "Zig",
@@ -49,14 +49,16 @@
         "priceCurrency": "USD"
       },
       "featureList": [
-        "Embedded single-file property-graph storage",
-        "Cypher query language",
-        "Native vector similarity search (HNSW)",
+        "Embedded single-file property-graph storage (native + 1.9 MB WebAssembly)",
+        "Cypher query language with temporal AS OF point-in-time queries",
+        "Native vector similarity search (two-tier VSQ8 + exact f32 HNSW)",
+        "Built-in GGUF BERT embeddings and cross-encoder reranking (Metal / AMX / SIMD)",
         "BM25 full-text search",
+        "Incremental codebase and Markdown graph indexer (lattice index)",
+        "Copy-on-Write in-memory database fork, diff, and ACID merge",
         "Durable streams and graph changefeeds",
         "ACID transactions with write-ahead logging",
-        "Durable node and edge property equality indexes",
-        "C, Python, TypeScript, Go, and Java bindings"
+        "C, Python, TypeScript, Go, Java, Swift, and WebAssembly bindings"
       ],
       "author": { "@id": "https://latticedb.org/#author" },
       "sameAs": [
@@ -682,29 +684,30 @@ footer .footer-links {
     <h2>Everything in one library</h2>
     <div class="features-grid">
       <div class="feature-card">
-        <h3>Graph</h3>
+        <h3>Graph &amp; Temporal Cypher</h3>
         <ul>
-          <li>Stable edge IDs for traversal and property updates</li>
-          <li>Large node and edge properties via B+Tree overflow storage</li>
-          <li>Multi-hop traversal with validated variable-length patterns</li>
+          <li>Temporal <code>MATCH ... AS OF</code> point-in-time validity queries</li>
+          <li>Multi-hop traversal, BFS <code>*1..5</code> &amp; <code>shortestPath</code></li>
+          <li>Copy-on-Write <code>fork()</code>, structural <code>diff()</code> &amp; ACID merge</li>
           <li>MERGE, WITH, UNWIND, expression LIMIT/SKIP, aggregations</li>
         </ul>
       </div>
       <div class="feature-card">
-        <h3>Vector Search</h3>
+        <h3>Vectors, Embeddings &amp; Reranking</h3>
         <ul>
           <li>Two-tier <code>VSQ8</code> + exact <code>f32</code> HNSW (0.21 ms @ 1M warm)</li>
-          <li>Built-in zero-dep GGUF BERT engine (Metal / AMX / SIMD) &amp; Cypher <code>embed()</code></li>
-          <li>98.3% recall@10 at 100K vectors with the defaults</li>
-          <li>Auto-downloaded model presets, custom mirrors, or Ollama/OpenAI</li>
+          <li>Built-in GGUF BERT embedder &amp; cross-encoder <code>rerank()</code></li>
+          <li>Metal GPU + Apple AMX + cross-platform SIMD inside <code>liblattice</code></li>
+          <li>Auto-downloaded presets (<code>bge-small</code>, <code>ms-marco-minilm</code>) or HTTP</li>
         </ul>
       </div>
       <div class="feature-card">
-        <h3>Full-Text Search</h3>
+        <h3>Codebase Indexer &amp; Agents</h3>
         <ul>
-          <li>BM25-ranked inverted index</li>
-          <li>Tokenization and English stop words</li>
-          <li>Fuzzy search with Levenshtein distance</li>
+          <li><code>lattice index</code> incremental repo, symbol &amp; Markdown graph sync</li>
+          <li>One-call <code>retrieveContext</code> (BM25 + HNSW + Local PPR + Rerank)</li>
+          <li>Drop-in LangChain, LlamaIndex, Vercel AI SDK &amp; ChatMemory adapters</li>
+          <li>Zero-dep <code>lattice mcp --watch --studio</code> via <code>uvx</code> / <code>npx</code></li>
         </ul>
       </div>
       <div class="feature-card">
@@ -726,12 +729,12 @@ footer .footer-links {
         </ul>
       </div>
       <div class="feature-card">
-        <h3>Portable Databases</h3>
+        <h3>Portable &amp; Browser WASM</h3>
         <ul>
-          <li>Serialize a whole database to bytes and open one from bytes</li>
-          <li>A database per case or tenant, kept in object storage</li>
+          <li>1.9 MB <code>wasm32-wasi</code> + <code>simd128</code> engine runs in any browser</li>
+          <li>Zero COOP/COEP header requirements + OPFS/IndexedDB persistence</li>
+          <li>Serialize/deserialize <code>.ltdb</code> bytes across native &amp; browser</li>
           <li>Open <code>:memory:</code> and never touch the disk</li>
-          <li>Cheap because a database is one file, so serializing is reading it</li>
         </ul>
       </div>
       <div class="feature-card">

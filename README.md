@@ -67,6 +67,7 @@ Version 0.5 moved embedding helpers into dedicated modules and subpackages. See 
 
 ## Start Here
 
+- [Live Browser Playground](https://latticedb.org/playground.html) runs the full LatticeDB engine client-side in your browser (`1.9 MB` `wasm32-wasi` + `simd128`, zero server).
 - [Getting Started](docs/getting_started.md) maps the shortest path for CLI, Python, TypeScript, Go, and Java.
 - [CLI Quickstart](examples/cli/README.md) is the smallest copy-paste example in the repo.
 - [Examples Overview](examples/README.md) covers the larger graph/vector/text retrieval demos.
@@ -77,7 +78,7 @@ A complete example: create a small knowledge graph with documents and authors, s
 
 The quickstart examples below use the built-in hash embedding helper (`hash_embed` / `hashEmbed` / `Hash` / `Embedding.hashEmbed`) so they run completely offline without downloading a model file. It is a deterministic bag-of-words hash, not a semantic embedding: texts that share words get nearby vectors, while synonyms and paraphrases do not.
 
-For real semantic retrieval with **zero external services or Python/Node ML dependencies**, LatticeDB also builds a native GGUF BERT embedding engine directly into `liblattice` (Apple `Accelerate` AMX + `Metal` GPU compute shaders on macOS, SIMD everywhere else) with auto-downloaded, SHA-256 verified presets (`bge-small`, `minilm`), inline Cypher `embed("...")`, `lattice models` / `lattice embed`, `lattice mcp --embed-model=bge-small`, and `native_embed` / `LocalEmbedder()` across SDKs — see [Working with Embeddings](https://docs.latticedb.org/guides/embeddings).
+For real semantic retrieval with **zero external services or Python/Node ML dependencies**, LatticeDB also builds a native GGUF BERT bi-encoder and cross-encoder reranking engine directly into `liblattice` (Apple `Accelerate` AMX + `Metal` GPU compute shaders on macOS, SIMD everywhere else) with auto-downloaded presets (`bge-small`, `minilm`, `ms-marco-minilm`), inline Cypher `embed("...")` and `rerank(query, doc)`, `lattice models` / `lattice embed` / `lattice rerank`, `lattice index`, `lattice mcp --embed-model=bge-small`, and `native_embed` / `native_rerank` / `LocalEmbedder()` across SDKs — see [Working with Embeddings](https://docs.latticedb.org/guides/embeddings).
 
 ### Python
 
@@ -307,7 +308,7 @@ See [Competitive Analysis](book/src/performance/competitive-analysis.md) and the
 - Nodes and edges with labels and arbitrary properties
 - Durable property indexes on node and relationship properties, kept in order, so
   Cypher reads equality, ranges, `STARTS WITH` and `ORDER BY ... LIMIT` from them
-- Multi-hop traversal, variable-length paths (`*1..3`)
+- Multi-hop traversal, variable-length paths (`*1..3`), and point-in-time temporal queries (`MATCH ... AS OF <timestamp_or_iso8601>`)
 - ACID transactions with commit/rollback and crash recovery
 - Deleting a node that still has relationships is refused unless asked to detach
   them, and a relationship needs both of its ends
@@ -320,7 +321,7 @@ See [Competitive Analysis](book/src/performance/competitive-analysis.md) and the
   file records the index, so reopening needs no vector options
 - Set, read and remove a node's vector from any binding, or from Cypher with
   `SET n.embedding = $vector` and `REMOVE n.embedding`
-- Native zero-dependency GGUF BERT embedding engine inside `liblattice` (Apple `Accelerate` AMX + `Metal` GPU compute shaders on macOS, `@Vector(8, f32)` SIMD on Linux/Windows) with auto-downloaded SHA-256 cached presets (`bge-small`, `minilm`, `bge-small-f16`), custom self-hosted mirrors (`LATTICE_MODEL_BASE_URL`), HuggingFace `hf://...` specs, and local `.gguf` paths
+- Native zero-dependency GGUF BERT embedding and cross-encoder reranking engine inside `liblattice` (Apple `Accelerate` AMX + `Metal` GPU compute shaders on macOS, `@Vector(8, f32)` SIMD on Linux/Windows) with auto-downloaded cached presets (`bge-small`, `minilm`, `bge-small-f16`, `ms-marco-minilm`), custom self-hosted mirrors (`LATTICE_MODEL_BASE_URL`), HuggingFace `hf://...` specs, and local `.gguf` paths
 - Built-in `LocalEmbedder` defaulting to the native GGUF engine (plus optional `fastembed`, `sentence-transformers`, `@huggingface/transformers`, or custom batch callables), deterministic hash embeddings, or HTTP client for Ollama/OpenAI
 - Multi-core wave-parallel HNSW bulk vector construction for large transactional vector ingestion
 
@@ -330,12 +331,12 @@ See [Competitive Analysis](book/src/performance/competitive-analysis.md) and the
 - Fuzzy search with configurable Unicode codepoint Levenshtein distance
 
 **Cypher Query Language**
-- MATCH, OPTIONAL MATCH, WHERE, RETURN, CREATE, DELETE, SET, REMOVE, MERGE, WITH, UNWIND, FOREACH
+- MATCH (including temporal `MATCH ... AS OF` and `OPTIONAL MATCH ... AS OF` over `[valid_from, valid_to)` validity intervals), OPTIONAL MATCH, WHERE, RETURN, CREATE, DELETE, SET, REMOVE, MERGE, WITH, UNWIND, FOREACH
 - `EXPLAIN` and `PROFILE` modes for physical operator plan inspection and per-operator row/timing telemetry
 - Cost-based hybrid planner decomposing conjunctive `WHERE` clauses across vector (`<=>`), full-text (`@@`), and ordered property indexes, with bidirectional expansion and `O(V + E)` BFS `DISTINCT` variable-length reachability
 - ORDER BY, LIMIT, SKIP, DETACH DELETE, UNION, CASE, `CALL { }` subqueries
 - Named paths, `shortestPath`, list and pattern comprehensions, `EXISTS`, `COUNT` and `COLLECT` subqueries, map projection, label expressions
-- Built-in `embed(text[, model])` and `hashEmbed(text[, dimensions])` scalar functions with planner HNSW index pushdown and per-row distance caching (`WHERE n.embedding <=> embed($q) < 0.35`)
+- Built-in `embed(text[, model])`, `hashEmbed(text[, dimensions])`, and `rerank(query, text[, model])` scalar functions with planner HNSW index pushdown and per-row distance caching (`WHERE n.embedding <=> embed($q) < 0.35`)
 - Built-in `rrf(rank1, rank2, ...)` Reciprocal Rank Fusion function for single-query hybrid retrieval
 - Vector distance operator: `<=>`
 - Full-text search operator: `@@`
@@ -349,11 +350,13 @@ See [Competitive Analysis](book/src/performance/competitive-analysis.md) and the
 - Parallel multi-core in-process readers (`RwLock`) alongside a single serialized writer
 - Packed `LPR1` batch query FFI and single-call `batch_insert_nodes` / `batch_insert_edges` across Python, TypeScript, Go, Java, and Swift, with non-blocking worker-thread query execution in Node.js
 - Scoped per-`(Label, property)` two-tier `VSQ8` + exact `f32` HNSW vector indexes alongside declarative `AutoEmbedder` pipelines (with batched local inference via `LocalEmbedder`)
-- Forward-Push Local Personalized PageRank and one-call token-budgeted GraphRAG `retrieveContext` with Ebbinghaus recency time-decay (`recency_half_life_ms`) and numeric importance weighting (plus Cypher `CALL db.retrieveContext`, `CALL algo.ppr`, `CALL algo.shortestPath`, and `CALL db.metrics`)
+- Forward-Push Local Personalized PageRank and one-call token-budgeted GraphRAG `retrieveContext` with optional native GGUF cross-encoder reranking (`use_local_rerank`), Ebbinghaus recency time-decay (`recency_half_life_ms`), and numeric importance weighting (plus Cypher `CALL db.retrieveContext`, `CALL algo.ppr`, `CALL algo.shortestPath`, and `CALL db.metrics`)
+- Incremental directory, codebase, and Markdown/Obsidian graph indexer (`lattice index ./repo knowledge.ltdb --watch --studio`, `lattice mcp memory.ltdb --watch=./docs`, `db.index_directory(...)`) extracting YAML frontmatter, heading hierarchies, `[[WikiLinks]]`, lexical source symbols across 11 languages, resolved cross-file `:IMPORTS`, and inline `:MENTIONS` with O(1) SHA-256 unchanged-file skipping
 - Native 4-tier lexical & semantic entity resolution (`resolve_entity` / `resolveEntity` / `ResolveEntity` / `lattice_resolve_entity`) fusing folded exact lookup, recorded aliases, length-guarded Levenshtein fuzzy search, and HNSW vector similarity
 - Instant Copy-on-Write in-memory database branching (`db.fork()`), structural `diff()`, atomic ACID `mergeFork()`, and 3-way object-store snapshot rebasing (`SnapshotSession` / `sync_snapshot` / `syncSnapshot`)
-- Zero-dependency `AgentMemoryToolkit` in Python and TypeScript with OpenAI / Vercel AI SDK / LiteLLM JSON-Schema tool definitions and speculative CoW branch contexts
-- Embedded `lattice studio` visual graph & GraphRAG workbench, `lattice models` / `lattice embed` local GGUF embedding CLI, and zero-dependency `lattice mcp` server—runnable together in one process (`lattice mcp memory.ltdb --embed-model=bge-small --studio`) and directly via `uvx latticedb` or `npx @hajewski/latticedb` with zero separate binary install
+- Zero-dependency `AgentMemoryToolkit`, temporal `LatticeChatMemory`, and drop-in framework adapters (`LatticeLangChainRetriever`, `LatticeLlamaIndexRetriever`, `createVercelAiTools`, `LatticeRetriever`) across Python and TypeScript
+- Standalone 1.9 MB WebAssembly engine target (`zig build wasm`, `wasm32-wasi` + `simd128`) running in any modern browser with zero `SharedArrayBuffer` / COOP+COEP header requirements and OPFS/IndexedDB persistence
+- Embedded `lattice studio` visual graph & GraphRAG workbench, `lattice models` / `lattice embed` / `lattice rerank` local GGUF CLI, `lattice index`, and zero-dependency `lattice mcp` server—runnable together in one process (`lattice mcp memory.ltdb --watch=./docs --embed-model=bge-small --studio`) and directly via `uvx latticedb` or `npx @hajewski/latticedb` with zero separate binary install
 - Built-in microsecond latency histograms, stream consumer-lag tracking, and `lattice metrics` CLI exporter
 - Reactive `ChangefeedWorker` in Python, TypeScript, Go, and Java with durable consumer offsets, atomic batch enrichment + checkpointing, and `ignore_properties` feedback-loop prevention
 - `lattice check` verifies page checksums plus two-tier `VSQ8`, `VOF1` overflow `f32`, and HNSW vector integrity; `lattice compact` upgrades older vector databases with a `VSQ8` hot tier online
@@ -410,6 +413,7 @@ git clone https://github.com/jeffhajewski/latticedb.git
 cd latticedb
 zig build                  # build everything
 zig build test             # run tests
+zig build wasm             # build standalone 1.9 MB wasm32-wasi + simd128 engine
 zig build -Doptimize=ReleaseFast   # optimized build
 ```
 

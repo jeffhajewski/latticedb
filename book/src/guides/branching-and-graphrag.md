@@ -9,7 +9,8 @@ Pure vector search retrieves disconnected chunks without structural context, whi
 1. **Hybrid Seed Extraction**: Searches BM25/fuzzy full-text indexes and global or scoped HNSW vector indexes (or generates a deterministic `hashEmbed` vector when no external embedding vector is supplied), then fuses candidate ranks via Reciprocal Rank Fusion (`RRF`).
 2. **Forward-Push Local Personalized PageRank (Andersen-Chung-Lang)**: Spreads activation outward from seed nodes in sub-millisecond time while touching only the local neighborhood—optionally dampening high-degree hubs (`penalize_hubs = true`) and filtering temporal validity windows (`valid_from` / `valid_to` via `active_only` or point-in-time `as_of_ms`).
 3. **Ebbinghaus Recency Time-Decay & Importance Boosting**: Optionally multiplies PPR activation scores by exponential recency decay $0.5^{\Delta t / t_{1/2}}$ (`recency_half_life_ms`, `reference_time_ms`, `recency_property`—falling back automatically across `updated_at`, `valid_from`, `created_at`, and `timestamp`) and numeric importance boosting $1 + w \cdot \max(0, \text{prop})$ (`importance_property`, `importance_weight`).
-4. **Token-Budgeted Subgraph Assembly**: Packs the highest-scoring entities and their induced connecting relationships into an LLM-ready prompt block bounded by `max_tokens`.
+4. **Optional Native Cross-Encoder Reranking**: When `use_local_rerank=True` (`useLocalRerank: true`), LatticeDB runs the built-in GGUF cross-encoder (`ms-marco-minilm` by default, or `rerank_model`) over the top `rerank_top_k` candidates and blends their joint query-document relevance probability with the structural PPR score (`rerank_weight`).
+5. **Token-Budgeted Subgraph Assembly**: Packs the highest-scoring entities and their induced connecting relationships into an LLM-ready prompt block bounded by `max_tokens`.
 
 ### Python
 
@@ -157,5 +158,42 @@ For serverless workers storing `.ltdb` snapshots in S3, Cloudflare R2, or GCS wi
 
 ## Zero-Dependency `lattice mcp` and Co-Hosted `lattice studio`
 
-- **`lattice mcp <path> [--read-only] [--studio] [--studio-port=7474]`**: Exposes any `.ltdb` file over stdio as a Model Context Protocol (MCP) JSON-RPC 2.0 server with Cypher query execution, hybrid search, schema inspection, semantic entity resolution (`lattice_resolve_entity`), and temporal/recency-aware agent memory tools (`lattice_remember`, `lattice_recall`, `lattice_link`, `lattice_forget`). Passing `--studio` co-hosts Lattice Studio on a background thread sharing the exact same single-writer database handle (`stderr` logs only, keeping JSON-RPC `stdout` untouched). Runnable with zero separate binary install via `uvx latticedb mcp memory.ltdb --studio` or `npx @hajewski/latticedb mcp memory.ltdb --studio`.
+- **`lattice mcp <path> [--read-only] [--watch=<dir>] [--embed-model=<spec>] [--studio] [--studio-port=7474]`**: Exposes any `.ltdb` file over stdio as a Model Context Protocol (MCP) JSON-RPC 2.0 server with Cypher query execution, hybrid search, schema inspection, incremental directory indexing (`lattice_index_directory`), cross-encoder reranking (`lattice_rerank`), semantic entity resolution (`lattice_resolve_entity`), and temporal/recency-aware agent memory tools (`lattice_remember`, `lattice_recall`, `lattice_link`, `lattice_forget`). Passing `--watch=<dir>` continuously syncs a repository or Markdown vault in the background, and passing `--studio` co-hosts Lattice Studio on a background thread sharing the exact same single-writer database handle (`stderr` logs only, keeping JSON-RPC `stdout` untouched). Runnable with zero separate binary install via `uvx latticedb mcp memory.ltdb --watch=./docs --studio` or `npx @hajewski/latticedb mcp memory.ltdb --watch=./docs --studio`.
 - **`lattice studio <path> [--port=7474] [--open]`**: Launches the embedded visual property-graph workbench, Cypher `EXPLAIN`/`PROFILE` pipeline viewer, interactive GraphRAG Context Lab (with recency decay & importance controls), Schema & Index Search Bench, real-time SSE changefeed tape, and Prometheus `/metrics` observability console.
+
+## Incremental Codebase, Repo & Markdown Graph Indexer
+
+Point LatticeDB at any local source repository, documentation folder, or Obsidian vault to materialize and maintain a rich hybrid knowledge graph in one command or one SDK call:
+
+```bash
+# Index a repository once with native GGUF embeddings, or watch continuously with live Studio
+lattice index ./my-repo knowledge.ltdb --embed-model=bge-small
+lattice index ./obsidian-vault vault.ltdb --watch --interval=2 --studio
+```
+
+The native Zig indexer extracts:
+
+- **Document & Section Hierarchy**: YAML frontmatter (`title`, `tags`) and fence-aware Markdown headings linked via `(:Document)-[:HAS_SECTION]->(:Section)-[:NEXT_SECTION]->(:Section)`.
+- **Cross-Document Links**: Relative Markdown links and Obsidian `[[WikiLinks]]` resolved into `(:Document)-[:LINKS_TO]->(:Document)` edges.
+- **Multi-Language Code Symbols & Imports**: Lexical functions, classes, structs, interfaces, and types across Zig, Python, TypeScript, JavaScript, Go, Rust, Java, Kotlin, Swift, C, and C++ (`(:Document)-[:DEFINES]->(:Symbol)-[:DEFINED_IN]->(:Section)`), resolved cross-file `(:Document)-[:IMPORTS]->(:Document)` edges (including TypeScript ESM `.js` $\rightarrow$ `.ts` resolution and Python relative imports), and inline backtick code mentions from Markdown prose (`(:Section)-[:MENTIONS]->(:Symbol)`).
+- **O(1) Incremental Sync**: Unchanged files are skipped via SHA-256 content digests; modified files preserve their `:Document` `NodeId` in place so incoming `:LINKS_TO` and `:IMPORTS` edges from untouched files stay intact; deleted files are pruned automatically; and BM25 + scoped HNSW vector indexes are declared and batch-embedded automatically.
+
+Programmatic indexing is exposed identically across Python (`db.index_directory("./docs", use_hash_embed=True)`), TypeScript (`await db.indexDirectory("./docs", { useHashEmbed: true })`), Go (`db.IndexDirectory("./docs", opts)`), MCP (`lattice_index_directory`), and C (`lattice_index_directory`).
+
+## Drop-In Framework Adapters & Temporal Chat Memory
+
+Both Python and TypeScript bindings include zero-hard-dependency adapters that plug LatticeDB's hybrid PPR GraphRAG and temporal `AS OF` engine directly into existing agent stacks:
+
+- **Python (`latticedb.integrations`, re-exported from `latticedb`)**:
+  - `LatticeLangChainRetriever(db, ...)`: Implements `invoke` / `ainvoke` / `get_relevant_documents` (automatically returning `langchain_core.documents.Document` objects when LangChain is installed, or lightweight `LatticeDocument` instances otherwise).
+  - `LatticeLlamaIndexRetriever(db, ...)`: Implements `retrieve` / `aretrieve` accepting `str` or `QueryBundle` (returning native `NodeWithScore` when LlamaIndex is installed, or `LatticeScoredNode` otherwise).
+  - `LatticeChatMemory(db, session_id=...)`: Persists multi-turn `:ChatSession` / `:ChatMessage` chains (`[:HAS_MESSAGE]`, `[:NEXT_MESSAGE]`, entity `[:MENTIONS]`) with OpenAI message export (`to_openai_messages`), PPR `recall()`, and point-in-time `get_messages(as_of_ms=...)` powered by Cypher `MATCH ... AS OF`.
+- **TypeScript (`@hajewski/latticedb`)**:
+  - `createVercelAiTools(db, ...)`: Ready-to-pass tool definitions (`parameters` + `execute`) for Vercel AI SDK `generateText` / `streamText` (`remember`, `recall`, `cypher_query`, `resolve_entity`).
+  - `LatticeRetriever` and temporal `LatticeChatMemory` mirroring the Python adapters.
+
+## Browser & Edge WebAssembly Target (`wasm32-wasi` + `simd128`)
+
+`zig build wasm` compiles the complete LatticeDB storage, B+Tree, BM25 FTS, two-tier `VSQ8` + `f32` HNSW, Forward-Push PPR GraphRAG, Temporal `AS OF`, and Copy-on-Write `fork`/`diff`/`merge` engine into a standalone **1.9 MB** `lattice.wasm` binary (`wasm32-wasi` + `simd128`).
+
+Because it runs single-threaded without requiring WebAssembly shared-memory atomics, it executes on any static web host (GitHub Pages, Cloudflare Pages, S3, local dev servers, or embedded docs iframes) with **zero `Cross-Origin-Opener-Policy` / `Cross-Origin-Embedder-Policy` header requirements**, persisted locally via OPFS or IndexedDB, and can import/export binary `.ltdb` snapshots interchangeable with native Python, TypeScript, Go, Java, and CLI builds. Try it live at **[latticedb.org/playground.html](https://latticedb.org/playground.html)**.

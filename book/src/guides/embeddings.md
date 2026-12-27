@@ -97,15 +97,17 @@ Pass a preset alias, a HuggingFace `hf://` URI, an `https://` URL, or a local `.
 
 | Preset | Model | Dimensions | Size | Notes |
 |--------|-------|-----------:|-----:|-------|
-| `bge-small` *(default)* | `BAAI/bge-small-en-v1.5` (`Q8_0`) | 384 | 35.1 MB | Strong retrieval quality, SHA-256 verified |
-| `minilm` | `sentence-transformers/all-MiniLM-L6-v2` (`Q8_0`) | 384 | 23.8 MB | Ultra-fast 6-layer encoder, SHA-256 verified |
+| `bge-small` *(default embedder)* | `BAAI/bge-small-en-v1.5` (`Q8_0`) | 384 | 35.1 MB | Strong retrieval quality, SHA-256 verified |
+| `minilm` | `sentence-transformers/all-MiniLM-L6-v2` (`Q8_0`) | 384 | 23.8 MB | Ultra-fast 6-layer bi-encoder, SHA-256 verified |
 | `bge-small-f16` | `BAAI/bge-small-en-v1.5` (`F16`) | 384 | 64.2 MB | Unquantized half-precision weights |
+| `ms-marco-minilm` *(default reranker)* | `cross-encoder/ms-marco-MiniLM-L-6-v2` (`Q8_0`) | 384 | ~24.0 MB | Cross-encoder sequence-classification reranker (`reranker` alias) |
 
 Models are downloaded atomically on first use, verified against their pinned SHA-256 digest when using a preset, cached on disk at `~/.cache/latticedb/models` (`%LOCALAPPDATA%\latticedb\models` on Windows), and kept memory-mapped in a thread-safe process-wide engine cache.
 
 Environment variables control resolution and enterprise/self-hosted mirrors:
 
-- `LATTICE_EMBED_MODEL`: Default preset, `hf://<org>/<repo>/<file.gguf>`, URL, or local `.gguf` path when no model argument is supplied.
+- `LATTICE_EMBED_MODEL`: Default preset, `hf://<org>/<repo>/<file.gguf>`, URL, or local `.gguf` path when no embedding model argument is supplied.
+- `LATTICE_RERANK_MODEL`: Default cross-encoder reranker preset or `.gguf` path when no reranker model argument is supplied (defaults to `ms-marco-minilm`).
 - `LATTICE_MODEL_CACHE_DIR`: Override the local `.gguf` cache directory.
 - `LATTICE_MODEL_BASE_URL`: Point preset downloads at your own self-hosted mirror or S3/CDN bucket (`<LATTICE_MODEL_BASE_URL>/<filename>`), so users and CI jobs never touch HuggingFace directly.
 - `HF_ENDPOINT` / `HF_TOKEN`: Custom HuggingFace mirror host and bearer token for private repositories.
@@ -176,9 +178,62 @@ const batch = nativeEmbedBatch(["WAL recovery", "HNSW vector quantization"], "bg
 ```go
 import "github.com/jeffhajewski/latticedb/bindings/go/embedding"
 
-info, err := embedding.NativeInfo("bge-small")
+info, err := embedding.NativeInfo("bge-small", true)
 vec, err := embedding.Native("Write-ahead log crash recovery", "bge-small")
 batch, err := embedding.NativeBatch([]string{"WAL recovery", "HNSW vector quantization"}, "bge-small")
+```
+
+### Native GGUF Cross-Encoder Reranking (`rerank()` & `native_rerank`)
+
+Bi-encoder embeddings compress a query and a document independently into single vectors, which makes HNSW search sub-millisecond across millions of nodes—but fine-grained relevance among the top 20–50 candidates benefits enormously from joint token-by-token cross-attention.
+
+LatticeDB builds a native GGUF cross-encoder sequence-classification pipeline directly into `liblattice`. It tokenizes `[CLS] query [SEP] document [SEP]` with segment-0 and segment-1 token-type embeddings, runs full bidirectional multi-head self-attention across query and document tokens jointly, applies the BERT pooler (`tanh`) and classification head, and outputs calibrated relevance probabilities $\sigma(z) \in [0.0, 1.0]$ (falling back automatically to normalized bi-encoder cosine similarity if pointed at a bi-encoder `.gguf`).
+
+**Inline Cypher `rerank(query, text[, model])`:**
+```cypher
+// Fast first-stage HNSW candidate retrieval, rescored inline by the cross-encoder
+MATCH (c:Chunk)
+WHERE c.embedding <=> embed($q) < 0.45
+WITH c
+LIMIT 25
+RETURN c.text, rerank($q, c.text) AS relevance
+ORDER BY relevance DESC
+LIMIT 5
+```
+
+**CLI:**
+```bash
+lattice models pull ms-marco-minilm
+lattice rerank "how does crash recovery work?" \
+  "Write-ahead log frames replay idempotently after an unclean shutdown." \
+  "CSS grid layout aligns dashboard cards horizontally."
+```
+
+**Python, TypeScript, and Go:**
+```python
+from latticedb.embedding import native_rerank
+
+scores = native_rerank(
+    "how does crash recovery work?",
+    ["WAL frames replay idempotently on open.", "Unrelated UI note."],
+)
+```
+
+```typescript
+import { nativeRerank } from "@hajewski/latticedb/embedding";
+
+const scores = nativeRerank("how does crash recovery work?", [
+  "WAL frames replay idempotently on open.",
+  "Unrelated UI note.",
+]);
+```
+
+```go
+scores, err := embedding.NativeRerank(
+    "how does crash recovery work?",
+    []string{"WAL frames replay idempotently on open.", "Unrelated UI note."},
+    "ms-marco-minilm",
+)
 ```
 
 ## Hash Embeddings (Built-in)

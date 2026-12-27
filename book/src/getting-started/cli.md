@@ -13,7 +13,8 @@ lattice <command> [options] <path>
 ```
 
 The path is the database file. Almost every command needs one; `version`, `help`,
-`update`, `models`, and `embed` are the exceptions.
+`update`, `index`, `models`, `embed`, and `rerank` are the exceptions (`index` takes
+`<dir> <db>`).
 
 If you ever forget what something does, ask it:
 
@@ -1057,21 +1058,34 @@ log of counts taken over time:
 lattice count social.lattice --format=csv >> counts.csv
 ```
 
-## Agents & Visual Inspection (`models`, `embed`, `mcp`, and `studio`)
+## Agents & Visual Inspection (`index`, `models`, `embed`, `rerank`, `mcp`, and `studio`)
 
-### Built-in Local Embedding Models (`lattice models` and `lattice embed`)
+### Built-in Local Embedding & Reranker Models (`lattice models`, `embed`, and `rerank`)
 
-LatticeDB embeds a zero-dependency GGUF BERT inference engine directly inside the CLI and shared library (accelerated via Apple `Accelerate` AMX and `Metal` GPU compute shaders on macOS, and SIMD everywhere else). You can list curated model presets, pre-fetch and verify `.gguf` weights into `~/.cache/latticedb/models`, or generate vectors directly from your terminal:
+LatticeDB embeds a zero-dependency GGUF BERT bi-encoder and cross-encoder reranking engine directly inside the CLI and shared library (accelerated via Apple `Accelerate` AMX and `Metal` GPU compute shaders on macOS, and SIMD everywhere else). You can list curated model presets, pre-fetch `.gguf` weights into `~/.cache/latticedb/models`, generate semantic vectors, or score candidate documents with a cross-encoder directly from your terminal:
 
 ```bash
 lattice models                          # List curated presets and local cache status
 lattice models pull bge-small           # Download & SHA-256 verify BAAI/bge-small-en-v1.5 (384-d)
+lattice models pull ms-marco-minilm     # Download MS-MARCO MiniLM-L6-v2 cross-encoder reranker
 lattice models path bge-small           # Print the resolved local .gguf path
 lattice embed "Write-ahead log recovery" --model=bge-small
-lattice embed "Graph traversal" --model=minilm --format=json
+lattice rerank "crash recovery" "WAL frames replay idempotently." "Unrelated note."
 ```
 
-Set `LATTICE_MODEL_BASE_URL` to fetch presets from your own self-hosted mirror or `LATTICE_MODEL_CACHE_DIR` to customize where weights are cached. See [Working with Embeddings](../guides/embeddings.md) for inline Cypher `embed("...")` and programmatic SDK APIs.
+Set `LATTICE_MODEL_BASE_URL` to fetch presets from your own self-hosted mirror or `LATTICE_MODEL_CACHE_DIR` to customize where weights are cached. See [Working with Embeddings](../guides/embeddings.md) for inline Cypher `embed("...")`, `rerank("...", doc)`, and programmatic SDK APIs.
+
+### Incremental Repo & Markdown Indexer (`lattice index`)
+
+`lattice index <dir> <db>` walks a codebase, documentation tree, or Obsidian vault and maintains an incremental knowledge graph (`:Document`, `:Section`, `:Symbol`, `:HAS_SECTION`, `:NEXT_SECTION`, `:LINKS_TO`, `:DEFINES`, `:DEFINED_IN`, `:IMPORTS`, `:MENTIONS`) with BM25 and scoped HNSW vector indexes:
+
+```bash
+lattice index ./docs knowledge.ltdb --hash-embed
+lattice index ./my-repo repo.ltdb --embed-model=bge-small
+lattice index ./vault notes.ltdb --watch --interval=2 --studio --open
+```
+
+Unchanged files are skipped in O(1) via SHA-256 digests, modified files update their `:Document` node in place without breaking incoming `:LINKS_TO` / `:IMPORTS` edges, and deleted files are pruned automatically (pass `--no-prune` to keep deleted files).
 
 ### Model Context Protocol Server (`lattice mcp`)
 
@@ -1107,7 +1121,9 @@ Because LatticeDB uses a single-process file lock for writes, running a separate
 
 Pass `--embed-model=bge-small` (or set `$LATTICE_EMBED_MODEL`) to enable zero-dependency semantic memory in `lattice mcp`: `lattice_remember` and `lattice_resolve_entity` automatically create 384-dimensional scoped `(Label, "embedding")` HNSW indexes and embed stored content, while `lattice_recall` and `lattice_search` fuse HNSW semantic similarity with BM25 lexical search and Personalized PageRank graph traversal.
 
-Pass `--read-only` to expose only inspection and retrieval tools (`lattice_schema`, `lattice_query`, `lattice_search`, `lattice_recall`, and read-only `lattice_resolve_entity`) while blocking mutations (`lattice_remember`, `lattice_link`, `lattice_forget`, `create_if_missing` entity creation, and mutating Cypher statements).
+Pass `--watch=<dir>` to continuously index a local repository or Markdown folder in the background while `lattice mcp` serves requests (and Agents can also trigger on-demand indexing via the `lattice_index_directory` MCP tool or cross-encoder reranking via `lattice_rerank`).
+
+Pass `--read-only` to expose only inspection and retrieval tools (`lattice_schema`, `lattice_query`, `lattice_search`, `lattice_recall`, `lattice_rerank`, and read-only `lattice_resolve_entity`) while blocking mutations (`lattice_remember`, `lattice_link`, `lattice_forget`, `lattice_index_directory`, `create_if_missing` entity creation, and mutating Cypher statements).
 
 ### Local Visual Workbench (`lattice studio`)
 
@@ -1156,9 +1172,11 @@ See [Observability and Metrics](../guides/observability.md) for Prometheus scrap
 | `schema <path>` | Show the shape of the data |
 | `count <path>` | Show node and edge totals |
 | `metrics <path>` | Export storage, buffer pool, WAL, stream lag, and latency metrics (`table`, `json`, `csv`, `prometheus`) |
-| `models [list\|pull\|path]` | List, download/verify, or locate local GGUF embedding models (`bge-small`, `minilm`, `hf://...`) |
+| `index <dir> <db>` | Incrementally index a directory, codebase, or Markdown vault into a knowledge graph (`--watch`, `--embed-model=<spec>`, `--hash-embed`, `--studio`) |
+| `models [list\|pull\|path]` | List, download/verify, or locate local GGUF embedding and reranker models (`bge-small`, `minilm`, `ms-marco-minilm`, `hf://...`) |
 | `embed <text>` | Generate a normalized semantic embedding vector using the built-in GGUF engine (`--model=<spec>`) |
-| `mcp <path>` | Run a zero-dependency MCP server over stdio (`--embed-model=<spec>`, `--studio` / `--studio-port=<n>`) |
+| `rerank <query> <doc...>` | Score candidate documents against a query in `[0, 1]` using the built-in GGUF cross-encoder (`--model=<spec>`) |
+| `mcp <path>` | Run a zero-dependency MCP server over stdio (`--watch=<dir>`, `--embed-model=<spec>`, `--studio` / `--studio-port=<n>`) |
 | `studio <path>` | Launch the embedded local visual graph, Cypher, GraphRAG, and Prometheus `/metrics` inspector |
 | `update` | Update your LatticeDB installation |
 | `version` | Print the version and file format version |

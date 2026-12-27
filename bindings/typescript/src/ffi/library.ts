@@ -22,6 +22,39 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 
+const MIN_FFI_STACK_BYTES = 4 * 1024 * 1024; // 4 MiB (Koffi's default async_stack_size is only 128 KiB)
+const MIN_FFI_HEAP_BYTES = 2 * 1024 * 1024; // 2 MiB
+
+/**
+ * Raise Koffi's async/sync call stack sizes before any FFI function is invoked.
+ *
+ * Koffi defaults `async_stack_size` to 128 KiB, which can overflow on Windows x64
+ * (and Debug builds) when an async query executes Cypher planning, local GGUF
+ * transformer inference, HNSW insertion, and B+Tree/WAL commit in one call.
+ */
+export function ensureKoffiStackConfig(): void {
+  try {
+    const current = koffi.config();
+    if (
+      current.async_stack_size < MIN_FFI_STACK_BYTES ||
+      current.sync_stack_size < MIN_FFI_STACK_BYTES ||
+      current.async_heap_size < MIN_FFI_HEAP_BYTES
+    ) {
+      koffi.config({
+        ...current,
+        sync_stack_size: Math.max(current.sync_stack_size, MIN_FFI_STACK_BYTES),
+        sync_heap_size: Math.max(current.sync_heap_size, MIN_FFI_HEAP_BYTES),
+        async_stack_size: Math.max(current.async_stack_size, MIN_FFI_STACK_BYTES),
+        async_heap_size: Math.max(current.async_heap_size, MIN_FFI_HEAP_BYTES),
+      });
+    }
+  } catch {
+    // Koffi locks config once the first FFI call has allocated its pools.
+  }
+}
+
+ensureKoffiStackConfig();
+
 /**
  * Package name, used to locate the bundled library inside an Electron
  * `app.asar.unpacked` tree when `__dirname` has been rewritten by a bundler.

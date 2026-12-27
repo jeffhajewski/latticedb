@@ -6,7 +6,9 @@
  */
 
 import koffi from 'koffi';
-import { getLibrary } from './library';
+import { ensureKoffiStackConfig, getLibrary } from './library';
+
+ensureKoffiStackConfig();
 
 function defineNamedType<T>(name: string, factory: () => T): T {
   try {

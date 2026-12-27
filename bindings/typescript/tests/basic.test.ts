@@ -171,6 +171,16 @@ describe('Library availability', () => {
     expect(typeof available).toBe('boolean');
   });
 
+  test('configures Koffi async stack size >= 4 MiB for deep native queries', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const koffi = require('koffi') as {
+      config: () => { async_stack_size: number; sync_stack_size: number };
+    };
+    const cfg = koffi.config();
+    expect(cfg.async_stack_size).toBeGreaterThanOrEqual(4 * 1024 * 1024);
+    expect(cfg.sync_stack_size).toBeGreaterThanOrEqual(4 * 1024 * 1024);
+  });
+
   test('bundled package library is used before repo-local fallback', async () => {
     const previousPrefix = process.env.LATTICE_PREFIX;
     const previousLibPath = process.env.LATTICE_LIB_PATH;

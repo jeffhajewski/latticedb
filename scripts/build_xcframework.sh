@@ -52,6 +52,23 @@ module CLattice [system] {
 EOF
 }
 
+# Repack a Zig-produced static archive with Apple's BSD `ar` + `ranlib` so
+# every 64-bit Mach-O `.o` member is 8-byte aligned for Xcode 16+ `ld_prime`.
+align_static_archive() {
+  local archive="$1"
+  local tmp_extract
+  tmp_extract="$(mktemp -d "${WORK_DIR}/ar_align.XXXXXX")"
+  (
+    cd "${tmp_extract}"
+    /usr/bin/ar -x "${archive}"
+    chmod u+rw ./*.o
+    rm -f "${archive}"
+    /usr/bin/ar -rcs "${archive}" ./*.o
+    /usr/bin/ranlib "${archive}"
+  )
+  rm -rf "${tmp_extract}"
+}
+
 echo "==> Building macOS arm64 static library (${OPTIMIZE})..."
 (cd "${REPO_ROOT}" && zig build lib -Dtarget=aarch64-macos.13.0 -Doptimize="${OPTIMIZE}" --prefix "${WORK_DIR}/macos-arm64")
 
@@ -60,6 +77,8 @@ echo "==> Building macOS x86_64 static library (${OPTIMIZE})..."
 
 MACOS_UNIVERSAL="${OUT_DIR}/macos-universal"
 mkdir -p "${MACOS_UNIVERSAL}/lib"
+align_static_archive "${WORK_DIR}/macos-arm64/lib/liblattice.a"
+align_static_archive "${WORK_DIR}/macos-x86_64/lib/liblattice.a"
 lipo -create \
   "${WORK_DIR}/macos-arm64/lib/liblattice.a" \
   "${WORK_DIR}/macos-x86_64/lib/liblattice.a" \
@@ -76,6 +95,9 @@ if [[ "${MACOS_ONLY}" -eq 0 ]] && xcrun --sdk iphoneos --show-sdk-path >/dev/nul
   if (cd "${REPO_ROOT}" && zig build lib -Dtarget=aarch64-ios.16.0 -Doptimize="${OPTIMIZE}" --prefix "${WORK_DIR}/ios-arm64") && \
      (cd "${REPO_ROOT}" && zig build lib -Dtarget=aarch64-ios.16.0-simulator -Doptimize="${OPTIMIZE}" --prefix "${WORK_DIR}/iossim-arm64") && \
      (cd "${REPO_ROOT}" && zig build lib -Dtarget=x86_64-ios.16.0-simulator -Doptimize="${OPTIMIZE}" --prefix "${WORK_DIR}/iossim-x86_64"); then
+    align_static_archive "${WORK_DIR}/ios-arm64/lib/liblattice.a"
+    align_static_archive "${WORK_DIR}/iossim-arm64/lib/liblattice.a"
+    align_static_archive "${WORK_DIR}/iossim-x86_64/lib/liblattice.a"
     stage_headers "${WORK_DIR}/ios-arm64/include"
     IOSSIM_UNIVERSAL="${WORK_DIR}/iossim-universal"
     mkdir -p "${IOSSIM_UNIVERSAL}/lib"

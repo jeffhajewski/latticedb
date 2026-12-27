@@ -7228,8 +7228,8 @@ pub export fn lattice_local_embed_info(
     model: [*c]const u8,
     pull_if_missing: bool,
     dims_out: ?*u32,
-    backend_out: ?*?[*c]u8,
-    path_out: ?*?[*c]u8,
+    backend_out: ?*[*c]u8,
+    path_out: ?*[*c]u8,
 ) lattice_error {
     if (dims_out) |d| d.* = 0;
     if (backend_out) |b| b.* = null;

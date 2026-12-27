@@ -116,19 +116,19 @@ test "local_embed: C API lattice_local_embed, lattice_local_embed_batch, and lat
 
     // 1. Info check without download
     var dims_info: u32 = 0;
-    var backend_ptr: ?[*c]u8 = null;
-    var path_ptr: ?[*c]u8 = null;
+    var backend_ptr: [*c]u8 = null;
+    var path_ptr: [*c]u8 = null;
     try std.testing.expectEqual(
         c_api.lattice_error.ok,
         c_api.lattice_local_embed_info(gguf_path.ptr, false, &dims_info, &backend_ptr, &path_ptr),
     );
     defer {
-        if (backend_ptr) |p| c_api.lattice_free_string(p);
-        if (path_ptr) |p| c_api.lattice_free_string(p);
+        if (backend_ptr != null) c_api.lattice_free_string(backend_ptr);
+        if (path_ptr != null) c_api.lattice_free_string(path_ptr);
     }
     try std.testing.expectEqual(@as(u32, 32), dims_info);
     try std.testing.expect(backend_ptr != null);
-    try std.testing.expectEqualStrings(gguf_path, std.mem.span(path_ptr.?));
+    try std.testing.expectEqualStrings(gguf_path, std.mem.span(path_ptr));
 
     // Missing non-existent file with pull_if_missing = false returns LATTICE_ERROR_NOT_FOUND
     try std.testing.expectEqual(

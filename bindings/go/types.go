@@ -313,20 +313,20 @@ type PPRNode struct {
 }
 
 type ContextOptions struct {
-	Query             string
-	QueryVector       []float32
-	Seeds             []NodeID
-	FTSLabel          string
-	FTSProperty       string
-	VectorLabel       string
-	VectorProperty    string
-	UseHashEmbed      bool
-	Damping           float64
-	Epsilon           float64
-	MaxHops           uint16
-	MaxNodes          uint32
-	MaxTokens         uint32
-	PenalizeHubs      bool
+	Query              string
+	QueryVector        []float32
+	Seeds              []NodeID
+	FTSLabel           string
+	FTSProperty        string
+	VectorLabel        string
+	VectorProperty     string
+	UseHashEmbed       bool
+	Damping            float64
+	Epsilon            float64
+	MaxHops            uint16
+	MaxNodes           uint32
+	MaxTokens          uint32
+	PenalizeHubs       bool
 	DisableHubPenalty  bool
 	ActiveOnly         bool
 	AsOfMS             *int64
@@ -368,6 +368,8 @@ type ResolveEntityOptions struct {
 	DisableAliases    bool
 	VectorProperty    string
 	QueryVector       []float32
+	UseLocalEmbed     bool
+	EmbedModel        string
 	MaxEditDistance   uint32
 	DisableFuzzy      bool
 	MaxVectorDistance float32

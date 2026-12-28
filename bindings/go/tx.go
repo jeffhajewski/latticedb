@@ -435,6 +435,14 @@ func (tx *Tx) ResolveEntity(opts ResolveEntityOptions) (ResolveEntityResult, err
 			return ResolveEntityResult{}, err
 		}
 	}
+	qVec := opts.QueryVector
+	if len(qVec) == 0 && (opts.UseLocalEmbed || opts.EmbedModel != "") && opts.Name != "" {
+		embedded, err := NativeEmbed(opts.Name, opts.EmbedModel)
+		if err != nil {
+			return ResolveEntityResult{}, err
+		}
+		qVec = embedded
+	}
 	res, err := tx.raw.ResolveEntity(cgobridge.ResolveEntityOptions{
 		Label:             opts.Label,
 		Name:              opts.Name,
@@ -442,7 +450,7 @@ func (tx *Tx) ResolveEntity(opts ResolveEntityOptions) (ResolveEntityResult, err
 		AliasesProperty:   opts.AliasesProperty,
 		DisableAliases:    opts.DisableAliases,
 		VectorProperty:    opts.VectorProperty,
-		QueryVector:       opts.QueryVector,
+		QueryVector:       qVec,
 		MaxEditDistance:   opts.MaxEditDistance,
 		DisableFuzzy:      opts.DisableFuzzy,
 		MaxVectorDistance: opts.MaxVectorDistance,

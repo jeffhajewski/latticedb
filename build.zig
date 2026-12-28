@@ -1,5 +1,5 @@
 const std = @import("std");
-const version = "0.22.1";
+const version = "0.23.0";
 
 fn linkPlatformAccel(mod: *std.Build.Module) void {
     // Darwin Accelerate AMX & Metal GPU symbols are resolved dynamically at

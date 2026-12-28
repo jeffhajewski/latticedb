@@ -753,40 +753,40 @@ footer .footer-links {
 <!-- Release Notes -->
 <section class="release-notes">
   <div class="container">
-    <h2>What's new in 0.22.1</h2>
-    <p class="caption">Built-in zero-dependency GGUF BERT embedding engine (Metal GPU + AMX + SIMD), 2.09M/s durable batch graph inserts, native entity resolution, and co-hosted MCP + Studio.</p>
+    <h2>What's new in 0.23.0</h2>
+    <p class="caption">Native GGUF cross-encoder reranking, Temporal Cypher <code>AS OF</code>, incremental codebase &amp; vault graph indexing, WebAssembly browser engine, and full 5-language SDK parity.</p>
     <div class="release-grid">
       <div class="release-card">
-        <h3>Native GGUF Embedding Engine</h3>
+        <h3>GGUF Reranker &amp; Temporal <code>AS OF</code></h3>
         <ul>
-          <li>Memory-mapped GGUF BERT inside <code>liblattice</code> (Metal + AMX + SIMD)</li>
-          <li>Auto-downloaded SHA-256 verified presets (<code>bge-small</code>, <code>minilm</code>) &amp; mirrors</li>
-          <li>Inline Cypher <code>embed()</code> with HNSW pushdown &amp; distance caching</li>
-          <li><code>lattice models</code>, <code>lattice embed</code> &amp; <code>LocalEmbedder()</code> zero-dep default</li>
+          <li>Built-in GGUF cross-encoder reranker (<code>ms-marco-minilm</code>, Metal + AMX + SIMD)</li>
+          <li>Inline Cypher <code>rerank()</code> &amp; 2nd-stage <code>retrieveContext</code> reranking</li>
+          <li>Point-in-time <code>MATCH ... AS OF $ts</code> over <code>[valid_from, valid_to)</code></li>
+          <li>Time-travel <code>LatticeChatMemory</code> &amp; bitemporal GraphRAG recall</li>
         </ul>
       </div>
       <div class="release-card">
-        <h3>2.09M/s Batch Writes &amp; Benchmarks</h3>
+        <h3>Codebase &amp; Vault Graph Indexer</h3>
         <ul>
-          <li>Pinned <code>BatchInsertCursor</code> B+Tree leaf runs &amp; right-edge splits</li>
-          <li><code>TxnOverlay</code> arena staging &amp; chunk-packed WAL batch frames</li>
-          <li>2.09M nodes/s (<code>changefeed=off</code>) &amp; 953K/s w/ 4 CDC events/node</li>
-          <li>Reproducible head-to-head SQLite &amp; vector DB comparison suites</li>
+          <li>Zero-config <code>lattice index &lt;dir&gt; &lt;db&gt;</code> &amp; <code>indexDirectory()</code> API</li>
+          <li>Materializes <code>:Document</code>, <code>:Section</code> &amp; <code>:Symbol</code> graphs across 11 languages</li>
+          <li>Parses <code>[[WikiLinks]]</code>, YAML frontmatter, <code>:IMPORTS</code> &amp; inline <code>:MENTIONS</code></li>
+          <li>O(1) SHA-256 unchanged-file skipping &amp; deleted-file pruning</li>
         </ul>
       </div>
       <div class="release-card">
-        <h3>Agent Ergonomics &amp; Package CLIs</h3>
+        <h3>WASM Playground &amp; 5-SDK Parity</h3>
         <ul>
-          <li><code>uvx latticedb</code> &amp; <code>npx @hajewski/latticedb</code> bundle the full CLI</li>
-          <li><code>lattice mcp --embed-model=bge-small --studio</code> co-hosts Studio live</li>
-          <li>4-tier lexical + fuzzy + HNSW <code>resolveEntity</code> &amp; Ebbinghaus decay</li>
-          <li><code>AgentMemoryToolkit</code> &amp; 3-way CoW object-store <code>SnapshotSession</code></li>
+          <li>1.9 MB pure-Zig <code>lattice.wasm</code> engine running live in the browser</li>
+          <li>Drop-in LangChain, LlamaIndex &amp; Vercel AI SDK framework adapters</li>
+          <li>Zero-config 6-platform Maven/Gradle JAR (<code>org.latticedb:latticedb</code>)</li>
+          <li>Universal macOS + iOS <code>LatticeDBCore.xcframework</code> Swift 6 releases</li>
         </ul>
       </div>
     </div>
     <p class="release-meta">
-      0.22.0 follows 0.21.0. No file format change and no migration.
-      <a href="https://github.com/jeffhajewski/latticedb/blob/main/docs/release_notes_0.22.1.md">Read the 0.22.1 release notes</a>
+      0.23.0 follows 0.22.1. No file format change and no migration.
+      <a href="https://github.com/jeffhajewski/latticedb/blob/main/docs/release_notes_0.23.0.md">Read the 0.23.0 release notes</a>
     </p>
   </div>
 </section>

@@ -2575,20 +2575,20 @@ type PPRNode struct {
 }
 
 type ContextOptions struct {
-	Query          string
-	QueryVector    []float32
-	Seeds          []uint64
-	FTSLabel       string
-	FTSProperty    string
-	VectorLabel    string
-	VectorProperty string
-	UseHashEmbed   bool
-	Damping        float64
-	Epsilon        float64
-	MaxHops        uint16
-	MaxNodes       uint32
-	MaxTokens      uint32
-	PenalizeHubs   bool
+	Query              string
+	QueryVector        []float32
+	Seeds              []uint64
+	FTSLabel           string
+	FTSProperty        string
+	VectorLabel        string
+	VectorProperty     string
+	UseHashEmbed       bool
+	Damping            float64
+	Epsilon            float64
+	MaxHops            uint16
+	MaxNodes           uint32
+	MaxTokens          uint32
+	PenalizeHubs       bool
 	ActiveOnly         bool
 	HasAsOfMS          bool
 	AsOfMS             int64
@@ -3248,4 +3248,24 @@ func (db *DB) IndexDirectory(dirPath string, opts IndexOptions) (IndexStats, err
 		EmbeddingsComputed: uint64(cStats.embeddings_computed),
 		DurationNS:         uint64(cStats.duration_ns),
 	}, nil
+}
+
+func RunCLI(argv []string) int {
+	if len(argv) == 0 {
+		argv = []string{"lattice"}
+	}
+	ptrSize := unsafe.Sizeof((*C.char)(nil))
+	rawBuf := C.malloc(C.size_t(len(argv)) * C.size_t(ptrSize))
+	if rawBuf == nil {
+		return 1
+	}
+	defer C.free(rawBuf)
+
+	cSlice := unsafe.Slice((**C.char)(rawBuf), len(argv))
+	for i, arg := range argv {
+		cs := C.CString(arg)
+		cSlice[i] = cs
+		defer C.free(unsafe.Pointer(cs))
+	}
+	return int(C.lattice_cli_run(C.int(len(argv)), (**C.char)(rawBuf)))
 }

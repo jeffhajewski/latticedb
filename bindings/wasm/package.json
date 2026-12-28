@@ -1,0 +1,86 @@
+{
+  "name": "@hajewski/latticedb-wasm",
+  "version": "0.23.0",
+  "description": "Zero-dependency WebAssembly (wasm32-wasi + SIMD128) SDK for LatticeDB embedded property-graph, HNSW vector, and BM25 database",
+  "type": "module",
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/esm/index.d.ts",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      },
+      "default": "./dist/esm/index.js"
+    },
+    "./wasi": {
+      "import": {
+        "types": "./dist/esm/wasi.d.ts",
+        "default": "./dist/esm/wasi.js"
+      },
+      "require": {
+        "types": "./dist/cjs/wasi.d.ts",
+        "default": "./dist/cjs/wasi.js"
+      },
+      "default": "./dist/esm/wasi.js"
+    },
+    "./lattice.wasm": "./wasm/lattice.wasm",
+    "./wasm/lattice.wasm": "./wasm/lattice.wasm"
+  },
+  "scripts": {
+    "stage:wasm": "node scripts/stage-wasm.js",
+    "build": "node scripts/build.mjs",
+    "test": "npm run build && node --test tests/wasm.test.mjs",
+    "clean": "node -e \"require('fs').rmSync('dist', { recursive: true, force: true })\"",
+    "prepack": "npm run stage:wasm && npm run build",
+    "prepublishOnly": "npm test"
+  },
+  "keywords": [
+    "database",
+    "graph",
+    "property-graph",
+    "wasm",
+    "webassembly",
+    "wasi",
+    "simd128",
+    "vector",
+    "hnsw",
+    "bm25",
+    "full-text",
+    "cypher",
+    "graphrag",
+    "pagerank",
+    "opfs",
+    "indexeddb",
+    "cloudflare-workers",
+    "edge"
+  ],
+  "author": "Jeff Hajewski <jeff.hajewski@gmail.com>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jeffhajewski/latticedb",
+    "directory": "bindings/wasm"
+  },
+  "homepage": "https://latticedb.org/playground.html",
+  "bugs": {
+    "url": "https://github.com/jeffhajewski/latticedb/issues"
+  },
+  "files": [
+    "dist",
+    "wasm/lattice.wasm",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.4.0"
+  }
+}

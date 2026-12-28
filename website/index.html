@@ -65,6 +65,7 @@
         "https://github.com/jeffhajewski/latticedb",
         "https://pypi.org/project/latticedb/",
         "https://www.npmjs.com/package/@hajewski/latticedb",
+        "https://www.npmjs.com/package/@hajewski/latticedb-wasm",
         "https://central.sonatype.com/artifact/org.latticedb/latticedb",
         "https://github.com/jeffhajewski/latticedb-swift"
       ]
@@ -119,9 +120,24 @@ nav .container {
   letter-spacing: -0.5px;
 }
 .logo span { color: #4a90d9; }
-nav .links { display: flex; gap: 24px; }
+nav .links { display: flex; align-items: center; gap: 20px; }
 nav .links a { color: #555; font-size: 15px; }
 nav .links a:hover { color: #4a90d9; }
+nav .links a.nav-cta {
+  background: #eef5fd;
+  color: #286bb8;
+  border: 1px solid #cfe2f8;
+  padding: 5px 13px;
+  border-radius: 999px;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+nav .links a.nav-cta:hover {
+  background: #dfeeff;
+  border-color: #4a90d9;
+  color: #1e5799;
+  text-decoration: none;
+}
 
 /* Hero */
 .hero {
@@ -543,7 +559,7 @@ footer .footer-links {
   <div class="container">
     <div class="logo">Lattice<span>DB</span></div>
     <div class="links">
-      <a href="./playground.html" style="color:#4a90d9;font-weight:600;">Playground (WASM)</a>
+      <a href="./playground.html" class="nav-cta">Try Live in Browser (WASM)</a>
       <a href="https://docs.latticedb.org">Docs</a>
       <a href="https://github.com/jeffhajewski/latticedb">GitHub</a>
     </div>
@@ -561,6 +577,7 @@ footer .footer-links {
       <button class="active" onclick="showInstall('cli')">CLI</button>
       <button onclick="showInstall('python')">Python</button>
       <button onclick="showInstall('npm')">Node.js</button>
+      <button onclick="showInstall('wasm')">Browser / WASM</button>
       <button onclick="showInstall('java')">Java</button>
       <button onclick="showInstall('swift')">Swift</button>
     </div>
@@ -568,11 +585,13 @@ footer .footer-links {
       <code id="install-cli" class="active">curl -fsSL https://raw.githubusercontent.com/jeffhajewski/latticedb/main/dist/install.sh | bash</code>
       <code id="install-python">pip install latticedb</code>
       <code id="install-npm">npm install @hajewski/latticedb</code>
+      <code id="install-wasm">npm install @hajewski/latticedb-wasm</code>
       <code id="install-java">implementation("org.latticedb:latticedb:0.23.0")</code>
       <code id="install-swift">.package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.23.0")</code>
     </div>
-    <div style="margin-top:20px;">
-      <a href="./playground.html" style="display:inline-block;background:#4a90d9;color:#fff;font-weight:600;font-size:14px;padding:10px 22px;border-radius:7px;text-decoration:none;">Try Live in Browser (WebAssembly + SIMD128) &rarr;</a>
+    <div style="margin-top:22px;">
+      <a href="./playground.html" style="display:inline-block;background:#4a90d9;color:#fff;font-weight:600;font-size:15px;padding:11px 24px;border-radius:7px;text-decoration:none;box-shadow:0 2px 8px rgba(74,144,217,0.25);">Try Live in Browser (WASM) &rarr;</a>
+      <div style="margin-top:8px;font-size:13px;color:#777;">1.9 MB WebAssembly + SIMD128 &middot; Zero backend &middot; Hybrid Cypher, Temporal <code>AS OF</code> &amp; CoW Branching</div>
     </div>
   </div>
 </section>
@@ -781,12 +800,12 @@ footer .footer-links {
         </ul>
       </div>
       <div class="release-card">
-        <h3>WASM Playground &amp; 5-SDK Parity</h3>
+        <h3>WASM SDK, Playground &amp; 5-SDK Parity</h3>
         <ul>
-          <li>1.9 MB pure-Zig <code>lattice.wasm</code> engine running live in the browser</li>
+          <li><code>@hajewski/latticedb-wasm</code> for Browsers (OPFS/IDB) &amp; Cloudflare Workers</li>
+          <li>1.9 MB pure-Zig <code>lattice.wasm</code> engine running <a href="./playground.html">live in the browser</a></li>
           <li>Drop-in LangChain, LlamaIndex &amp; Vercel AI SDK framework adapters</li>
-          <li>Zero-config 6-platform Maven/Gradle JAR (<code>org.latticedb:latticedb</code>)</li>
-          <li>Universal macOS + iOS <code>LatticeDBCore.xcframework</code> Swift 6 releases</li>
+          <li>Zero-config 6-platform Maven JAR &amp; universal macOS/iOS Swift 6 XCFramework</li>
         </ul>
       </div>
     </div>
@@ -898,6 +917,36 @@ footer .footer-links {
     </div>
 
     <div class="quickstart-block">
+      <h3>Browser, WebWorkers &amp; Cloudflare Workers (WebAssembly)</h3>
+      <div class="install-cmd" style="margin-bottom:12px"><code class="active">npm install @hajewski/latticedb-wasm</code></div>
+      <pre><span class="kw">import</span> { LatticeDatabase, OpfsStorageAdapter, hashEmbed } <span class="kw">from</span> <span class="str">"@hajewski/latticedb-wasm"</span>;
+
+<span class="kw">const</span> db = <span class="kw">await</span> LatticeDatabase.open(<span class="str">"notes.ltdb"</span>, {
+  storage: <span class="kw">new</span> OpfsStorageAdapter(), <span class="cm">// or IndexedDBStorageAdapter / :memory:</span>
+});
+
+db.createNodeFtsIndex(<span class="str">"Chunk"</span>, <span class="str">"text"</span>);
+db.createNodeVectorIndex(<span class="str">"Chunk"</span>, <span class="str">"vec"</span>, <span class="str">64</span>);
+db.query(
+  <span class="str">`CREATE (:Chunk {text: $text, vec: $vec})-[:PART_OF]-&gt;(:Document {title: $title})`</span>,
+  {
+    title: <span class="str">"Attention Is All You Need"</span>,
+    text: <span class="str">"Self-attention connects all positions with O(1) sequential operations"</span>,
+    vec: hashEmbed(<span class="str">"transformer self-attention"</span>, <span class="str">64</span>),
+  }
+);
+
+<span class="kw">const</span> { rows } = db.query(
+  <span class="str">`MATCH (c:Chunk)-[:PART_OF]-&gt;(d:Document)
+   WHERE c.text @@ 'attention'
+   RETURN d.title AS title, c.vec &lt;=&gt; $q AS dist ORDER BY dist ASC`</span>,
+  { q: hashEmbed(<span class="str">"attention mechanism"</span>, <span class="str">64</span>) }
+);
+<span class="kw">await</span> db.persist();
+<span class="kw">await</span> db.close();</pre>
+    </div>
+
+    <div class="quickstart-block">
       <h3>Java</h3>
       <div class="install-cmd" style="margin-bottom:12px"><code class="active">implementation("org.latticedb:latticedb:0.23.0")</code></div>
       <pre><span class="kw">import</span> io.latticedb.*;
@@ -936,6 +985,7 @@ footer .footer-links {
 <footer>
   <div class="container">
     <div class="footer-links">
+      <a href="./playground.html">Live WASM Playground</a>
       <a href="https://docs.latticedb.org">Documentation</a>
       <a href="https://github.com/jeffhajewski/latticedb">GitHub</a>
     </div>

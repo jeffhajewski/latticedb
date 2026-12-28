@@ -1,0 +1,670 @@
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import test from 'node:test';
+
+import {
+  Database,
+  IndexedDBStorageAdapter,
+  LatticeDatabase,
+  LatticeError,
+  LatticeErrorCode,
+  LatticeQueryError,
+  LatticeWasm,
+  MemoryStorageAdapter,
+  OpfsStorageAdapter,
+  QueryErrorStage,
+  Value,
+  VirtualFileSystem,
+  hashEmbed,
+  splitCypherStatements,
+  version,
+} from '../dist/esm/index.js';
+
+const require = createRequire(import.meta.url);
+
+test('dual ESM + CommonJS entrypoints expose identical v0.23.0 runtime', async () => {
+  const cjs = require('../dist/cjs/index.js');
+  assert.equal(typeof cjs.LatticeDatabase.open, 'function');
+  assert.equal(typeof cjs.MemoryStorageAdapter, 'function');
+  assert.equal(typeof cjs.OpfsStorageAdapter, 'function');
+  assert.equal(typeof cjs.IndexedDBStorageAdapter, 'function');
+  assert.equal(LatticeWasm, LatticeDatabase);
+  assert.equal(Database, LatticeDatabase);
+
+  const ver = await version();
+  assert.equal(ver, '0.23.0');
+
+  const cjsDb = await cjs.LatticeDatabase.open(':memory:');
+  try {
+    assert.equal(cjsDb.version(), '0.23.0');
+    const res = cjsDb.query('RETURN 40 + 2 AS answer');
+    assert.deepEqual(res.columns, ['answer']);
+    assert.equal(res.rows[0].answer, 42n);
+  } finally {
+    await cjsDb.close();
+  }
+});
+
+test('CRUD, multi-statement exec, rich parameter binding, and query diagnostics', async () => {
+  const db = await LatticeDatabase.open(':memory:');
+  try {
+    db.createNodePropertyIndex('Agent', 'handle');
+    db.exec(`
+      // Multi-statement script with semicolons inside strings; preserved cleanly
+      CREATE (n:Agent {handle: 'atlas', motto: 'ship; verify; repeat'});
+      CREATE (n:Agent {handle: 'hermes', motto: 'low latency; zero deps'});
+    `);
+
+    const rawBytes = new Uint8Array([0xde, 0xad, 0xbe, 0xef]);
+    const vec = new Float32Array([0.25, -0.5, 0.75, 1.0]);
+
+    const bound = db.query(
+      `RETURN
+         $nil AS nil_val,
+         $flag AS bool_val,
+         $smallInt AS int_val,
+         $bigInt AS big_val,
+         $pi AS float_val,
+         $forcedFloat AS forced_float,
+         $text AS str_val,
+         $blob AS bytes_val,
+         $vec AS vec_val,
+         $list AS list_val,
+         $meta AS map_val`,
+      {
+        nil: null,
+        flag: true,
+        smallInt: 7,
+        bigInt: 9007199254740993n,
+        pi: 3.14159,
+        forcedFloat: Value.float(5.0),
+        text: 'Lattice WASM',
+        blob: rawBytes,
+        vec,
+        list: ['alpha', 2, true, null, { nested: 'ok' }],
+        meta: { env: 'edge', retries: 3, tags: ['wasm', 'simd128'] },
+      }
+    );
+
+    assert.equal(bound.rows.length, 1);
+    const row = bound.rows[0];
+    assert.equal(row.nil_val, null);
+    assert.equal(row.bool_val, true);
+    assert.equal(row.int_val, 7n);
+    assert.equal(row.big_val, 9007199254740993n);
+    assert.ok(Math.abs(Number(row.float_val) - 3.14159) < 1e-6);
+    assert.equal(typeof row.forced_float, 'number');
+    assert.equal(row.forced_float, 5);
+    assert.equal(row.str_val, 'Lattice WASM');
+    assert.deepEqual(row.bytes_val, rawBytes);
+    assert.ok(row.vec_val instanceof Float32Array);
+    assert.equal(row.vec_val.length, 4);
+    assert.ok(Math.abs(row.vec_val[2] - 0.75) < 1e-6);
+    assert.deepEqual(row.list_val, ['alpha', 2n, true, null, { nested: 'ok' }]);
+    assert.deepEqual(row.map_val, { env: 'edge', retries: 3n, tags: ['wasm', 'simd128'] });
+
+    // Update + Delete CRUD verification
+    db.query(`MATCH (a:Agent {handle: $h}) SET a.active = true`, { h: 'atlas' });
+    const found = db.query(
+      `MATCH (a:Agent) RETURN a.handle AS handle, a.active AS active ORDER BY handle`
+    );
+    assert.equal(found.rows.length, 2);
+    assert.equal(found.rows[0].handle, 'atlas');
+    assert.equal(found.rows[0].active, true);
+
+    db.exec(`MATCH (a:Agent {handle: 'hermes'}) DETACH DELETE a`);
+    const remaining = db.query(`MATCH (a:Agent) RETURN count(a) AS total`);
+    assert.equal(remaining.rows[0].total, 1n);
+
+    // Structured syntax error diagnostics
+    assert.throws(
+      () => db.query('MATCH (n:Agent WHERE broken syntax'),
+      (err) => {
+        assert.ok(err instanceof LatticeQueryError);
+        assert.equal(err.stage, QueryErrorStage.Parse);
+        assert.ok(err.location && err.location.line >= 1);
+        return true;
+      }
+    );
+  } finally {
+    await db.close();
+  }
+
+  assert.equal(splitCypherStatements("CREATE (:A {x: 'a;b'}); /* ; */ CREATE (:B);").length, 2);
+});
+
+test('scoped HNSW vector search (<=>), hashEmbed, and positional BM25 FTS (@@)', async () => {
+  const db = await LatticeDatabase.open(':memory:', { intMode: 'number' });
+  try {
+    db.createNodeFtsIndex('Doc', 'body');
+    db.createNodeVectorIndex('Doc', 'embedding', 64, { metric: 'cosine' });
+    assert.equal(db.hasNodeFtsIndex('Doc', 'body'), true);
+    assert.equal(db.hasNodeVectorIndex('Doc', 'embedding'), true);
+
+    const docs = [
+      {
+        slug: 'wal',
+        body: 'ARIES write-ahead log crash recovery with CRC32C page checksums',
+      },
+      {
+        slug: 'hnsw',
+        body: 'Two-tier SQ8 quantized HNSW vector similarity index with SIMD128 distance kernels',
+      },
+      {
+        slug: 'ppr',
+        body: 'Forward-push Personalized PageRank expands BM25 and vector seeds for GraphRAG',
+      },
+    ];
+
+    for (const d of docs) {
+      const emb = hashEmbed(d.body, 64);
+      assert.equal(emb.length, 64);
+      db.query(`CREATE (:Doc {slug: $slug, body: $body, embedding: $emb})`, {
+        slug: d.slug,
+        body: d.body,
+        emb,
+      });
+    }
+
+    // Cypher <=> vector similarity search
+    const qVec = db.hashEmbed('SIMD128 quantized HNSW vector search', 64);
+    const vecRows = db.query(
+      `MATCH (d:Doc)
+       RETURN d.slug AS slug, d.embedding <=> $q AS dist
+       ORDER BY dist ASC
+       LIMIT 2`,
+      { q: qVec }
+    );
+    assert.equal(vecRows.rows[0].slug, 'hnsw');
+    assert.ok(Number(vecRows.rows[0].dist) < Number(vecRows.rows[1].dist));
+
+    // Direct HNSW index search
+    const directVec = db.vectorSearch(qVec, { label: 'Doc', property: 'embedding', k: 2 });
+    assert.equal(directVec.length, 2);
+    assert.ok(directVec[0].distance <= directVec[1].distance);
+
+    // Cypher @@ BM25 full-text search + hybrid filter
+    const ftsRows = db.query(
+      `MATCH (d:Doc)
+       WHERE d.body @@ 'ARIES OR "Personalized PageRank"'
+       RETURN d.slug AS slug
+       ORDER BY slug ASC`
+    );
+    assert.deepEqual(
+      ftsRows.rows.map((r) => r.slug),
+      ['ppr', 'wal']
+    );
+
+    // Direct BM25 + fuzzy typo-tolerant search
+    const directFts = db.ftsSearch('Doc', 'body', 'checksums');
+    assert.equal(directFts.length, 1);
+    const fuzzyFts = db.ftsSearch('Doc', 'body', 'quantizd', { fuzzyMaxDistance: 2 });
+    assert.ok(fuzzyFts.length >= 1);
+  } finally {
+    await db.close();
+  }
+});
+
+test('Personalized PageRank (API + CALL algo.ppr) and GraphRAG retrieveContext (API + CALL db.retrieveContext)', async () => {
+  const db = await LatticeDatabase.open(':memory:');
+  try {
+    db.createNodeFtsIndex('Memory', 'text');
+    db.createNodeVectorIndex('Memory', 'vec', 32);
+
+    db.exec(`
+      CREATE (m1:Memory {title: 'WAL Durability', text: 'Write-ahead log replays committed frames after crash'})-[:RELATES_TO]->(bridge:Concept {name: 'Crash Consistency'}),
+             (m2:Memory {title: 'Checkpoint Truncation', text: 'Checkpoints fold WAL frames into B+Tree pages'})-[:RELATES_TO]->(bridge);
+      MATCH (m:Memory) SET m.vec = hashEmbed(m.text, 32);
+    `);
+
+    const seedRows = db.query(`MATCH (m:Memory) RETURN id(m) AS id ORDER BY m.title`);
+    const seedIds = seedRows.rows.map((r) => r.id);
+    assert.equal(seedIds.length, 2);
+
+    // 1. Direct API personalizedPageRank
+    const pprNodes = db.personalizedPageRank(seedIds, {
+      damping: 0.85,
+      maxHops: 2,
+      penalizeHubs: true,
+    });
+    assert.equal(pprNodes.length, 3);
+    assert.ok(pprNodes.some((n) => !n.isSeed && n.hop === 1));
+
+    // 2. Cypher CALL algo.ppr
+    const cypherPpr = db.query(
+      `MATCH (m:Memory)
+       WITH collect(m) AS seeds
+       CALL algo.ppr(seeds, {damping: 0.85, max_hops: 2, penalize_hubs: true})
+       YIELD nodeId, score, hop, isSeed
+       RETURN nodeId, score, hop, isSeed
+       ORDER BY score DESC`
+    );
+    assert.equal(cypherPpr.rows.length, 3);
+    assert.ok(cypherPpr.rows.some((r) => r.isSeed === false && r.hop === 1n));
+
+    // 3. Direct API retrieveContext
+    const ctx = db.retrieveContext({
+      query: 'write-ahead log crash frames',
+      useHashEmbed: true,
+      maxHops: 2,
+      maxNodes: 10,
+      maxTokens: 1000,
+    });
+    assert.ok(ctx.nodes.length >= 2);
+    assert.ok(ctx.edges.length >= 1);
+    assert.ok(ctx.text.includes('WAL Durability'));
+    assert.ok(ctx.estimatedTokens > 0);
+
+    // 4. Cypher CALL db.retrieveContext
+    const cypherCtx = db.query(
+      `CALL db.retrieveContext('write-ahead log crash', {max_hops: 2, max_nodes: 10, use_hash_embed: true})
+       YIELD rank, nodeId, score, hop, isSeed, renderedText, estimatedTokens
+       RETURN rank, nodeId, score, hop, isSeed, estimatedTokens
+       ORDER BY rank ASC`
+    );
+    assert.ok(cypherCtx.rows.length >= 2);
+    assert.equal(cypherCtx.rows[0].rank, 1n);
+
+    // 5. Temporal AS OF + EXPLAIN + PROFILE
+    db.exec(`
+      CREATE (eng:Engineer {name: 'Alice'})-[:LEADS {valid_from: '2024-01-01', valid_to: '2025-01-01'}]->(t:Team {name: 'Core'}),
+             (ben:Engineer {name: 'Ben'})-[:LEADS {valid_from: '2025-01-01'}]->(t);
+    `);
+    const asOf2024 = db.query(
+      `MATCH (e:Engineer)-[:LEADS]->(t:Team) AS OF '2024-06-01' RETURN e.name AS lead`
+    );
+    assert.deepEqual(asOf2024.rows, [{ lead: 'Alice' }]);
+
+    const asOf2026 = db.query(
+      `MATCH (e:Engineer)-[:LEADS]->(t:Team) AS OF '2026-06-01' RETURN e.name AS lead`
+    );
+    assert.deepEqual(asOf2026.rows, [{ lead: 'Ben' }]);
+
+    const profile = db.query(`PROFILE MATCH (m:Memory) WHERE m.text @@ 'WAL' RETURN m.title`);
+    assert.deepEqual(profile.columns, ['operator', 'details', 'rows', 'elapsed_us']);
+    assert.ok(profile.rows.length >= 1);
+  } finally {
+    await db.close();
+  }
+});
+
+test('Copy-on-Write fork(), structural diff(), 3-way ACID mergeFork(), and serialize()/deserialize()', async () => {
+  const db = await LatticeDatabase.open(':memory:');
+  try {
+    db.exec(`
+      CREATE (a:Topic {name: 'GraphRAG', version: 1})-[:USES]->(b:Topic {name: 'HNSW', version: 1});
+    `);
+
+    const branch = db.fork();
+    try {
+      assert.equal(branch.diff(db).is_empty, true);
+
+      // Concurrent write on main allocates overlapping node IDs
+      db.exec(`CREATE (:Topic {name: 'MainOnly', version: 1})`);
+
+      // Isolated speculative mutations on CoW branch
+      branch.exec(`
+        MATCH (t:Topic {name: 'GraphRAG'}) SET t.version = 2;
+        MATCH (h:Topic {name: 'HNSW'}) CREATE (h)-[:ACCELERATED_BY]->(:Topic {name: 'WASM SIMD128', version: 1});
+      `);
+
+      // Main database does not see branch edits before merge
+      const mainBefore = db.query(`MATCH (t:Topic {name: 'GraphRAG'}) RETURN t.version AS v`);
+      assert.equal(mainBefore.rows[0].v, 1n);
+
+      const delta = branch.diff(db);
+      assert.equal(delta.is_empty, false);
+      assert.equal(delta.summary.nodes_added, 1);
+      assert.equal(delta.summary.nodes_modified, 1);
+      assert.equal(delta.summary.edges_added, 1);
+
+      const mergeStats = db.mergeFork(branch);
+      assert.equal(mergeStats.nodesAdded, 1n);
+      assert.equal(mergeStats.nodesModified, 1n);
+      assert.equal(mergeStats.edgesAdded, 1n);
+    } finally {
+      await branch.close();
+    }
+
+    const allTopics = db.query(`MATCH (t:Topic) RETURN t.name AS name ORDER BY name`);
+    assert.deepEqual(
+      allTopics.rows.map((r) => r.name),
+      ['GraphRAG', 'HNSW', 'MainOnly', 'WASM SIMD128']
+    );
+
+    // Serialize binary .ltdb image and deserialize into a fresh database
+    const snapshotBytes = db.serialize();
+    assert.ok(snapshotBytes instanceof Uint8Array);
+    assert.ok(snapshotBytes.byteLength >= 4096);
+
+    const restored = await LatticeDatabase.deserialize(snapshotBytes);
+    try {
+      const check = restored.query(
+        `MATCH (h:Topic {name: 'HNSW'})-[:ACCELERATED_BY]->(w:Topic) RETURN w.name AS target`
+      );
+      assert.deepEqual(check.rows, [{ target: 'WASM SIMD128' }]);
+    } finally {
+      await restored.close();
+    }
+  } finally {
+    await db.close();
+  }
+});
+
+test('WASI virtual filesystem WAL durability + Memory, OPFS, and IndexedDB persistence adapters', async () => {
+  // 1. Direct WASI virtual filesystem with WAL + checkpoint + reopen
+  const customVfs = new VirtualFileSystem();
+  const db1 = await LatticeDatabase.open('vault/notes.ltdb', { vfs: customVfs });
+  db1.createNodeFtsIndex('Note', 'text');
+  db1.exec(`
+    CREATE (:Note {title: 'First', text: 'Stored in WASI virtual filesystem with WAL'});
+    CREATE (:Note {title: 'Second', text: 'Survives close and reopen'});
+  `);
+  assert.equal(customVfs.exists('vault/notes.ltdb'), true);
+  assert.equal(customVfs.exists('vault/notes.ltdb-wal'), true);
+  const ckpt = db1.checkpoint('truncate');
+  assert.equal(ckpt.walTruncated, true);
+  await db1.close();
+
+  // Reopen with create: false on the same VFS
+  const db2 = await LatticeDatabase.open('vault/notes.ltdb', {
+    vfs: customVfs,
+    create: false,
+    readOnly: true,
+  });
+  const reopenedRows = db2.query(
+    `MATCH (n:Note) WHERE n.text @@ 'filesystem OR reopen' RETURN count(n) AS cnt`
+  );
+  assert.equal(reopenedRows.rows[0].cnt, 2n);
+  await db2.close();
+
+  // Opening missing file with create: false throws NotFound
+  await assert.rejects(
+    () => LatticeDatabase.open('nonexistent.ltdb', { vfs: customVfs, create: false }),
+    (err) => err instanceof LatticeError && err.code === LatticeErrorCode.NotFound
+  );
+
+  // 2. Cold-reload persistence across isolated WASM runtimes via MemoryStorageAdapter
+  const memStorage = new MemoryStorageAdapter();
+  const sessionA = await LatticeDatabase.open('agent.ltdb', {
+    storage: memStorage,
+    isolated: true,
+  });
+  sessionA.exec(`CREATE (:Checkpoint {step: 42, status: 'durable'})`);
+  await sessionA.persist();
+  await sessionA.close();
+  assert.equal(await memStorage.exists('agent.ltdb'), true);
+
+  // Brand-new isolated WASM instance + empty VFS hydrates strictly from memStorage
+  const sessionB = await LatticeDatabase.open('agent.ltdb', {
+    storage: memStorage,
+    isolated: true,
+    create: false,
+  });
+  const restored = sessionB.query(`MATCH (c:Checkpoint) RETURN c.step AS step, c.status AS status`);
+  assert.deepEqual(restored.rows, [{ step: 42n, status: 'durable' }]);
+  await sessionB.close();
+
+  // 3. OpfsStorageAdapter verification (both async createWritable & WebWorker SyncAccessHandle)
+  for (const mode of ['writable', 'sync'] ) {
+    const opfsBacking = new Map();
+    const makeMockDir = (prefix = '') => ({
+      async getDirectoryHandle(name, opts) {
+        const sub = prefix ? `${prefix}/${name}` : name;
+        if (!opfsBacking.has(`dir:${sub}`)) {
+          if (!opts?.create) {
+            const e = new Error('Directory not found');
+            e.name = 'NotFoundError';
+            throw e;
+          }
+          opfsBacking.set(`dir:${sub}`, true);
+        }
+        return makeMockDir(sub);
+      },
+      async getFileHandle(name, opts) {
+        const key = prefix ? `${prefix}/${name}` : name;
+        if (!opfsBacking.has(`file:${key}`)) {
+          if (!opts?.create) {
+            const e = new Error('File not found');
+            e.name = 'NotFoundError';
+            throw e;
+          }
+          opfsBacking.set(`file:${key}`, new Uint8Array(0));
+        }
+        const handle = {
+          async getFile() {
+            const b = opfsBacking.get(`file:${key}`);
+            return {
+              size: b.byteLength,
+              async arrayBuffer() {
+                return b.slice().buffer;
+              },
+            };
+          },
+        };
+        if (mode === 'writable') {
+          handle.createWritable = async () => {
+            let pending = new Uint8Array(0);
+            return {
+              async write(data) {
+                pending = data.slice();
+              },
+              async close() {
+                opfsBacking.set(`file:${key}`, pending);
+              },
+            };
+          };
+        } else {
+          handle.createSyncAccessHandle = async () => ({
+            truncate(sz) {
+              const cur = opfsBacking.get(`file:${key}`);
+              opfsBacking.set(`file:${key}`, cur.slice(0, sz));
+            },
+            write(buf, writeOpts) {
+              const at = writeOpts?.at ?? 0;
+              const cur = opfsBacking.get(`file:${key}`);
+              const out = new Uint8Array(Math.max(cur.byteLength, at + buf.byteLength));
+              out.set(cur);
+              out.set(buf, at);
+              opfsBacking.set(`file:${key}`, out);
+              return buf.byteLength;
+            },
+            flush() {},
+            close() {},
+          });
+        }
+        return handle;
+      },
+      async removeEntry(name) {
+        const key = prefix ? `${prefix}/${name}` : name;
+        opfsBacking.delete(`file:${key}`);
+      },
+    });
+
+    const opfs = new OpfsStorageAdapter({
+      directory: 'browser-vault',
+      getDirectory: async () => makeMockDir(),
+    });
+
+    const opfsDb1 = await LatticeDatabase.open('opfs-notes.ltdb', {
+      storage: opfs,
+      isolated: true,
+    });
+    opfsDb1.exec(`CREATE (:BrowserNote {mode: '${mode}'})`);
+    await opfsDb1.persist();
+    await opfsDb1.close();
+
+    const opfsDb2 = await LatticeDatabase.open('opfs-notes.ltdb', {
+      storage: opfs,
+      isolated: true,
+      create: false,
+    });
+    const opfsCheck = opfsDb2.query(`MATCH (n:BrowserNote) RETURN n.mode AS mode`);
+    assert.deepEqual(opfsCheck.rows, [{ mode }]);
+    await opfsDb2.close();
+  }
+
+  // 4. IndexedDBStorageAdapter verification with mock IDBFactory
+  const idbMap = new Map();
+  const mockIdbFactory = {
+    open() {
+      const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null };
+      queueMicrotask(() => {
+        const dbObj = {
+          objectStoreNames: { contains: () => true },
+          createObjectStore() {},
+          close() {},
+          transaction() {
+            const tx = { oncomplete: null, onerror: null, onabort: null, error: null };
+            const store = {
+              get(k) {
+                const r = { result: idbMap.get(k), onsuccess: null, onerror: null };
+                queueMicrotask(() => {
+                  r.onsuccess?.();
+                  tx.oncomplete?.();
+                });
+                return r;
+              },
+              put(v, k) {
+                idbMap.set(k, v);
+                queueMicrotask(() => tx.oncomplete?.());
+              },
+              delete(k) {
+                idbMap.delete(k);
+                queueMicrotask(() => tx.oncomplete?.());
+              },
+              count(k) {
+                const r = { result: idbMap.has(k) ? 1 : 0, onsuccess: null, onerror: null };
+                queueMicrotask(() => {
+                  r.onsuccess?.();
+                  tx.oncomplete?.();
+                });
+                return r;
+              },
+              getAllKeys() {
+                const r = { result: [...idbMap.keys()], onsuccess: null, onerror: null };
+                queueMicrotask(() => {
+                  r.onsuccess?.();
+                  tx.oncomplete?.();
+                });
+                return r;
+              },
+            };
+            tx.objectStore = () => store;
+            return tx;
+          },
+        };
+        req.result = dbObj;
+        req.onupgradeneeded?.();
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  };
+
+  const idbStorage = new IndexedDBStorageAdapter({ indexedDB: mockIdbFactory });
+  const idbDb1 = await LatticeDatabase.open('idb.ltdb', { storage: idbStorage, isolated: true });
+  idbDb1.exec(`CREATE (:IdbItem {label: 'persisted-in-idb'})`);
+  await idbDb1.close(); // close() flushes automatically when storage is attached
+
+  assert.equal(await idbStorage.exists('idb.ltdb'), true);
+  const idbDb2 = await LatticeDatabase.open('idb.ltdb', {
+    storage: idbStorage,
+    isolated: true,
+    create: false,
+  });
+  const idbRows = idbDb2.query(`MATCH (i:IdbItem) RETURN i.label AS label`);
+  assert.deepEqual(idbRows.rows, [{ label: 'persisted-in-idb' }]);
+  await idbDb2.close();
+});
+
+test('website/playground.html presets & website/index.html WASM links execute cleanly', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const repoRoot = path.resolve(here, '..', '..', '..');
+  const indexHtml = fs.readFileSync(path.join(repoRoot, 'website', 'index.html'), 'utf8');
+  const playgroundHtml = fs.readFileSync(path.join(repoRoot, 'website', 'playground.html'), 'utf8');
+
+  assert.ok(indexHtml.includes('Try Live in Browser (WASM)'));
+  assert.ok(indexHtml.includes('@hajewski/latticedb-wasm'));
+  assert.ok(indexHtml.includes('./playground.html'));
+
+  assert.ok(playgroundHtml.includes('CALL algo.ppr'));
+  assert.ok(playgroundHtml.includes("AS OF '2024-08-01'"));
+  assert.ok(playgroundHtml.includes('id="btn-profile"'));
+  assert.ok(playgroundHtml.includes('id="btn-explain"'));
+
+  // Execute the playground browser runtime directly against the staged lattice.wasm binary
+  const { LatticeWasmEngine } = await import('../../../website/assets/lattice-wasm.js');
+  const wasmBytes = fs.readFileSync(path.join(here, '..', 'wasm', 'lattice.wasm'));
+  const engine = await LatticeWasmEngine.load(wasmBytes);
+  assert.equal(engine.version(), '0.23.0');
+
+  const db = engine.openMemory({ enableVectors: false });
+  try {
+    db.createNodeFtsIndex('Memory', 'text');
+    db.createNodeVectorIndex('Memory', 'vec', 64);
+    db.createNodePropertyIndex('Entity', 'name');
+    const createRes = db.query(`
+      CREATE (ag:Agent {name: 'Atlas', role: 'Systems Architect'}),
+             (e1:Entity {name: 'ARIES Recovery', domain: 'Storage'}),
+             (e2:Entity {name: 'Two-Tier HNSW', domain: 'Vector'}),
+             (e3:Entity {name: 'Personalized PageRank', domain: 'GraphRAG'}),
+             (m1:Memory {title: 'WAL Checksums', text: 'ARIES write-ahead log replays committed frames', valid_from: 1710000000000}),
+             (m2:Memory {title: 'SQ8 Quantization', text: 'Two-tier HNSW traverses SQ8 8-bit vectors', valid_from: 1720000000000}),
+             (m3:Memory {title: 'Forward-Push PPR', text: 'Personalized PageRank expands BM25 and vector seeds', valid_from: 1730000000000}),
+             (m1)-[:MENTIONS]->(e1),
+             (m2)-[:MENTIONS]->(e2),
+             (m3)-[:MENTIONS]->(e3),
+             (m3)-[:CONNECTS_WITH]->(e2)
+    `);
+    assert.equal(createRes.ok, true);
+    assert.equal(db.query('MATCH (m:Memory) SET m.vec = hashEmbed(m.text, 64)').ok, true);
+
+    const hybrid = db.query(`
+      MATCH (m:Memory)-[:MENTIONS]->(e:Entity)
+      WHERE m.text @@ 'HNSW OR PageRank'
+      RETURN m.title AS memory, e.name AS entity, m.vec <=> hashEmbed('SQ8 vector search graph', 64) AS vec_dist
+      ORDER BY vec_dist ASC
+    `);
+    assert.equal(hybrid.ok, true);
+    assert.equal(hybrid.row_count, 2);
+
+    const ppr = db.query(`
+      MATCH (seed:Memory)
+      WHERE seed.text @@ 'PageRank OR HNSW'
+      WITH collect(seed) AS seeds
+      CALL algo.ppr(seeds, {damping: 0.85, max_hops: 2, penalize_hubs: true})
+      YIELD node, score, hop, isSeed
+      RETURN node, score, hop, isSeed
+      ORDER BY score DESC
+    `);
+    assert.equal(ppr.ok, true);
+    assert.ok(ppr.row_count >= 3);
+
+    const temporal = db.query(`
+      MATCH (m:Memory)-[:MENTIONS]->(e:Entity)
+      AS OF '2024-08-01'
+      RETURN m.title AS known_by_aug_2024, e.name AS concept
+    `);
+    assert.equal(temporal.ok, true);
+    assert.equal(temporal.row_count, 2);
+
+    const profile = db.query(`
+      PROFILE MATCH (m:Memory)-[:MENTIONS]->(e:Entity)
+      WHERE m.text @@ 'HNSW OR PageRank'
+      RETURN m.title AS memory, e.name AS entity
+    `);
+    assert.equal(profile.ok, true);
+    assert.deepEqual(profile.columns, ['operator', 'details', 'rows', 'elapsed_us']);
+
+    const snap = db.graphSnapshot(100);
+    assert.equal(snap.node_count, 7);
+  } finally {
+    db.close();
+  }
+});
+

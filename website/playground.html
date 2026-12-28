@@ -631,7 +631,8 @@ canvas#graph-canvas:active {
       <div class="editor-controls">
         <div style="display:flex;align-items:center;gap:6px;">
           <button id="btn-run" class="primary">Run Cypher</button>
-          <button id="btn-explain" title="Inspect physical query execution plan">EXPLAIN</button>
+          <button id="btn-explain" title="Inspect logical &amp; physical query execution plan">EXPLAIN</button>
+          <button id="btn-profile" title="Execute query with per-operator row counts &amp; microsecond timings">PROFILE</button>
           <span class="shortcut-hint">&#8984;/Ctrl+Enter</span>
         </div>
         <div class="rag-bar">
@@ -647,6 +648,7 @@ canvas#graph-canvas:active {
         <button class="tab-btn" data-tab="json">JSON</button>
         <button class="tab-btn" data-tab="rag">GraphRAG Context</button>
         <button class="tab-btn" data-tab="diff">CoW Diff</button>
+        <button class="tab-btn" data-tab="sdk">WASM SDK</button>
       </div>
       <div class="exec-meta" id="exec-meta">Ready</div>
     </div>
@@ -729,7 +731,7 @@ const PRESETS = {
     },
     queries: [
       {
-        label: 'Hybrid BM25 + HNSW + RRF',
+        label: 'Hybrid Cypher (<=> + @@)',
         cypher: `MATCH (m:Memory)-[:MENTIONS]->(e:Entity)
 WHERE m.text @@ 'HNSW OR PageRank'
 RETURN m.title AS memory,
@@ -738,16 +740,35 @@ RETURN m.title AS memory,
 ORDER BY vec_dist ASC`,
       },
       {
-        label: '2-Hop Knowledge Neighborhood',
-        cypher: `MATCH (a:Agent)-[:RECORDED]->(m:Memory)-[:MENTIONS]->(e:Entity)
-RETURN a.name AS agent, m.title AS note, e.name AS concept, e.domain AS domain`,
+        label: 'CALL algo.ppr (PageRank)',
+        cypher: `MATCH (seed:Memory)
+WHERE seed.text @@ 'PageRank OR HNSW'
+WITH collect(seed) AS seeds
+CALL algo.ppr(seeds, {damping: 0.85, max_hops: 2, penalize_hubs: true})
+YIELD node, score, hop, isSeed
+RETURN node, score, hop, isSeed
+ORDER BY score DESC`,
+      },
+      {
+        label: "Temporal MATCH … AS OF '2024-08-01'",
+        cypher: `MATCH (m:Memory)-[:MENTIONS]->(e:Entity)
+AS OF '2024-08-01'
+RETURN m.title AS known_by_aug_2024, e.name AS concept, e.domain AS domain
+ORDER BY m.valid_from ASC`,
+      },
+      {
+        label: 'PROFILE Hybrid Plan',
+        cypher: `PROFILE MATCH (m:Memory)-[:MENTIONS]->(e:Entity)
+WHERE m.text @@ 'HNSW OR PageRank'
+RETURN m.title AS memory, e.name AS entity`,
       },
       {
         label: 'Add New Memory Live',
         cypher: `MATCH (e:Entity {name: 'Two-Tier HNSW'})
 CREATE (m:Memory {
   title: 'WASM SIMD128',
-  text: 'LatticeDB runs client-side in WebAssembly with 128-bit SIMD vector distance kernels'
+  text: 'LatticeDB runs client-side in WebAssembly with 128-bit SIMD vector distance kernels',
+  valid_from: 1740000000000
 })-[:MENTIONS]->(e)
 SET m.vec = hashEmbed(m.text, 64)
 RETURN m`,
@@ -794,6 +815,12 @@ AS OF '2026-01-15'
 RETURN length(p) AS hops, s.name AS active_system`,
       },
       {
+        label: 'EXPLAIN Temporal Plan',
+        cypher: `EXPLAIN MATCH (eng:Engineer)-[:LEADS]->(t:Team)-[:RUNS_ON]->(sys:System)
+AS OF '2024-09-01'
+RETURN eng.name AS lead, sys.name AS stack`,
+      },
+      {
         label: 'Full Historical Audit (All Epochs)',
         cypher: `MATCH (t:Team)-[r:RUNS_ON]->(s:System)
 RETURN s.name AS system, r.valid_from AS from_date, r.valid_to AS retired_date
@@ -835,12 +862,20 @@ ORDER BY from_date`,
 RETURN doc.path AS markdown_doc, sym.name AS symbol, src.path AS defined_in`,
       },
       {
+        label: 'CALL algo.ppr Symbol Impact',
+        cypher: `MATCH (sym:Symbol {name: 'TemporalAsOfFilter'})
+CALL algo.ppr([sym], {damping: 0.85, max_hops: 2})
+YIELD node, score, hop, isSeed
+RETURN node, score, hop, isSeed
+ORDER BY score DESC`,
+      },
+      {
         label: 'Transitive Import & Link Graph',
         cypher: `MATCH (a:Document)-[r]->(b:Document)
 RETURN a.path AS from_file, type(r) AS edge, b.path AS to_file`,
       },
       {
-        label: 'BM25 Search Over Sections',
+        label: 'BM25 Search Over Sections (@@)',
         cypher: `MATCH (s:Section)
 WHERE s.text @@ 'TemporalAsOfFilter'
 RETURN s.doc_path AS file, s.heading AS section, s.text AS snippet`,
@@ -1079,6 +1114,9 @@ function formatCellHtml(val) {
   if (typeof val === 'string' && val.includes('\n')) {
     return `<pre style="white-space:pre-wrap;font-family:var(--mono);font-size:12px;">${escapeHtml(val)}</pre>`;
   }
+  if (typeof val === 'string' && /^ +/.test(val)) {
+    return `<span style="white-space:pre;color:var(--accent-dark);font-weight:600;">${escapeHtml(val)}</span>`;
+  }
   return escapeHtml(val);
 }
 
@@ -1160,6 +1198,27 @@ function renderResultsPane() {
       return;
     }
     elResultsBody.innerHTML = `<pre class="json-out">${escapeHtml(JSON.stringify(lastDiffResult, null, 2))}</pre>`;
+    return;
+  }
+
+  if (activeTab === 'sdk') {
+    const sampleQuery = (elCypher.value || 'MATCH (n) RETURN n LIMIT 10').trim();
+    const snippet = `// npm install @hajewski/latticedb-wasm
+import { LatticeDatabase, OpfsStorageAdapter } from '@hajewski/latticedb-wasm';
+
+// Runs in Browsers (OPFS / IndexedDB), WebWorkers, Node.js, Deno, Bun & Cloudflare Workers
+const db = await LatticeDatabase.open('knowledge.ltdb', {
+  storage: OpfsStorageAdapter.isSupported() ? new OpfsStorageAdapter() : undefined,
+});
+
+const { columns, rows } = db.query(\`${sampleQuery.replace(/`/g, '\\`')}\`);
+console.log(columns, rows);
+
+await db.persist();
+await db.close();`;
+    elResultsBody.innerHTML = `<div style="margin-bottom:10px;font-size:12.5px;color:var(--ink-secondary);">
+      Embed this exact WebAssembly engine in any Browser, WebWorker, or Cloudflare Worker via <code>@hajewski/latticedb-wasm</code>:
+    </div><pre class="json-out">${escapeHtml(snippet)}</pre>`;
   }
 }
 
@@ -1548,6 +1607,11 @@ document.getElementById('btn-explain').addEventListener('click', () => {
   if (!raw) return;
   executeCypher('EXPLAIN ' + raw);
 });
+document.getElementById('btn-profile').addEventListener('click', () => {
+  const raw = elCypher.value.trim().replace(/^(EXPLAIN|PROFILE)\s+/i, '');
+  if (!raw) return;
+  executeCypher('PROFILE ' + raw);
+});
 
 elCypher.addEventListener('keydown', (ev) => {
   if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') {
@@ -1562,7 +1626,7 @@ document.getElementById('btn-rag').addEventListener('click', () => {
   const q = elRagInput.value.trim();
   if (!q) return;
   const t0 = performance.now();
-  lastRagResult = db.retrieveContext(q, { maxHops: 2, maxNodes: 12, useHashEmbed: false });
+  lastRagResult = db.retrieveContext(q, { maxHops: 2, maxNodes: 12, useHashEmbed: true });
   const elapsed = (performance.now() - t0).toFixed(2);
   highlightedNodeIds = new Set(lastRagResult.nodes.map((n) => n.id));
   elExecMeta.textContent = `GraphRAG PPR · ${lastRagResult.nodes.length} nodes · ${elapsed} ms`;

@@ -3991,6 +3991,7 @@ test "database: a second writer is refused rather than let in" {
     defer @import("compat").fs.cwd().deleteFile("/tmp/lattice_lock_writer.ltdb-wal") catch {};
 
     const first = try openForLocking(path, .{ .create = true });
+    try writeNodes(first, "Person", 2);
 
     // Two writers on one file corrupt it, and the corruption shows up long
     // after the moment that caused it. The lock is what turns that into an
@@ -4000,12 +4001,20 @@ test "database: a second writer is refused rather than let in" {
         openForLocking(path, .{}),
     );
 
-    // A reader cannot see a writer's buffered pages or its log, so what it would
-    // read is a stale file that a checkpoint may be rewriting underneath it.
-    try std.testing.expectError(
-        DatabaseError.DatabaseLocked,
-        openForLocking(path, .{ .read_only = true }),
-    );
+    if (builtin.os.tag == .windows) {
+        try std.testing.expectError(
+            DatabaseError.DatabaseLocked,
+            openForLocking(path, .{ .read_only = true }),
+        );
+    } else {
+        // On POSIX, a read-only handle shares Byte 1 while the writer holds
+        // Byte 0 and replays committed WAL frames in memory via OverlayVfs.
+        const reader = try openForLocking(path, .{ .read_only = true });
+        defer reader.close();
+        var snap = try reader.query("MATCH (p:Person) RETURN p.name AS name");
+        defer snap.deinit();
+        try std.testing.expectEqual(@as(usize, 2), snap.rowCount());
+    }
 
     // Closing hands the database back.
     first.close();
@@ -4038,11 +4047,29 @@ test "database: readers share a database with each other" {
     defer result.deinit();
     try std.testing.expectEqual(@as(usize, 3), result.rowCount());
 
-    // A writer cannot get in while they are reading.
-    try std.testing.expectError(
-        DatabaseError.DatabaseLocked,
-        openForLocking(path, .{}),
-    );
+    if (builtin.os.tag == .windows) {
+        try std.testing.expectError(
+            DatabaseError.DatabaseLocked,
+            openForLocking(path, .{}),
+        );
+    } else {
+        // On POSIX, a single writer can open alongside active readers (appending
+        // to `-wal` without overwriting `.ltdb`), while a second writer is refused
+        // and existing readers keep their isolated 3-node snapshot.
+        const writer = try openForLocking(path, .{});
+        defer writer.close();
+
+        try std.testing.expectError(
+            DatabaseError.DatabaseLocked,
+            openForLocking(path, .{}),
+        );
+
+        try writeNodes(writer, "Person", 1);
+
+        var still_three = try a.query("MATCH (p:Person) RETURN p.name AS name");
+        defer still_three.deinit();
+        try std.testing.expectEqual(@as(usize, 3), still_three.rowCount());
+    }
 }
 
 test "database: locking can be turned off for filesystems that lack it" {

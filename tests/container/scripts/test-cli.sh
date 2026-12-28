@@ -200,15 +200,11 @@ fi
 test_begin "the refusal explains what to do about it"
 assert_contains "$STDERR$STDOUT" "another process"
 
-test_begin "a reader is refused while a writer holds the database"
+test_begin "a concurrent reader succeeds while a writer holds the database"
 run "$LATTICE" count "$LOCK_DB"
-if [ "$EXIT_CODE" -ne 0 ]; then
-    pass
-else
-    fail "expected a non-zero exit code for a reader"
-fi
+assert_exit_code "$EXIT_CODE" 0
 
-test_begin "--no-lock overrides the refusal"
+test_begin "--no-lock also succeeds for read-only inspection"
 run "$LATTICE" count "$LOCK_DB" --no-lock
 assert_exit_code "$EXIT_CODE" 0
 

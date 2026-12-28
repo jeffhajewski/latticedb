@@ -69,10 +69,14 @@ pub const OpenOptions = struct {
     page_size: u32 = DEFAULT_PAGE_SIZE,
     /// Take a lock on the file, so processes cannot tread on each other.
     ///
-    /// Turning this off is for filesystems where locking does not work rather
-    /// than for arranging concurrent access, which this engine cannot do across
-    /// processes however the lock is set.
+    /// On POSIX, a writer locks Byte 0 exclusively while readers share Byte 1,
+    /// allowing concurrent snapshot readers alongside an active writer while
+    /// serializing main-file flushes against active readers.
     lock: bool = true,
+    /// Keep the checkpoint / main-file flush lock held when creating a brand
+    /// new database file so the caller can finish initializing root pages
+    /// before any concurrent reader observes the file.
+    keep_checkpoint_lock_on_create: bool = false,
     /// The byte order of id keys in a file this open creates (see
     /// `id_key.zig`). An existing file keeps the order it was created with.
     new_file_id_keys: IdKeyOrder = .big,
@@ -94,6 +98,9 @@ pub const PageManager = struct {
     read_only: bool,
     /// Whether this handle took the file lock, so it knows to let go.
     holds_lock: bool,
+    /// Whether this handle currently holds the exclusive checkpoint / main-file
+    /// flush lock (Byte 1 on POSIX).
+    checkpoint_locked: bool = false,
     /// Pages in the file, header included.
     ///
     /// Kept here rather than asked of the file, because every HNSW neighbour
@@ -146,17 +153,15 @@ pub const PageManager = struct {
         errdefer file.close();
 
         // Locked before anything is read, because the point of the lock is that
-        // nobody else is changing the file while this one looks at it.
+        // nobody else is changing the main file image while this handle inspects it.
         //
-        // A writer takes the file exclusively and a reader shares it, which
-        // means a reader is refused while a writer holds the database. That is
-        // the honest answer rather than a limitation of the lock: a reader in
-        // another process cannot see the writer's buffered pages or its log, so
-        // what it would read is a stale file that a checkpoint may be rewriting
-        // underneath it.
+        // On POSIX, a writer takes Byte 0 (`.writer`) so a second writer is
+        // refused, while a reader takes Byte 1 shared (`.shared`) so readers
+        // and a single writer can coexist across processes. Any write to the
+        // main database file or journal acquires Byte 1 exclusively first.
         var holds_lock = false;
         if (options.lock) {
-            const mode: LockMode = if (options.read_only) .shared else .exclusive;
+            const mode: LockMode = if (options.read_only) .shared else .writer;
             const acquired = file.tryLock(mode) catch return PageManagerError.IoError;
             if (!acquired) return PageManagerError.DatabaseLocked;
             holds_lock = true;
@@ -170,8 +175,10 @@ pub const PageManager = struct {
             .page_size = options.page_size,
             .read_only = options.read_only,
             .holds_lock = holds_lock,
+            .checkpoint_locked = false,
             .page_count = .init(0),
         };
+        errdefer self.releaseCheckpointLock();
 
         // A flush that a crash cut short is finished before anything is read
         // from the file: the header may be one of the pages half written.
@@ -180,12 +187,24 @@ pub const PageManager = struct {
                 return PageManagerError.OutOfMemory;
             };
             defer allocator.free(journal_path);
-            _ = journal_mod.recover(allocator, vfs_impl, journal_path, file, options.read_only) catch |err| {
-                return switch (err) {
-                    error.OutOfMemory => PageManagerError.OutOfMemory,
-                    else => PageManagerError.IoError,
+            const journal_non_empty = vfs_impl.fileSizeOrZero(journal_path) > 0;
+            if (journal_non_empty) {
+                var locked_here = false;
+                if (!options.read_only) {
+                    if (!(try self.tryAcquireCheckpointLock(50))) {
+                        return PageManagerError.DatabaseLocked;
+                    }
+                    locked_here = true;
+                }
+                defer if (locked_here) self.releaseCheckpointLock();
+
+                _ = journal_mod.recover(allocator, vfs_impl, journal_path, file, options.read_only) catch |err| {
+                    return switch (err) {
+                        error.OutOfMemory => PageManagerError.OutOfMemory,
+                        else => PageManagerError.IoError,
+                    };
                 };
-            };
+            }
         }
 
         const file_size = file.size() catch return PageManagerError.IoError;
@@ -195,7 +214,13 @@ pub const PageManager = struct {
             if (options.read_only) {
                 return PageManagerError.InvalidHeader;
             }
+            if (!(try self.tryAcquireCheckpointLock(50))) {
+                return PageManagerError.DatabaseLocked;
+            }
             try self.initNewFile(options.new_file_id_keys);
+            if (!options.keep_checkpoint_lock_on_create) {
+                self.releaseCheckpointLock();
+            }
         } else if (file_size >= DEFAULT_PAGE_SIZE) {
             try self.loadHeader();
         } else {
@@ -207,6 +232,7 @@ pub const PageManager = struct {
 
     /// Close the database file.
     pub fn deinit(self: *Self) void {
+        self.releaseCheckpointLock();
         // Closing the handle drops the lock on its own, and releasing it first
         // makes that explicit rather than incidental.
         if (self.holds_lock) {
@@ -223,6 +249,7 @@ pub const PageManager = struct {
     /// database's file without letting another process in between.
     pub fn deinitKeepingFile(self: *Self) File {
         self.holds_lock = false;
+        self.checkpoint_locked = false;
         self.deferred_frees.deinit(self.allocator);
         self.deferred_free_set.deinit(self.allocator);
         return self.file;
@@ -231,6 +258,33 @@ pub const PageManager = struct {
     /// Whether this handle holds the file's lock.
     pub fn holdsLock(self: *const Self) bool {
         return self.holds_lock;
+    }
+
+    /// Try to acquire the exclusive checkpoint / main-file flush lock (Byte 1),
+    /// waiting up to `max_wait_ms` milliseconds if another handle currently
+    /// holds a shared snapshot lock on Byte 1.
+    pub fn tryAcquireCheckpointLock(self: *Self, max_wait_ms: u32) PageManagerError!bool {
+        if (self.read_only or !self.holds_lock) return true;
+        if (self.checkpoint_locked) return true;
+
+        var waited_ms: u32 = 0;
+        while (true) {
+            const acquired = self.file.tryLockCheckpoint() catch return PageManagerError.IoError;
+            if (acquired) {
+                self.checkpoint_locked = true;
+                return true;
+            }
+            if (waited_ms >= max_wait_ms) return false;
+            compat.sleep(1 * std.time.ns_per_ms);
+            waited_ms += 1;
+        }
+    }
+
+    /// Release the exclusive checkpoint / main-file flush lock if held.
+    pub fn releaseCheckpointLock(self: *Self) void {
+        if (!self.checkpoint_locked) return;
+        self.file.unlockCheckpoint();
+        self.checkpoint_locked = false;
     }
 
     /// Initialize a new database file.
@@ -316,6 +370,14 @@ pub const PageManager = struct {
         // id key order is fixed when a file is created, so a file created
         // before it keeps little-endian keys and its format-4 readers.
         if (!self.read_only and self.header.format_version < FORMAT_VERSION) {
+            const locked_here = !self.checkpoint_locked;
+            if (locked_here) {
+                if (!(try self.tryAcquireCheckpointLock(50))) {
+                    return PageManagerError.DatabaseLocked;
+                }
+            }
+            defer if (locked_here) self.releaseCheckpointLock();
+
             self.header.format_version = FORMAT_VERSION;
             self.header.min_reader_version = @max(self.header.min_reader_version, types.MIN_READER_VERSION);
             try self.writeHeader();

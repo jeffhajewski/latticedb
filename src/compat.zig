@@ -502,6 +502,13 @@ pub const fs = struct {
             return self.dir.access(path, options);
         }
 
+        pub fn statFile(self: Cwd, path: []const u8) !FileStat {
+            if (has_io_fs) {
+                return self.dir.statFile(io, path, .{});
+            }
+            return self.dir.statFile(path);
+        }
+
         pub fn openFile(self: Cwd, path: []const u8, options: OpenFileOptions) !File {
             return .{ .file = if (has_io_fs) try self.dir.openFile(io, path, options) else try self.dir.openFile(path, options) };
         }

@@ -397,13 +397,10 @@ fn cmdInfo(
     const node_count = db.nodeCount();
     const edge_count = db.edgeCount();
 
-    // Get file size
-    const file = @import("compat").fs.cwd().openFile(path, .{}) catch {
+    // Get file size without opening/closing a duplicate descriptor on `path`
+    // (closing any fd to an inode on POSIX releases process `fcntl` locks).
+    const stat = @import("compat").fs.cwd().statFile(path) catch {
         return failCommand(stderr, "Cannot read file info", .{});
-    };
-    defer file.close();
-    const stat = file.stat() catch {
-        return failCommand(stderr, "Cannot stat file", .{});
     };
     const size_kb = stat.size / 1024;
     // A database with a vector index opens with it, so its configuration is
@@ -594,11 +591,14 @@ fn cmdQuery(
     // A database this version may read but not write still opens, for
     // reading, with a word about why writes will be refused.
     const path = parsed_args.path.?;
-    const db = Database.open(allocator, path, openOptions(parsed_args, .read_write)) catch |err| blk: {
-        if (err != DatabaseError.NeedsNewerWriter) return failOpen(stderr, path, err, parsed_args.enable_vector);
-        const reader = try openDatabase(allocator, stderr, parsed_args, .read_only);
-        output.printInfo(stderr, "{s} was written by a newer LatticeDB that does not let this version write to it; opened read-only.", .{path});
-        break :blk reader;
+    const requested_mode: OpenMode = if (parsed_args.read_only) .read_only else .read_write;
+    const db = Database.open(allocator, path, openOptions(parsed_args, requested_mode)) catch |err| blk: {
+        if (requested_mode == .read_write and err == DatabaseError.NeedsNewerWriter) {
+            const reader = try openDatabase(allocator, stderr, parsed_args, .read_only);
+            output.printInfo(stderr, "{s} was written by a newer LatticeDB that does not let this version write to it; opened read-only.", .{path});
+            break :blk reader;
+        }
+        return failOpen(stderr, path, err, parsed_args.enable_vector);
     };
     defer db.close();
     applyAutoCheckpoint(db, parsed_args);
@@ -637,11 +637,11 @@ fn cmdExec(
     }
     defer if (query_owned) allocator.free(query_string);
 
-    // A statement that only reads opens the database read-only: it takes the
-    // shared lock, changes nothing on disk, and works on a file this version
-    // may read but not write.
+    // A statement that only reads (or explicit --read-only) opens the database
+    // read-only: it takes the shared snapshot lock, changes nothing on disk,
+    // and runs concurrently alongside an active writer process.
     // An in-memory database exists only once opened for writing.
-    const reads_only = !statementWrites(allocator, query_string) and
+    const reads_only = (parsed_args.read_only or !statementWrites(allocator, query_string)) and
         !lattice.storage.database.isMemoryPath(parsed_args.path.?);
     const mode: OpenMode = if (reads_only) .read_only else .read_write;
     const db = try openDatabase(allocator, stderr, parsed_args, mode);

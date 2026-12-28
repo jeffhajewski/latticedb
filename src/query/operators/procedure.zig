@@ -10,6 +10,11 @@
 //! Graph Algorithms & GraphRAG Context Retrieval:
 //! - `algo.ppr(seeds[, options])` -> `node`, `nodeId`, `score`, `hop`, `isSeed`
 //! - `algo.shortestPath(source, target[, options])` -> `step`, `node`, `nodeId`, `edge`, `edgeId`, `relationshipType`
+//! - `algo.pageRank([options])` -> `node`, `nodeId`, `score`, `rank`
+//! - `algo.louvain([options])` -> `node`, `nodeId`, `communityId`, `communitySize`, `modularity`
+//! - `algo.leiden([options])` -> `node`, `nodeId`, `communityId`, `communitySize`, `modularity`
+//! - `algo.wcc([options])` -> `node`, `nodeId`, `componentId`, `componentSize`
+//! - `algo.degree([options])` -> `node`, `nodeId`, `inDegree`, `outDegree`, `degree`
 //! - `db.retrieveContext(queryText[, options])` -> `rank`, `node`, `nodeId`, `score`, `hop`, `isSeed`, `renderedText`, `estimatedTokens`
 
 const std = @import("std");
@@ -38,6 +43,7 @@ const property_index_mod = @import("../../graph/property_index.zig");
 const fts_catalog_mod = @import("../../fts/catalog.zig");
 const symbols = @import("../../graph/symbols.zig");
 const context_mod = @import("../../graph/context.zig");
+const analytics_mod = @import("../../graph/analytics.zig");
 const expand_ops = @import("expand.zig");
 
 /// The procedures a query can CALL, their names and columns.
@@ -201,6 +207,26 @@ pub const ProcedureCall = struct {
             },
             .retrieve_context => {
                 try self.computeRetrieveContext(row, ctx, &rows);
+                return rows.toOwnedSlice(self.allocator) catch return OperatorError.OutOfMemory;
+            },
+            .page_rank => {
+                try self.computePageRank(row, ctx, &rows);
+                return rows.toOwnedSlice(self.allocator) catch return OperatorError.OutOfMemory;
+            },
+            .louvain => {
+                try self.computeCommunity(row, ctx, &rows, false);
+                return rows.toOwnedSlice(self.allocator) catch return OperatorError.OutOfMemory;
+            },
+            .leiden => {
+                try self.computeCommunity(row, ctx, &rows, true);
+                return rows.toOwnedSlice(self.allocator) catch return OperatorError.OutOfMemory;
+            },
+            .wcc => {
+                try self.computeWcc(row, ctx, &rows);
+                return rows.toOwnedSlice(self.allocator) catch return OperatorError.OutOfMemory;
+            },
+            .degree => {
+                try self.computeDegree(row, ctx, &rows);
                 return rows.toOwnedSlice(self.allocator) catch return OperatorError.OutOfMemory;
             },
         }
@@ -949,6 +975,237 @@ pub const ProcedureCall = struct {
         }
     }
 
+    // ========================================================================
+    // CSR Graph Analytics Procedures (`algo.pageRank`, `algo.louvain`,
+    // `algo.leiden`, `algo.wcc`, `algo.degree`)
+    // ========================================================================
+
+    fn extractOptionalString(
+        val: EvalResult,
+        ctx: *ExecutionContext,
+        loc: ast.SourceLocation,
+        proc_name: []const u8,
+        opt_name: []const u8,
+    ) OperatorError!?[]const u8 {
+        return switch (val) {
+            .null_val => null,
+            .string_val => |s| s,
+            else => ctx.fail(OperatorError.TypeError, loc, "{s}() `{s}` must be a string", .{ proc_name, opt_name }),
+        };
+    }
+
+    fn computePageRank(self: *Self, row: *const Row, ctx: *ExecutionContext, rows: *AnswerRows) OperatorError!void {
+        var opts = analytics_mod.PageRankOptions{};
+        var opt_loc = ast.SourceLocation{ .line = 1, .column = 1 };
+
+        if (self.arguments.len >= 1) {
+            opt_loc = self.arguments[0].getLocation();
+            const opts_val = try self.evalArg(0, row, ctx);
+            if (opts_val != .null_val) {
+                if (opts_val != .map_val) {
+                    return ctx.fail(OperatorError.TypeError, opt_loc, "algo.pageRank() options must be a map", .{});
+                }
+                const entries = opts_val.map_val;
+                if (mapLookup(entries, "damping", "")) |v| {
+                    const f = extractFloat(v) orelse return ctx.fail(OperatorError.TypeError, opt_loc, "algo.pageRank() `damping` must be a number", .{});
+                    if (!std.math.isFinite(f) or f <= 0.0 or f >= 1.0) {
+                        return ctx.fail(OperatorError.TypeError, opt_loc, "algo.pageRank() `damping` must be in (0.0, 1.0)", .{});
+                    }
+                    opts.damping = f;
+                }
+                if (mapLookup(entries, "max_iterations", "maxIterations")) |v| {
+                    const i = extractInt(v) orelse return ctx.fail(OperatorError.TypeError, opt_loc, "algo.pageRank() `maxIterations` must be an integer", .{});
+                    opts.max_iterations = @intCast(std.math.clamp(i, 0, 10_000));
+                }
+                if (mapLookup(entries, "tolerance", "")) |v| {
+                    const f = extractFloat(v) orelse return ctx.fail(OperatorError.TypeError, opt_loc, "algo.pageRank() `tolerance` must be a number", .{});
+                    if (!std.math.isFinite(f) or f <= 0.0) {
+                        return ctx.fail(OperatorError.TypeError, opt_loc, "algo.pageRank() `tolerance` must be positive", .{});
+                    }
+                    opts.tolerance = f;
+                }
+                if (mapLookup(entries, "max_results", "maxResults") orelse mapLookup(entries, "limit", "")) |v| {
+                    const i = extractInt(v) orelse return ctx.fail(OperatorError.TypeError, opt_loc, "algo.pageRank() `maxResults` must be an integer", .{});
+                    opts.max_results = @intCast(std.math.clamp(i, 0, 1_000_000));
+                }
+                if (mapLookup(entries, "label", "")) |v| {
+                    opts.label = try extractOptionalString(v, ctx, opt_loc, "algo.pageRank", "label");
+                }
+                if (mapLookup(entries, "relationship_type", "relationshipType") orelse mapLookup(entries, "type", "")) |v| {
+                    opts.relationship_type = try extractOptionalString(v, ctx, opt_loc, "algo.pageRank", "relationshipType");
+                }
+            }
+        }
+
+        const ranked = self.database.pageRankInTxn(self.allocator, ctx.txn, opts) catch |err| switch (err) {
+            database_mod.DatabaseError.InvalidArgument => return ctx.fail(OperatorError.TypeError, opt_loc, "invalid options for algo.pageRank()", .{}),
+            else => return ctx.storageFailure(err, "running algo.pageRank()", .{}),
+        };
+        defer self.allocator.free(ranked);
+
+        for (ranked) |item| {
+            try self.addSlotRow(rows, &.{
+                .{ .node_ref = item.node_id },
+                .{ .property = .{ .int_val = @intCast(item.node_id) } },
+                .{ .property = .{ .float_val = item.score } },
+                .{ .property = .{ .int_val = item.rank } },
+            });
+        }
+    }
+
+    fn computeCommunity(
+        self: *Self,
+        row: *const Row,
+        ctx: *ExecutionContext,
+        rows: *AnswerRows,
+        is_leiden: bool,
+    ) OperatorError!void {
+        const proc_name = if (is_leiden) "algo.leiden" else "algo.louvain";
+        var opts = analytics_mod.CommunityOptions{};
+        var opt_loc = ast.SourceLocation{ .line = 1, .column = 1 };
+
+        if (self.arguments.len >= 1) {
+            opt_loc = self.arguments[0].getLocation();
+            const opts_val = try self.evalArg(0, row, ctx);
+            if (opts_val != .null_val) {
+                if (opts_val != .map_val) {
+                    return ctx.fail(OperatorError.TypeError, opt_loc, "{s}() options must be a map", .{proc_name});
+                }
+                const entries = opts_val.map_val;
+                if (mapLookup(entries, "resolution", "")) |v| {
+                    const f = extractFloat(v) orelse return ctx.fail(OperatorError.TypeError, opt_loc, "{s}() `resolution` must be a number", .{proc_name});
+                    if (!std.math.isFinite(f) or f <= 0.0) {
+                        return ctx.fail(OperatorError.TypeError, opt_loc, "{s}() `resolution` must be positive", .{proc_name});
+                    }
+                    opts.resolution = f;
+                }
+                if (mapLookup(entries, "max_iterations", "maxIterations")) |v| {
+                    const i = extractInt(v) orelse return ctx.fail(OperatorError.TypeError, opt_loc, "{s}() `maxIterations` must be an integer", .{proc_name});
+                    opts.max_iterations = @intCast(std.math.clamp(i, 0, 10_000));
+                }
+                if (mapLookup(entries, "max_levels", "maxLevels")) |v| {
+                    const i = extractInt(v) orelse return ctx.fail(OperatorError.TypeError, opt_loc, "{s}() `maxLevels` must be an integer", .{proc_name});
+                    opts.max_levels = @intCast(std.math.clamp(i, 1, 64));
+                }
+                if (mapLookup(entries, "label", "")) |v| {
+                    opts.label = try extractOptionalString(v, ctx, opt_loc, proc_name, "label");
+                }
+                if (mapLookup(entries, "relationship_type", "relationshipType") orelse mapLookup(entries, "type", "")) |v| {
+                    opts.relationship_type = try extractOptionalString(v, ctx, opt_loc, proc_name, "relationshipType");
+                }
+            }
+        }
+
+        var res = (if (is_leiden)
+            self.database.leidenInTxn(self.allocator, ctx.txn, opts)
+        else
+            self.database.louvainInTxn(self.allocator, ctx.txn, opts)) catch |err| switch (err) {
+            database_mod.DatabaseError.InvalidArgument => return ctx.fail(OperatorError.TypeError, opt_loc, "invalid options for {s}()", .{proc_name}),
+            else => return ctx.storageFailure(err, "running {s}()", .{proc_name}),
+        };
+        defer res.deinit();
+
+        for (res.entries) |item| {
+            try self.addSlotRow(rows, &.{
+                .{ .node_ref = item.node_id },
+                .{ .property = .{ .int_val = @intCast(item.node_id) } },
+                .{ .property = .{ .int_val = @intCast(item.community_id) } },
+                .{ .property = .{ .int_val = @intCast(item.community_size) } },
+                .{ .property = .{ .float_val = item.modularity } },
+            });
+        }
+    }
+
+    fn computeWcc(self: *Self, row: *const Row, ctx: *ExecutionContext, rows: *AnswerRows) OperatorError!void {
+        var opts = analytics_mod.WccOptions{};
+        if (self.arguments.len >= 1) {
+            const opt_loc = self.arguments[0].getLocation();
+            const opts_val = try self.evalArg(0, row, ctx);
+            if (opts_val != .null_val) {
+                if (opts_val != .map_val) {
+                    return ctx.fail(OperatorError.TypeError, opt_loc, "algo.wcc() options must be a map", .{});
+                }
+                const entries = opts_val.map_val;
+                if (mapLookup(entries, "label", "")) |v| {
+                    opts.label = try extractOptionalString(v, ctx, opt_loc, "algo.wcc", "label");
+                }
+                if (mapLookup(entries, "relationship_type", "relationshipType") orelse mapLookup(entries, "type", "")) |v| {
+                    opts.relationship_type = try extractOptionalString(v, ctx, opt_loc, "algo.wcc", "relationshipType");
+                }
+            }
+        }
+
+        const comps = self.database.wccInTxn(self.allocator, ctx.txn, opts) catch |err| {
+            return ctx.storageFailure(err, "running algo.wcc()", .{});
+        };
+        defer self.allocator.free(comps);
+
+        for (comps) |item| {
+            try self.addSlotRow(rows, &.{
+                .{ .node_ref = item.node_id },
+                .{ .property = .{ .int_val = @intCast(item.node_id) } },
+                .{ .property = .{ .int_val = @intCast(item.component_id) } },
+                .{ .property = .{ .int_val = @intCast(item.component_size) } },
+            });
+        }
+    }
+
+    fn computeDegree(self: *Self, row: *const Row, ctx: *ExecutionContext, rows: *AnswerRows) OperatorError!void {
+        var opts = analytics_mod.DegreeOptions{};
+        if (self.arguments.len >= 1) {
+            const opt_loc = self.arguments[0].getLocation();
+            const opts_val = try self.evalArg(0, row, ctx);
+            if (opts_val != .null_val) {
+                if (opts_val != .map_val) {
+                    return ctx.fail(OperatorError.TypeError, opt_loc, "algo.degree() options must be a map", .{});
+                }
+                const entries = opts_val.map_val;
+                if (mapLookup(entries, "max_results", "maxResults") orelse mapLookup(entries, "limit", "")) |v| {
+                    const i = extractInt(v) orelse return ctx.fail(OperatorError.TypeError, opt_loc, "algo.degree() `maxResults` must be an integer", .{});
+                    opts.max_results = @intCast(std.math.clamp(i, 0, 1_000_000));
+                }
+                if (mapLookup(entries, "direction", "")) |v| {
+                    switch (v) {
+                        .null_val => {},
+                        .string_val => |s| {
+                            if (std.ascii.eqlIgnoreCase(s, "outgoing") or std.ascii.eqlIgnoreCase(s, "out")) {
+                                opts.direction = .outgoing;
+                            } else if (std.ascii.eqlIgnoreCase(s, "incoming") or std.ascii.eqlIgnoreCase(s, "in")) {
+                                opts.direction = .incoming;
+                            } else if (std.ascii.eqlIgnoreCase(s, "both") or std.ascii.eqlIgnoreCase(s, "undirected") or std.ascii.eqlIgnoreCase(s, "all")) {
+                                opts.direction = .both;
+                            } else {
+                                return ctx.fail(OperatorError.TypeError, opt_loc, "algo.degree() direction must be 'outgoing', 'incoming', or 'both'", .{});
+                            }
+                        },
+                        else => return ctx.fail(OperatorError.TypeError, opt_loc, "algo.degree() direction must be 'outgoing', 'incoming', or 'both'", .{}),
+                    }
+                }
+                if (mapLookup(entries, "label", "")) |v| {
+                    opts.label = try extractOptionalString(v, ctx, opt_loc, "algo.degree", "label");
+                }
+                if (mapLookup(entries, "relationship_type", "relationshipType") orelse mapLookup(entries, "type", "")) |v| {
+                    opts.relationship_type = try extractOptionalString(v, ctx, opt_loc, "algo.degree", "relationshipType");
+                }
+            }
+        }
+
+        const degs = self.database.degreeInTxn(self.allocator, ctx.txn, opts) catch |err| {
+            return ctx.storageFailure(err, "running algo.degree()", .{});
+        };
+        defer self.allocator.free(degs);
+
+        for (degs) |item| {
+            try self.addSlotRow(rows, &.{
+                .{ .node_ref = item.node_id },
+                .{ .property = .{ .int_val = @intCast(item.node_id) } },
+                .{ .property = .{ .int_val = @intCast(item.in_degree) } },
+                .{ .property = .{ .int_val = @intCast(item.out_degree) } },
+                .{ .property = .{ .int_val = @intCast(item.degree) } },
+            });
+        }
+    }
+
     fn close(ptr: *anyopaque, ctx: *ExecutionContext) void {
         const self: *Self = @ptrCast(@alignCast(ptr));
         self.input.close(ctx);
@@ -967,5 +1224,10 @@ test "procedures are found by name in any case" {
     try std.testing.expectEqual(Procedure.ppr, Procedure.find("ALGO.PPR").?);
     try std.testing.expectEqual(Procedure.shortest_path, Procedure.find("algo.shortestpath").?);
     try std.testing.expectEqual(Procedure.retrieve_context, Procedure.find("db.retrievecontext").?);
+    try std.testing.expectEqual(Procedure.page_rank, Procedure.find("ALGO.PAGERANK").?);
+    try std.testing.expectEqual(Procedure.louvain, Procedure.find("algo.louvain").?);
+    try std.testing.expectEqual(Procedure.leiden, Procedure.find("ALGO.LEIDEN").?);
+    try std.testing.expectEqual(Procedure.wcc, Procedure.find("algo.wcc").?);
+    try std.testing.expectEqual(Procedure.degree, Procedure.find("ALGO.DEGREE").?);
     try std.testing.expect(Procedure.find("db.nope") == null);
 }

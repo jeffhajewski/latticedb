@@ -46,6 +46,7 @@ const fork_test = @import("fork_test.zig");
 const studio_test = @import("studio_test.zig");
 const metrics_test = @import("metrics_test.zig");
 const procedure_algo_test = @import("procedure_algo_test.zig");
+const graph_analytics_test = @import("graph_analytics_test.zig");
 
 // Re-export tests from all modules
 test {
@@ -113,6 +114,7 @@ test {
     _ = studio_test;
     _ = metrics_test;
     _ = procedure_algo_test;
+    _ = graph_analytics_test;
 }
 
 test "integration test runner initialized" {

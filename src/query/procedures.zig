@@ -20,6 +20,11 @@ pub const Procedure = enum {
     ppr,
     shortest_path,
     retrieve_context,
+    page_rank,
+    louvain,
+    leiden,
+    wcc,
+    degree,
 
     pub const all = [_]Procedure{
         .labels,
@@ -30,6 +35,11 @@ pub const Procedure = enum {
         .ppr,
         .shortest_path,
         .retrieve_context,
+        .page_rank,
+        .louvain,
+        .leiden,
+        .wcc,
+        .degree,
     };
 
     /// The dotted procedure name used in `CALL`.
@@ -43,12 +53,27 @@ pub const Procedure = enum {
             .ppr => "algo.ppr",
             .shortest_path => "algo.shortestPath",
             .retrieve_context => "db.retrieveContext",
+            .page_rank => "algo.pageRank",
+            .louvain => "algo.louvain",
+            .leiden => "algo.leiden",
+            .wcc => "algo.wcc",
+            .degree => "algo.degree",
         };
     }
 
     pub fn minArgs(self: Procedure) usize {
         return switch (self) {
-            .labels, .relationship_types, .property_keys, .indexes, .metrics => 0,
+            .labels,
+            .relationship_types,
+            .property_keys,
+            .indexes,
+            .metrics,
+            .page_rank,
+            .louvain,
+            .leiden,
+            .wcc,
+            .degree,
+            => 0,
             .ppr, .retrieve_context => 1,
             .shortest_path => 2,
         };
@@ -57,6 +82,7 @@ pub const Procedure = enum {
     pub fn maxArgs(self: Procedure) usize {
         return switch (self) {
             .labels, .relationship_types, .property_keys, .indexes, .metrics => 0,
+            .page_rank, .louvain, .leiden, .wcc, .degree => 1,
             .ppr, .retrieve_context => 2,
             .shortest_path => 3,
         };
@@ -65,6 +91,7 @@ pub const Procedure = enum {
     pub fn signature(self: Procedure) []const u8 {
         return switch (self) {
             .labels, .relationship_types, .property_keys, .indexes, .metrics => "()",
+            .page_rank, .louvain, .leiden, .wcc, .degree => "([options])",
             .ppr => "(seeds[, options])",
             .shortest_path => "(source, target[, options])",
             .retrieve_context => "(queryText[, options])",
@@ -82,13 +109,24 @@ pub const Procedure = enum {
             .ppr => &.{ "node", "nodeId", "score", "hop", "isSeed" },
             .shortest_path => &.{ "step", "node", "nodeId", "edge", "edgeId", "relationshipType" },
             .retrieve_context => &.{ "rank", "node", "nodeId", "score", "hop", "isSeed", "renderedText", "estimatedTokens" },
+            .page_rank => &.{ "node", "nodeId", "score", "rank" },
+            .louvain, .leiden => &.{ "node", "nodeId", "communityId", "communitySize", "modularity" },
+            .wcc => &.{ "node", "nodeId", "componentId", "componentSize" },
+            .degree => &.{ "node", "nodeId", "inDegree", "outDegree", "degree" },
         };
     }
 
     /// Entity kind for column `col_name` so `YIELD node` / `YIELD edge` binds as a real graph entity.
     pub fn columnEntityKind(self: Procedure, col_name: []const u8) ColumnEntityKind {
         return switch (self) {
-            .ppr, .retrieve_context => if (std.mem.eql(u8, col_name, "node")) .node else .scalar,
+            .ppr,
+            .retrieve_context,
+            .page_rank,
+            .louvain,
+            .leiden,
+            .wcc,
+            .degree,
+            => if (std.mem.eql(u8, col_name, "node")) .node else .scalar,
             .shortest_path => if (std.mem.eql(u8, col_name, "node"))
                 .node
             else if (std.mem.eql(u8, col_name, "edge"))

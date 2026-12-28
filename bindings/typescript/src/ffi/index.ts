@@ -350,6 +350,7 @@ export interface OpenOptions {
   vectorM?: number;
   vectorEfConstruction?: number;
   changefeedRetention?: ChangefeedRetention;
+  encryptionKey?: string;
 }
 
 /**
@@ -756,6 +757,17 @@ export class LatticeFFI {
         LatticeErrorCode.Unsupported
       );
     }
+    if (options.encryptionKey !== undefined) {
+      if (typeof options.encryptionKey !== 'string') {
+        throw new TypeError('encryptionKey must be a string');
+      }
+      if (!this.bindings.lattice_open_encrypted) {
+        throw new LatticeError(
+          'the native library is too old to support encryptionKey',
+          LatticeErrorCode.Unsupported
+        );
+      }
+    }
     if (
       !this.bindings.lattice_open_v5 &&
       (syncMode || fullFsync || vectorMetric || vectorM || vectorEfConstruction)
@@ -826,6 +838,18 @@ export class LatticeFFI {
     };
 
     const dbOut: unknown[] = [null];
+    if (options.encryptionKey !== undefined) {
+      const keyBytes = Buffer.from(options.encryptionKey, 'utf8');
+      const encErr = this.bindings.lattice_open_encrypted!(
+        path,
+        keyBytes,
+        keyBytes.length,
+        v5Opts,
+        dbOut
+      );
+      this.checkError(encErr);
+      return dbOut[0];
+    }
     const err = this.bindings.lattice_open_v5
       ? this.bindings.lattice_open_v5(path, v5Opts, dbOut)
       : this.bindings.lattice_open_v4

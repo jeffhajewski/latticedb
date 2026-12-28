@@ -308,6 +308,10 @@ pub const Args = struct {
     /// for arranging concurrent access.
     no_lock: bool = false,
 
+    /// --encryption-key=<key>: secret or passphrase for XChaCha20-Poly1305
+    /// encrypted-at-rest database vaults (falls back to LATTICE_ENCRYPTION_KEY).
+    encryption_key: ?[]const u8 = null,
+
     // Restore options
     output: ?[]const u8 = null,
     at_ms: ?i64 = null,
@@ -438,6 +442,15 @@ pub const Args = struct {
                     args.interval_set = true;
                 } else if (std.mem.eql(u8, arg, "--no-lock")) {
                     args.no_lock = true;
+                } else if (std.mem.startsWith(u8, arg, "--encryption-key=")) {
+                    const value = arg["--encryption-key=".len..];
+                    if (value.len == 0) return error.InvalidEncryptionKey;
+                    args.encryption_key = value;
+                } else if (std.mem.eql(u8, arg, "--encryption-key")) {
+                    if (i + 1 >= argv.len) return error.InvalidEncryptionKey;
+                    i += 1;
+                    if (argv[i].len == 0) return error.InvalidEncryptionKey;
+                    args.encryption_key = argv[i];
                 } else if (std.mem.startsWith(u8, arg, "--output=")) {
                     args.output = arg["--output=".len..];
                 } else if (std.mem.eql(u8, arg, "--force")) {
@@ -600,6 +613,7 @@ pub const Error = error{
     InvalidBatchSize,
     InvalidPort,
     InvalidHost,
+    InvalidEncryptionKey,
     UnknownOption,
     MissingPath,
     OutOfMemory,
@@ -755,6 +769,18 @@ test "parse page size option" {
 
     try std.testing.expectError(error.InvalidPageSize, Args.parse(allocator, &.{ "lattice", "create", "test.db", "--page-size=4095" }));
     try std.testing.expectError(error.InvalidPageSize, Args.parse(allocator, &.{ "lattice", "create", "test.db", "--page-size=65536" }));
+}
+
+test "parse encryption key option" {
+    const allocator = std.testing.allocator;
+    var args = try Args.parse(allocator, &.{ "lattice", "create", "vault.ltdb", "--encryption-key=my-secret-key" });
+    defer args.deinit(allocator);
+    try std.testing.expectEqualStrings("my-secret-key", args.encryption_key.?);
+
+    try std.testing.expectError(
+        error.InvalidEncryptionKey,
+        Args.parse(allocator, &.{ "lattice", "create", "vault.ltdb", "--encryption-key=" }),
+    );
 }
 
 test "timestamps read and print as the same moment" {

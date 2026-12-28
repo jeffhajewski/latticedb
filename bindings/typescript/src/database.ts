@@ -113,6 +113,12 @@ export interface DatabaseOptions {
    * checkpoints; {@link Database.trimChangefeed} applies it at once.
    */
   changefeedRetention?: ChangefeedRetention;
+  /**
+   * Secret or passphrase for XChaCha20-Poly1305 encrypted-at-rest database
+   * vaults. Unset falls back to the LATTICE_ENCRYPTION_KEY environment
+   * variable when set, else opens unencrypted.
+   */
+  encryptionKey?: string;
 }
 
 /**
@@ -187,6 +193,11 @@ export class Database {
       return;
     }
 
+    const envEncryptionKey =
+      process.env.LATTICE_ENCRYPTION_KEY && process.env.LATTICE_ENCRYPTION_KEY.length > 0
+        ? process.env.LATTICE_ENCRYPTION_KEY
+        : undefined;
+
     this.ffi = getFFI();
     this.dbHandle = this.ffi.open(this.path, {
       create: this.options.create,
@@ -204,6 +215,7 @@ export class Database {
       vectorM: this.options.vectorM,
       vectorEfConstruction: this.options.vectorEfConstruction,
       changefeedRetention: this.options.changefeedRetention,
+      encryptionKey: this.options.encryptionKey ?? envEncryptionKey,
     });
   }
 

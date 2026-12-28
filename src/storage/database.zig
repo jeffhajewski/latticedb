@@ -25,6 +25,7 @@ const vfs_mod = lattice.storage.vfs;
 const PosixVfs = vfs_mod.PosixVfs;
 const memory_vfs_mod = lattice.storage.memory_vfs;
 const overlay_vfs_mod = lattice.storage.overlay_vfs;
+const encrypted_vfs_mod = lattice.storage.encrypted_vfs;
 const Vfs = vfs_mod.Vfs;
 
 const page_mod = lattice.storage.page;
@@ -589,7 +590,26 @@ pub const OpenOptions = struct {
     /// share a database between processes however the lock is set, so what
     /// turning it off buys is the old behaviour of finding that out the hard way.
     lock: bool = true,
+    /// Optional secret or passphrase for encrypted-at-rest database vaults
+    /// (`EncryptedVfs`, XChaCha20-Poly1305 AEAD). When null or empty on native
+    /// builds (`builtin.os.tag != .wasi`), falls back to the
+    /// `LATTICE_ENCRYPTION_KEY` environment variable if set and non-empty.
+    encryption_key: ?[]const u8 = null,
 };
+
+/// Resolve the effective encryption key from `OpenOptions` or `LATTICE_ENCRYPTION_KEY`.
+pub fn effectiveEncryptionKey(options: OpenOptions) ?[]const u8 {
+    if (options.encryption_key) |key| {
+        if (key.len > 0) return key;
+    }
+    if (comptime builtin.os.tag != .wasi) {
+        if (std.c.getenv("LATTICE_ENCRYPTION_KEY")) |val| {
+            const span = std.mem.span(val);
+            if (span.len > 0) return span;
+        }
+    }
+    return null;
+}
 
 /// The vector configuration the open options ask for, for a new index.
 fn requestedVectorConfig(config: DatabaseConfig) DatabaseError!VectorConfig {
@@ -1296,6 +1316,7 @@ pub const Backend = union(enum) {
             .external => {},
             .overlay => |r| {
                 r.overlay.deinit();
+                if (r.encrypted) |enc| enc.destroy();
                 r.allocator.destroy(r);
             },
         }
@@ -1306,6 +1327,7 @@ pub const Backend = union(enum) {
 pub const ReplayFs = struct {
     allocator: Allocator,
     posix: PosixVfs,
+    encrypted: ?*encrypted_vfs_mod.EncryptedVfs = null,
     overlay: overlay_vfs_mod.OverlayVfs,
 };
 
@@ -1326,6 +1348,8 @@ pub const Database = struct {
     // fat pointer, so a caller-supplied backend would have to outlive the
     // database, which is a lifetime rule nobody should have to think about.
     vfs: Backend,
+    /// Heap-owned AEAD encryption wrapper over `vfs` when encrypted-at-rest is active.
+    encrypted_vfs: ?*encrypted_vfs_mod.EncryptedVfs = null,
     page_manager: PageManager,
     buffer_pool: BufferPool,
     /// Where the buffer pool records a flush before writing it in place.
@@ -1470,17 +1494,45 @@ pub const Database = struct {
     /// appending to is recovered as far as it was written.
     fn openReadOnly(allocator: Allocator, path: []const u8, options: OpenOptions, external: ?vfs_mod.Vfs) DatabaseError!*Self {
         var posix = PosixVfs.init(allocator);
-        const base = external orelse posix.vfs();
+        const raw_base = external orelse posix.vfs();
+        const enc_key = effectiveEncryptionKey(options);
+
+        var probe_enc: ?encrypted_vfs_mod.EncryptedVfs = if (enc_key) |key|
+            (encrypted_vfs_mod.EncryptedVfs.init(allocator, raw_base, key) catch |err| switch (err) {
+                error.OutOfMemory => return DatabaseError.OutOfMemory,
+                error.InvalidKey => return DatabaseError.InvalidArgument,
+            })
+        else
+            null;
+        defer if (probe_enc) |*pe| pe.deinit();
+
+        const base = if (probe_enc) |*pe| pe.vfs() else raw_base;
 
         const work = recoveryWorkSize(allocator, base, path, options.config.enable_wal) catch |err| return err;
+        if (probe_enc) |*pe| {
+            if (pe.hadAuthFailure()) return DatabaseError.InvalidDatabase;
+        }
         const pending = work orelse {
             const backend: ?Backend = if (external) |v| Backend{ .external = v } else null;
             return openWithBackend(allocator, path, options, backend);
         };
 
         const replay = allocator.create(ReplayFs) catch return DatabaseError.OutOfMemory;
-        replay.* = .{ .allocator = allocator, .posix = PosixVfs.init(allocator), .overlay = undefined };
-        const overlay_base = external orelse replay.posix.vfs();
+        replay.* = .{ .allocator = allocator, .posix = PosixVfs.init(allocator), .encrypted = null, .overlay = undefined };
+        var auth_failed = false;
+        const overlay_raw_base = external orelse replay.posix.vfs();
+        if (enc_key) |key| {
+            const enc_ptr = encrypted_vfs_mod.EncryptedVfs.create(allocator, overlay_raw_base, key) catch |err| {
+                allocator.destroy(replay);
+                return switch (err) {
+                    error.OutOfMemory => DatabaseError.OutOfMemory,
+                    error.InvalidKey => DatabaseError.InvalidArgument,
+                };
+            };
+            enc_ptr.auth_failed_out = &auth_failed;
+            replay.encrypted = enc_ptr;
+        }
+        const overlay_base = if (replay.encrypted) |enc_ptr| enc_ptr.vfs() else overlay_raw_base;
         const budget = read_only_recovery_budget_for_testing orelse READ_ONLY_RECOVERY_BASE_BUDGET +| (pending *| 4);
         const budget_usize: usize = @intCast(@min(@as(u64, budget), @as(u64, std.math.maxInt(usize))));
         replay.overlay = overlay_vfs_mod.OverlayVfs.init(allocator, overlay_base, budget_usize);
@@ -1494,9 +1546,11 @@ pub const Database = struct {
         // the memory the overlay keeps.
         writable.config.changefeed_retention = null;
         const db = openWithBackend(allocator, path, writable, Backend{ .overlay = replay }) catch |err| {
+            if (auth_failed and err == DatabaseError.IoError) return DatabaseError.InvalidDatabase;
             if (exceeded) return DatabaseError.BufferPoolFull;
             return err;
         };
+        if (replay.encrypted) |enc_ptr| enc_ptr.auth_failed_out = null;
         replay.overlay.exceeded_out = null;
         db.read_only = true;
         return db;
@@ -1538,6 +1592,19 @@ pub const Database = struct {
         return file.size() catch 0;
     }
 
+    fn storageVfs(self: *Self) vfs_mod.Vfs {
+        if (self.encrypted_vfs) |enc| return enc.vfs();
+        return self.vfs.vfs();
+    }
+
+    pub fn encryptionKey(self: *const Self) ?[]const u8 {
+        if (self.encrypted_vfs) |enc| return enc.keySlice();
+        return switch (self.vfs) {
+            .overlay => |r| if (r.encrypted) |enc| enc.keySlice() else null,
+            else => null,
+        };
+    }
+
     /// Open a database, optionally against a backend that already holds it.
     ///
     /// `deserialize` uses this to hand over a memory backend it has already
@@ -1548,6 +1615,22 @@ pub const Database = struct {
         path: []const u8,
         options: OpenOptions,
         prepared: ?Backend,
+    ) DatabaseError!*Self {
+        var auth_failed = false;
+        const db = openWithBackendInner(allocator, path, options, prepared, &auth_failed) catch |err| {
+            if (auth_failed and err == DatabaseError.IoError) return DatabaseError.InvalidDatabase;
+            return err;
+        };
+        if (db.encrypted_vfs) |enc| enc.auth_failed_out = null;
+        return db;
+    }
+
+    fn openWithBackendInner(
+        allocator: Allocator,
+        path: []const u8,
+        options: OpenOptions,
+        prepared: ?Backend,
+        auth_failed_out: *bool,
     ) DatabaseError!*Self {
         if (!page_manager.isValidPageSize(options.page_size)) {
             return DatabaseError.InvalidArgument;
@@ -1588,6 +1671,24 @@ pub const Database = struct {
             .memory, .external, .overlay => {},
         }
 
+        self.encrypted_vfs = null;
+        switch (self.vfs) {
+            .posix, .external => {
+                if (effectiveEncryptionKey(options)) |key| {
+                    const enc_ptr = encrypted_vfs_mod.EncryptedVfs.create(allocator, self.vfs.vfs(), key) catch |err| {
+                        return switch (err) {
+                            error.OutOfMemory => DatabaseError.OutOfMemory,
+                            error.InvalidKey => DatabaseError.InvalidArgument,
+                        };
+                    };
+                    enc_ptr.auth_failed_out = auth_failed_out;
+                    self.encrypted_vfs = enc_ptr;
+                }
+            },
+            .memory, .overlay => {},
+        }
+        errdefer if (self.encrypted_vfs) |enc| enc.destroy();
+
         // 2. Open/create PageManager
         //
         // An in-memory database is always brought into being by opening it: there
@@ -1602,14 +1703,15 @@ pub const Database = struct {
         // the file is: a refused open must not leave an empty database
         // behind for the next open to find. The range checks above already
         // ran; what is left depends on whether there is a file.
-        if (effective_create and self.vfs != .memory and fileSize(self.vfs.vfs(), path) == 0) {
+        if (effective_create and self.vfs != .memory and fileSize(self.storageVfs(), path) == 0) {
+            if (auth_failed_out.*) return DatabaseError.InvalidDatabase;
             // Nothing to read, and a read-only handle may not write one.
             if (options.read_only) return DatabaseError.FileNotFound;
             // "The file's dimensions", with no file to ask.
             if (options.config.enable_vector and options.config.vector_dimensions == 0) return DatabaseError.InvalidArgument;
         }
 
-        self.page_manager = PageManager.init(allocator, self.vfs.vfs(), path, .{
+        self.page_manager = PageManager.init(allocator, self.storageVfs(), path, .{
             .create = effective_create,
             .read_only = options.read_only,
             .page_size = options.page_size,
@@ -1683,7 +1785,7 @@ pub const Database = struct {
                 return DatabaseError.OutOfMemory;
             };
             defer allocator.free(journal_path);
-            self.journal = journal_mod.Journal.open(allocator, self.vfs.vfs(), journal_path) catch {
+            self.journal = journal_mod.Journal.open(allocator, self.storageVfs(), journal_path) catch {
                 return DatabaseError.IoError;
             };
             self.journal.?.syncDirectoryOnFirstWrite(journal_path) catch {
@@ -1707,7 +1809,7 @@ pub const Database = struct {
 
             self.wal = WalManager.initWithFrameSize(
                 allocator,
-                self.vfs.vfs(),
+                self.storageVfs(),
                 wal_path,
                 self.page_manager.getHeader().file_uuid,
                 self.page_manager.getPageSize(),
@@ -1715,10 +1817,10 @@ pub const Database = struct {
                 if (opened_new_database and options.create and shouldResetWalForNewDatabase(err)) {
                     // Through the VFS, so a database with no files behind it does
                     // not try to remove a real one called ":memory:-wal".
-                    self.vfs.vfs().delete(wal_path) catch return mapWalInitError(err);
+                    self.storageVfs().delete(wal_path) catch return mapWalInitError(err);
                     break :blk WalManager.initWithFrameSize(
                         allocator,
-                        self.vfs.vfs(),
+                        self.storageVfs(),
                         wal_path,
                         self.page_manager.getHeader().file_uuid,
                         self.page_manager.getPageSize(),
@@ -1910,7 +2012,7 @@ pub const Database = struct {
             try self.sync();
             self.page_manager.sync() catch return DatabaseError.IoError;
             // The files are durable; make their names durable too.
-            self.vfs.vfs().syncParentDir(path);
+            self.storageVfs().syncParentDir(path);
         }
 
         const added_vector_index = vector_config_recorded and !is_new and !options.read_only;
@@ -2343,7 +2445,15 @@ pub const Database = struct {
         // memory and then renaming a file that was never created is not a
         // useful thing to do.
         var dest_backend = PosixVfs.init(self.allocator);
-        const dest_vfs = dest_backend.vfs();
+        var dest_enc: ?encrypted_vfs_mod.EncryptedVfs = if (self.encryptionKey()) |key|
+            (encrypted_vfs_mod.EncryptedVfs.init(self.allocator, dest_backend.vfs(), key) catch |err| switch (err) {
+                error.OutOfMemory => return DatabaseError.OutOfMemory,
+                error.InvalidKey => return DatabaseError.InvalidArgument,
+            })
+        else
+            null;
+        defer if (dest_enc) |*enc| enc.deinit();
+        const dest_vfs = if (dest_enc) |*enc| enc.vfs() else dest_backend.vfs();
 
         // Read through the handle the database already holds rather than
         // opening a second one. The lock a live database takes is mandatory on
@@ -2640,7 +2750,28 @@ pub const Database = struct {
         };
         defer allocator.free(wal_path);
 
-        {
+        if (effectiveEncryptionKey(.{})) |env_key| {
+            var posix_vfs = PosixVfs.init(allocator);
+            var enc_vfs = encrypted_vfs_mod.EncryptedVfs.init(allocator, posix_vfs.vfs(), env_key) catch |err| {
+                return switch (err) {
+                    error.OutOfMemory => DatabaseError.OutOfMemory,
+                    error.InvalidKey => DatabaseError.InvalidArgument,
+                };
+            };
+            defer enc_vfs.deinit();
+
+            const file = enc_vfs.vfs().open(path, .{
+                .read = true,
+                .write = true,
+                .create = true,
+                .truncate = true,
+            }) catch return DatabaseError.IoError;
+            errdefer @import("compat").fs.cwd().deleteFile(path) catch {};
+            defer file.close();
+
+            file.write(0, bytes) catch return DatabaseError.IoError;
+            file.sync() catch return DatabaseError.IoError;
+        } else {
             const file = @import("compat").fs.cwd().createFile(path, .{ .truncate = true }) catch {
                 return DatabaseError.IoError;
             };
@@ -2818,7 +2949,7 @@ pub const Database = struct {
     pub fn closeKeepingLock(self: *Self) DatabaseError!vfs_mod.File {
         if (self.read_only) return DatabaseError.ReadOnly;
         if (self.failed) return DatabaseError.IoError;
-        if (self.vfs != .posix or isMemoryPath(self.path) or self.owns_backing_file) return DatabaseError.IoError;
+        if (self.vfs != .posix or self.encrypted_vfs != null or isMemoryPath(self.path) or self.owns_backing_file) return DatabaseError.IoError;
         if (!self.page_manager.holdsLock()) return DatabaseError.IoError;
         return self.closeImpl(true).?;
     }
@@ -2898,7 +3029,7 @@ pub const Database = struct {
             if (empty) {
                 if (std.fmt.allocPrint(self.allocator, "{s}-journal", .{self.path})) |journal_path| {
                     defer self.allocator.free(journal_path);
-                    self.vfs.vfs().delete(journal_path) catch {};
+                    self.storageVfs().delete(journal_path) catch {};
                 } else |_| {}
             }
         }
@@ -2913,6 +3044,12 @@ pub const Database = struct {
             kept = self.page_manager.deinitKeepingFile();
         } else {
             self.page_manager.deinit();
+        }
+
+        // 1b. Encrypted VFS wrapper (allocated on heap; all EncryptedFiles are now closed)
+        if (self.encrypted_vfs) |enc| {
+            enc.destroy();
+            self.encrypted_vfs = null;
         }
 
         // 1. Storage backend. A memory backend holds every byte of the database,

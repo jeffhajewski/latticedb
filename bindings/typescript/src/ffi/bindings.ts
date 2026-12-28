@@ -449,6 +449,13 @@ export interface LatticeBindings {
     options: unknown,
     db_out: unknown[]
   ) => number;
+  lattice_open_encrypted?: (
+    path: string,
+    encryption_key: Uint8Array,
+    key_len: number,
+    options: unknown,
+    db_out: unknown[]
+  ) => number;
   lattice_serialize?: (
     db: unknown,
     bytes_out: unknown[],
@@ -1327,6 +1334,13 @@ function createBindings(): LatticeBindings {
     ]),
     lattice_open_v5: tryOptionalFunc(lib, 'lattice_open_v5', 'int', [
       'str', // path
+      OpenOptionsV5Ptr, // options
+      koffi.out(DatabasePtrPtr), // db_out
+    ]),
+    lattice_open_encrypted: tryOptionalFunc(lib, 'lattice_open_encrypted', 'int', [
+      'str', // path
+      'const uint8_t*', // encryption_key
+      'size_t', // key_len
       OpenOptionsV5Ptr, // options
       koffi.out(DatabasePtrPtr), // db_out
     ]),

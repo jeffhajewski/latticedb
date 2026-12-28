@@ -261,6 +261,17 @@ pub fn randomBytes(buf: []u8) void {
     prng.random().bytes(buf);
 }
 
+/// Fill `buf` with cryptographically secure random bytes from the host OS / WASI CSPRNG.
+pub fn cryptoRandomBytes(buf: []u8) void {
+    if (buf.len == 0) return;
+    if (is_wasi) {
+        if (std.os.wasi.random_get(buf.ptr, buf.len) == .SUCCESS) return;
+        randomBytes(buf);
+        return;
+    }
+    io.random(buf);
+}
+
 pub fn randomInt(comptime T: type) T {
     var prng = std.Random.DefaultPrng.init(@truncate(@as(u128, @bitCast(nanoTimestamp()))));
     return prng.random().int(T);

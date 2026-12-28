@@ -389,6 +389,26 @@ lattice_error lattice_open_v5(
     lattice_database** db_out
 );
 
+/* Open or create an encrypted-at-rest database vault (XChaCha20-Poly1305 AEAD).
+ *
+ * `encryption_key` is an arbitrary secret or passphrase of `key_len` bytes
+ * (must be non-NULL with key_len > 0). The main database file, write-ahead log
+ * (-wal), flush journal (-journal), and online backups created via
+ * lattice_database_backup() are all encrypted with per-file 16-byte random
+ * salts and 24-byte random block nonces.
+ *
+ * `options` may be NULL for default v5 open options.
+ * Returns LATTICE_ERROR_INVALID_ARG if encryption_key is NULL or key_len is 0,
+ * and LATTICE_ERROR_CORRUPTION if an existing file is unencrypted, was
+ * encrypted with a different key, or fails AEAD authentication. */
+lattice_error lattice_open_encrypted(
+    const char* path,
+    const uint8_t* encryption_key,
+    size_t key_len,
+    const lattice_open_options_v5* options,
+    lattice_database** db_out
+);
+
 /* Close a database.
  * Returns LATTICE_ERROR_INVALID_ARG if transaction or result handles that
  * depend on this database are still active. Close those handles first; the

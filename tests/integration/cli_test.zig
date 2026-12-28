@@ -1173,3 +1173,78 @@ test "cli: check validates two-tier VSQ8 hot pages and rejects tampered VSQ8 tie
         return error.TestUnexpectedResult;
     }
 }
+
+test "cli: --encryption-key creates, queries, checks, and backs up encrypted vaults" {
+    const allocator = std.testing.allocator;
+    const path = "/tmp/lattice_cli_encrypted_vault.ltdb";
+    const backup_path = "/tmp/lattice_cli_encrypted_backup.ltdb";
+    deleteDatabaseFiles(path);
+    deleteDatabaseFiles(backup_path);
+    defer {
+        deleteDatabaseFiles(path);
+        deleteDatabaseFiles(backup_path);
+    }
+
+    const key_flag = "--encryption-key=cli-vault-secret-2026";
+    const bad_key_flag = "--encryption-key=wrong-cli-secret";
+
+    {
+        const create_run = try runCli(allocator, &.{ "create", path, key_flag });
+        defer create_run.deinit(allocator);
+        try std.testing.expect(create_run.succeeded());
+    }
+    {
+        const exec_run = try runCli(allocator, &.{
+            "exec",
+            path,
+            key_flag,
+            "--query=CREATE (:Secret {payload: 'CLI_ENCRYPTED_PAYLOAD_3310'})",
+        });
+        defer exec_run.deinit(allocator);
+        try std.testing.expect(exec_run.succeeded());
+    }
+
+    // Raw file starts with "LENC" and contains no plaintext secret.
+    {
+        var file = try compat.fs.cwd().openFile(path, .{});
+        defer file.close();
+        const sz: usize = @intCast((try file.stat()).size);
+        const raw = try allocator.alloc(u8, sz);
+        defer allocator.free(raw);
+        _ = try file.preadAll(raw, 0);
+        try std.testing.expectEqualStrings("LENC", raw[0..4]);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "CLI_ENCRYPTED_PAYLOAD_3310") == null);
+    }
+
+    // Without key or with wrong key, CLI refuses the database cleanly.
+    {
+        const no_key = try runCli(allocator, &.{ "info", path });
+        defer no_key.deinit(allocator);
+        try std.testing.expect(!no_key.succeeded());
+
+        const wrong_key = try runCli(allocator, &.{ "info", path, bad_key_flag });
+        defer wrong_key.deinit(allocator);
+        try std.testing.expect(!wrong_key.succeeded());
+    }
+
+    // check, backup, and query succeed with the right key.
+    {
+        const check_run = try runCli(allocator, &.{ "check", path, key_flag });
+        defer check_run.deinit(allocator);
+        try std.testing.expect(check_run.succeeded());
+
+        const backup_run = try runCli(allocator, &.{ "backup", path, "--file=" ++ backup_path, key_flag });
+        defer backup_run.deinit(allocator);
+        try std.testing.expect(backup_run.succeeded());
+
+        const query_backup = try runCli(allocator, &.{
+            "exec",
+            backup_path,
+            key_flag,
+            "--format=json",
+            "--query=MATCH (s:Secret) RETURN s.payload AS payload",
+        });
+        defer query_backup.deinit(allocator);
+        try expectOutput(query_backup, &.{"CLI_ENCRYPTED_PAYLOAD_3310"});
+    }
+}

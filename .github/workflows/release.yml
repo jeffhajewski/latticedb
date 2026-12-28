@@ -833,7 +833,8 @@ jobs:
           TAG="v${{ steps.version.outputs.version }}"
           gh release upload "$TAG" \
             maven-pkg/target/latticedb-${{ steps.version.outputs.version }}.jar \
-            --clobber
+            --clobber \
+            --repo "${{ github.repository }}"
 
       - name: Check Maven Central credentials and existing version
         id: central-gate

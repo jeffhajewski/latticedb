@@ -946,6 +946,16 @@ test "lcy: unsupported constructs are named" {
     try expectResult(db, "WITH 1 AS load, 2 AS show, 3 AS filter, 4 AS start, 5 AS explain, 6 AS profile RETURN load + show + filter + start + explain + profile AS s", "s\n21");
     try run(db, "CREATE (:Index {use: 1})");
     try expectResult(db, "MATCH (i:Index) RETURN i.use AS u", "u\n1");
+
+    // Actionable agent self-repair hints on common Neo4j / SQL hallucinations
+    try expectFailure(db, "CREATE INDEX FOR (n:T) ON (n.v)", .parse, "create_node_property_index");
+    try expectFailure(db, "DROP INDEX ix", .parse, "drop_node_property_index");
+    try expectFailure(db, "MATCH (n) RETURN elementId(n)", .semantic, "use id(n)");
+    try expectFailure(db, "MATCH (n) RETURN cosineSimilarity(n.embedding, $q)", .semantic, "<=>");
+    try expectFailure(db, "RETURN datetime()", .semantic, "AS OF");
+    try expectFailure(db, "CALL db.index.vector.queryNodes('idx', 10, $v) YIELD node RETURN node", .plan, "<=>");
+    try expectFailure(db, "CALL db.index.fulltext.queryNodes('idx', 'term') YIELD node RETURN node", .plan, "@@");
+    try expectFailure(db, "CALL apoc.path.expand(1, null, null, 1, 2) YIELD path RETURN path", .plan, "algo.ppr()");
 }
 
 // ============================================================================

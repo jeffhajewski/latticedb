@@ -430,3 +430,6 @@ jobs:
       - name: Run ESLint
         working-directory: bindings/typescript
         run: npm run lint
+
+      - name: Verify agent skills, bundled LLM references, and docs pipeline
+        run: python3 scripts/verify_agent_docs.py

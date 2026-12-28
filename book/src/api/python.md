@@ -10,6 +10,37 @@ pip install latticedb
 
 The published wheels bundle the native shared library for Linux (x86_64, aarch64), macOS (x86_64, arm64) and Windows (x64, ARM64), so nothing else needs installing. From a source checkout, build it with `zig build shared`; the binding finds `zig-out/lib` (or set `LATTICE_LIB_PATH`).
 
+## Quick API Contract & Agent Guardrails
+
+```python
+from latticedb import (
+    Database, AutoEmbedder, ChangefeedWorker, AgentMemoryToolkit,
+    LatticeChatMemory, LatticeLangChainRetriever, LatticeLlamaIndexRetriever,
+    SnapshotSession, sync_snapshot, LatticeError, LatticeQueryError,
+)
+from latticedb.embedding import (
+    LocalEmbedder, hash_embed, native_embed, native_embed_batch, native_embed_info, native_rerank,
+)
+```
+
+- **`LocalEmbedder` import:** `LocalEmbedder` lives in `latticedb.embedding`, not top-level `latticedb`.
+- **Write transactions:** Always call `txn.commit()` before exiting `with db.write() as txn:` (leaving the `with` block without `txn.commit()` rolls back).
+- **Bulk inserts:** `txn.batch_insert_nodes` and `txn.batch_insert_edges` take plain Python `dict` specs (`{"labels": [...], "properties": {...}}` and `{"source": src, "target": dst, "type": "REL"}`), not wrapper classes.
+- **Indexes:** Declare property, FTS, and vector indexes via `Database` methods below — never Cypher `CREATE INDEX` DDL.
+
+| Task | Exact Python Call |
+|------|-------------------|
+| Open file / `:memory:` | `with Database("app.ltdb", create=True) as db:` / `with Database(":memory:") as db:` |
+| Declare indexes | `db.create_node_property_index("Entity", "name")`<br>`db.create_node_fts_index("Note", "body")`<br>`db.create_node_vector_index("Note", "embedding", dimensions=384)` |
+| Bulk insert nodes & edges | `ids = txn.batch_insert_nodes([{"labels": ["Note"], "properties": {"body": "..."}}])`<br>`txn.batch_insert_edges([{"source": ids[0], "target": ids[1], "type": "RELATES_TO"}])` |
+| Entity resolution | `ent = txn.resolve_entity("Entity", "Postgre-SQL")` (`ent.node_id`, `ent.created`, `ent.match_kind`) |
+| Parameterized Cypher | `rows = db.query("MATCH (n:Note) WHERE n.k = $k RETURN n.body AS b", parameters={"k": "v"})` |
+| On-device GGUF auto-embed | `auto = db.auto_embed("Note", ["title", "body"], embedder=LocalEmbedder(model="bge-small")); auto.sync_once()` |
+| One-call GraphRAG context | `ctx = db.retrieve_context(query="...", use_local_embed=True, embed_model="bge-small", max_hops=2, max_tokens=1500)` |
+| Index repo / Markdown folder | `stats = db.index_directory("./docs", embed_model="bge-small", use_local_embed=True)` |
+| Temporal chat memory | `chat = LatticeChatMemory(db, session_id="s1"); chat.add_user_message("...", entities=["LatticeDB"])` |
+| Copy-on-Write branch | `fork = db.fork()` → `delta = fork.diff(db)` → `db.merge_fork(fork)` → `fork.close()` |
+
 ## Quick Start
 
 ```python

@@ -52,6 +52,26 @@ mvn test
 You can also point the loader at an external directory containing `[lib]lattice_jni`
 with `-Dlatticedb.native.dir=/path/to/lib`.
 
+## Quick API Contract & Agent Guardrails
+
+- **Package vs Maven groupId:** Maven coordinate is `org.latticedb:latticedb`, while the Java package is `import io.latticedb.*;` (do **not** write `import org.latticedb.*`).
+- **`AutoCloseable` lifetimes:** `Database`, `Transaction`, `AutoEmbedder`, and `Embedding.Client` implement `AutoCloseable` — always manage them with `try (...)`.
+- **Write lambdas:** `db.write(tx -> { ... return null; })` takes a `TransactionFunction<T>`, auto-commits on return, and rolls back on uncaught exceptions.
+- **Query & GraphRAG signatures:** `db.query(cypher, params)` always takes two arguments (`Map.of()` when parameterless); `ContextOptions` uses fluent methods on `new ContextOptions().query("...")`.
+
+| Task | Exact Java 17+ Call |
+|------|---------------------|
+| Open file / `:memory:` | `try (Database db = Database.open("app.ltdb", OpenOptions.defaults().create(true)))` |
+| Declare indexes | `db.createNodePropertyIndex("Entity", "name");`<br>`db.createNodeFtsIndex("Note", "body");`<br>`db.createNodeVectorIndex("Note", "vec", 384, VectorIndexOptions.defaults());` |
+| Bulk insert nodes & edges | `List<Long> ids = tx.batchInsertNodes(List.of(NodeSpec.of("Note", Map.of("body", "..."))));`<br>`tx.batchInsertEdges(List.of(EdgeSpec.of(ids.get(0), ids.get(1), "RELATES_TO")));` |
+| Entity resolution | `ResolveEntityResult ent = tx.resolveEntity("Entity", "Postgre-SQL");` (`ent.nodeId()`) |
+| Parameterized Cypher | `QueryResult res = db.query("MATCH (n:Note) WHERE n.k = $k RETURN n.body AS b", Map.of("k", "v"));` (`res.rows()`) |
+| On-device GGUF auto-embed | `try (AutoEmbedder auto = db.autoEmbedLocal("Note", "body", new Embedding.LocalEmbedder("bge-small")).build()) { auto.backfill(); }` |
+| One-call GraphRAG context | `ContextResult ctx = db.retrieveContext(new ContextOptions().query("...").embedModel("bge-small").maxHops(2).maxTokens(1500));` |
+| Index repo / Markdown folder | `IndexStats st = db.indexDirectory(Path.of("./docs"), IndexOptions.defaults().embedModel("bge-small").useLocalEmbed(true));` |
+| Temporal chat memory | `var chat = new LatticeChatMemory(db, "s1"); chat.addUserMessage("...", List.of("LatticeDB"), null);` |
+| Copy-on-Write branch | `try (Database fork = db.fork()) { ... db.mergeFork(fork); }` |
+
 ## Opening a database
 
 ```java

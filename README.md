@@ -441,6 +441,30 @@ zig build wasm             # build standalone 1.9 MB wasm32-wasi + simd128 engin
 zig build -Doptimize=ReleaseFast   # optimized build
 ```
 
+## For AI Coding Agents (Skills, CLI Docs, MCP & `llms.txt`)
+
+LatticeDB ships version-matched, token-dense agent skills and machine-readable references so Claude Code, Cursor, Codex, Windsurf, Antigravity, and MCP-connected agents write accurate Cypher and SDK code on the first try:
+
+```bash
+# 1. Install the official agent skill (SKILL.md + Cypher/Python/TS/Java/Go/Swift references)
+npx skills add jeffhajewski/latticedb
+# Or offline from any installed CLI / Python wheel / npm package:
+lattice docs install-skill                    # writes .agents/skills/latticedb/SKILL.md
+uvx latticedb docs install-skill .claude/skills/latticedb
+
+# 2. Query offline, version-matched SDK & Cypher contracts straight from the binary
+lattice docs overview                         # Neo4j/SQL DO vs DON'T guardrails
+lattice docs python                           # or: cypher | typescript | java | go | swift | all
+
+# 3. Connect an MCP agent with live graph memory + lattice://docs/* reference resources
+lattice mcp memory.ltdb --embed-model=bge-small --studio
+```
+
+- **In-repo skill & bundled package references:** [`skills/latticedb/SKILL.md`](skills/latticedb/SKILL.md) (plus `LLM_REFERENCE.md` bundled inside the `latticedb` Python wheel and `@hajewski/latticedb` npm package, and [`context7.json`](context7.json) for Context7 MCP).
+- **Raw Markdown twins & single-file LLM bundles on `docs.latticedb.org`:** Append `.md` to any documentation URL (for example, `https://docs.latticedb.org/api/python.md` or `https://docs.latticedb.org/cypher/overview.md`), or fetch a single-file bundle:
+  - Index & full book: [`llms.txt`](https://docs.latticedb.org/llms.txt) · [`llms-full.txt`](https://docs.latticedb.org/llms-full.txt)
+  - Language-scoped bundles: [`llms-cypher.txt`](https://docs.latticedb.org/llms-cypher.txt) · [`llms-python.txt`](https://docs.latticedb.org/llms-python.txt) · [`llms-typescript.txt`](https://docs.latticedb.org/llms-typescript.txt) · [`llms-java.txt`](https://docs.latticedb.org/llms-java.txt) · [`llms-go.txt`](https://docs.latticedb.org/llms-go.txt) · [`llms-swift.txt`](https://docs.latticedb.org/llms-swift.txt)
+
 ## Documentation
 
 The full documentation lives at **[docs.latticedb.org](https://docs.latticedb.org)** — the Cypher

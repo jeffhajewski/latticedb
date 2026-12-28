@@ -1,0 +1,170 @@
+# LatticeDB — Agent Quick Reference & Guardrails
+
+LatticeDB is an **embedded, single-file (`.ltdb` or `:memory:`) ACID database** combining a labeled property graph, two-tier `VSQ8` + exact `f32` HNSW vector search, BM25 + fuzzy full-text search, Personalized PageRank GraphRAG, Copy-on-Write branching (`fork`/`diff`/`merge`), and durable event streams in one engine (no daemon, no Docker, single-writer + parallel multi-core readers).
+
+## Critical Guardrails: LatticeDB vs Neo4j / SQL (DO vs DON'T)
+
+Do **not** guess Neo4j server DDL, APOC/GDS procedures, or DIY RAG loops. Use LatticeDB's native primitives:
+
+| Mistake (Hallucinated Neo4j / SQL) | Correct LatticeDB Idiom |
+|---|---|
+| `CREATE INDEX FOR (n:Person) ON (n.name)` (Cypher DDL) | Create indexes via SDK API: `create_node_property_index`, `create_node_fts_index`, `create_node_vector_index` |
+| `CALL db.index.vector.queryNodes(...)` or `cosineSimilarity()` | Use `<=>` vector distance operator (smaller = closer): `WHERE n.embedding <=> $vec < 0.35 ORDER BY n.embedding <=> $vec LIMIT 10` |
+| External OpenAI/PyTorch setup just for local embeddings | Use built-in zero-dep GGUF engine: `LocalEmbedder("bge-small")` or inline Cypher `WHERE n.embedding <=> embed($q) < 0.35` |
+| `CALL db.index.fulltext.queryNodes(...)` | Declare FTS index on `(Label, prop)` first, then `WHERE n.text @@ "phrase OR prefix* -excluded"` |
+| `elementId(n)` | Use `id(n)` (returns 64-bit integer node/edge ID) |
+| `'a' \|\| 'b'` or `len(s)` / `char_length(s)` | Use `'a' + 'b'` for string/list concatenation and `size(x)` for string/list length (`length(p)` is path hop count) |
+| `datetime()` / Neo4j temporal types | Store Unix millisecond `i64` timestamps (`valid_from` / `valid_to`) and query point-in-time with `MATCH (a)-[r]->(b) AS OF $ts_ms` |
+| Looping `create_node` 10,000 times | Use single-call `batch_insert_nodes` / `batchInsertNodes` & `batch_insert_edges` / `batchInsertEdges` (~2.09M nodes/s) |
+| Hand-rolling BM25 + vector RRF + BFS in application code | Call `retrieve_context` / `retrieveContext` (one-call BM25 + HNSW + RRF + Forward-Push Personalized PageRank + token budget) |
+| Duplicate entity nodes (`"Postgre-SQL"` vs `"PostgreSQL"`) | Call `resolve_entity` / `resolveEntity` (4-tier folded exact -> `aliases` -> Levenshtein fuzzy -> HNSW semantic) |
+
+## Package Coordinates & Offline Reference Commands
+
+- **Python (`3.9+`):** `pip install latticedb` (`uvx latticedb docs python`)
+- **TypeScript / Node (`18+`):** `npm install @hajewski/latticedb` (`npx @hajewski/latticedb docs typescript`)
+- **Java / Kotlin (`JDK 17+`):** Maven/Gradle `org.latticedb:latticedb:0.23.0` (bundles Linux/macOS/Windows x64+arm64 JNI)
+- **Swift (`Swift 6`, macOS 13+ / iOS 16+):** `.package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.23.0")`
+- **Go (`cgo`):** `go get github.com/jeffhajewski/latticedb/bindings/go@v0.23.0`
+- **CLI / MCP / Studio:** `lattice docs [cypher|python|typescript|java|go|swift]`, `lattice mcp app.ltdb --embed-model=bge-small --studio`
+
+---
+
+# LatticeDB Python SDK Reference (`latticedb`)
+
+- **Install:** `pip install latticedb` (Python 3.9+, bundles `liblattice` + CLI on Linux/macOS/Windows x64+arm64).
+- **Core imports:**
+  ```python
+  from latticedb import (
+      Database, AutoEmbedder, ChangefeedWorker, AgentMemoryToolkit,
+      LatticeChatMemory, LatticeLangChainRetriever, LatticeLlamaIndexRetriever,
+      SnapshotSession, sync_snapshot, LatticeError, LatticeQueryError,
+  )
+  from latticedb.embedding import (
+      LocalEmbedder, hash_embed, native_embed, native_embed_batch, native_embed_info, native_rerank,
+  )
+  ```
+- **Gotchas:**
+  1. `LocalEmbedder` is imported from `latticedb.embedding`, not `latticedb`.
+  2. `txn.batch_insert_nodes` and `txn.batch_insert_edges` take plain Python dicts (`{"labels": [...], "properties": {...}}` and `{"source": src, "target": dst, "type": "REL"}`), not wrapper classes.
+  3. Always call `txn.commit()` at the end of a `with db.write() as txn:` block (exiting without `txn.commit()` rolls back).
+
+## Core API Contract
+
+| Task | Exact Python Call | Notes |
+|---|---|---|
+| Open file / memory | `with Database("app.ltdb", create=True) as db:` or `Database(":memory:")` | Pass `enable_vectors=True, vector_dimensions=384` for global vector index, or use scoped `create_node_vector_index` |
+| Declare indexes | `db.create_node_property_index("Entity", "name")`<br>`db.create_node_fts_index("Chunk", "text")`<br>`db.create_node_vector_index("Chunk", "vec", dimensions=384)` | Idempotent schema setup belongs in app init, never Cypher DDL |
+| Write transaction | `with db.write() as txn: ... txn.commit()` | Rolls back automatically on exception or exit if `commit()` is not reached |
+| Bulk insert | `ids = txn.batch_insert_nodes([{"labels": ["Chunk"], "properties": {"text": "..."}}])`<br>`eids = txn.batch_insert_edges([{"source": src, "target": dst, "type": "PART_OF"}])` | Single FFI round-trip (~2.09M nodes/s); prefer over loops of `create_node` |
+| Entity resolution | `res = txn.resolve_entity("Entity", "Postgre-SQL")` | 4-tier exact/folded -> `aliases` -> fuzzy -> vector; returns `res.node_id`, `res.created`, `res.match_kind` |
+| Cypher query | `rows = db.query("MATCH (n:Chunk) WHERE n.id = $id RETURN n.text AS t", parameters={"id": 1})` | Auto-picks read vs write txn; `for row in rows:` yields `dict[str, Any]` |
+| Local GGUF embed | `embedder = LocalEmbedder(model="bge-small")`<br>`auto = db.auto_embed("Chunk", ["title", "text"], embedder=embedder)`<br>`auto.sync_once()` | Uses built-in Apple Accelerate AMX / Metal GPU / SIMD engine (384-d `bge-small`) |
+| GraphRAG context | `ctx = db.retrieve_context(query="...", use_local_embed=True, embed_model="bge-small", max_hops=2, max_tokens=1500)` | Fuses BM25 + HNSW + RRF + Local PPR; `ctx.text`, `ctx.nodes`, `ctx.edges` |
+| Index directory | `stats = db.index_directory("./docs", embed_model="bge-small", use_local_embed=True)` | Indexes Markdown (`[[WikiLinks]]`, headings) + code (11 languages) incrementally |
+| Chat memory | `chat = LatticeChatMemory(db, session_id="s1")`<br>`chat.add_user_message("...", entities=["LatticeDB"])`<br>`chat.recall("...")` | Supports `chat.get_messages(as_of_ms=...)` and `chat.to_openai_messages()` |
+| CoW fork & merge | `fork = db.fork()` -> `delta = fork.diff(db)` -> `stats = db.merge_fork(fork)` | Instant zero-copy in-memory sandbox; `fork.close()` when done |
+
+## Canonical End-to-End Recipe
+
+```python
+from latticedb import Database, LatticeChatMemory
+from latticedb.embedding import LocalEmbedder
+
+with Database("knowledge.ltdb", create=True) as db:
+    db.create_node_fts_index("Note", "body")
+    db.create_node_property_index("Entity", "name")
+    db.create_node_fts_index("Entity", "name")
+
+    embedder = LocalEmbedder(model="bge-small")
+    auto = db.auto_embed("Note", ["title", "body"], embedder=embedder)
+
+    with db.write() as txn:
+        note_ids = txn.batch_insert_nodes([
+            {"labels": ["Note"], "properties": {"title": "WAL Recovery", "body": "Redo pass replays committed frames.", "importance": 2.0}},
+            {"labels": ["Note"], "properties": {"title": "Copy-on-Write Fork", "body": "Instant in-memory branching with merge_fork.", "importance": 1.5}},
+        ])
+        entity = txn.resolve_entity("Entity", "LatticeDB")
+        txn.batch_insert_edges([
+            {"source": note_ids[0], "target": note_ids[1], "type": "RELATES_TO"},
+            {"source": note_ids[0], "target": entity.node_id, "type": "ABOUT"},
+        ])
+        txn.commit()
+
+    auto.sync_once()
+
+    ctx = db.retrieve_context(
+        query="how does crash recovery replay frames?",
+        use_local_embed=True,
+        embed_model="bge-small",
+        use_local_rerank=True,
+        max_hops=2,
+        max_tokens=1500,
+        importance_property="importance",
+        importance_weight=0.5,
+    )
+    print(ctx.text)
+```
+
+---
+
+# LatticeDB Cypher Reference
+
+## Supported Clauses
+- Reading: `MATCH`, `OPTIONAL MATCH`, `MATCH ... AS OF <ms_or_iso8601>`, `WHERE`, `WITH`, `UNWIND`, `RETURN [DISTINCT]`, `ORDER BY ... [ASC|DESC] [NULLS FIRST|LAST]`, `SKIP`, `LIMIT`, `UNION [ALL]`, `CALL { ... }`
+- Writing: `CREATE`, `MERGE ... [ON CREATE SET ...] [ON MATCH SET ...]`, `SET n.k = v`, `SET n += $map`, `SET n:Label`, `REMOVE n.k`, `REMOVE n:Label`, `DELETE`, `DETACH DELETE`, `FOREACH (x IN list | ...)`
+- Diagnostics: Prefix any query with `EXPLAIN` (physical plan without mutating) or `PROFILE` (executes and returns `operator`, `details`, `rows`, `elapsed_us`).
+- Note: A mutation query without `RETURN` returns 0 columns and 0 rows. Add `RETURN` when you need created IDs or properties back.
+
+## LatticeDB Search & Temporal Extensions
+
+```cypher
+// 1. Vector similarity (<=> returns distance: smaller = more similar)
+MATCH (c:Chunk)-[:PART_OF]->(d:Document)
+WHERE c.embedding <=> $query_vec < 0.35
+RETURN d.title, c.text, c.embedding <=> $query_vec AS dist
+ORDER BY dist ASC LIMIT 10
+
+// 2. Inline native GGUF embedding + cross-encoder reranking (no external ML service)
+MATCH (c:Chunk)
+WHERE c.embedding <=> embed($question, 'bge-small') < 0.45
+WITH c LIMIT 25
+RETURN c.text, rerank($question, c.text, 'ms-marco-minilm') AS score
+ORDER BY score DESC LIMIT 5
+
+// 3. BM25 full-text search (requires declared FTS index on (Chunk, text))
+// Supports: terms, "exact phrases", OR, -exclusions, prefix*, fuzzy~
+MATCH (c:Chunk)
+WHERE c.text @@ '"write-ahead log" OR recovery* -deprecated'
+RETURN id(c) AS id, c.text LIMIT 10
+
+// 4. Temporal point-in-time query over [valid_from, valid_to) intervals
+MATCH (p:Person {name: 'Alice'})-[:WORKS_AT]->(c:Company) AS OF $timestamp_ms
+RETURN c.name
+```
+
+## Built-in `CALL` Procedures
+
+| Procedure | Yielded Columns | Notes |
+|---|---|---|
+| `CALL db.labels()` | `label` | Active node labels |
+| `CALL db.relationshipTypes()` | `relationshipType` | Active edge types |
+| `CALL db.propertyKeys()` | `propertyKey` | Known property keys |
+| `CALL db.indexes()` | `type`, `entityType`, `labelOrType`, `property`, `encoding` | Declared property, fulltext, and HNSW vector indexes |
+| `CALL db.metrics()` | `name`, `category`, `value` | Storage, cache, WAL, and latency telemetry |
+| `CALL algo.ppr(seeds[, opts])` | `node`, `nodeId`, `score`, `hop`, `isSeed` | Forward-Push Local Personalized PageRank (`{damping, epsilon, maxHops, maxResults, penalizeHubs}`) |
+| `CALL algo.shortestPath(src, dst[, opts])` | `step`, `node`, `nodeId`, `edge`, `edgeId`, `relationshipType` | Unweighted BFS shortest path (`{maxHops, direction, relationshipType}`) |
+| `CALL db.retrieveContext(query[, opts])` | `rank`, `node`, `nodeId`, `score`, `hop`, `isSeed`, `renderedText`, `estimatedTokens` | One-call BM25 + HNSW + RRF + Local PPR GraphRAG (`{maxHops, maxNodes, maxTokens, useLocalEmbed, embedModel, useLocalRerank, rerankModel, asOfMs}`) |
+
+`YIELD node` and `YIELD edge` bind real graph entities (`node.title`, `labels(node)`, `id(node)` work downstream).
+
+## Key Built-in Functions
+- Entities & paths: `id(n)`, `labels(n)`, `type(r)`, `properties(x)`, `keys(x)`, `startNode(r)`, `endNode(r)`, `nodes(p)`, `relationships(p)`, `length(p)`
+- Embedding & fusion: `embed(text[, model])`, `hashEmbed(text[, dims])`, `rerank(query, doc[, model])`, `rrf(rank1, rank2, ...)`
+- Strings & lists: `toLower(s)`, `toUpper(s)`, `trim(s)`, `substring(s, start[, len])`, `split(s, delim)`, `replace(s, find, repl)`, `size(x)`, `head(list)`, `last(list)`, `tail(list)`, `range(a, b[, step])`
+- Math & types: `coalesce(a, b, ...)`, `toInteger(x)`, `toFloat(x)`, `toString(x)`, `toBoolean(x)`, `abs(x)`, `ceil(x)`, `floor(x)`, `round(x)`, `sqrt(x)`, `sign(x)`
+- Aggregations: `count(x)`, `count(*)`, `sum(x)`, `avg(x)`, `min(x)`, `max(x)`, `collect(x)`
+
+## Unsupported in Cypher (Do Not Generate)
+- Schema/admin DDL: `CREATE INDEX`, `DROP INDEX`, `CREATE CONSTRAINT`, `SHOW INDEXES`, `USE`, `GRANT` (create/drop indexes via SDK methods; inspect via `CALL db.indexes()`).
+- `LOAD CSV` (use `lattice import` or SDK `batch_insert_nodes`), `apoc.*`, `gds.*`, `elementId()` (use `id()`), `datetime()`/`date()`/`point()`, `'a' || 'b'` (use `+`), quantified path patterns `((a)-->(b)){1,3}` (use `-[:R*1..3]->`).

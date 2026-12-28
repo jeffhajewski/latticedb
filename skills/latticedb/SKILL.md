@@ -1,0 +1,45 @@
+---
+name: latticedb
+description: "Write accurate client code, Cypher queries, GraphRAG retrieval pipelines, and local embedding workflows with LatticeDB (Python, TypeScript/Node.js, Java/Kotlin, Go, Swift, and CLI/MCP). Activate whenever a project imports latticedb, @hajewski/latticedb, io.latticedb, LatticeDB Swift, .ltdb/.lattice files, or asks for an embedded graph + vector + BM25 database."
+---
+
+# LatticeDB — Agent Quick Reference & Guardrails
+
+LatticeDB is an **embedded, single-file (`.ltdb` or `:memory:`) ACID database** combining a labeled property graph, two-tier `VSQ8` + exact `f32` HNSW vector search, BM25 + fuzzy full-text search, Personalized PageRank GraphRAG, Copy-on-Write branching (`fork`/`diff`/`merge`), and durable event streams in one engine (no daemon, no Docker, single-writer + parallel multi-core readers).
+
+## Critical Guardrails: LatticeDB vs Neo4j / SQL (DO vs DON'T)
+
+Do **not** guess Neo4j server DDL, APOC/GDS procedures, or DIY RAG loops. Use LatticeDB's native primitives:
+
+| Mistake (Hallucinated Neo4j / SQL) | Correct LatticeDB Idiom |
+|---|---|
+| `CREATE INDEX FOR (n:Person) ON (n.name)` (Cypher DDL) | Create indexes via SDK API: `create_node_property_index`, `create_node_fts_index`, `create_node_vector_index` |
+| `CALL db.index.vector.queryNodes(...)` or `cosineSimilarity()` | Use `<=>` vector distance operator (smaller = closer): `WHERE n.embedding <=> $vec < 0.35 ORDER BY n.embedding <=> $vec LIMIT 10` |
+| External OpenAI/PyTorch setup just for local embeddings | Use built-in zero-dep GGUF engine: `LocalEmbedder("bge-small")` or inline Cypher `WHERE n.embedding <=> embed($q) < 0.35` |
+| `CALL db.index.fulltext.queryNodes(...)` | Declare FTS index on `(Label, prop)` first, then `WHERE n.text @@ "phrase OR prefix* -excluded"` |
+| `elementId(n)` | Use `id(n)` (returns 64-bit integer node/edge ID) |
+| `'a' \|\| 'b'` or `len(s)` / `char_length(s)` | Use `'a' + 'b'` for string/list concatenation and `size(x)` for string/list length (`length(p)` is path hop count) |
+| `datetime()` / Neo4j temporal types | Store Unix millisecond `i64` timestamps (`valid_from` / `valid_to`) and query point-in-time with `MATCH (a)-[r]->(b) AS OF $ts_ms` |
+| Looping `create_node` 10,000 times | Use single-call `batch_insert_nodes` / `batchInsertNodes` & `batch_insert_edges` / `batchInsertEdges` (~2.09M nodes/s) |
+| Hand-rolling BM25 + vector RRF + BFS in application code | Call `retrieve_context` / `retrieveContext` (one-call BM25 + HNSW + RRF + Forward-Push Personalized PageRank + token budget) |
+| Duplicate entity nodes (`"Postgre-SQL"` vs `"PostgreSQL"`) | Call `resolve_entity` / `resolveEntity` (4-tier folded exact -> `aliases` -> Levenshtein fuzzy -> HNSW semantic) |
+
+## Package Coordinates & Offline Reference Commands
+
+- **Python (`3.9+`):** `pip install latticedb` (`uvx latticedb docs python`)
+- **TypeScript / Node (`18+`):** `npm install @hajewski/latticedb` (`npx @hajewski/latticedb docs typescript`)
+- **Java / Kotlin (`JDK 17+`):** Maven/Gradle `org.latticedb:latticedb:0.23.0` (bundles Linux/macOS/Windows x64+arm64 JNI)
+- **Swift (`Swift 6`, macOS 13+ / iOS 16+):** `.package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.23.0")`
+- **Go (`cgo`):** `go get github.com/jeffhajewski/latticedb/bindings/go@v0.23.0`
+- **CLI / MCP / Studio:** `lattice docs [cypher|python|typescript|java|go|swift]`, `lattice mcp app.ltdb --embed-model=bge-small --studio`
+
+## Reference Files in This Skill
+
+Load the specific reference matching the user's language or task:
+
+- [references/cypher.md](references/cypher.md) — Complete LatticeDB Cypher syntax, `<=>`, `@@`, `embed()`, `rerank()`, `rrf()`, `MATCH ... AS OF`, and `CALL` procedures
+- [references/python.md](references/python.md) — Python SDK (`latticedb`) signatures and complete recipes
+- [references/typescript.md](references/typescript.md) — TypeScript / Node.js SDK (`@hajewski/latticedb`) signatures and complete recipes
+- [references/java.md](references/java.md) — Java 17+ SDK (`org.latticedb:latticedb`) signatures and complete recipes
+- [references/go.md](references/go.md) — Go SDK (`github.com/jeffhajewski/latticedb/bindings/go`) signatures and complete recipes
+- [references/swift.md](references/swift.md) — Swift 6 SDK (`latticedb-swift`) signatures and complete recipes

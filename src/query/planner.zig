@@ -1190,14 +1190,34 @@ pub const QueryPlanner = struct {
         return null;
     }
 
+    fn unknownProcedureHint(name: []const u8) ?[]const u8 {
+        if (std.ascii.startsWithIgnoreCase(name, "db.index.vector")) {
+            return "for HNSW vector search use the <=> operator in WHERE/ORDER BY (e.g. MATCH (n:Chunk) WHERE n.embedding <=> $vec < 0.4 RETURN n ORDER BY n.embedding <=> $vec LIMIT 10)";
+        }
+        if (std.ascii.startsWithIgnoreCase(name, "db.index.fulltext")) {
+            return "for BM25 full-text search use the @@ operator in WHERE (e.g. MATCH (n:Chunk) WHERE n.text @@ $query RETURN n)";
+        }
+        if (std.ascii.startsWithIgnoreCase(name, "apoc.") or std.ascii.startsWithIgnoreCase(name, "gds.")) {
+            return "APOC and GDS plugins are not used — built-in graph/RAG procedures are CALL algo.ppr(...), CALL algo.shortestPath(...), and CALL db.retrieveContext(...)";
+        }
+        return null;
+    }
+
     /// Plan `CALL procedure(...) [YIELD ...]`: each input row once per row of the
     /// procedure's answer, with the yielded columns bound as variables.
     fn planCall(self: *Self, call: *const ast.CallClause, input: Operator, standalone: bool) PlannerError!Operator {
         const procedure = procedure_ops.Procedure.find(call.procedure) orelse {
-            self.setPlanDetail(
-                "Unknown procedure '{s}'; the procedures are db.labels(), db.relationshipTypes(), db.propertyKeys(), db.indexes(), db.metrics(), db.retrieveContext(), algo.ppr() and algo.shortestPath()",
-                .{call.procedure},
-            );
+            if (unknownProcedureHint(call.procedure)) |hint| {
+                self.setPlanDetail(
+                    "Unknown procedure '{s}'; {s}. Built-in procedures: db.labels(), db.relationshipTypes(), db.propertyKeys(), db.indexes(), db.metrics(), db.retrieveContext(), algo.ppr() and algo.shortestPath()",
+                    .{ call.procedure, hint },
+                );
+            } else {
+                self.setPlanDetail(
+                    "Unknown procedure '{s}'; the procedures are db.labels(), db.relationshipTypes(), db.propertyKeys(), db.indexes(), db.metrics(), db.retrieveContext(), algo.ppr() and algo.shortestPath()",
+                    .{call.procedure},
+                );
+            }
             return PlannerError.InvalidQuery;
         };
         if (procedure.maxArgs() == 0 and call.arguments.len > 0) {

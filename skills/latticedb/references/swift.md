@@ -1,0 +1,70 @@
+# LatticeDB Swift 6 SDK Reference (`latticedb-swift`)
+
+- **Install (SwiftPM, macOS 13+ & iOS 16+, downloads prebuilt universal `LatticeDBCore.xcframework`):**
+  ```swift
+  .package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.23.0")
+  // Target dependency: .product(name: "LatticeDB", package: "latticedb-swift")
+  ```
+- **Gotchas:**
+  1. `PropertyValue` conforms to string/int/float/bool/array/dictionary literals, **except** `[Float]` vectors in query `parameters` MUST be wrapped as `.vector(floatArray)` (a bare `[1.0, 2.0]` literal becomes `.list`, not `.vector`).
+  2. Call `defer { try? db.close() }` (or close explicitly) when opening file-backed databases in short-lived scopes so WAL state flushes deterministically.
+
+## Core API Contract
+
+| Task | Exact Swift Call | Notes |
+|---|---|---|
+| Open file / memory | `let db = try Database.open(path: "app.ltdb", options: OpenOptions(create: true))` or `try Database.inMemory()` | All model types are `Sendable` for Swift 6 strict concurrency |
+| Declare indexes | `try db.createNodePropertyIndex(label: "Entity", property: "name")`<br>`try db.createNodeFTSIndex(label: "Note", property: "body")`<br>`try db.createNodeVectorIndex(label: "Note", property: "embedding", dimensions: 384)` | Declare via `Database`, never Cypher DDL |
+| Write & batch | `try db.write { txn in let ids = try txn.batchInsertNodes([NodeSpec(labels: ["Note"], properties: ["body": "..."])]); try txn.batchInsertEdges([EdgeSpec(from: ids[0], to: ids[1], type: "RELATES_TO")]) }` | Auto-commits on return, rolls back on thrown error |
+| Entity resolution | `let ent = try txn.resolveEntity(label: "Entity", name: "Postgre-SQL")` | `ent.nodeID`, `ent.created`, `ent.matchKind` |
+| Cypher query | `let rows = try db.query("MATCH (n:Note) WHERE n.embedding <=> $q < 0.4 RETURN n.body AS b", parameters: ["q": .vector(qVec)])` | `for row in rows { row["b"]?.stringValue }` |
+| Local GGUF embed | `let local = try LocalEmbedder(model: "bge-small")`<br>`let auto = try AutoEmbedder(database: db, label: "Note", sourceProperties: ["title", "body"], localEmbedder: local)`<br>`try auto.syncOnce()` | Accelerated via Apple `Accelerate` AMX + `Metal` GPU |
+| GraphRAG context | `let ctx = try db.retrieveContext(options: ContextOptions(query: "...", useLocalEmbed: true, embedModel: "bge-small", maxHops: 2, maxTokens: 1500))` | `ctx.text`, `ctx.nodes`, `ctx.edges` |
+| Index & Chat | `let st = try db.indexDirectory("./docs", options: IndexOptions(embedModel: "bge-small", useLocalEmbed: true))`<br>`let chat = try LatticeChatMemory(database: db, sessionID: "s1")` | `chat.addUserMessage`, `chat.messages(asOfMilliseconds:)`, `chat.recall` |
+| CoW fork & merge | `let fork = try db.fork(); defer { try? fork.close() }; let diff = try fork.diff(from: db); try db.mergeFork(fork)` | Instant Copy-on-Write sandbox |
+
+## Canonical End-to-End Recipe
+
+```swift
+import LatticeDB
+
+let db = try Database.open(path: "knowledge.ltdb", options: OpenOptions(create: true))
+defer { try? db.close() }
+
+try db.createNodeFTSIndex(label: "Note", property: "body")
+try db.createNodePropertyIndex(label: "Entity", property: "name")
+try db.createNodeFTSIndex(label: "Entity", property: "name")
+
+let localEmbedder = try LocalEmbedder(model: "bge-small")
+let autoEmbed = try AutoEmbedder(
+    database: db,
+    label: "Note",
+    sourceProperties: ["title", "body"],
+    localEmbedder: localEmbedder
+)
+
+try db.write { txn in
+    let ids = try txn.batchInsertNodes([
+        NodeSpec(labels: ["Note"], properties: ["title": "Personalized PageRank", "body": "Spreading activation over graph neighbors."]),
+        NodeSpec(labels: ["Note"], properties: ["title": "CoW Forking", "body": "Instant in-memory sandboxes with mergeFork."]),
+    ])
+    let canonical = try txn.resolveEntity(label: "Entity", name: "LatticeDB")
+    _ = try txn.batchInsertEdges([
+        EdgeSpec(from: ids[0], to: ids[1], type: "RELATES_TO"),
+        EdgeSpec(from: ids[0], to: canonical.nodeID, type: "ABOUT"),
+    ])
+}
+
+try autoEmbed.syncOnce()
+
+let ctx = try db.retrieveContext(
+    options: ContextOptions(
+        query: "how does spreading activation rank neighbors?",
+        useLocalEmbed: true,
+        embedModel: "bge-small",
+        maxHops: 2,
+        maxTokens: 1500
+    )
+)
+print(ctx.text)
+```

@@ -506,7 +506,7 @@ pub const Parser = struct {
         .{ .word = "show", .message = "SHOW is not supported; CALL db.labels(), db.relationshipTypes(), db.propertyKeys() or db.indexes() lists the catalog" },
         .{ .word = "explain", .message = "EXPLAIN must appear at the start of a query" },
         .{ .word = "profile", .message = "PROFILE must appear at the start of a query" },
-        .{ .word = "drop", .message = "DROP is not supported" },
+        .{ .word = "drop", .message = "DROP is not supported; drop indexes through the API (drop_node_property_index / dropNodePropertyIndex, drop_node_fts_index / dropNodeFtsIndex, drop_node_vector_index / dropNodeVectorIndex)" },
         .{ .word = "alter", .message = "ALTER is not supported" },
         .{ .word = "grant", .message = "GRANT is not supported" },
         .{ .word = "revoke", .message = "REVOKE is not supported" },
@@ -1046,7 +1046,7 @@ pub const Parser = struct {
         // A pattern starts with '(' or a path variable and '='.
         if (self.check(.identifier) and self.peekType() != .eq) {
             if (self.checkWord("index") or self.checkWord("constraint") or self.peekType() == .identifier) {
-                self.errorAtCurrent("Schema statements (CREATE INDEX, CREATE CONSTRAINT, ...) are not supported; indexes are created through the API");
+                self.errorAtCurrent("Schema statements (CREATE INDEX, CREATE CONSTRAINT, ...) are not supported; indexes are created through the API (create_node_property_index / createNodePropertyIndex, create_node_fts_index / createNodeFtsIndex, create_node_vector_index / createNodeVectorIndex)");
                 return null;
             }
         }

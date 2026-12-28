@@ -13,8 +13,8 @@ lattice <command> [options] <path>
 ```
 
 The path is the database file. Almost every command needs one; `version`, `help`,
-`update`, `index`, `models`, `embed`, and `rerank` are the exceptions (`index` takes
-`<dir> <db>`).
+`update`, `index`, `models`, `embed`, `rerank`, and `docs` are the exceptions (`index`
+takes `<dir> <db>`).
 
 If you ever forget what something does, ask it:
 
@@ -1125,6 +1125,29 @@ Pass `--watch=<dir>` to continuously index a local repository or Markdown folder
 
 Pass `--read-only` to expose only inspection and retrieval tools (`lattice_schema`, `lattice_query`, `lattice_search`, `lattice_recall`, `lattice_rerank`, and read-only `lattice_resolve_entity`) while blocking mutations (`lattice_remember`, `lattice_link`, `lattice_forget`, `lattice_index_directory`, `create_if_missing` entity creation, and mutating Cypher statements).
 
+`lattice mcp` also serves version-matched agent documentation resources (`lattice://schema`, `lattice://docs/overview`, `lattice://docs/cypher`, `lattice://docs/python`, `lattice://docs/typescript`, `lattice://docs/java`, `lattice://docs/go`, and `lattice://docs/swift`) plus `cypher-guide` and `client-sdk-guide` MCP prompts so connected coding agents can read exact SDK signatures without web search.
+
+### Offline Agent Reference & Skill Installer (`lattice docs`)
+
+`lattice docs` prints concise, version-matched Markdown reference guides compiled directly into the binary (and into `uvx latticedb` / `npx @hajewski/latticedb`), and can install the official `latticedb` agent skill into any project:
+
+```bash
+lattice docs list
+lattice docs overview              # Neo4j/SQL DO vs DON'T guardrails & architecture
+lattice docs cypher                # Supported clauses, <=>, @@, embed(), rerank(), AS OF, CALL
+lattice docs python                # Exact Python imports, signatures, and GraphRAG recipe
+lattice docs typescript            # Exact TypeScript async/await signatures and recipe
+lattice docs java                  # Java 17+ Maven/Gradle & JNI signatures
+lattice docs go                    # Go cgo client signatures
+lattice docs swift                 # Swift 6 (macOS / iOS) Sendable signatures
+lattice docs all                   # Every topic concatenated in one Markdown stream
+lattice docs python --format=json  # Machine-readable JSON envelope
+
+# Write SKILL.md + references/*.md (defaults to .agents/skills/latticedb)
+lattice docs install-skill
+lattice docs install-skill .claude/skills/latticedb
+```
+
 ### Local Visual Workbench (`lattice studio`)
 
 `lattice studio <path>` launches an embedded HTTP + Server-Sent Events (SSE) visual inspector with zero external runtime dependencies:
@@ -1176,6 +1199,7 @@ See [Observability and Metrics](../guides/observability.md) for Prometheus scrap
 | `models [list\|pull\|path]` | List, download/verify, or locate local GGUF embedding and reranker models (`bge-small`, `minilm`, `ms-marco-minilm`, `hf://...`) |
 | `embed <text>` | Generate a normalized semantic embedding vector using the built-in GGUF engine (`--model=<spec>`) |
 | `rerank <query> <doc...>` | Score candidate documents against a query in `[0, 1]` using the built-in GGUF cross-encoder (`--model=<spec>`) |
+| `docs [topic]` | Print offline agent/LLM reference guides (`overview`, `cypher`, `python`, `typescript`, `java`, `go`, `swift`, `all`, `list`) or write an agent skill (`install-skill [dir]`) |
 | `mcp <path>` | Run a zero-dependency MCP server over stdio (`--watch=<dir>`, `--embed-model=<spec>`, `--studio` / `--studio-port=<n>`) |
 | `studio <path>` | Launch the embedded local visual graph, Cypher, GraphRAG, and Prometheus `/metrics` inspector |
 | `update` | Update your LatticeDB installation |

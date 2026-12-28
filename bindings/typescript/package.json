@@ -61,7 +61,8 @@
   },
   "files": [
     "dist",
-    "lib"
+    "lib",
+    "LLM_REFERENCE.md"
   ],
   "engines": {
     "node": ">=18.0.0"

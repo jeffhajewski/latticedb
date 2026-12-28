@@ -1,0 +1,60 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "LatticeDB",
+  "description": "Embedded single-file property-graph database in Zig combining Cypher queries, two-tier VSQ8 + exact f32 HNSW vector search, BM25 + fuzzy full-text search, Personalized PageRank GraphRAG, Copy-on-Write branching, local GGUF BERT embeddings/reranking, and ACID transactions (Python, TypeScript/Node.js, Java 17+, Go, Swift 6, C, and CLI/MCP).",
+  "folders": [
+    "skills/latticedb",
+    "book/src",
+    "bindings/python",
+    "bindings/typescript",
+    "bindings/java",
+    "bindings/go",
+    "examples"
+  ],
+  "excludeFolders": [
+    "tests",
+    "zig-out",
+    ".zig-cache",
+    "website/assets",
+    "node_modules",
+    "dist",
+    "target",
+    "conformance"
+  ],
+  "excludeFiles": [
+    "release_notes_0.8.0.md",
+    "release_notes_0.8.2.md",
+    "release_notes_0.8.4.md",
+    "release_notes_0.8.5.md",
+    "release_notes_0.8.6.md",
+    "release_notes_0.8.7.md",
+    "release_notes_0.9.0.md",
+    "release_notes_0.9.5.md",
+    "release_notes_0.9.6.md",
+    "release_notes_0.10.0.md",
+    "release_notes_0.11.0.md",
+    "release_notes_0.11.1.md",
+    "release_notes_0.12.0.md",
+    "release_notes_0.13.0.md",
+    "release_notes_0.14.0.md",
+    "release_notes_0.15.0.md",
+    "release_notes_0.16.0.md",
+    "release_notes_0.17.0.md",
+    "release_notes_0.18.0.md",
+    "release_notes_0.18.1.md",
+    "release_notes_0.19.0.md",
+    "release_notes_0.19.1.md"
+  ],
+  "rules": [
+    "Never generate Cypher schema DDL (`CREATE INDEX`, `DROP INDEX`, `CREATE CONSTRAINT`); declare property, FTS, and vector indexes via the SDK (`create_node_property_index`, `create_node_fts_index`, `create_node_vector_index`).",
+    "Never use Neo4j `CALL db.index.vector.queryNodes(...)` or `cosineSimilarity()`; use LatticeDB's `<=>` vector distance operator (`WHERE n.embedding <=> $vec < 0.35 ORDER BY n.embedding <=> $vec LIMIT 10`) or inline `embed($query, 'bge-small')`.",
+    "Never use Neo4j `CALL db.index.fulltext.queryNodes(...)`; declare an FTS index on `(Label, prop)` and query with `@@` (`WHERE n.text @@ '\"phrase\" OR prefix* -excluded'`).",
+    "Use `id(n)` instead of Neo4j `elementId(n)`, `+` instead of `||` for string/list concatenation, and `size(x)` for string/list length (`length(p)` is path hop count).",
+    "For point-in-time temporal queries, store epoch millisecond `i64` timestamps (`valid_from`, `valid_to`) and use `MATCH (a)-[r]->(b) AS OF $ts_ms` instead of Neo4j `datetime()`.",
+    "Prefer one-call `retrieve_context` / `retrieveContext` (fusing BM25 + HNSW + RRF + Forward-Push Personalized PageRank + token budgeting) over hand-rolled multi-query RAG loops.",
+    "Prefer `LocalEmbedder` (`bge-small` / `ms-marco-minilm` built-in zero-dependency GGUF engine) over requiring external OpenAI/Ollama/PyTorch services when local embeddings suffice.",
+    "In Python (`latticedb`), import `LocalEmbedder` from `latticedb.embedding`, pass plain dicts to `txn.batch_insert_nodes` / `txn.batch_insert_edges`, and call `txn.commit()` inside `with db.write() as txn:`.",
+    "In TypeScript (`@hajewski/latticedb`), await `db.open()`, `db.write(async (txn) => { ... })`, and `db.close()`; pass options objects to `db.autoEmbed({...})` and `txn.resolveEntity({...})`.",
+    "In Java (`org.latticedb:latticedb`), import `io.latticedb.*` (not `org.latticedb.*`), wrap `Database`/`AutoEmbedder` in `try (...)`, and build GraphRAG options with `new ContextOptions().query(...)`."
+  ]
+}

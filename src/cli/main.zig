@@ -12,6 +12,7 @@ pub const import_export = @import("import_export.zig");
 const rdf = import_export.rdf;
 pub const mcp_mod = @import("mcp.zig");
 pub const studio_mod = @import("studio.zig");
+pub const agent_docs = @import("agent_docs.zig");
 
 // A file's tests reach the test binary only once something analyzes the file,
 // and much of the CLI is generic code no test instantiates, so the files are
@@ -24,6 +25,7 @@ test {
     _ = import_export;
     _ = mcp_mod;
     _ = studio_mod;
+    _ = agent_docs;
     _ = @import("history.zig");
     _ = @import("rdf/rdf.zig");
 }
@@ -275,6 +277,7 @@ fn runCommand(
         .index => try cmdIndex(io, allocator, stdout, stderr, parsed_args),
         .mcp => try cmdMcp(io, allocator, stdout, stderr, parsed_args),
         .studio => try cmdStudio(io, allocator, stdout, stderr, parsed_args),
+        .docs => try cmdDocs(allocator, stdout, stderr, parsed_args),
         .models => try cmdModels(allocator, stdout, stderr, parsed_args),
         .embed => try cmdEmbed(allocator, stdout, stderr, parsed_args),
         .rerank => try cmdRerank(allocator, stdout, stderr, parsed_args),
@@ -3290,6 +3293,128 @@ fn cmdIndex(
     }
 }
 
+fn cmdDocs(
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    stderr: anytype,
+    parsed_args: *const Args,
+) !void {
+    const sub = if (parsed_args.positional.len > 0) parsed_args.positional[0] else "overview";
+
+    if (std.ascii.eqlIgnoreCase(sub, "install-skill") or std.ascii.eqlIgnoreCase(sub, "skill")) {
+        const target_dir = if (parsed_args.output) |o|
+            o
+        else if (parsed_args.dir_path) |d|
+            d
+        else if (parsed_args.positional.len > 1)
+            parsed_args.positional[1]
+        else
+            ".agents/skills/latticedb";
+
+        agent_docs.installSkill(target_dir) catch |err| {
+            return failCommand(stderr, "Failed to install LatticeDB skill into '{s}': {s}", .{ target_dir, @errorName(err) });
+        };
+        if (parsed_args.format == .json) {
+            var jbuf = mcp_mod.JsonBuf.init(allocator);
+            defer jbuf.deinit();
+            const w = &jbuf;
+            try w.writeAll("{\"status\":\"installed\",\"skill\":\"latticedb\",\"directory\":");
+            try mcp_mod.writeJsonString(w, target_dir);
+            try w.writeAll("}\n");
+            try stdout.writeAll(jbuf.list.items);
+        } else {
+            try stdout.print("Installed LatticeDB agent skill -> {s}/SKILL.md (+ 6 SDK/Cypher reference files)\n", .{target_dir});
+        }
+        stdout.flush() catch {};
+        return;
+    }
+
+    if (std.ascii.eqlIgnoreCase(sub, "list") or std.ascii.eqlIgnoreCase(sub, "topics")) {
+        if (parsed_args.format == .json) {
+            var jbuf = mcp_mod.JsonBuf.init(allocator);
+            defer jbuf.deinit();
+            const w = &jbuf;
+            try w.writeAll("{\"version\":");
+            try mcp_mod.writeJsonString(w, VERSION);
+            try w.writeAll(",\"topics\":[");
+            for (agent_docs.Topic.all, 0..) |t, idx| {
+                if (idx > 0) try w.writeByte(',');
+                try w.writeAll("{\"topic\":");
+                try mcp_mod.writeJsonString(w, t.slug());
+                try w.writeAll(",\"title\":");
+                try mcp_mod.writeJsonString(w, t.title());
+                try w.writeAll(",\"summary\":");
+                try mcp_mod.writeJsonString(w, t.summary());
+                try w.writeByte('}');
+            }
+            try w.writeAll("]}\n");
+            try stdout.writeAll(jbuf.list.items);
+        } else {
+            try stdout.print("LatticeDB v{s} Agent & Developer Reference Topics:\n\n", .{VERSION});
+            for (agent_docs.Topic.all) |t| {
+                try stdout.print("  {s:<12} {s}\n", .{ t.slug(), t.summary() });
+            }
+            try stdout.writeAll("  all          Print every topic concatenated in one Markdown stream\n");
+            try stdout.writeAll("  install-skill [dir]  Write SKILL.md + references/*.md (default: .agents/skills/latticedb)\n");
+        }
+        stdout.flush() catch {};
+        return;
+    }
+
+    if (std.ascii.eqlIgnoreCase(sub, "all") or std.ascii.eqlIgnoreCase(sub, "full")) {
+        if (parsed_args.format == .json) {
+            var jbuf = mcp_mod.JsonBuf.init(allocator);
+            defer jbuf.deinit();
+            const w = &jbuf;
+            try w.writeAll("{\"version\":");
+            try mcp_mod.writeJsonString(w, VERSION);
+            try w.writeAll(",\"topics\":{");
+            for (agent_docs.Topic.all, 0..) |t, idx| {
+                if (idx > 0) try w.writeByte(',');
+                try mcp_mod.writeJsonString(w, t.slug());
+                try w.writeByte(':');
+                try mcp_mod.writeJsonString(w, t.markdown());
+            }
+            try w.writeAll("}}\n");
+            try stdout.writeAll(jbuf.list.items);
+        } else {
+            for (agent_docs.Topic.all, 0..) |t, idx| {
+                if (idx > 0) try stdout.writeAll("\n---\n\n");
+                try stdout.writeAll(t.markdown());
+            }
+        }
+        stdout.flush() catch {};
+        return;
+    }
+
+    const topic = agent_docs.Topic.fromString(sub) orelse {
+        return failCommand(
+            stderr,
+            "Unknown docs topic '{s}'. Available topics: overview, cypher, python, typescript, java, go, swift, all, list, install-skill",
+            .{sub},
+        );
+    };
+
+    if (parsed_args.format == .json) {
+        var jbuf = mcp_mod.JsonBuf.init(allocator);
+        defer jbuf.deinit();
+        const w = &jbuf;
+        try w.writeAll("{\"version\":");
+        try mcp_mod.writeJsonString(w, VERSION);
+        try w.writeAll(",\"topic\":");
+        try mcp_mod.writeJsonString(w, topic.slug());
+        try w.writeAll(",\"title\":");
+        try mcp_mod.writeJsonString(w, topic.title());
+        try w.writeAll(",\"markdown\":");
+        try mcp_mod.writeJsonString(w, topic.markdown());
+        try w.writeAll("}\n");
+        try stdout.writeAll(jbuf.list.items);
+    } else {
+        try stdout.writeAll(topic.markdown());
+    }
+    stdout.flush() catch {};
+}
+
 // ============================================
 // Help and Version
 // ============================================
@@ -3337,6 +3462,7 @@ fn printUsage(writer: anytype) void {
         \\    index <dir> <path>  Incrementally index a repo or Markdown vault into a graph
         \\    mcp <path>          Run Model Context Protocol (MCP) server over stdio
         \\    studio <path>       Launch local visual inspector in your browser
+        \\    docs [topic]        Print LLM/agent Cypher & SDK cheat sheets or install skill
         \\
         \\  Local Embeddings & Reranking:
         \\    models [list|pull]  List or pull native GGUF embedding/reranker models
@@ -3527,6 +3653,37 @@ fn printCommandHelp(writer: anytype, command: Command) void {
             \\Examples:
             \\  lattice index ./docs knowledge.ltdb --hash-embed
             \\  lattice index ./src repo.ltdb --embed-model=bge-small --watch --studio --open
+            \\
+        ) catch {},
+        .docs => writer.writeAll(
+            \\Usage: lattice docs [topic | list | all | install-skill [dir]] [options]
+            \\
+            \\Print concise, version-matched Cypher and SDK reference guides designed for
+            \\AI coding agents and developers, or install the official LatticeDB Agent Skill
+            \\into a project workspace.
+            \\
+            \\Topics:
+            \\  overview              Mental model + LatticeDB vs Neo4j/SQL guardrails (default)
+            \\  cypher                Cypher syntax, <=>, @@, embed(), rerank(), AS OF, CALL procedures
+            \\  python                Python SDK (latticedb) contract & recipes
+            \\  typescript            TypeScript / Node.js SDK (@hajewski/latticedb) contract & recipes
+            \\  java                  Java 17+ SDK (org.latticedb:latticedb) contract & recipes
+            \\  go                    Go SDK (bindings/go) contract & recipes
+            \\  swift                 Swift 6 SDK (latticedb-swift) contract & recipes
+            \\  all                   Print all topics in a single Markdown stream
+            \\  list                  List available topics
+            \\  install-skill [dir]   Write SKILL.md + references/*.md (default: .agents/skills/latticedb)
+            \\
+            \\Options:
+            \\  --output=<dir>        Target directory for install-skill
+            \\  --format=<fmt>        Output format: table/markdown (default) or json
+            \\
+            \\Examples:
+            \\  lattice docs
+            \\  lattice docs cypher
+            \\  lattice docs java
+            \\  lattice docs install-skill
+            \\  lattice docs install-skill .claude/skills/latticedb
             \\
         ) catch {},
         .studio => writer.writeAll(
@@ -4144,6 +4301,7 @@ fn runForTest(allocator: std.mem.Allocator, argv: []const []const u8, out: *std.
         .embed => try cmdEmbed(allocator, &out.writer, &err_buf.writer, &parsed),
         .rerank => try cmdRerank(allocator, &out.writer, &err_buf.writer, &parsed),
         .index => try cmdIndex(compat.io, allocator, &out.writer, &err_buf.writer, &parsed),
+        .docs => try cmdDocs(allocator, &out.writer, &err_buf.writer, &parsed),
         else => unreachable,
     }
 }
@@ -4319,4 +4477,32 @@ test "cli json output escapes backslashes in Windows-style paths" {
         defer parsed_json.deinit();
         try std.testing.expectEqualStrings(path, parsed_json.value.object.get("path").?.string);
     }
+}
+
+test "cli docs command prints agent topics, json metadata, and installs skill bundle" {
+    const allocator = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+
+    try runForTest(allocator, &.{ "lattice", "docs" }, &out);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "Critical Guardrails") != null);
+
+    out.clearRetainingCapacity();
+    try runForTest(allocator, &.{ "lattice", "docs", "java" }, &out);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "org.latticedb:latticedb") != null);
+
+    out.clearRetainingCapacity();
+    try runForTest(allocator, &.{ "lattice", "docs", "list", "--format=json" }, &out);
+    var parsed_list = try std.json.parseFromSlice(std.json.Value, allocator, out.written(), .{});
+    defer parsed_list.deinit();
+    try std.testing.expectEqual(@as(usize, 7), parsed_list.value.object.get("topics").?.array.items.len);
+
+    const tmp_skill = "/tmp/lattice_cli_docs_skill";
+    compat.fs.cwd().deleteTree(tmp_skill) catch {};
+    defer compat.fs.cwd().deleteTree(tmp_skill) catch {};
+
+    out.clearRetainingCapacity();
+    try runForTest(allocator, &.{ "lattice", "docs", "install-skill", tmp_skill }, &out);
+    const f = try compat.fs.cwd().openFile(tmp_skill ++ "/SKILL.md", .{});
+    f.close();
 }

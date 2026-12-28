@@ -10,6 +10,32 @@ npm install @hajewski/latticedb
 
 The published package bundles the native shared library for Linux (x64, arm64), macOS (x64, arm64) and Windows (x64, arm64), so nothing else needs installing. From a source checkout, build it with `zig build shared`; the loader finds `zig-out/lib` (or set `LATTICE_LIB_PATH`).
 
+## Quick API Contract & Agent Guardrails
+
+```typescript
+import { Database, ChangefeedWorker, createAgentMemoryToolkit, SnapshotSession, syncSnapshot } from "@hajewski/latticedb";
+import { LocalEmbedder, hashEmbed, nativeEmbed, nativeEmbedBatch, nativeEmbedInfo, nativeRerank } from "@hajewski/latticedb/embedding";
+import { LatticeChatMemory, LatticeRetriever, createVercelAiTools } from "@hajewski/latticedb/integrations";
+```
+
+- **Async surface:** Call `await db.open()` before any operation and `await db.close()` when finished. `await db.write(async (txn) => { ... })` auto-commits when the callback resolves and rolls back if it throws.
+- **Node & edge IDs:** Entity IDs returned by `createNode`, `batchInsertNodes`, and `resolveEntity` are **`bigint`** (e.g. `1n`), whereas Cypher integer results within `Number.MAX_SAFE_INTEGER` decode as `number`.
+- **Options objects:** `db.autoEmbed({ label, sourceProperty, embedder })`, `txn.resolveEntity({ label, name })`, and `db.retrieveContext({ query, ... })` each take a single options object.
+- **Indexes:** Declare property, FTS, and vector indexes via `Database` methods below — never Cypher `CREATE INDEX` DDL.
+
+| Task | Exact TypeScript Call |
+|------|-----------------------|
+| Open & close | `const db = new Database("app.ltdb", { create: true }); await db.open(); ... await db.close();` |
+| Declare indexes | `await db.createNodePropertyIndex("Entity", "name");`<br>`await db.createNodeFtsIndex("Note", "body");`<br>`await db.createNodeVectorIndex("Note", "embedding", 384);` |
+| Bulk insert nodes & edges | `const ids = await txn.batchInsertNodes([{ labels: ["Note"], properties: { body: "..." } }]);`<br>`await txn.batchInsertEdges([{ sourceId: ids[0]!, targetId: ids[1]!, type: "RELATES_TO" }]);` |
+| Entity resolution | `const ent = await txn.resolveEntity({ label: "Entity", name: "Postgre-SQL" });` (`ent.nodeId`) |
+| Parameterized Cypher | `const res = await db.query("MATCH (n:Note) WHERE n.k = $k RETURN n.body AS b", { k: "v" });` (`res.rows`) |
+| On-device GGUF auto-embed | `const auto = await db.autoEmbed({ label: "Note", sourceProperty: ["title", "body"], embedder: new LocalEmbedder({ model: "bge-small" }) }); await auto.syncOnce();` |
+| One-call GraphRAG context | `const ctx = await db.retrieveContext({ query: "...", useLocalEmbed: true, embedModel: "bge-small", maxHops: 2, maxTokens: 1500 });` |
+| Index repo / Markdown folder | `const stats = await db.indexDirectory("./docs", { embedModel: "bge-small", useLocalEmbed: true });` |
+| Chat memory & Vercel AI SDK | `const chat = new LatticeChatMemory(db, { sessionId: "s1" });` / `const tools = createVercelAiTools(db);` |
+| Copy-on-Write branch | `const fork = await db.fork(); const diff = await fork.diff(db); await db.mergeFork(fork); await fork.close();` |
+
 ## Quick Start
 
 ```typescript

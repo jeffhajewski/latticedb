@@ -60,6 +60,7 @@ latticedb = [
     "lib/*.dylib",
     "lib/*.dll",
     "py.typed",
+    "LLM_REFERENCE.md",
 ]
 
 [tool.pytest.ini_options]

@@ -11,6 +11,7 @@
 const std = @import("std");
 const compat = @import("compat");
 const lattice = @import("lattice");
+const agent_docs = @import("agent_docs.zig");
 
 const Allocator = std.mem.Allocator;
 const Database = lattice.storage.database.Database;
@@ -2122,12 +2123,22 @@ fn toolResolveEntity(
 }
 
 fn handleResourcesList(allocator: Allocator, id_val: std.json.Value) ![]u8 {
-    return try buildJsonRpcResultRaw(
-        allocator,
-        id_val,
-        \\{"resources":[{"uri":"lattice://schema","name":"Database Schema & Indexes","description":"Node labels, relationship types, property/FTS/vector indexes, counts, and changefeed status.","mimeType":"application/json"}]}
-        ,
+    var out = JsonBuf.init(allocator);
+    const w = &out;
+    try w.writeAll(
+        \\{"resources":[{"uri":"lattice://schema","name":"Database Schema & Indexes","description":"Node labels, relationship types, property/FTS/vector indexes, counts, and changefeed status.","mimeType":"application/json"}
     );
+    for (agent_docs.Topic.all) |topic| {
+        try w.writeAll(",{\"uri\":");
+        try writeJsonString(w, topic.mcpUri());
+        try w.writeAll(",\"name\":");
+        try writeJsonString(w, topic.title());
+        try w.writeAll(",\"description\":");
+        try writeJsonString(w, topic.summary());
+        try w.writeAll(",\"mimeType\":\"text/markdown\"}");
+    }
+    try w.writeAll("]}");
+    return try buildJsonRpcResultRaw(allocator, id_val, out.list.items);
 }
 
 fn handleResourcesRead(
@@ -2153,6 +2164,16 @@ fn handleResourcesRead(
         try w.writeAll("}]}");
         return try buildJsonRpcResultRaw(allocator, id_val, out.list.items);
     }
+    if (agent_docs.Topic.fromMcpUri(uri_val.string)) |topic| {
+        var out = JsonBuf.init(allocator);
+        const w = &out;
+        try w.writeAll("{\"contents\":[{\"uri\":");
+        try writeJsonString(w, topic.mcpUri());
+        try w.writeAll(",\"mimeType\":\"text/markdown\",\"text\":");
+        try writeJsonString(w, topic.markdown());
+        try w.writeAll("}]}");
+        return try buildJsonRpcResultRaw(allocator, id_val, out.list.items);
+    }
     return try buildJsonRpcError(allocator, id_val, -32602, "Unknown resource URI");
 }
 
@@ -2160,7 +2181,7 @@ fn handlePromptsList(allocator: Allocator, id_val: std.json.Value) ![]u8 {
     return try buildJsonRpcResultRaw(
         allocator,
         id_val,
-        \\{"prompts":[{"name":"cypher-guide","description":"LatticeDB Cypher syntax reference including <=> vector distance, @@ BM25 search, and rrf() hybrid rank fusion."},{"name":"memory-workflow","description":"Recommended workflow for maintaining temporal agent memory in LatticeDB."}]}
+        \\{"prompts":[{"name":"cypher-guide","description":"LatticeDB Cypher syntax reference including <=> vector distance, @@ BM25 search, embed()/rerank(), MATCH ... AS OF, and CALL procedures."},{"name":"memory-workflow","description":"Recommended workflow for maintaining temporal agent memory in LatticeDB."},{"name":"client-sdk-guide","description":"Exact SDK signatures, Neo4j anti-hallucination guardrails, and canonical recipes for writing LatticeDB client code.","arguments":[{"name":"language","description":"Target SDK: python, typescript, java, go, swift, cypher, or overview (default: overview)","required":false}]}]}
         ,
     );
 }
@@ -2175,12 +2196,36 @@ fn handlePromptsGet(
     const name_val = params.object.get("name") orelse return try buildJsonRpcError(allocator, id_val, -32602, "Missing prompt name");
     if (name_val != .string) return try buildJsonRpcError(allocator, id_val, -32602, "name must be string");
 
+    var dynamic_text: ?[]u8 = null;
+    defer if (dynamic_text) |buf| allocator.free(buf);
+
     const prompt_text: []const u8 = if (std.mem.eql(u8, name_val.string, "cypher-guide"))
-        "LatticeDB Cypher quick reference:\n1. Pattern match: MATCH (a:Person)-[:KNOWS*1..2]->(b:Person) RETURN b\n2. BM25 full-text search: MATCH (d:Doc) WHERE d.body @@ 'graph retrieval' RETURN d\n3. Scoped or global vector search: MATCH (d:Doc) WHERE d.title_vec <=> $vec < 0.4 RETURN d ORDER BY d.title_vec <=> $vec LIMIT 10\n4. Hybrid Reciprocal Rank Fusion: MATCH (d:Doc) WHERE d.body @@ $q OR d.title_vec <=> $vec < 0.8 RETURN d, rrf(rank(), 60) AS score ORDER BY score DESC LIMIT 10\n5. Plan inspection: EXPLAIN MATCH ... or PROFILE MATCH ..."
+        agent_docs.Topic.cypher.markdown()
     else if (std.mem.eql(u8, name_val.string, "memory-workflow"))
         "Temporal Agent Memory Workflow:\n1. Before answering user/project questions, call lattice_recall(query=..., hops=1) to retrieve active facts and connected graph context.\n2. When learning a stable fact, decision, or preference, call lattice_remember(key='domain.topic', text='...', kind='fact'|'decision'|'preference'). Re-using key automatically marks outdated facts with valid_to and links [:SUPERSEDES] so history stays auditable.\n3. Connect related memories and entities with lattice_link.\n4. Use lattice_recall(active_only=false) or lattice_recall(as_of_ms=...) to inspect how facts evolved over time."
-    else
-        return try buildJsonRpcError(allocator, id_val, -32602, "Unknown prompt name");
+    else if (std.mem.eql(u8, name_val.string, "client-sdk-guide")) blk: {
+        var lang_raw: []const u8 = "overview";
+        if (params.object.get("arguments")) |args_v| {
+            if (args_v == .object) {
+                if (args_v.object.get("language")) |lv| {
+                    if (lv == .string and lv.string.len > 0) lang_raw = lv.string;
+                }
+            }
+        }
+        const topic = agent_docs.Topic.fromString(lang_raw) orelse return try buildJsonRpcError(
+            allocator,
+            id_val,
+            -32602,
+            "Unknown language; expected python, typescript, java, go, swift, cypher, or overview",
+        );
+        if (topic == .overview) break :blk topic.markdown();
+        dynamic_text = try std.fmt.allocPrint(
+            allocator,
+            "{s}\n---\n\n{s}",
+            .{ agent_docs.Topic.overview.markdown(), topic.markdown() },
+        );
+        break :blk dynamic_text.?;
+    } else return try buildJsonRpcError(allocator, id_val, -32602, "Unknown prompt name");
 
     var out = JsonBuf.init(allocator);
     const w = &out;
@@ -2233,4 +2278,30 @@ test "mcp: in-memory JSON-RPC initialize, remember, temporal supersede, and reca
     try std.testing.expectEqual(@as(usize, 4), line_count);
     try std.testing.expect(std.mem.indexOf(u8, last_line, "Cloudflare Workers") != null);
     try std.testing.expect(std.mem.indexOf(u8, last_line, "Fly.io") == null);
+}
+
+test "mcp: exposes lattice://docs/* resources and client-sdk-guide prompt" {
+    const allocator = std.testing.allocator;
+    const db = try Database.open(allocator, ":memory:", .{ .create = true });
+    defer db.close();
+
+    const input_script =
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/list\"}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\",\"params\":{\"uri\":\"lattice://docs/java\"}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"prompts/get\",\"params\":{\"name\":\"client-sdk-guide\",\"arguments\":{\"language\":\"swift\"}}}\n";
+
+    var slice_ctx = SliceCtx{ .data = input_script };
+    var input = InputStream.fromSlice(&slice_ctx);
+
+    var stdout_buf = JsonBuf.init(allocator);
+    defer stdout_buf.deinit();
+    var stderr_buf = JsonBuf.init(allocator);
+    defer stderr_buf.deinit();
+
+    try serve(allocator, db, &input, &stdout_buf, &stderr_buf, .{ .read_only = true });
+
+    const out = stdout_buf.list.items;
+    try std.testing.expect(std.mem.indexOf(u8, out, "lattice://docs/cypher") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "org.latticedb:latticedb") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "latticedb-swift") != null);
 }

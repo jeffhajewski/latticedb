@@ -13,6 +13,18 @@ https://github.com/jeffhajewski/latticedb.
 It is not a server. There is no daemon, no network hop, and no separate vector store to keep in
 sync — a database is one file on disk.
 
+## Agent bundles, raw Markdown & skills
+
+- [Documentation LLM Index](https://docs.latticedb.org/llms.txt): structured index of every raw `.md` page on `docs.latticedb.org`
+- [Python Agent Bundle](https://docs.latticedb.org/llms-python.txt): single-file Neo4j diff guardrails, Cypher reference, and Python SDK (`latticedb`)
+- [TypeScript Agent Bundle](https://docs.latticedb.org/llms-typescript.txt): single-file Neo4j diff guardrails, Cypher reference, and TypeScript/Node.js SDK (`@hajewski/latticedb`)
+- [Java Agent Bundle](https://docs.latticedb.org/llms-java.txt): single-file Neo4j diff guardrails, Cypher reference, and Java 17+ SDK (`org.latticedb:latticedb`, package `io.latticedb`)
+- [Go Agent Bundle](https://docs.latticedb.org/llms-go.txt): single-file Neo4j diff guardrails, Cypher reference, and Go cgo SDK (`bindings/go`)
+- [Swift Agent Bundle](https://docs.latticedb.org/llms-swift.txt): single-file Neo4j diff guardrails, Cypher reference, and Swift 6 SDK (`latticedb-swift`)
+- [Cypher Query Bundle](https://docs.latticedb.org/llms-cypher.txt): single-file complete LatticeDB Cypher query language reference
+- [Full Documentation Bundle](https://docs.latticedb.org/llms-full.txt): entire LatticeDB book concatenated in clean Markdown
+- [Agent Skill (`skills/latticedb`)](https://github.com/jeffhajewski/latticedb/tree/main/skills/latticedb): install via `npx skills add jeffhajewski/latticedb` or `lattice docs install-skill` (offline CLI docs: `lattice docs [overview|cypher|python|typescript|java|go|swift]`)
+
 ## Getting started
 
 - [Installation](https://docs.latticedb.org/getting-started/installation): install via curl, pip, npm, Maven/Gradle, or SwiftPM

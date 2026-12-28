@@ -13,11 +13,28 @@ WHERE person.name = "Alice"
 RETURN friend.name
 ```
 
+## Coming from Neo4j or SQL (`DO` vs `DON'T`)
+
+LatticeDB is an embedded graph + HNSW vector + BM25 engine rather than a Neo4j server. If you (or an AI coding agent) know Neo4j or SQL, use these native LatticeDB idioms instead of server DDL or plugin procedures:
+
+| Avoid (Neo4j / SQL Construct) | Use in LatticeDB Instead |
+|-------------------------------|--------------------------|
+| `CREATE INDEX FOR (n:Person) ON (n.name)` / `DROP INDEX` | Declare indexes through the SDK (`create_node_property_index`, `create_node_fts_index`, `create_node_vector_index`); inspect via `CALL db.indexes()` |
+| `CALL db.index.vector.queryNodes(...)` or `cosineSimilarity()` | `<=>` vector distance operator (smaller = closer): `WHERE n.embedding <=> $vec < 0.35 ORDER BY n.embedding <=> $vec LIMIT 10` |
+| External embedding call before every vector query | Inline native GGUF embedding & reranking: `WHERE n.embedding <=> embed($q, 'bge-small') < 0.45` and `rerank($q, n.text)` |
+| `CALL db.index.fulltext.queryNodes(...)` | Declare an FTS index on `(Label, prop)`, then use `@@`: `WHERE n.text @@ '"exact phrase" OR prefix* -excluded'` |
+| `elementId(n)` | `id(n)` (returns the 64-bit integer node or relationship ID) |
+| `'a' \|\| 'b'` or `CONCAT(a, b)` | `'a' + 'b'` (works for both strings and lists) |
+| `len(s)` / `char_length(s)` | `size(x)` for string character count or list length (`length(p)` is path hop count) |
+| `datetime()` / `date()` temporal types | Store Unix epoch millisecond `i64` properties (`valid_from`, `valid_to`) and query point-in-time with `MATCH (a)-[r]->(b) AS OF $ts_ms` |
+| `CALL apoc.*` / `CALL gds.*` | Built-in `CALL algo.ppr(...)`, `CALL algo.shortestPath(...)`, and `CALL db.retrieveContext(...)` |
+| `LOAD CSV FROM ...` | `lattice import` CLI or SDK `batch_insert_nodes` / `batch_insert_edges` (~2.09M nodes/s) |
+
 ## Supported Clauses
 
 | Clause | Purpose |
 |--------|---------|
-| [MATCH](./match.md) | Find patterns in the graph |
+| [MATCH](./match.md) | Find patterns in the graph (including point-in-time `MATCH ... AS OF <ms_or_iso8601>`) |
 | [WHERE](./where.md) | Filter results with conditions |
 | [RETURN](./return.md) | Specify output columns |
 | [CREATE](./mutations.md) | Create nodes and edges |
@@ -249,6 +266,9 @@ See [Full-Text Search](./full-text-search.md) for details.
 | `size(x)` | Length of a list, or characters in a string |
 | `toInteger(x)` | Convert to integer |
 | `toFloat(x)` | Convert to float |
+| `embed(text[, model])` | Generate an L2-normalized vector inline via the built-in GGUF BERT engine (default `'bge-small'`, 384-d) |
+| `hashEmbed(text[, dims])` | Generate a deterministic offline feature-hashed vector (default `128`-d) |
+| `rerank(query, text[, model])` | Score candidate text against `query` in `[0.0, 1.0]` via the built-in GGUF cross-encoder (`'ms-marco-minilm'`) |
 | `rrf(rank1, rank2, ...)` | Reciprocal Rank Fusion score over 1-based positive ranks (`k = 60`, nulls contribute `0.0`) |
 
 Function names are not case-sensitive. See [Functions](./functions.md) for the

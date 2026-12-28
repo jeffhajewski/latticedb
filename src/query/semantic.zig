@@ -1305,7 +1305,63 @@ pub const SemanticAnalyzer = struct {
             }
             return;
         }
-        self.addErrorFmt(.unknown_function, func.location, "Unknown function '{s}'", .{func.name});
+        if (unknownFunctionHint(func.name)) |hint| {
+            self.addErrorFmt(.unknown_function, func.location, "Unknown function '{s}'; {s}", .{ func.name, hint });
+        } else {
+            self.addErrorFmt(.unknown_function, func.location, "Unknown function '{s}'", .{func.name});
+        }
+    }
+
+    fn unknownFunctionHint(name: []const u8) ?[]const u8 {
+        if (std.ascii.eqlIgnoreCase(name, "elementId")) {
+            return "use id(n) to read a node or relationship's integer ID";
+        }
+        if (std.ascii.eqlIgnoreCase(name, "cosineSimilarity") or
+            std.ascii.eqlIgnoreCase(name, "euclideanDistance") or
+            std.ascii.eqlIgnoreCase(name, "dotProduct") or
+            std.ascii.startsWithIgnoreCase(name, "vector.similarity."))
+        {
+            return "use the <=> vector distance operator (e.g. WHERE n.embedding <=> $vec < 0.35 or n.embedding <=> embed($q))";
+        }
+        if (std.ascii.eqlIgnoreCase(name, "datetime") or
+            std.ascii.eqlIgnoreCase(name, "date") or
+            std.ascii.eqlIgnoreCase(name, "time") or
+            std.ascii.eqlIgnoreCase(name, "timestamp") or
+            std.ascii.eqlIgnoreCase(name, "localdatetime") or
+            std.ascii.eqlIgnoreCase(name, "localtime") or
+            std.ascii.eqlIgnoreCase(name, "duration"))
+        {
+            return "store Unix millisecond timestamps (i64) or ISO-8601 strings, and query point-in-time state with MATCH ... AS OF $timestamp_ms";
+        }
+        if (std.ascii.eqlIgnoreCase(name, "randomUUID")) {
+            return "generate UUIDs in client code and bind them via $param";
+        }
+        if (std.ascii.eqlIgnoreCase(name, "char_length") or
+            std.ascii.eqlIgnoreCase(name, "character_length") or
+            std.ascii.eqlIgnoreCase(name, "len") or
+            std.ascii.eqlIgnoreCase(name, "strlen"))
+        {
+            return "use size(x) for string or list length, or length(p) for path hop count";
+        }
+        if (std.ascii.eqlIgnoreCase(name, "lower") or std.ascii.eqlIgnoreCase(name, "lcase")) {
+            return "use toLower(s)";
+        }
+        if (std.ascii.eqlIgnoreCase(name, "upper") or std.ascii.eqlIgnoreCase(name, "ucase")) {
+            return "use toUpper(s)";
+        }
+        if (std.ascii.eqlIgnoreCase(name, "substr")) {
+            return "use substring(s, start[, length])";
+        }
+        if (std.ascii.eqlIgnoreCase(name, "concat")) {
+            return "use + to concatenate strings or lists";
+        }
+        if (std.ascii.eqlIgnoreCase(name, "ifnull") or
+            std.ascii.eqlIgnoreCase(name, "nvl") or
+            std.ascii.eqlIgnoreCase(name, "isnull"))
+        {
+            return "use coalesce(a, b, ...)";
+        }
+        return null;
     }
 
     fn analyzeListExpr(self: *Self, list: *const ast.ListExpr) void {

@@ -59,6 +59,7 @@ pub const Command = enum {
     index,
     mcp,
     studio,
+    docs,
 
     // Local Neural Embeddings & Cross-Encoder Reranking
     models,
@@ -93,6 +94,7 @@ pub const Command = enum {
         if (std.mem.eql(u8, s, "index")) return .index;
         if (std.mem.eql(u8, s, "mcp")) return .mcp;
         if (std.mem.eql(u8, s, "studio")) return .studio;
+        if (std.mem.eql(u8, s, "docs")) return .docs;
         if (std.mem.eql(u8, s, "models")) return .models;
         if (std.mem.eql(u8, s, "embed")) return .embed;
         if (std.mem.eql(u8, s, "rerank")) return .rerank;
@@ -104,7 +106,7 @@ pub const Command = enum {
 
     pub fn requiresPath(self: Command) bool {
         return switch (self) {
-            .index, .models, .embed, .rerank, .update, .version, .help => false,
+            .index, .docs, .models, .embed, .rerank, .update, .version, .help => false,
             else => true,
         };
     }
@@ -133,6 +135,7 @@ pub const Command = enum {
             .index => "Incrementally index a directory, repo, or Markdown vault into a knowledge graph",
             .mcp => "Run Model Context Protocol (MCP) server over stdio",
             .studio => "Launch local visual graph and query inspector in a browser",
+            .docs => "Print LLM/agent Cypher & SDK references or install the LatticeDB agent skill",
             .models => "List or pull local GGUF embedding and reranker models",
             .embed => "Generate an embedding vector with the native local engine",
             .rerank => "Score candidate documents against a query with the native cross-encoder",

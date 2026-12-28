@@ -31,6 +31,32 @@ zig build
 go run -tags repolocal .
 ```
 
+## Quick API Contract & Agent Guardrails
+
+```go
+import (
+    latticedb "github.com/jeffhajewski/latticedb/bindings/go"
+    latticeembedding "github.com/jeffhajewski/latticedb/bindings/go/embedding"
+)
+```
+
+- **64-bit integers:** Pass integer property values explicitly as `int64(...)` when constructing property maps.
+- **Opt-out booleans:** WAL and file locking are **on** by default; `OpenOptions.DisableWAL` and `OpenOptions.DisableLock` turn them off.
+- **Closure transactions:** Prefer `db.Update(func(tx *latticedb.Tx) error { ... })` and `db.View(...)` over manual `BeginWrite`/`Commit` so early returns always roll back cleanly.
+
+| Task | Exact Go Call |
+|------|---------------|
+| Open & close | `db, err := latticedb.Open("app.ltdb", latticedb.OpenOptions{Create: true}); defer db.Close()` |
+| Declare indexes | `db.CreateNodePropertyIndex("Entity", "name")`<br>`db.CreateNodeFTSIndex("Note", "body")`<br>`db.CreateNodeVectorIndex("Note", "embedding", 384, latticedb.VectorIndexOptions{})` |
+| Bulk insert nodes & edges | `ids, err := tx.BatchInsertNodes([]latticedb.CreateNodeOptions{{Labels: []string{"Note"}, Properties: map[string]latticedb.Value{"body": "..."}}})`<br>`tx.BatchInsertEdges([]latticedb.BatchEdgeSpec{{SourceID: ids[0], TargetID: ids[1], Type: "RELATES_TO"}})` |
+| Entity resolution | `ent, err := tx.ResolveEntity(latticedb.ResolveEntityOptions{Label: "Entity", Name: "Postgre-SQL"})` (`ent.NodeID`) |
+| Parameterized Cypher | `res, err := db.Query("MATCH (n:Note) WHERE n.k = $k RETURN n.body AS b", map[string]latticedb.Value{"k": "v"})` (`res.Rows`) |
+| On-device GGUF embedding | `vec, err := latticeembedding.Native("text", "bge-small")` / `latticeembedding.NativeRerank("q", docs, "ms-marco-minilm")` |
+| One-call GraphRAG context | `ctx, err := db.RetrieveContext(latticedb.ContextOptions{Query: "...", UseLocalEmbed: true, EmbedModel: "bge-small", MaxHops: 2, MaxTokens: 1500})` |
+| Index repo / Markdown folder | `st, err := db.IndexDirectory("./docs", latticedb.IndexOptions{EmbedModel: "bge-small", UseLocalEmbed: true})` |
+| Temporal chat memory | `chat, err := latticedb.NewChatMemory(db, latticedb.ChatMemoryOptions{SessionID: "s1"})` |
+| Copy-on-Write branch | `fork, err := db.Fork(); defer fork.Close()` → `delta, err := fork.Diff(db)` → `db.MergeFork(fork)` |
+
 ## Opening a database
 
 ```go

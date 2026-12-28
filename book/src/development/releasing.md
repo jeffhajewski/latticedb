@@ -49,9 +49,10 @@ git push origin v0.17.0
 ```
 
 Pushing the tag runs `.github/workflows/release.yml`, which runs the full CI
-again, builds the release and **publishes to PyPI and npm**. Those versions
-cannot be reused, so be sure before you push it. If the release run fails before
-it publishes, fix `main`, wait for CI, and move the tag to the new commit.
+again, builds the release and **publishes to PyPI, npm, and Maven Central**
+(`org.latticedb:latticedb`). Those versions cannot be reused, so be sure before
+you push it. If the release run fails before it publishes, fix `main`, wait for
+CI, and move the tag to the new commit.
 
 `prepare_release.sh` also accepts `--tag` and `--push-tag`, but they run before
 anything is committed, so they tag the commit *before* the version bump. Do not

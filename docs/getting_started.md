@@ -12,8 +12,8 @@ Use this path if you want the fastest route to a working example:
 | Python | local apps, scripts, notebooks | [../bindings/python/README.md](../bindings/python/README.md) |
 | TypeScript | Node.js services and tooling | [../bindings/typescript/README.md](../bindings/typescript/README.md) |
 | Go | cgo-backed native client | [../bindings/go/README.md](../bindings/go/README.md) |
-| Java | JVM applications using JNI | [../bindings/java/README.md](../bindings/java/README.md) |
-| Swift | macOS & iOS apps via `LatticeDBCore.xcframework` | `./scripts/build_xcframework.sh` + `latticedb-swift` |
+| Java | JVM applications (`org.latticedb:latticedb`, Java 17+) | [../bindings/java/README.md](../bindings/java/README.md) |
+| Swift | macOS & iOS apps via Swift Package Manager | [`latticedb-swift`](https://github.com/jeffhajewski/latticedb-swift) |
 
 For a larger graph/vector/text demo, see [../examples/README.md](../examples/README.md).
 
@@ -80,10 +80,11 @@ $LATTICE studio /tmp/lattice-quickstart.lattice --open
   (x86_64, arm64) and Windows (x64, ARM64).
 - The published TypeScript package bundles `liblattice` for the same six platforms.
   Electron apps must unpack it from `app.asar`; see the TypeScript README.
-- Python and TypeScript are tested on Linux, macOS and Windows x64. Windows ARM64
-  is built but not run, and Go and Java are tested on Linux and macOS only.
-- Go currently uses an installed-prefix or repo-local shared-library workflow rather than bundled native artifacts.
-- Java currently compiles its JNI bridge and stages `liblattice` from a source checkout during the Maven build.
+- Published Java JARs on Maven Central (`org.latticedb:latticedb`, JDK 17+) bundle
+  the self-contained JNI library for the same six platforms and extract it on first load.
+- Python, TypeScript, and Java are tested on Linux, macOS and Windows x64; Go is tested
+  on Linux and macOS; Swift 6 is tested on macOS.
+- Go uses an installed-prefix (`pkg-config`) or repo-local (`-tags repolocal`) shared-library workflow.
 
 If you are developing from a source checkout, see the binding READMEs for staged-library and installed-prefix workflows.
 

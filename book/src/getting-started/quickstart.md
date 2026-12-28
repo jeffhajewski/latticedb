@@ -133,6 +133,44 @@ for (const row of results.rows) {
 await db.close();
 ```
 
+## Java
+
+```java
+import io.latticedb.*;
+import java.util.List;
+import java.util.Map;
+
+try (Database db = Database.open("knowledge.db",
+        OpenOptions.defaults().create(true).enableVectors(true).vectorDimensions(128))) {
+
+    db.createNodeFtsIndex("Chunk", "text");
+
+    db.write(txn -> {
+        Node alice = txn.createNode(List.of("Person"), Map.of("name", "Alice", "field", "ML"));
+        Node doc = txn.createNode(List.of("Document"), Map.of("title", "Attention Is All You Need"));
+        String text = "The transformer architecture uses self-attention...";
+        Node chunk = txn.createNode(List.of("Chunk"), Map.of("text", text));
+
+        txn.setVector(chunk.id(), "embedding", Embedding.hashEmbed(text, 128));
+        txn.createEdge(chunk.id(), doc.id(), "PART_OF");
+        txn.createEdge(doc.id(), alice.id(), "AUTHORED_BY");
+        return null;
+    });
+
+    QueryResult results = db.query(
+            "MATCH (chunk:Chunk)-[:PART_OF]->(doc:Document)-[:AUTHORED_BY]->(author:Person) " +
+            "WHERE chunk.embedding <=> $query < 0.5 " +
+            "  AND chunk.text @@ \"self-attention\" " +
+            "RETURN doc.title AS title, chunk.text AS text, author.name AS author " +
+            "ORDER BY chunk.embedding <=> $query LIMIT 5",
+            Map.of("query", Embedding.hashEmbed("attention mechanism", 128)));
+
+    for (Map<String, Object> row : results.rows()) {
+        System.out.println(row.get("title") + " by " + row.get("author"));
+    }
+}
+```
+
 ## Next Steps
 
 - [Core Concepts](./concepts.md) — understand the data model

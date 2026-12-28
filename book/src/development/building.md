@@ -22,6 +22,7 @@ zig build                      # Build and install everything: static and shared
 zig build lib                  # Compile the static library only (installs nothing to zig-out)
 zig build cli                  # Build and install the CLI only
 zig build shared               # Build and install the shared library, header and lattice.pc for bindings
+zig build jni                  # Build the self-contained JNI library (lattice_jni) for Java bindings
 ```
 
 ## Optimized Builds
@@ -67,9 +68,9 @@ go test -tags repolocal ./...   # repolocal links against include/ and zig-out/l
 ### Java
 
 ```bash
-zig build shared
+zig build jni -Doptimize=ReleaseSafe
 cd bindings/java
-mvn test                        # JDK 21+ and Maven; compiles the JNI bridge
+mvn test                        # JDK 17+ and Maven; loads lattice_jni from zig-out/lib
 ```
 
 ## Project Structure

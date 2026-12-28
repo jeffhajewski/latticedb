@@ -81,10 +81,81 @@ try (Database restored = Database.deserialize(snapshot)) {
 }
 ```
 
-Run the complete knowledge-graph example after building the shared library:
+Run the complete knowledge-graph example from a repository checkout after building `zig build jni`:
 
 ```bash
 mvn -q compile exec:java@run-example -Dexec.args=/tmp/knowledge.db
+```
+
+## Examples
+
+### On-Device Neural Embeddings & GraphRAG (`LocalEmbedder` + `retrieveContext`)
+
+Run local GGUF BERT embeddings (`bge-small`, `minilm`, `hf://...`, or a `.gguf` file) and cross-encoder reranking (`ms-marco-minilm`) in-process with zero external services, then retrieve token-budgeted GraphRAG context via Personalized PageRank:
+
+```java
+Embedding.LocalEmbedder localEmbedder = new Embedding.LocalEmbedder("bge-small");
+
+try (Database db = Database.open("notes.ltdb", OpenOptions.defaults().create(true));
+     AutoEmbedder autoEmbed = db.autoEmbedLocal("Note", "body", localEmbedder).build()) {
+
+    db.createNodeFtsIndex("Note", "body");
+
+    db.write(tx -> {
+        List<Long> ids = tx.batchInsertNodes(List.of(
+                NodeSpec.of("Note", Map.of(
+                        "title", "Personalized PageRank",
+                        "body", "Spreading activation ranks multi-hop graph neighbors around seed hits.",
+                        "importance", 2.0)),
+                NodeSpec.of("Note", Map.of(
+                        "title", "Copy-on-Write Forking",
+                        "body", "Instant in-memory branches let agents test changes before merging.",
+                        "importance", 1.5))));
+        tx.batchInsertEdges(List.of(EdgeSpec.of(ids.get(0), ids.get(1), "RELATES_TO")));
+        return null;
+    });
+
+    autoEmbed.backfill();
+
+    ContextResult ctx = db.retrieveContext(new ContextOptions()
+            .query("how do we rank multi-hop graph context?")
+            .embedModel("bge-small")
+            .maxHops(2)
+            .maxTokens(1500)
+            .importanceProperty("importance")
+            .importanceWeight(0.5));
+    System.out.println(ctx.text());
+}
+```
+
+### 4-Tier Entity Resolution, Directory Indexing & Temporal `LatticeChatMemory`
+
+```java
+import java.nio.file.Path;
+
+try (Database db = Database.open("agent.ltdb", OpenOptions.defaults().create(true))) {
+    // 1. Incrementally index a codebase or Markdown vault (O(1) SHA-256 unchanged-file skip)
+    IndexStats stats = db.indexDirectory(
+            Path.of("./docs"),
+            IndexOptions.defaults().embedModel("bge-small").useLocalEmbed(true));
+    System.out.println("Indexed " + stats.filesAdded() + " files, " + stats.linksCreated() + " links");
+
+    // 2. Multi-turn conversation memory with automatic entity resolution & Temporal AS OF
+    LatticeChatMemory chat = new LatticeChatMemory(db, "thread-1");
+    chat.addUserMessage("Migrating local search from Postgre-SQL to LatticeDB.",
+            List.of("Postgre-SQL", "LatticeDB"), 1_000L);
+    chat.addAssistantMessage("Merged onto canonical PostgreSQL and LatticeDB entities.",
+            List.of("PostgreSQL", "LatticeDB"), 2_000L);
+
+    List<ChatMessage> asOfTurn1 = chat.messages(null, 1_500L); // Temporal MATCH ... AS OF
+    ContextResult recalled = chat.recall("local search migration", 15, 1000, null);
+
+    // 3. Copy-on-Write sandbox fork -> diff -> merge
+    try (Database fork = db.fork()) {
+        fork.query("CREATE (:Hypothesis {status: 'verified'})", Map.of());
+        MergeStats merged = db.mergeFork(fork);
+    }
+}
 ```
 
 ## API overview

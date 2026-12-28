@@ -183,6 +183,16 @@ vec, err := embedding.Native("Write-ahead log crash recovery", "bge-small")
 batch, err := embedding.NativeBatch([]string{"WAL recovery", "HNSW vector quantization"}, "bge-small")
 ```
 
+**Java:**
+```java
+import io.latticedb.Embedding;
+import java.util.List;
+
+Embedding.LocalModelInfo info = Embedding.localModelInfo("bge-small", true);
+float[] vec = Embedding.localEmbed("Write-ahead log crash recovery", "bge-small");
+float[][] batch = Embedding.localEmbedBatch(List.of("WAL recovery", "HNSW vector quantization"), "bge-small");
+```
+
 ### Native GGUF Cross-Encoder Reranking (`rerank()` & `native_rerank`)
 
 Bi-encoder embeddings compress a query and a document independently into single vectors, which makes HNSW search sub-millisecond across millions of nodes—but fine-grained relevance among the top 20–50 candidates benefits enormously from joint token-by-token cross-attention.
@@ -209,7 +219,7 @@ lattice rerank "how does crash recovery work?" \
   "CSS grid layout aligns dashboard cards horizontally."
 ```
 
-**Python, TypeScript, and Go:**
+**Python, TypeScript, Go, and Java:**
 ```python
 from latticedb.embedding import native_rerank
 
@@ -217,6 +227,12 @@ scores = native_rerank(
     "how does crash recovery work?",
     ["WAL frames replay idempotently on open.", "Unrelated UI note."],
 )
+```
+
+```java
+float[] scores = Embedding.localRerank(
+        "how does crash recovery work?",
+        List.of("WAL frames replay idempotently on open.", "Unrelated UI note."));
 ```
 
 ```typescript

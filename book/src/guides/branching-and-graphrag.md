@@ -178,7 +178,7 @@ The native Zig indexer extracts:
 - **Multi-Language Code Symbols & Imports**: Lexical functions, classes, structs, interfaces, and types across Zig, Python, TypeScript, JavaScript, Go, Rust, Java, Kotlin, Swift, C, and C++ (`(:Document)-[:DEFINES]->(:Symbol)-[:DEFINED_IN]->(:Section)`), resolved cross-file `(:Document)-[:IMPORTS]->(:Document)` edges (including TypeScript ESM `.js` $\rightarrow$ `.ts` resolution and Python relative imports), and inline backtick code mentions from Markdown prose (`(:Section)-[:MENTIONS]->(:Symbol)`).
 - **O(1) Incremental Sync**: Unchanged files are skipped via SHA-256 content digests; modified files preserve their `:Document` `NodeId` in place so incoming `:LINKS_TO` and `:IMPORTS` edges from untouched files stay intact; deleted files are pruned automatically; and BM25 + scoped HNSW vector indexes are declared and batch-embedded automatically.
 
-Programmatic indexing is exposed identically across Python (`db.index_directory("./docs", use_hash_embed=True)`), TypeScript (`await db.indexDirectory("./docs", { useHashEmbed: true })`), Go (`db.IndexDirectory("./docs", opts)`), MCP (`lattice_index_directory`), and C (`lattice_index_directory`).
+Programmatic indexing is exposed identically across Python (`db.index_directory("./docs", use_hash_embed=True)`), TypeScript (`await db.indexDirectory("./docs", { useHashEmbed: true })`), Go (`db.IndexDirectory("./docs", opts)`), Java (`db.indexDirectory(Path.of("./docs"), IndexOptions.defaults().useHashEmbed(true))`), Swift (`try db.indexDirectory("./docs", options: IndexOptions(useHashEmbed: true))`), MCP (`lattice_index_directory`), and C (`lattice_index_directory`).
 
 ## Drop-In Framework Adapters & Temporal Chat Memory
 
@@ -191,6 +191,8 @@ Both Python and TypeScript bindings include zero-hard-dependency adapters that p
 - **TypeScript (`@hajewski/latticedb`)**:
   - `createVercelAiTools(db, ...)`: Ready-to-pass tool definitions (`parameters` + `execute`) for Vercel AI SDK `generateText` / `streamText` (`remember`, `recall`, `cypher_query`, `resolve_entity`).
   - `LatticeRetriever` and temporal `LatticeChatMemory` mirroring the Python adapters.
+- **Java (`org.latticedb:latticedb`), Go (`bindings/go`), and Swift (`latticedb-swift`)**:
+  - Native `LatticeChatMemory` (`NewChatMemory` in Go) with 4-tier entity resolution (`:MENTIONS`), Personalized PageRank `recall()`, and Temporal Cypher `MATCH ... AS OF` history queries.
 
 ## Browser & Edge WebAssembly Target (`wasm32-wasi` + `simd128`)
 

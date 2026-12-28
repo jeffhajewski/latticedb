@@ -1,27 +1,56 @@
 # Java
 
-The Java binding (`io.latticedb:latticedb`, package `io.latticedb`) wraps the C
-API through a small JNI bridge, `bindings/java/native/lattice_jni.c`. Its surface
-mirrors the [Go binding](./go.md). It needs Java 21 or newer.
+The Java binding (`org.latticedb:latticedb`, package `io.latticedb`) wraps the
+native engine through a self-contained Zig-compiled JNI binary (`lattice_jni`).
+It requires **Java 17 or newer** (tested on JDK 17+ across Linux, macOS, and
+Windows).
 
 ## Installing
 
-The binding is not published to a Maven repository; build it from a checkout.
-You need JDK 21+, Maven, Zig, and a C compiler for the JNI bridge:
+Add `org.latticedb:latticedb` from Maven Central to your Maven or Gradle build:
+
+**Maven (`pom.xml`):**
+
+```xml
+<dependency>
+  <groupId>org.latticedb</groupId>
+  <artifactId>latticedb</artifactId>
+  <version>0.23.0</version>
+</dependency>
+```
+
+**Gradle (`build.gradle.kts`):**
+
+```kotlin
+dependencies {
+    implementation("org.latticedb:latticedb:0.23.0")
+}
+```
+
+The published JAR bundles prebuilt native binaries for all six supported
+platforms (`linux-x86_64`, `linux-aarch64`, `macos-x86_64`, `macos-aarch64`,
+`windows-x86_64`, `windows-aarch64`) under `/META-INF/native/<os>-<arch>/` and
+extracts the matching binary into a SHA-256 content-addressed cache directory on
+first load — no separate native library download or `-Djava.library.path` flag
+is required.
+
+To build and test from a repository checkout instead (requires JDK 17+, Maven,
+and Zig 0.16.0):
 
 ```bash
-# from the repository root: build the native library
-zig build -Doptimize=ReleaseSafe
+# 1. From the repository root: build the self-contained JNI library
+zig build jni -Doptimize=ReleaseSafe
 
-# build and test the binding; this compiles the JNI bridge into target/native
+# 2. (Optional) Stage into JAR resources, or let NativeLoader pick up ../../zig-out/lib
+python3 bindings/java/scripts/stage_native.py --current zig-out/lib
+
+# 3. Run the Java test suite
 cd bindings/java
 mvn test
 ```
 
-The build stages `liblattice` and the JNI library into `target/native`. Point a
-different build at them with `-Dlattice.lib.dir=` or `-Dlatticedb.native.dir=`.
-CI builds and tests the Java binding on Linux and macOS; it has not been tested on
-Windows.
+You can also point the loader at an external directory containing `[lib]lattice_jni`
+with `-Dlatticedb.native.dir=/path/to/lib`.
 
 ## Opening a database
 
@@ -146,6 +175,30 @@ write transaction can be open at a time; beginning a second one fails at once wi
 ended the transaction, and closing or rolling it back afterwards does nothing;
 after any other failure it stays open, and closing it rolls it back.
 
+For high-throughput bulk mutations, `tx.batchInsertNodes(List<NodeSpec>)` and
+`tx.batchInsertEdges(List<EdgeSpec>)` insert thousands of labeled,
+property-bearing nodes and relationships in a single JNI round-trip, and
+`tx.resolveEntity(label, name, ResolveEntityOptions)` (or `db.resolveEntity(...)`)
+resolves surface forms across case/accent-folded exact matches, recorded
+`aliases`, Levenshtein fuzzy search, and scoped HNSW vector similarity:
+
+```java
+db.createNodePropertyIndex("Entity", "name");
+db.createNodeFtsIndex("Entity", "name");
+
+db.write(tx -> {
+    List<Long> ids = tx.batchInsertNodes(List.of(
+            NodeSpec.of("Memory", Map.of("title", "WAL", "importance", 2.0)),
+            NodeSpec.of("Memory", Map.of("title", "HNSW", "importance", 1.5))));
+
+    ResolveEntityResult canonical = tx.resolveEntity("Entity", "LatticeDB");
+    tx.batchInsertEdges(List.of(
+            EdgeSpec.of(ids.get(0), ids.get(1), "RELATES_TO"),
+            EdgeSpec.of(ids.get(0), canonical.nodeId(), "ABOUT")));
+    return null;
+});
+```
+
 `Transaction.deleteNode` refuses a node that still has relationships with
 `ErrorCode.HAS_RELATIONSHIPS` and deletes nothing, as Cypher's `DELETE` does;
 `detachDeleteNode` deletes the node with all its relationships, as
@@ -204,35 +257,63 @@ the node keeps its labels and properties, and vector search no longer returns it
 Removing a vector the node does not have does nothing. Both fail with
 `ErrorCode.NOT_FOUND` for a node that does not exist.
 
-## GraphRAG Context Retrieval, Copy-on-Write Forking, and AutoEmbedder
+## Local GGUF Embeddings, GraphRAG, Forking, Directory Indexing, and Chat Memory
 
 ```java
-// 1. Hybrid BM25 + Vector + RRF + Forward-Push Local PPR context retrieval
-ContextResult ctx = db.retrieveContext(ContextOptions.defaults()
-        .queryText("graph memory architecture")
-        .useHashEmbed(true)
-        .maxHops(2)
-        .maxTokens(1500));
+import java.nio.file.Path;
 
-// 2. Instant Copy-on-Write writable fork, diff, and atomic merge
+// 1. Built-in local GGUF BERT embeddings & cross-encoder reranking (zero external services)
+Embedding.LocalEmbedder localEmbedder = new Embedding.LocalEmbedder("bge-small");
+float[] queryVec = localEmbedder.embed("graph memory architecture");
+float[] rerankScores = Embedding.localRerank(
+        "graph memory architecture",
+        List.of("Spreading activation over knowledge graphs.", "Unrelated UI styling."));
+
+// 2. Reactive AutoEmbedder pipeline over __lattice_changes (local GGUF or hash/custom)
+try (AutoEmbedder auto = db.autoEmbedLocal("Doc", "body", localEmbedder)
+        .vectorProperty("body_vec")
+        .build()) {
+    auto.backfill();
+}
+
+// 3. Hybrid BM25 + Vector + RRF + Forward-Push Local PPR context retrieval
+ContextResult ctx = db.retrieveContext(new ContextOptions()
+        .query("graph memory architecture")
+        .embedModel("bge-small")
+        .maxHops(2)
+        .maxTokens(1500)
+        .recencyHalfLifeMs(7L * 86_400_000L)
+        .importanceProperty("importance")
+        .importanceWeight(0.5));
+
+// 4. Incremental directory, codebase, and Markdown vault graph indexing
+IndexStats stats = db.indexDirectory(
+        Path.of("./docs"),
+        IndexOptions.defaults().embedModel("bge-small").useLocalEmbed(true));
+
+// 5. Multi-turn conversation memory with 4-tier entity resolution & Temporal AS OF
+LatticeChatMemory chat = new LatticeChatMemory(db, "session-1");
+chat.addUserMessage("Migrating from Postgre-SQL to LatticeDB.",
+        List.of("Postgre-SQL", "LatticeDB"), 1_000L);
+chat.addAssistantMessage("Merged onto canonical PostgreSQL entity.",
+        List.of("PostgreSQL"), 2_000L);
+List<ChatMessage> pastTurns = chat.messages(null, 1_500L); // MATCH ... AS OF
+ContextResult recalled = chat.recall("Migrating");
+
+// 6. Instant Copy-on-Write writable fork, diff, and atomic merge
 try (Database branch = db.fork()) {
     branch.query("CREATE (:Experiment {status: 'candidate'})", Map.of());
     String deltaJson = branch.diffJson(db);
     MergeStats merged = db.mergeFork(branch);
 }
 
-// 3. Reactive AutoEmbedder pipeline over __lattice_changes
-AutoEmbedder auto = db.autoEmbed("Doc", "body", 64)
-        .vectorProperty("body_vec")
-        .build();
-auto.drain();
-
-// 4. Engine observability, Prometheus export, and slow-query flight recorder
+// 7. Engine observability, Prometheus export, slow-query recorder, and embedded CLI
 db.setSlowQueryThresholdMicros(1_000L);
 String metricsJson = db.metricsJson();
 String promText = db.metricsPrometheus();
 db.clearSlowQueries();
 db.resetMetrics();
+int exitCode = LatticeCLI.run("--version");
 ```
 
 ## Values

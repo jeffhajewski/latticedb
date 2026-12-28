@@ -50,18 +50,37 @@ The published package bundles `liblattice` for the same six platforms and expose
 
 Electron apps run the bindings in the main process and must unpack the native library from `app.asar`; see [Electron](bindings/typescript/README.md#electron).
 
-**Java**
+**Java (Maven & Gradle)**
 
-Requires JDK 21+. See [bindings/java/README.md](bindings/java/README.md) for the Maven build, which compiles the JNI bridge and stages `liblattice` from `zig-out/lib`. A runnable knowledge-graph example is in [bindings/java/src/main/java/io/latticedb/examples](bindings/java/src/main/java/io/latticedb/examples).
+```xml
+<dependency>
+  <groupId>org.latticedb</groupId>
+  <artifactId>latticedb</artifactId>
+  <version>0.23.0</version>
+</dependency>
+```
+
+```kotlin
+implementation("org.latticedb:latticedb:0.23.0")
+```
+
+Requires JDK 17+. The published JAR on Maven Central bundles prebuilt native binaries for Linux (`x86_64`, `aarch64`), macOS (`x86_64`, `aarch64`), and Windows (`x86_64`, `aarch64`) — plus the embedded CLI (`LatticeCLI.run(...)`) — and auto-extracts the matching binary on first load with zero native setup. See [bindings/java/README.md](bindings/java/README.md).
 
 **Go**
 
-See [bindings/go/README.md](bindings/go/README.md) for the current cgo workflow. The default consumer path uses installed `pkg-config` metadata; in-repo development can use `-tags repolocal` against `zig-out/lib`.
-There is also a runnable graph/vector/text retrieval example in [examples/go](examples/go).
+```bash
+go get github.com/jeffhajewski/latticedb/bindings/go@v0.23.0
+```
+
+See [bindings/go/README.md](bindings/go/README.md) for the current cgo workflow (`pkg-config` for installed `liblattice`, or `-tags repolocal` against `zig-out/lib`) and [examples/go](examples/go) for a runnable retrieval example.
 
 **Swift (macOS & iOS)**
 
-Build a universal `LatticeDBCore.xcframework` with `./scripts/build_xcframework.sh` for consumption by the Swift 6 client (`latticedb-swift`).
+```swift
+.package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.23.0")
+```
+
+Ships a prebuilt universal `LatticeDBCore.xcframework` (macOS `arm64` + `x86_64`, iOS `arm64`, and iOS Simulator `arm64` + `x86_64`) via Swift Package Manager; see [`latticedb-swift`](https://github.com/jeffhajewski/latticedb-swift).
 
 Version 0.5 moved embedding helpers into dedicated modules and subpackages. See [docs/client_api_migration.md](docs/client_api_migration.md) for the preferred imports and current compatibility aliases.
 
@@ -241,33 +260,38 @@ import java.util.Map;
 try (Database db = Database.open("knowledge.db",
         OpenOptions.defaults().create(true).enableVectors(true).vectorDimensions(128))) {
 
-    // The Chunk.text property is what full-text search reads.
+    // Index Chunk.text for BM25 full-text search
     db.createNodeFtsIndex("Chunk", "text");
 
-    // Build a graph
-    try (Transaction txn = db.beginWrite()) {
-        Node chunk = txn.createNode(List.of("Chunk"),
-                Map.of("text", "The transformer architecture uses self-attention..."));
-        txn.setVector(chunk.id(), "embedding",
-                Embedding.hashEmbed("transformer self-attention", 128));
-        txn.commit();
-    }
+    // Build a knowledge graph in an ACID write transaction
+    db.write(txn -> {
+        Node alice = txn.createNode(List.of("Person"), Map.of("name", "Alice", "field", "ML"));
+        Node doc = txn.createNode(List.of("Document"), Map.of("title", "Attention Is All You Need"));
+        String text = "The transformer architecture uses self-attention...";
+        Node chunk = txn.createNode(List.of("Chunk"), Map.of("text", text));
 
-    // Query across vector search + graph traversal
+        txn.setVector(chunk.id(), "embedding", Embedding.hashEmbed(text, 128));
+        txn.createEdge(chunk.id(), doc.id(), "PART_OF");
+        txn.createEdge(doc.id(), alice.id(), "AUTHORED_BY");
+        return null;
+    });
+
+    // Query across vector search (<=>), full-text match (@@), and graph traversal
     QueryResult results = db.query(
-            "MATCH (chunk:Chunk) " +
+            "MATCH (chunk:Chunk)-[:PART_OF]->(doc:Document)-[:AUTHORED_BY]->(author:Person) " +
             "WHERE chunk.embedding <=> $query < 0.5 " +
-            "RETURN chunk.text " +
+            "  AND chunk.text @@ \"self-attention\" " +
+            "RETURN doc.title AS title, chunk.text AS text, author.name AS author " +
             "ORDER BY chunk.embedding <=> $query LIMIT 5",
             Map.of("query", Embedding.hashEmbed("attention mechanism", 128)));
 
     for (Map<String, Object> row : results.rows()) {
-        System.out.println(row.get("chunk.text"));
+        System.out.println(row.get("title") + " by " + row.get("author"));
     }
 }
 ```
 
-See [bindings/java/README.md](bindings/java/README.md) for build instructions and the full runnable example.
+See [bindings/java/README.md](bindings/java/README.md) for the full Java API guide (local GGUF embeddings, GraphRAG `retrieveContext`, `batchInsertNodes`, `resolveEntity`, `indexDirectory`, `LatticeChatMemory`, and `fork`/`mergeFork`).
 
 ## Performance
 
@@ -354,7 +378,7 @@ See [Competitive Analysis](book/src/performance/competitive-analysis.md) and the
 - Incremental directory, codebase, and Markdown/Obsidian graph indexer (`lattice index ./repo knowledge.ltdb --watch --studio`, `lattice mcp memory.ltdb --watch=./docs`, `db.index_directory(...)`) extracting YAML frontmatter, heading hierarchies, `[[WikiLinks]]`, lexical source symbols across 11 languages, resolved cross-file `:IMPORTS`, and inline `:MENTIONS` with O(1) SHA-256 unchanged-file skipping
 - Native 4-tier lexical & semantic entity resolution (`resolve_entity` / `resolveEntity` / `ResolveEntity` / `lattice_resolve_entity`) fusing folded exact lookup, recorded aliases, length-guarded Levenshtein fuzzy search, and HNSW vector similarity
 - Instant Copy-on-Write in-memory database branching (`db.fork()`), structural `diff()`, atomic ACID `mergeFork()`, and 3-way object-store snapshot rebasing (`SnapshotSession` / `sync_snapshot` / `syncSnapshot`)
-- Zero-dependency `AgentMemoryToolkit`, temporal `LatticeChatMemory`, and drop-in framework adapters (`LatticeLangChainRetriever`, `LatticeLlamaIndexRetriever`, `createVercelAiTools`, `LatticeRetriever`) across Python and TypeScript
+- Zero-dependency `AgentMemoryToolkit`, temporal `LatticeChatMemory` (across Python, TypeScript, Go, Java, and Swift), and drop-in framework adapters (`LatticeLangChainRetriever`, `LatticeLlamaIndexRetriever`, `createVercelAiTools`, `LatticeRetriever`) across Python and TypeScript
 - Standalone 1.9 MB WebAssembly engine target (`zig build wasm`, `wasm32-wasi` + `simd128`) running in any modern browser with zero `SharedArrayBuffer` / COOP+COEP header requirements and OPFS/IndexedDB persistence
 - Embedded `lattice studio` visual graph & GraphRAG workbench, `lattice models` / `lattice embed` / `lattice rerank` local GGUF CLI, `lattice index`, and zero-dependency `lattice mcp` server—runnable together in one process (`lattice mcp memory.ltdb --watch=./docs --embed-model=bge-small --studio`) and directly via `uvx latticedb` or `npx @hajewski/latticedb` with zero separate binary install
 - Built-in microsecond latency histograms, stream consumer-lag tracking, and `lattice metrics` CLI exporter
@@ -375,7 +399,7 @@ See [Competitive Analysis](book/src/performance/competitive-analysis.md) and the
 - Online freelist reuse plus `lattice compact` for safe physical tail reclamation
 - Zero configuration — open a file and start working
 - Embedded single-writer model for local applications
-- Clean C API; Python, TypeScript, Go, and Java bindings wrap it
+- Clean C API; Python, TypeScript, Go, Java, and Swift bindings wrap it
 
 ## Use Cases
 

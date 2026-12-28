@@ -8,7 +8,7 @@ If you are choosing between LatticeDB and Neo4j, the first question is architect
 
 Neo4j runs as a standalone service. Clients open Bolt connections over TCP, serialize parameters, wait on network + IPC round-trips, and manage credentials, memory heaps, backups, and container deployments. In return, many microservices and users can read and write the same central graph concurrently, and the cluster can scale across machines. (Neo4j's embedded mode is JVM-only, so Python, TypeScript, Go, Swift, Rust, and C applications must run the server.)
 
-LatticeDB links directly into your process (`pip install latticedb`, `npm install @hajewski/latticedb`, Go module, Java Panama FFM, Swift XCFramework, or C). There is no daemon, no socket, no serialization boundary for internal traversal hops, and no configuration file. A query executes directly against 4 KB pages cached in your process, and an entire database is one `.ltdb` file you can copy, fork in memory, or store per user/agent/project.
+LatticeDB links directly into your process (`pip install latticedb`, `npm install @hajewski/latticedb`, Maven/Gradle `org.latticedb:latticedb`, Go module, Swift XCFramework, or C). There is no daemon, no socket, no serialization boundary for internal traversal hops, and no configuration file. A query executes directly against 4 KB pages cached in your process, and an entire database is one `.ltdb` file you can copy, fork in memory, or store per user/agent/project.
 
 ## What you give up by choosing LatticeDB
 
@@ -32,7 +32,7 @@ Being direct about the boundary saves painful rewrites later (see [When to Use L
 | Dimension | LatticeDB | Neo4j |
 |---|---|---|
 | **Deployment** | Embedded library, single `.ltdb` file or `:memory:` | Client-server daemon / cloud (JVM-only embedded) |
-| **Native SDKs** | C, Python, TypeScript/Node, Go, Java 22+, Swift (macOS & iOS) | Bolt drivers for all languages; embedded is JVM-only |
+| **Native SDKs** | C, Python, TypeScript/Node, Go, Java 17+, Swift (macOS & iOS) | Bolt drivers for all languages; embedded is JVM-only |
 | **Cypher** | Core query/mutation subset + `EXPLAIN`/`PROFILE` + GraphRAG procedures | Full Cypher + APOC + Graph Data Science |
 | **Concurrency** | Single process: parallel multi-core readers + 1 writer | Multi-process, multi-client concurrent writers |
 | **Clustering** | No (single-file + continuous backup / S3 byte snapshots) | Yes (Causal Clustering / Aura) |

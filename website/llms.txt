@@ -6,7 +6,7 @@
 > think SQLite, but for connected data you want to query by relationship, semantics, and text.
 
 LatticeDB is written in Zig, its core has no runtime dependencies, and it embeds in-process with
-C, Python, TypeScript/Node.js, Go, and Java bindings (the Python package needs NumPy, and the
+C, Python, TypeScript/Node.js, Go, Java, and Swift bindings (the Python package needs NumPy, and the
 TypeScript package uses koffi). It is MIT licensed and developed at
 https://github.com/jeffhajewski/latticedb.
 
@@ -15,7 +15,7 @@ sync — a database is one file on disk.
 
 ## Getting started
 
-- [Installation](https://docs.latticedb.org/getting-started/installation): install via curl, pip, or npm
+- [Installation](https://docs.latticedb.org/getting-started/installation): install via curl, pip, npm, Maven/Gradle, or SwiftPM
 - [Quick Start](https://docs.latticedb.org/getting-started/quickstart): create nodes, edges, and vectors, then query them
 - [Core Concepts](https://docs.latticedb.org/getting-started/concepts): nodes, edges, properties, labels, and indexes
 - [When to Use LatticeDB](https://docs.latticedb.org/getting-started/when-to-use): where it fits and where it does not
@@ -64,7 +64,8 @@ sync — a database is one file on disk.
 - [Python](https://docs.latticedb.org/api/python): the `latticedb` package on PyPI
 - [TypeScript / Node.js](https://docs.latticedb.org/api/typescript): the `@hajewski/latticedb` package on npm
 - [Go](https://docs.latticedb.org/api/go): the cgo binding in `bindings/go`
-- [Java](https://docs.latticedb.org/api/java): the JNI binding, built from source
+- [Java](https://docs.latticedb.org/api/java): the `org.latticedb:latticedb` package on Maven Central (Java 17+)
+- [Swift](https://github.com/jeffhajewski/latticedb-swift): the Swift 6 client for macOS and iOS
 
 ## Architecture
 

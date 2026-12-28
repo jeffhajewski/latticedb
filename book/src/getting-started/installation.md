@@ -47,16 +47,58 @@ npx @hajewski/latticedb studio social.ltdb --open
 Electron apps must unpack the native library from `app.asar`; see the
 [TypeScript README](https://github.com/jeffhajewski/latticedb/blob/main/bindings/typescript/README.md#electron).
 
-## Go and Java
+## Java (Maven & Gradle)
 
-The Go binding needs the shared library, header and pkg-config file installed; see
-[Go](../api/go.md). The Java binding is built from source; see [Java](../api/java.md).
-Both are tested on Linux and macOS only.
+**Maven (`pom.xml`):**
+
+```xml
+<dependency>
+  <groupId>org.latticedb</groupId>
+  <artifactId>latticedb</artifactId>
+  <version>0.23.0</version>
+</dependency>
+```
+
+**Gradle (`build.gradle.kts`):**
+
+```kotlin
+dependencies {
+    implementation("org.latticedb:latticedb:0.23.0")
+}
+```
+
+Requires Java 17+. The published JAR on Maven Central bundles prebuilt native
+libraries for Linux (`x86_64`, `aarch64`), macOS (`x86_64`, `aarch64`) and
+Windows (`x86_64`, `aarch64`) — plus the embedded CLI (`LatticeCLI.run(...)`) —
+and extracts the matching binary automatically on first load; see
+[Java](../api/java.md).
+
+## Go
+
+```bash
+go get github.com/jeffhajewski/latticedb/bindings/go@v0.23.0
+```
+
+The Go binding links via `cgo` against an installed `liblattice` (`pkg-config`)
+or a repo checkout (`-tags repolocal`); see [Go](../api/go.md).
+
+## Swift (macOS & iOS)
+
+```swift
+.package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.23.0")
+```
+
+Tagged Swift Package Manager releases download a prebuilt universal
+`LatticeDBCore.xcframework` for macOS (`arm64`, `x86_64`), iOS (`arm64`) and iOS
+Simulator (`arm64`, `x86_64`); see
+[`latticedb-swift`](https://github.com/jeffhajewski/latticedb-swift).
 
 ## Platforms
 
-CI runs the core test suites and the Python and TypeScript binding tests on
-Linux, macOS and Windows x64. Windows ARM64 is built but not run.
+CI runs the core test suites and the Python, TypeScript, and Java binding tests
+on Linux, macOS and Windows x64, the Go binding tests on Linux and macOS, and
+the Swift 6 binding tests on macOS. Windows ARM64 native artifacts are cross-built
+and bundled into the Python, TypeScript, and Java packages.
 
 ## Building from Source
 

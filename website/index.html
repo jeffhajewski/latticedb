@@ -64,7 +64,9 @@
       "sameAs": [
         "https://github.com/jeffhajewski/latticedb",
         "https://pypi.org/project/latticedb/",
-        "https://www.npmjs.com/package/@hajewski/latticedb"
+        "https://www.npmjs.com/package/@hajewski/latticedb",
+        "https://central.sonatype.com/artifact/org.latticedb/latticedb",
+        "https://github.com/jeffhajewski/latticedb-swift"
       ]
     },
     {
@@ -559,11 +561,15 @@ footer .footer-links {
       <button class="active" onclick="showInstall('cli')">CLI</button>
       <button onclick="showInstall('python')">Python</button>
       <button onclick="showInstall('npm')">Node.js</button>
+      <button onclick="showInstall('java')">Java</button>
+      <button onclick="showInstall('swift')">Swift</button>
     </div>
     <div class="install-cmd">
       <code id="install-cli" class="active">curl -fsSL https://raw.githubusercontent.com/jeffhajewski/latticedb/main/dist/install.sh | bash</code>
       <code id="install-python">pip install latticedb</code>
       <code id="install-npm">npm install @hajewski/latticedb</code>
+      <code id="install-java">implementation("org.latticedb:latticedb:0.23.0")</code>
+      <code id="install-swift">.package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.23.0")</code>
     </div>
     <div style="margin-top:20px;">
       <a href="./playground.html" style="display:inline-block;background:#4a90d9;color:#fff;font-weight:600;font-size:14px;padding:10px 22px;border-radius:7px;text-decoration:none;">Try Live in Browser (WebAssembly + SIMD128) &rarr;</a>
@@ -889,6 +895,39 @@ footer .footer-links {
 }
 
 <span class="kw">await</span> db.close();</pre>
+    </div>
+
+    <div class="quickstart-block">
+      <h3>Java</h3>
+      <div class="install-cmd" style="margin-bottom:12px"><code class="active">implementation("org.latticedb:latticedb:0.23.0")</code></div>
+      <pre><span class="kw">import</span> io.latticedb.*;
+<span class="kw">import</span> java.util.List;
+<span class="kw">import</span> java.util.Map;
+
+<span class="kw">try</span> (Database db = Database.open(<span class="str">"knowledge.db"</span>,
+        OpenOptions.defaults().create(<span class="var">true</span>).enableVectors(<span class="var">true</span>).vectorDimensions(<span class="str">128</span>))) {
+    db.write(txn -&gt; {
+        Node alice = txn.createNode(List.of(<span class="str">"Person"</span>), Map.of(<span class="str">"name"</span>, <span class="str">"Alice"</span>));
+        Node doc = txn.createNode(List.of(<span class="str">"Document"</span>), Map.of(<span class="str">"title"</span>, <span class="str">"Attention Is All You Need"</span>));
+        Node chunk = txn.createNode(List.of(<span class="str">"Chunk"</span>), Map.of(<span class="str">"text"</span>, <span class="str">"Self-attention..."</span>));
+
+        txn.setVector(chunk.id(), <span class="str">"embedding"</span>, Embedding.hashEmbed(<span class="str">"transformer"</span>, <span class="str">128</span>));
+        txn.createEdge(chunk.id(), doc.id(), <span class="str">"PART_OF"</span>);
+        txn.createEdge(doc.id(), alice.id(), <span class="str">"AUTHORED_BY"</span>);
+        <span class="kw">return null</span>;
+    });
+
+    QueryResult results = db.query(
+            <span class="str">"MATCH (chunk:Chunk)-[:PART_OF]-&gt;(doc:Document)-[:AUTHORED_BY]-&gt;(author:Person) "</span> +
+            <span class="str">"WHERE chunk.embedding &lt;=&gt; $query &lt; 0.5 "</span> +
+            <span class="str">"RETURN doc.title AS title, chunk.text AS text, author.name AS author "</span> +
+            <span class="str">"ORDER BY chunk.embedding &lt;=&gt; $query LIMIT 5"</span>,
+            Map.of(<span class="str">"query"</span>, Embedding.hashEmbed(<span class="str">"attention mechanism"</span>, <span class="str">128</span>)));
+
+    <span class="kw">for</span> (Map&lt;String, Object&gt; row : results.rows()) {
+        System.out.println(row.get(<span class="str">"title"</span>) + <span class="str">" by "</span> + row.get(<span class="str">"author"</span>));
+    }
+}</pre>
     </div>
   </div>
 </section>

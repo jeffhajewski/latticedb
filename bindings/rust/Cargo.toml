@@ -1,0 +1,14 @@
+[package]
+name = "latticedb"
+version = "0.23.0"
+edition = "2021"
+license = "MIT"
+description = "Idiomatic, zero-dependency Rust bindings for LatticeDB — an embedded single-file property graph, HNSW vector, and BM25 full-text search engine for local AI & GraphRAG."
+repository = "https://github.com/jeffhajewski/latticedb"
+homepage = "https://latticedb.org"
+documentation = "https://docs.rs/latticedb"
+readme = "README.md"
+keywords = ["database", "graph", "vector", "cypher", "graphrag"]
+categories = ["database", "api-bindings"]
+
+[dependencies]

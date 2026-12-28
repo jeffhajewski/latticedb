@@ -22,6 +22,11 @@ on:
         description: 'Publish to Maven Central'
         type: boolean
         default: false
+      reuse_run_id:
+        description: 'Optional workflow run ID to reuse prebuilt release artifacts from'
+        required: false
+        default: ''
+        type: string
 
 env:
   ZIG_VERSION: "0.16.0"
@@ -107,6 +112,7 @@ jobs:
   build-native:
     name: Build Native Libraries
     needs: version-check
+    if: github.event_name != 'workflow_dispatch' || inputs.reuse_run_id == ''
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -236,6 +242,7 @@ jobs:
   tests:
     name: Full Test Suite
     needs: version-check
+    if: github.event_name != 'workflow_dispatch' || inputs.reuse_run_id == ''
     uses: ./.github/workflows/ci.yml
 
   # ============================================
@@ -311,7 +318,20 @@ jobs:
           shasum -a 256 *.tar.gz *.zip > SHA256SUMS
           cat SHA256SUMS
 
+      - name: Check if published GitHub Release already exists
+        id: release-check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v${{ steps.version.outputs.version }}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && gh release view "$TAG" --repo "${{ github.repository }}" --json isDraft --jq '.isDraft' 2>/dev/null | grep -qx 'false'; then
+            echo "already_published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "already_published=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Create GitHub Release
+        if: steps.release-check.outputs.already_published != 'true'
         uses: softprops/action-gh-release@v1
         with:
           tag_name: v${{ steps.version.outputs.version }}
@@ -454,6 +474,7 @@ jobs:
   # ============================================
   build-sdist:
     name: Build Source Distribution
+    if: github.event_name != 'workflow_dispatch' || inputs.reuse_run_id == ''
     runs-on: ubuntu-latest
 
     steps:
@@ -725,7 +746,7 @@ jobs:
           find bindings/java/src/main/resources/META-INF/native -type f | sort
 
       - name: Set up Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -767,7 +788,7 @@ jobs:
           path: maven-pkg
 
       - name: Set up Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -804,18 +825,46 @@ jobs:
   # ============================================
   publish-maven:
     name: Publish to Maven Central
-    needs: [build-maven, smoke-test-maven, release-github]
+    needs: [version-check, build-maven, smoke-test-maven, release-github]
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_maven)
+    if: >-
+      always() &&
+      needs.version-check.result == 'success' &&
+      (
+        (github.event_name == 'push' &&
+          needs.build-maven.result == 'success' &&
+          needs.smoke-test-maven.result == 'success' &&
+          needs.release-github.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' &&
+          inputs.publish_maven &&
+          (
+            (inputs.reuse_run_id != '' && needs.build-maven.result == 'skipped') ||
+            (inputs.reuse_run_id == '' &&
+              needs.build-maven.result == 'success' &&
+              needs.smoke-test-maven.result == 'success' &&
+              needs.release-github.result == 'success')
+          ))
+      )
     permissions:
       contents: write
+      actions: read
 
     steps:
-      - name: Download Maven package
+      - name: Download Maven package from current run
+        if: github.event_name != 'workflow_dispatch' || inputs.reuse_run_id == ''
         uses: actions/download-artifact@v4
         with:
           name: maven-package
           path: maven-pkg
+
+      - name: Download Maven package from specified workflow run
+        if: github.event_name == 'workflow_dispatch' && inputs.reuse_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: maven-package
+          path: maven-pkg
+          run-id: ${{ inputs.reuse_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Determine version
         id: version
@@ -860,7 +909,7 @@ jobs:
 
       - name: Set up Java 17 and Maven Central settings
         if: steps.central-gate.outputs.should_publish == 'true'
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -868,7 +917,6 @@ jobs:
           server-username: MAVEN_CENTRAL_USERNAME
           server-password: MAVEN_CENTRAL_TOKEN
           gpg-private-key: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }}
-          gpg-passphrase: MAVEN_GPG_PASSPHRASE
 
       - name: Deploy signed bundle to Sonatype Central Portal
         if: steps.central-gate.outputs.should_publish == 'true'

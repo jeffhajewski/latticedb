@@ -4,24 +4,41 @@
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
   <modelVersion>4.0.0</modelVersion>
 
-  <groupId>io.latticedb</groupId>
+  <groupId>org.latticedb</groupId>
   <artifactId>latticedb</artifactId>
   <version>0.22.1</version>
   <packaging>jar</packaging>
 
-  <name>LatticeDB Java Bindings</name>
-  <description>Java bindings for LatticeDB, an embedded property-graph database with native vector and full-text indexing.</description>
+  <name>LatticeDB Java Client</name>
+  <description>Embedded single-file property graph, HNSW vector, BM25 full-text, durable stream, and GraphRAG Personalized PageRank database for Java with bundled Linux, macOS, and Windows native libraries.</description>
+  <url>https://latticedb.org</url>
+
+  <licenses>
+    <license>
+      <name>MIT License</name>
+      <url>https://opensource.org/licenses/MIT</url>
+      <distribution>repo</distribution>
+    </license>
+  </licenses>
+
+  <developers>
+    <developer>
+      <id>jeffhajewski</id>
+      <name>Jeff Hajewski</name>
+      <url>https://github.com/jeffhajewski</url>
+    </developer>
+  </developers>
+
+  <scm>
+    <connection>scm:git:git://github.com/jeffhajewski/latticedb.git</connection>
+    <developerConnection>scm:git:ssh://github.com:jeffhajewski/latticedb.git</developerConnection>
+    <url>https://github.com/jeffhajewski/latticedb</url>
+  </scm>
 
   <properties>
-    <maven.compiler.release>21</maven.compiler.release>
+    <maven.compiler.release>17</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-    <!-- Location of the native LatticeDB library (liblattice) produced by
-         `zig build` at the repository root. Override with -Dlattice.lib.dir=. -->
-    <lattice.lib.dir>${basedir}/../../zig-out/lib</lattice.lib.dir>
-    <native.output.dir>${project.build.directory}/native</native.output.dir>
-    <jni.include.os>linux</jni.include.os>
-    <native.library.extension>so</native.library.extension>
-    <native.rpath>$ORIGIN</native.rpath>
+    <latticedb.native.dir></latticedb.native.dir>
   </properties>
 
   <dependencies>
@@ -41,97 +58,104 @@
         <version>3.13.0</version>
       </plugin>
 
-      <!-- Compile the JNI bridge and stage it next to liblattice so the
-           platform-relative rpath resolves without environment variables. -->
-      <plugin>
-        <groupId>org.codehaus.mojo</groupId>
-        <artifactId>exec-maven-plugin</artifactId>
-        <version>3.2.0</version>
-        <executions>
-          <execution>
-            <id>create-native-output-directory</id>
-            <phase>process-classes</phase>
-            <goals><goal>exec</goal></goals>
-            <configuration>
-              <executable>mkdir</executable>
-              <arguments>
-                <argument>-p</argument>
-                <argument>${native.output.dir}</argument>
-              </arguments>
-            </configuration>
-          </execution>
-          <execution>
-            <id>build-native</id>
-            <phase>process-classes</phase>
-            <goals><goal>exec</goal></goals>
-            <configuration>
-              <executable>cc</executable>
-              <arguments>
-                <argument>-shared</argument>
-                <argument>-fPIC</argument>
-                <argument>-O2</argument>
-                <argument>-Wall</argument>
-                <argument>-I${java.home}/include</argument>
-                <argument>-I${java.home}/include/${jni.include.os}</argument>
-                <argument>-I../../include</argument>
-                <argument>-I${lattice.lib.dir}/../include</argument>
-                <argument>native/lattice_jni.c</argument>
-                <argument>-L${lattice.lib.dir}</argument>
-                <argument>-llattice</argument>
-                <argument>-Wl,-rpath,${native.rpath}</argument>
-                <argument>-o${native.output.dir}/liblattice_jni.${native.library.extension}</argument>
-              </arguments>
-            </configuration>
-          </execution>
-          <execution>
-            <id>run-example</id>
-            <goals><goal>java</goal></goals>
-            <configuration>
-              <mainClass>io.latticedb.examples.KnowledgeGraphExample</mainClass>
-              <systemProperties>
-                <systemProperty><key>latticedb.native.dir</key><value>${native.output.dir}</value></systemProperty>
-              </systemProperties>
-            </configuration>
-          </execution>
-          <execution>
-            <id>stage-native</id>
-            <phase>process-classes</phase>
-            <goals><goal>exec</goal></goals>
-            <configuration>
-              <executable>cp</executable>
-              <arguments>
-                <argument>${lattice.lib.dir}/liblattice.${native.library.extension}</argument>
-                <argument>${native.output.dir}/</argument>
-              </arguments>
-            </configuration>
-          </execution>
-        </executions>
-      </plugin>
-
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-surefire-plugin</artifactId>
         <version>3.2.5</version>
         <configuration>
           <systemPropertyVariables>
-            <latticedb.native.dir>${native.output.dir}</latticedb.native.dir>
+            <latticedb.native.dir>${latticedb.native.dir}</latticedb.native.dir>
           </systemPropertyVariables>
         </configuration>
+      </plugin>
+
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-source-plugin</artifactId>
+        <version>3.3.1</version>
+        <executions>
+          <execution>
+            <id>attach-sources</id>
+            <goals>
+              <goal>jar-no-fork</goal>
+            </goals>
+          </execution>
+        </executions>
+      </plugin>
+
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-javadoc-plugin</artifactId>
+        <version>3.6.3</version>
+        <configuration>
+          <doclint>none</doclint>
+          <quiet>true</quiet>
+        </configuration>
+        <executions>
+          <execution>
+            <id>attach-javadocs</id>
+            <goals>
+              <goal>jar</goal>
+            </goals>
+          </execution>
+        </executions>
+      </plugin>
+
+      <plugin>
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>exec-maven-plugin</artifactId>
+        <version>3.2.0</version>
+        <executions>
+          <execution>
+            <id>run-example</id>
+            <goals><goal>java</goal></goals>
+            <configuration>
+              <mainClass>io.latticedb.examples.KnowledgeGraphExample</mainClass>
+            </configuration>
+          </execution>
+        </executions>
       </plugin>
     </plugins>
   </build>
 
   <profiles>
     <profile>
-      <id>macos-native</id>
-      <activation>
-        <os><family>mac</family></os>
-      </activation>
-      <properties>
-        <jni.include.os>darwin</jni.include.os>
-        <native.library.extension>dylib</native.library.extension>
-        <native.rpath>@loader_path</native.rpath>
-      </properties>
+      <id>central-release</id>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.apache.maven.plugins</groupId>
+            <artifactId>maven-gpg-plugin</artifactId>
+            <version>3.2.4</version>
+            <executions>
+              <execution>
+                <id>sign-artifacts</id>
+                <phase>verify</phase>
+                <goals>
+                  <goal>sign</goal>
+                </goals>
+                <configuration>
+                  <gpgArguments>
+                    <arg>--pinentry-mode</arg>
+                    <arg>loopback</arg>
+                  </gpgArguments>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
+
+          <plugin>
+            <groupId>org.sonatype.central</groupId>
+            <artifactId>central-publishing-maven-plugin</artifactId>
+            <version>0.7.0</version>
+            <extensions>true</extensions>
+            <configuration>
+              <publishingServerId>central</publishingServerId>
+              <autoPublish>true</autoPublish>
+            </configuration>
+          </plugin>
+        </plugins>
+      </build>
     </profile>
   </profiles>
 </project>

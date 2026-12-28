@@ -18,6 +18,10 @@ on:
         description: 'Publish to npm'
         type: boolean
         default: false
+      publish_maven:
+        description: 'Publish to Maven Central'
+        type: boolean
+        default: false
 
 env:
   ZIG_VERSION: "0.16.0"
@@ -132,24 +136,35 @@ jobs:
             -Dtarget=${{ matrix.target }} \
             -Doptimize=ReleaseFast
 
+          zig build jni \
+            -Dtarget=${{ matrix.target }} \
+            -Doptimize=ReleaseFast
+
           # Copy to target directory
           cp zig-out/lib/liblattice.* dist/build/${{ matrix.target }}/lib/ || true
           cp zig-out/lib/lattice.* dist/build/${{ matrix.target }}/lib/ || true
+          cp zig-out/lib/liblattice_jni.* dist/build/${{ matrix.target }}/lib/ || true
+          cp zig-out/lib/lattice_jni.* dist/build/${{ matrix.target }}/lib/ || true
           # Windows keeps the DLL beside the executables and leaves only the
           # import library under lib/. Everything downstream looks in lib/, so
           # the DLL goes there too.
           cp zig-out/bin/lattice.dll dist/build/${{ matrix.target }}/lib/ || true
+          cp zig-out/bin/lattice_jni.dll dist/build/${{ matrix.target }}/lib/ || true
           cp zig-out/lib/pkgconfig/lattice.pc dist/build/${{ matrix.target }}/lib/pkgconfig/ || true
 
           # The copies above tolerate the files other platforms produce being
-          # absent; the library for this one must be there.
+          # absent; the libraries for this one must be there.
           case "${{ matrix.target }}" in
-            *windows*) lib=lattice.dll ;;
-            *macos*) lib=liblattice.dylib ;;
-            *) lib=liblattice.so ;;
+            *windows*) lib=lattice.dll; jni_lib=lattice_jni.dll ;;
+            *macos*) lib=liblattice.dylib; jni_lib=liblattice_jni.dylib ;;
+            *) lib=liblattice.so; jni_lib=liblattice_jni.so ;;
           esac
           if [ ! -f "dist/build/${{ matrix.target }}/lib/$lib" ]; then
             echo "::error::zig build shared produced no $lib for ${{ matrix.target }}"
+            exit 1
+          fi
+          if [ ! -f "dist/build/${{ matrix.target }}/lib/$jni_lib" ]; then
+            echo "::error::zig build jni produced no $jni_lib for ${{ matrix.target }}"
             exit 1
           fi
 
@@ -682,3 +697,183 @@ jobs:
         if: steps.npm-version.outputs.exists != 'true'
         working-directory: bindings/typescript
         run: npm publish --ignore-scripts --access public --provenance
+
+  # ============================================
+  # Build universal multi-platform Maven/Gradle JAR
+  # ============================================
+  build-maven:
+    name: Build Maven Package
+    needs: build-native
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all native JNI artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: native-artifacts
+
+      - name: Stage all 6 platform JNI binaries into JAR resources
+        run: |
+          for target in x86_64-linux-gnu aarch64-linux-gnu x86_64-macos aarch64-macos x86_64-windows-gnu aarch64-windows-gnu; do
+            python3 bindings/java/scripts/stage_native.py \
+              --target "$target" \
+              "native-artifacts/native-${target}/lib"
+          done
+          find bindings/java/src/main/resources/META-INF/native -type f | sort
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: bindings/java/pom.xml
+
+      - name: Build JAR, sources JAR, and Javadoc JAR
+        working-directory: bindings/java
+        run: |
+          mvn --batch-mode -DskipTests clean package
+          jar tf target/latticedb-*.jar | grep "META-INF/native/" | sort
+
+      - name: Upload Maven staged package
+        uses: actions/upload-artifact@v4
+        with:
+          name: maven-package
+          path: |
+            bindings/java/pom.xml
+            bindings/java/src/
+            bindings/java/target/latticedb-*.jar
+
+  # ============================================
+  # Smoke test standalone universal JAR on Linux, macOS, and Windows (JDK 17)
+  # ============================================
+  smoke-test-maven:
+    name: Smoke Test Maven JAR (${{ matrix.os }})
+    needs: build-maven
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+
+    steps:
+      - name: Download Maven JAR
+        uses: actions/download-artifact@v4
+        with:
+          name: maven-package
+          path: maven-pkg
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Run standalone zero-config JAR smoke test
+        shell: bash
+        run: |
+          JAR="$(ls maven-pkg/target/latticedb-*.jar | grep -vE '(-sources|-javadoc)\.jar$' | head -1)"
+          echo "Testing standalone JAR: $JAR"
+          mkdir -p smoke-java
+          cat > smoke-java/Smoke.java <<'JAVA'
+          import io.latticedb.*;
+          import java.util.*;
+
+          public class Smoke {
+              public static void main(String[] args) {
+                  try (Database db = Database.open(":memory:", OpenOptions.defaults().create(true))) {
+                      db.query("CREATE (:Smoke {ok: true})", Map.of());
+                      QueryResult res = db.query("MATCH (s:Smoke) RETURN s.ok AS ok", Map.of());
+                      if (res.rows().size() != 1 || !Boolean.TRUE.equals(res.rows().get(0).get("ok"))) {
+                          throw new RuntimeException("Unexpected query result: " + res.rows());
+                      }
+                      System.out.println("Maven JAR smoke test passed (v" + Database.version() + ")");
+                  }
+              }
+          }
+          JAVA
+          javac -cp "$JAR" smoke-java/Smoke.java
+          if [[ "$RUNNER_OS" == "Windows" ]]; then SEP=";"; else SEP=":"; fi
+          java -cp "${JAR}${SEP}smoke-java" Smoke
+
+  # ============================================
+  # Attach universal JAR to GitHub Release & Publish to Maven Central
+  # ============================================
+  publish-maven:
+    name: Publish to Maven Central
+    needs: [build-maven, smoke-test-maven, release-github]
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_maven)
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download Maven package
+        uses: actions/download-artifact@v4
+        with:
+          name: maven-package
+          path: maven-pkg
+
+      - name: Determine version
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload standalone universal JAR to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v${{ steps.version.outputs.version }}"
+          gh release upload "$TAG" \
+            maven-pkg/target/latticedb-${{ steps.version.outputs.version }}.jar \
+            --clobber
+
+      - name: Check Maven Central credentials and existing version
+        id: central-gate
+        env:
+          CENTRAL_USER: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          CENTRAL_TOKEN: ${{ secrets.MAVEN_CENTRAL_TOKEN }}
+          GPG_KEY: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }}
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          if [[ -z "$CENTRAL_USER" || -z "$CENTRAL_TOKEN" || -z "$GPG_KEY" ]]; then
+            echo "::notice::Skipping Maven Central upload (configure MAVEN_CENTRAL_USERNAME, MAVEN_CENTRAL_TOKEN, MAVEN_GPG_PRIVATE_KEY, and MAVEN_GPG_PASSPHRASE repository secrets to enable automated Maven Central publishing)."
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          URL="https://repo1.maven.org/maven2/org/latticedb/latticedb/${VERSION}/latticedb-${VERSION}.pom"
+          if curl -fsSL -I "$URL" >/dev/null 2>&1; then
+            echo "::notice::org.latticedb:latticedb:${VERSION} is already published on Maven Central."
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Java 17 and Maven Central settings
+        if: steps.central-gate.outputs.should_publish == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          server-id: central
+          server-username: MAVEN_CENTRAL_USERNAME
+          server-password: MAVEN_CENTRAL_TOKEN
+          gpg-private-key: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }}
+          gpg-passphrase: MAVEN_GPG_PASSPHRASE
+
+      - name: Deploy signed bundle to Sonatype Central Portal
+        if: steps.central-gate.outputs.should_publish == 'true'
+        working-directory: maven-pkg
+        env:
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_TOKEN: ${{ secrets.MAVEN_CENTRAL_TOKEN }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+        run: mvn --batch-mode -DskipTests -Pcentral-release deploy

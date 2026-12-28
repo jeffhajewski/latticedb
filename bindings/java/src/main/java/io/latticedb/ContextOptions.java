@@ -1,7 +1,7 @@
 package io.latticedb;
 
 /**
- * Options for one-call hybrid GraphRAG context retrieval.
+ * Options for one-call hybrid GraphRAG context retrieval ({@code lattice_context_options_v3}).
  */
 public final class ContextOptions {
     private String query;
@@ -20,6 +20,16 @@ public final class ContextOptions {
     private boolean penalizeHubs = true;
     private boolean activeOnly = false;
     private Long asOfMs;
+    private long recencyHalfLifeMs = 0;
+    private Long referenceTimeMs;
+    private String recencyProperty;
+    private String importanceProperty;
+    private double importanceWeight = 0.0;
+    private boolean useLocalEmbed = false;
+    private String embedModel;
+    private boolean useLocalRerank = false;
+    private String rerankModel;
+    private String rerankProperty;
 
     public ContextOptions() {}
 
@@ -70,4 +80,70 @@ public final class ContextOptions {
 
     public Long asOfMs() { return asOfMs; }
     public ContextOptions asOfMs(Long asOfMs) { this.asOfMs = asOfMs; return this; }
+
+    public long recencyHalfLifeMs() { return recencyHalfLifeMs; }
+    public ContextOptions recencyHalfLifeMs(long recencyHalfLifeMs) {
+        this.recencyHalfLifeMs = recencyHalfLifeMs;
+        return this;
+    }
+
+    public Long referenceTimeMs() { return referenceTimeMs; }
+    public ContextOptions referenceTimeMs(Long referenceTimeMs) {
+        this.referenceTimeMs = referenceTimeMs;
+        return this;
+    }
+
+    public String recencyProperty() { return recencyProperty; }
+    public ContextOptions recencyProperty(String recencyProperty) {
+        this.recencyProperty = recencyProperty;
+        return this;
+    }
+
+    public String importanceProperty() { return importanceProperty; }
+    public ContextOptions importanceProperty(String importanceProperty) {
+        this.importanceProperty = importanceProperty;
+        return this;
+    }
+
+    public double importanceWeight() { return importanceWeight; }
+    public ContextOptions importanceWeight(double importanceWeight) {
+        this.importanceWeight = importanceWeight;
+        return this;
+    }
+
+    public boolean useLocalEmbed() { return useLocalEmbed; }
+    public ContextOptions useLocalEmbed(boolean useLocalEmbed) {
+        this.useLocalEmbed = useLocalEmbed;
+        return this;
+    }
+
+    public String embedModel() { return embedModel; }
+    public ContextOptions embedModel(String embedModel) {
+        this.embedModel = embedModel;
+        if (embedModel != null && !embedModel.isEmpty()) {
+            this.useLocalEmbed = true;
+        }
+        return this;
+    }
+
+    public boolean useLocalRerank() { return useLocalRerank; }
+    public ContextOptions useLocalRerank(boolean useLocalRerank) {
+        this.useLocalRerank = useLocalRerank;
+        return this;
+    }
+
+    public String rerankModel() { return rerankModel; }
+    public ContextOptions rerankModel(String rerankModel) {
+        this.rerankModel = rerankModel;
+        if (rerankModel != null && !rerankModel.isEmpty()) {
+            this.useLocalRerank = true;
+        }
+        return this;
+    }
+
+    public String rerankProperty() { return rerankProperty; }
+    public ContextOptions rerankProperty(String rerankProperty) {
+        this.rerankProperty = rerankProperty;
+        return this;
+    }
 }

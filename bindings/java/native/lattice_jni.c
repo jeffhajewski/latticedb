@@ -2855,52 +2855,65 @@ static jobjectArray run_retrieve_context(
         jboolean use_hash_embed, jdouble damping, jdouble epsilon,
         jint max_hops, jint max_nodes, jint max_tokens,
         jboolean penalize_hubs, jboolean active_only,
-        jboolean has_as_of_ms, jlong as_of_ms) {
+        jboolean has_as_of_ms, jlong as_of_ms,
+        jlong recency_half_life_ms, jboolean has_reference_time_ms, jlong reference_time_ms,
+        jstring recency_prop, jstring importance_prop, jdouble importance_weight,
+        jboolean use_local_embed, jstring embed_model,
+        jboolean use_local_rerank, jstring rerank_model, jstring rerank_prop) {
     size_t q_len = 0, dummy = 0;
-    char *q_c = query ? jstring_to_utf8(env, query, &q_len) : NULL;
-    if ((*env)->ExceptionCheck(env)) { free(q_c); return NULL; }
-    char *fl_c = fts_label ? jstring_to_utf8(env, fts_label, &dummy) : NULL;
-    if ((*env)->ExceptionCheck(env)) { free(q_c); free(fl_c); return NULL; }
-    char *fp_c = fts_prop ? jstring_to_utf8(env, fts_prop, &dummy) : NULL;
-    if ((*env)->ExceptionCheck(env)) { free(q_c); free(fl_c); free(fp_c); return NULL; }
-    char *vl_c = vec_label ? jstring_to_utf8(env, vec_label, &dummy) : NULL;
-    if ((*env)->ExceptionCheck(env)) { free(q_c); free(fl_c); free(fp_c); free(vl_c); return NULL; }
-    char *vp_c = vec_prop ? jstring_to_utf8(env, vec_prop, &dummy) : NULL;
-    if ((*env)->ExceptionCheck(env)) {
-        free(q_c); free(fl_c); free(fp_c); free(vl_c); free(vp_c);
-        return NULL;
-    }
+    char *q_c = NULL, *fl_c = NULL, *fp_c = NULL, *vl_c = NULL, *vp_c = NULL;
+    char *rp_c = NULL, *ip_c = NULL, *em_c = NULL, *rm_c = NULL, *rprop_c = NULL;
+    float *vec_c = NULL;
+    lattice_node_id *seeds_c = NULL;
+
+    q_c = query ? jstring_to_utf8(env, query, &q_len) : NULL;
+    if ((*env)->ExceptionCheck(env)) goto fail_early;
+    fl_c = fts_label ? jstring_to_utf8(env, fts_label, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) goto fail_early;
+    fp_c = fts_prop ? jstring_to_utf8(env, fts_prop, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) goto fail_early;
+    vl_c = vec_label ? jstring_to_utf8(env, vec_label, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) goto fail_early;
+    vp_c = vec_prop ? jstring_to_utf8(env, vec_prop, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) goto fail_early;
+    rp_c = recency_prop ? jstring_to_utf8(env, recency_prop, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) goto fail_early;
+    ip_c = importance_prop ? jstring_to_utf8(env, importance_prop, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) goto fail_early;
+    em_c = embed_model ? jstring_to_utf8(env, embed_model, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) goto fail_early;
+    rm_c = rerank_model ? jstring_to_utf8(env, rerank_model, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) goto fail_early;
+    rprop_c = rerank_prop ? jstring_to_utf8(env, rerank_prop, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) goto fail_early;
 
     jsize v_dims = query_vec ? (*env)->GetArrayLength(env, query_vec) : 0;
-    float *vec_c = NULL;
     if (v_dims > 0) {
         vec_c = (float *)malloc(sizeof(float) * (size_t)v_dims);
         if (vec_c == NULL) {
-            free(q_c); free(fl_c); free(fp_c); free(vl_c); free(vp_c);
             throw_lattice(env, LATTICE_ERROR_OUT_OF_MEMORY);
-            return NULL;
+            goto fail_early;
         }
         (*env)->GetFloatArrayRegion(env, query_vec, 0, v_dims, vec_c);
     }
 
     jsize s_count = seeds ? (*env)->GetArrayLength(env, seeds) : 0;
-    lattice_node_id *seeds_c = NULL;
     if (s_count > 0) {
         seeds_c = (lattice_node_id *)malloc(sizeof(lattice_node_id) * (size_t)s_count);
         jlong *tmp = (jlong *)malloc(sizeof(jlong) * (size_t)s_count);
         if (!seeds_c || !tmp) {
-            free(seeds_c); free(tmp); free(vec_c);
-            free(q_c); free(fl_c); free(fp_c); free(vl_c); free(vp_c);
+            free(tmp);
             throw_lattice(env, LATTICE_ERROR_OUT_OF_MEMORY);
-            return NULL;
+            goto fail_early;
         }
         (*env)->GetLongArrayRegion(env, seeds, 0, s_count, tmp);
         for (jsize i = 0; i < s_count; i++) seeds_c[i] = (lattice_node_id)tmp[i];
         free(tmp);
     }
 
-    lattice_context_options opts;
+    lattice_context_options_v3 opts;
     memset(&opts, 0, sizeof(opts));
+    opts.struct_size = sizeof(lattice_context_options_v3);
     opts.query_text = q_c;
     opts.query_text_len = q_len;
     opts.fts_label = fl_c;
@@ -2921,18 +2934,39 @@ static jobjectArray run_retrieve_context(
     opts.active_only = active_only ? true : false;
     opts.has_as_of_ms = has_as_of_ms ? true : false;
     opts.as_of_ms = (int64_t)as_of_ms;
+    opts.recency_half_life_ms = recency_half_life_ms > 0 ? (uint64_t)recency_half_life_ms : 0;
+    opts.has_reference_time_ms = has_reference_time_ms ? true : false;
+    opts.reference_time_ms = (int64_t)reference_time_ms;
+    opts.recency_property = rp_c;
+    opts.importance_property = ip_c;
+    opts.importance_weight = (double)importance_weight;
+    opts.use_local_embed = use_local_embed ? true : false;
+    opts.embed_model = em_c;
+    opts.use_local_rerank = use_local_rerank ? true : false;
+    opts.rerank_model = rm_c;
+    opts.rerank_property = rprop_c;
 
     lattice_context_result *res = NULL;
     lattice_error rc;
     if (is_txn) {
-        rc = lattice_retrieve_context_txn((lattice_txn *)(uintptr_t)handle, &opts, &res);
+        rc = lattice_retrieve_context_txn_v3((lattice_txn *)(uintptr_t)handle, &opts, &res);
     } else {
-        rc = lattice_retrieve_context((lattice_database *)(uintptr_t)handle, &opts, &res);
+        rc = lattice_retrieve_context_v3((lattice_database *)(uintptr_t)handle, &opts, &res);
     }
 
     free(seeds_c); free(vec_c);
     free(q_c); free(fl_c); free(fp_c); free(vl_c); free(vp_c);
+    free(rp_c); free(ip_c); free(em_c); free(rm_c); free(rprop_c);
     if (!check(env, rc)) return NULL;
+    goto decode_result;
+
+fail_early:
+    free(seeds_c); free(vec_c);
+    free(q_c); free(fl_c); free(fp_c); free(vl_c); free(vp_c);
+    free(rp_c); free(ip_c); free(em_c); free(rm_c); free(rprop_c);
+    return NULL;
+
+decode_result:
 
     uint32_t n_nodes = lattice_context_result_node_count(res);
     size_t an = n_nodes > 0 ? (size_t)n_nodes : 1;
@@ -3047,11 +3081,18 @@ Java_io_latticedb_Native_retrieveContext(
         jboolean use_hash_embed, jdouble damping, jdouble epsilon,
         jint max_hops, jint max_nodes, jint max_tokens,
         jboolean penalize_hubs, jboolean active_only,
-        jboolean has_as_of_ms, jlong as_of_ms) {
+        jboolean has_as_of_ms, jlong as_of_ms,
+        jlong recency_half_life_ms, jboolean has_reference_time_ms, jlong reference_time_ms,
+        jstring recency_prop, jstring importance_prop, jdouble importance_weight,
+        jboolean use_local_embed, jstring embed_model,
+        jboolean use_local_rerank, jstring rerank_model, jstring rerank_prop) {
     init_cache(env); (void)cls;
     return run_retrieve_context(env, db_handle, 0, query, query_vec, seeds,
         fts_label, fts_prop, vec_label, vec_prop, use_hash_embed, damping, epsilon,
-        max_hops, max_nodes, max_tokens, penalize_hubs, active_only, has_as_of_ms, as_of_ms);
+        max_hops, max_nodes, max_tokens, penalize_hubs, active_only, has_as_of_ms, as_of_ms,
+        recency_half_life_ms, has_reference_time_ms, reference_time_ms,
+        recency_prop, importance_prop, importance_weight,
+        use_local_embed, embed_model, use_local_rerank, rerank_model, rerank_prop);
 }
 
 JNIEXPORT jobjectArray JNICALL
@@ -3062,11 +3103,18 @@ Java_io_latticedb_Native_retrieveContextTxn(
         jboolean use_hash_embed, jdouble damping, jdouble epsilon,
         jint max_hops, jint max_nodes, jint max_tokens,
         jboolean penalize_hubs, jboolean active_only,
-        jboolean has_as_of_ms, jlong as_of_ms) {
+        jboolean has_as_of_ms, jlong as_of_ms,
+        jlong recency_half_life_ms, jboolean has_reference_time_ms, jlong reference_time_ms,
+        jstring recency_prop, jstring importance_prop, jdouble importance_weight,
+        jboolean use_local_embed, jstring embed_model,
+        jboolean use_local_rerank, jstring rerank_model, jstring rerank_prop) {
     init_cache(env); (void)cls;
     return run_retrieve_context(env, txn_handle, 1, query, query_vec, seeds,
         fts_label, fts_prop, vec_label, vec_prop, use_hash_embed, damping, epsilon,
-        max_hops, max_nodes, max_tokens, penalize_hubs, active_only, has_as_of_ms, as_of_ms);
+        max_hops, max_nodes, max_tokens, penalize_hubs, active_only, has_as_of_ms, as_of_ms,
+        recency_half_life_ms, has_reference_time_ms, reference_time_ms,
+        recency_prop, importance_prop, importance_weight,
+        use_local_embed, embed_model, use_local_rerank, rerank_model, rerank_prop);
 }
 
 /* ------------------------------------------------------------------ */
@@ -3184,4 +3232,618 @@ Java_io_latticedb_Native_clearSlowQueries(JNIEnv *env, jclass cls, jlong db_hand
         (lattice_database *)(uintptr_t)db_handle
     );
     check(env, rc);
+}
+
+/* ------------------------------------------------------------------ */
+/* Native GGUF Local Embeddings & Cross-Encoder Reranking              */
+/* ------------------------------------------------------------------ */
+
+JNIEXPORT jfloatArray JNICALL
+Java_io_latticedb_Native_localEmbed(JNIEnv *env, jclass cls, jstring text, jstring model) {
+    init_cache(env); (void)cls;
+    size_t t_len = 0, dummy = 0;
+    char *t_c = text ? jstring_to_utf8(env, text, &t_len) : NULL;
+    if ((*env)->ExceptionCheck(env)) { free(t_c); return NULL; }
+    char *m_c = model ? jstring_to_utf8(env, model, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) { free(t_c); free(m_c); return NULL; }
+
+    float *vec = NULL;
+    uint32_t dims = 0;
+    lattice_error rc = lattice_local_embed(t_c ? t_c : "", t_len, m_c, &vec, &dims);
+    free(t_c);
+    free(m_c);
+    if (!check(env, rc)) return NULL;
+
+    jfloatArray out = (*env)->NewFloatArray(env, (jsize)dims);
+    if (out != NULL && dims > 0 && vec != NULL) {
+        (*env)->SetFloatArrayRegion(env, out, 0, (jsize)dims, vec);
+    }
+    if (vec != NULL) lattice_hash_embed_free(vec, dims);
+    return out;
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_io_latticedb_Native_localEmbedBatch(JNIEnv *env, jclass cls, jobjectArray texts, jstring model) {
+    init_cache(env); (void)cls;
+    jsize n = texts ? (*env)->GetArrayLength(env, texts) : 0;
+    size_t dummy = 0;
+    char *m_c = model ? jstring_to_utf8(env, model, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) { free(m_c); return NULL; }
+
+    if (n == 0) {
+        free(m_c);
+        jfloatArray empty_f = (*env)->NewFloatArray(env, 0);
+        jobject zero_i = (*env)->NewObject(env, CLS_INTEGER, MID_INT_INIT, 0);
+        jobjectArray out = (*env)->NewObjectArray(env, 2, CLS_OBJECT, NULL);
+        if (out) {
+            (*env)->SetObjectArrayElement(env, out, 0, empty_f);
+            (*env)->SetObjectArrayElement(env, out, 1, zero_i);
+        }
+        return out;
+    }
+
+    char **c_texts = (char **)calloc((size_t)n, sizeof(char *));
+    size_t *c_lens = (size_t *)calloc((size_t)n, sizeof(size_t));
+    if (!c_texts || !c_lens) {
+        free(c_texts); free(c_lens); free(m_c);
+        throw_lattice(env, LATTICE_ERROR_OUT_OF_MEMORY);
+        return NULL;
+    }
+
+    for (jsize i = 0; i < n; i++) {
+        jstring js = (jstring)(*env)->GetObjectArrayElement(env, texts, i);
+        if (js != NULL) {
+            c_texts[i] = jstring_to_utf8(env, js, &c_lens[i]);
+            (*env)->DeleteLocalRef(env, js);
+            if ((*env)->ExceptionCheck(env)) {
+                for (jsize k = 0; k <= i; k++) free(c_texts[k]);
+                free(c_texts); free(c_lens); free(m_c);
+                return NULL;
+            }
+        } else {
+            c_texts[i] = (char *)calloc(1, 1);
+            c_lens[i] = 0;
+        }
+    }
+
+    float *flat = NULL;
+    uint32_t dims = 0;
+    lattice_error rc = lattice_local_embed_batch(
+        (const char *const *)c_texts, c_lens, (size_t)n, m_c, &flat, &dims);
+
+    for (jsize i = 0; i < n; i++) free(c_texts[i]);
+    free(c_texts); free(c_lens); free(m_c);
+    if (!check(env, rc)) return NULL;
+
+    uint32_t total = (uint32_t)n * dims;
+    jfloatArray j_flat = (*env)->NewFloatArray(env, (jsize)total);
+    if (j_flat != NULL && total > 0 && flat != NULL) {
+        (*env)->SetFloatArrayRegion(env, j_flat, 0, (jsize)total, flat);
+    }
+    if (flat != NULL) lattice_hash_embed_free(flat, total);
+
+    jobject j_dims = (*env)->NewObject(env, CLS_INTEGER, MID_INT_INIT, (jint)dims);
+    jobjectArray out = (*env)->NewObjectArray(env, 2, CLS_OBJECT, NULL);
+    if (out != NULL) {
+        (*env)->SetObjectArrayElement(env, out, 0, j_flat);
+        (*env)->SetObjectArrayElement(env, out, 1, j_dims);
+    }
+    return out;
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_io_latticedb_Native_localEmbedInfo(JNIEnv *env, jclass cls, jstring model, jboolean pull_if_missing) {
+    init_cache(env); (void)cls;
+    size_t dummy = 0;
+    char *m_c = model ? jstring_to_utf8(env, model, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) { free(m_c); return NULL; }
+
+    uint32_t dims = 0;
+    char *backend = NULL;
+    char *path = NULL;
+    lattice_error rc = lattice_local_embed_info(
+        m_c, pull_if_missing ? true : false, &dims, &backend, &path);
+    free(m_c);
+    if (!check(env, rc)) {
+        if (backend) lattice_free_string(backend);
+        if (path) lattice_free_string(path);
+        return NULL;
+    }
+
+    jobject j_dims = (*env)->NewObject(env, CLS_INTEGER, MID_INT_INIT, (jint)dims);
+    jstring j_backend = utf8_to_jstring(env, backend ? backend : "", backend ? strlen(backend) : 0);
+    jstring j_path = utf8_to_jstring(env, path ? path : "", path ? strlen(path) : 0);
+    if (backend) lattice_free_string(backend);
+    if (path) lattice_free_string(path);
+
+    jobjectArray out = (*env)->NewObjectArray(env, 3, CLS_OBJECT, NULL);
+    if (out != NULL) {
+        (*env)->SetObjectArrayElement(env, out, 0, j_dims);
+        (*env)->SetObjectArrayElement(env, out, 1, j_backend);
+        (*env)->SetObjectArrayElement(env, out, 2, j_path);
+    }
+    return out;
+}
+
+JNIEXPORT jfloatArray JNICALL
+Java_io_latticedb_Native_localRerank(JNIEnv *env, jclass cls, jstring query, jobjectArray docs, jstring model) {
+    init_cache(env); (void)cls;
+    jsize n = docs ? (*env)->GetArrayLength(env, docs) : 0;
+    if (n == 0) {
+        return (*env)->NewFloatArray(env, 0);
+    }
+
+    size_t q_len = 0, dummy = 0;
+    char *q_c = query ? jstring_to_utf8(env, query, &q_len) : NULL;
+    if ((*env)->ExceptionCheck(env)) { free(q_c); return NULL; }
+    char *m_c = model ? jstring_to_utf8(env, model, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) { free(q_c); free(m_c); return NULL; }
+
+    char **c_docs = (char **)calloc((size_t)n, sizeof(char *));
+    size_t *c_lens = (size_t *)calloc((size_t)n, sizeof(size_t));
+    float *scores = (float *)calloc((size_t)n, sizeof(float));
+    if (!c_docs || !c_lens || !scores) {
+        free(c_docs); free(c_lens); free(scores); free(q_c); free(m_c);
+        throw_lattice(env, LATTICE_ERROR_OUT_OF_MEMORY);
+        return NULL;
+    }
+
+    for (jsize i = 0; i < n; i++) {
+        jstring js = (jstring)(*env)->GetObjectArrayElement(env, docs, i);
+        if (js != NULL) {
+            c_docs[i] = jstring_to_utf8(env, js, &c_lens[i]);
+            (*env)->DeleteLocalRef(env, js);
+            if ((*env)->ExceptionCheck(env)) {
+                for (jsize k = 0; k <= i; k++) free(c_docs[k]);
+                free(c_docs); free(c_lens); free(scores); free(q_c); free(m_c);
+                return NULL;
+            }
+        } else {
+            c_docs[i] = (char *)calloc(1, 1);
+            c_lens[i] = 0;
+        }
+    }
+
+    lattice_error rc = lattice_local_rerank(
+        q_c ? q_c : "", q_len, (const char *const *)c_docs, c_lens, (size_t)n, m_c, scores);
+
+    for (jsize i = 0; i < n; i++) free(c_docs[i]);
+    free(c_docs); free(c_lens); free(q_c); free(m_c);
+    if (!check(env, rc)) {
+        free(scores);
+        return NULL;
+    }
+
+    jfloatArray out = (*env)->NewFloatArray(env, n);
+    if (out != NULL) {
+        (*env)->SetFloatArrayRegion(env, out, 0, n, scores);
+    }
+    free(scores);
+    return out;
+}
+
+/* ------------------------------------------------------------------ */
+/* Batched Node & Edge Writes                                          */
+/* ------------------------------------------------------------------ */
+
+static void free_prop_entries(lattice_property_entry *entries, uint32_t count) {
+    if (entries == NULL) return;
+    for (uint32_t i = 0; i < count; i++) {
+        free((void *)entries[i].key);
+        free_value_tree(&entries[i].value);
+    }
+    free(entries);
+}
+
+static int build_prop_entries(
+        JNIEnv *env,
+        jobjectArray keys_arr,
+        jobjectArray vals_arr,
+        lattice_property_entry **out_entries,
+        uint32_t *out_count) {
+    *out_entries = NULL;
+    *out_count = 0;
+    jsize count = keys_arr ? (*env)->GetArrayLength(env, keys_arr) : 0;
+    if (count == 0) return 1;
+
+    lattice_property_entry *entries = (lattice_property_entry *)calloc((size_t)count, sizeof(lattice_property_entry));
+    if (entries == NULL) {
+        throw_lattice(env, LATTICE_ERROR_OUT_OF_MEMORY);
+        return 0;
+    }
+
+    for (jsize i = 0; i < count; i++) {
+        jstring jk = (jstring)(*env)->GetObjectArrayElement(env, keys_arr, i);
+        jobject jv = vals_arr ? (*env)->GetObjectArrayElement(env, vals_arr, i) : NULL;
+        size_t dummy = 0;
+        char *k_c = jk ? jstring_to_utf8(env, jk, &dummy) : NULL;
+        if (jk) (*env)->DeleteLocalRef(env, jk);
+        if ((*env)->ExceptionCheck(env) || k_c == NULL) {
+            if (jv) (*env)->DeleteLocalRef(env, jv);
+            free(k_c);
+            free_prop_entries(entries, (uint32_t)i);
+            return 0;
+        }
+        entries[i].key = k_c;
+        int ok = fill_value(env, &entries[i].value, jv);
+        if (jv) (*env)->DeleteLocalRef(env, jv);
+        if (!ok || (*env)->ExceptionCheck(env)) {
+            free((void *)entries[i].key);
+            free_prop_entries(entries, (uint32_t)i);
+            return 0;
+        }
+    }
+
+    *out_entries = entries;
+    *out_count = (uint32_t)count;
+    return 1;
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_io_latticedb_Native_batchInsertNodes(
+        JNIEnv *env, jclass cls, jlong txn_handle,
+        jobjectArray labels_2d, jobjectArray prop_keys_2d, jobjectArray prop_vals_2d) {
+    init_cache(env); (void)cls;
+    jsize n = labels_2d ? (*env)->GetArrayLength(env, labels_2d) : 0;
+    if (n == 0) {
+        return (*env)->NewLongArray(env, 0);
+    }
+
+    lattice_node_spec *specs = (lattice_node_spec *)calloc((size_t)n, sizeof(lattice_node_spec));
+    char ***label_ptrs = (char ***)calloc((size_t)n, sizeof(char **));
+    lattice_property_entry **prop_ptrs = (lattice_property_entry **)calloc((size_t)n, sizeof(lattice_property_entry *));
+    lattice_node_id *out_ids = (lattice_node_id *)calloc((size_t)n, sizeof(lattice_node_id));
+    if (!specs || !label_ptrs || !prop_ptrs || !out_ids) {
+        free(specs); free(label_ptrs); free(prop_ptrs); free(out_ids);
+        throw_lattice(env, LATTICE_ERROR_OUT_OF_MEMORY);
+        return NULL;
+    }
+
+    int ok = 1;
+    for (jsize i = 0; i < n && ok; i++) {
+        jobjectArray row_labels = (jobjectArray)(*env)->GetObjectArrayElement(env, labels_2d, i);
+        jsize lc = row_labels ? (*env)->GetArrayLength(env, row_labels) : 0;
+        if (lc > 0) {
+            label_ptrs[i] = (char **)calloc((size_t)lc, sizeof(char *));
+            if (label_ptrs[i] == NULL) {
+                if (row_labels) (*env)->DeleteLocalRef(env, row_labels);
+                throw_lattice(env, LATTICE_ERROR_OUT_OF_MEMORY);
+                ok = 0;
+                break;
+            }
+            for (jsize j = 0; j < lc; j++) {
+                jstring jl = (jstring)(*env)->GetObjectArrayElement(env, row_labels, j);
+                size_t dummy = 0;
+                label_ptrs[i][j] = jl ? jstring_to_utf8(env, jl, &dummy) : NULL;
+                if (jl) (*env)->DeleteLocalRef(env, jl);
+                if ((*env)->ExceptionCheck(env)) { ok = 0; break; }
+            }
+            specs[i].labels = (const char *const *)label_ptrs[i];
+            specs[i].label_count = (uint32_t)lc;
+        }
+        if (row_labels) (*env)->DeleteLocalRef(env, row_labels);
+        if (!ok) break;
+
+        jobjectArray row_keys = prop_keys_2d ? (jobjectArray)(*env)->GetObjectArrayElement(env, prop_keys_2d, i) : NULL;
+        jobjectArray row_vals = prop_vals_2d ? (jobjectArray)(*env)->GetObjectArrayElement(env, prop_vals_2d, i) : NULL;
+        uint32_t pc = 0;
+        ok = build_prop_entries(env, row_keys, row_vals, &prop_ptrs[i], &pc);
+        if (row_keys) (*env)->DeleteLocalRef(env, row_keys);
+        if (row_vals) (*env)->DeleteLocalRef(env, row_vals);
+        specs[i].properties = prop_ptrs[i];
+        specs[i].property_count = pc;
+    }
+
+    uint32_t created = 0;
+    lattice_error rc = LATTICE_OK;
+    if (ok) {
+        rc = lattice_batch_insert_nodes(
+            (lattice_txn *)(uintptr_t)txn_handle,
+            specs, (uint32_t)n, out_ids, &created);
+    }
+
+    for (jsize i = 0; i < n; i++) {
+        if (label_ptrs[i] != NULL) {
+            for (uint32_t j = 0; j < specs[i].label_count; j++) {
+                free(label_ptrs[i][j]);
+            }
+            free(label_ptrs[i]);
+        }
+        free_prop_entries(prop_ptrs[i], specs[i].property_count);
+    }
+    free(label_ptrs);
+    free(prop_ptrs);
+    free(specs);
+
+    if (!ok || !check(env, rc)) {
+        free(out_ids);
+        return NULL;
+    }
+
+    jlongArray j_out = (*env)->NewLongArray(env, (jsize)created);
+    if (j_out != NULL && created > 0) {
+        jlong *tmp = (jlong *)malloc(sizeof(jlong) * (size_t)created);
+        if (tmp == NULL) {
+            free(out_ids);
+            throw_lattice(env, LATTICE_ERROR_OUT_OF_MEMORY);
+            return NULL;
+        }
+        for (uint32_t i = 0; i < created; i++) tmp[i] = (jlong)out_ids[i];
+        (*env)->SetLongArrayRegion(env, j_out, 0, (jsize)created, tmp);
+        free(tmp);
+    }
+    free(out_ids);
+    return j_out;
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_io_latticedb_Native_batchInsertEdges(
+        JNIEnv *env, jclass cls, jlong txn_handle,
+        jlongArray sources, jlongArray targets, jobjectArray types,
+        jobjectArray prop_keys_2d, jobjectArray prop_vals_2d) {
+    init_cache(env); (void)cls;
+    jsize n = types ? (*env)->GetArrayLength(env, types) : 0;
+    if (n == 0) {
+        return (*env)->NewLongArray(env, 0);
+    }
+
+    jlong *src_buf = (jlong *)malloc(sizeof(jlong) * (size_t)n);
+    jlong *tgt_buf = (jlong *)malloc(sizeof(jlong) * (size_t)n);
+    lattice_edge_spec *specs = (lattice_edge_spec *)calloc((size_t)n, sizeof(lattice_edge_spec));
+    char **type_ptrs = (char **)calloc((size_t)n, sizeof(char *));
+    lattice_property_entry **prop_ptrs = (lattice_property_entry **)calloc((size_t)n, sizeof(lattice_property_entry *));
+    lattice_edge_id *out_ids = (lattice_edge_id *)calloc((size_t)n, sizeof(lattice_edge_id));
+    if (!src_buf || !tgt_buf || !specs || !type_ptrs || !prop_ptrs || !out_ids) {
+        free(src_buf); free(tgt_buf); free(specs); free(type_ptrs); free(prop_ptrs); free(out_ids);
+        throw_lattice(env, LATTICE_ERROR_OUT_OF_MEMORY);
+        return NULL;
+    }
+
+    (*env)->GetLongArrayRegion(env, sources, 0, n, src_buf);
+    (*env)->GetLongArrayRegion(env, targets, 0, n, tgt_buf);
+
+    int ok = 1;
+    for (jsize i = 0; i < n && ok; i++) {
+        specs[i].source = (lattice_node_id)src_buf[i];
+        specs[i].target = (lattice_node_id)tgt_buf[i];
+        jstring jt = (jstring)(*env)->GetObjectArrayElement(env, types, i);
+        size_t dummy = 0;
+        type_ptrs[i] = jt ? jstring_to_utf8(env, jt, &dummy) : NULL;
+        if (jt) (*env)->DeleteLocalRef(env, jt);
+        if ((*env)->ExceptionCheck(env)) { ok = 0; break; }
+        specs[i].edge_type = type_ptrs[i] ? type_ptrs[i] : "";
+
+        jobjectArray row_keys = prop_keys_2d ? (jobjectArray)(*env)->GetObjectArrayElement(env, prop_keys_2d, i) : NULL;
+        jobjectArray row_vals = prop_vals_2d ? (jobjectArray)(*env)->GetObjectArrayElement(env, prop_vals_2d, i) : NULL;
+        uint32_t pc = 0;
+        ok = build_prop_entries(env, row_keys, row_vals, &prop_ptrs[i], &pc);
+        if (row_keys) (*env)->DeleteLocalRef(env, row_keys);
+        if (row_vals) (*env)->DeleteLocalRef(env, row_vals);
+        specs[i].properties = prop_ptrs[i];
+        specs[i].property_count = pc;
+    }
+    free(src_buf);
+    free(tgt_buf);
+
+    uint32_t created = 0;
+    lattice_error rc = LATTICE_OK;
+    if (ok) {
+        rc = lattice_batch_insert_edges(
+            (lattice_txn *)(uintptr_t)txn_handle,
+            specs, (uint32_t)n, out_ids, &created);
+    }
+
+    for (jsize i = 0; i < n; i++) {
+        free(type_ptrs[i]);
+        free_prop_entries(prop_ptrs[i], specs[i].property_count);
+    }
+    free(type_ptrs);
+    free(prop_ptrs);
+    free(specs);
+
+    if (!ok || !check(env, rc)) {
+        free(out_ids);
+        return NULL;
+    }
+
+    jlongArray j_out = (*env)->NewLongArray(env, (jsize)created);
+    if (j_out != NULL && created > 0) {
+        jlong *tmp = (jlong *)malloc(sizeof(jlong) * (size_t)created);
+        if (tmp == NULL) {
+            free(out_ids);
+            throw_lattice(env, LATTICE_ERROR_OUT_OF_MEMORY);
+            return NULL;
+        }
+        for (uint32_t i = 0; i < created; i++) tmp[i] = (jlong)out_ids[i];
+        (*env)->SetLongArrayRegion(env, j_out, 0, (jsize)created, tmp);
+        free(tmp);
+    }
+    free(out_ids);
+    return j_out;
+}
+
+/* ------------------------------------------------------------------ */
+/* 4-Tier Native Entity Resolution                                     */
+/* ------------------------------------------------------------------ */
+
+JNIEXPORT jobjectArray JNICALL
+Java_io_latticedb_Native_resolveEntity(
+        JNIEnv *env, jclass cls, jlong txn_handle,
+        jstring label, jstring name,
+        jstring name_prop, jstring aliases_prop, jstring vector_prop,
+        jfloatArray query_vec, jint max_edit_distance, jfloat max_vector_distance,
+        jboolean disable_fuzzy, jboolean use_hash_embed,
+        jboolean create_if_missing, jboolean record_alias) {
+    init_cache(env); (void)cls;
+    size_t name_len = 0, dummy = 0;
+    char *lbl_c = NULL, *nm_c = NULL, *np_c = NULL, *ap_c = NULL, *vp_c = NULL;
+    float *vec_c = NULL;
+
+    lbl_c = label ? jstring_to_utf8(env, label, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) goto fail_re;
+    nm_c = name ? jstring_to_utf8(env, name, &name_len) : NULL;
+    if ((*env)->ExceptionCheck(env)) goto fail_re;
+    np_c = name_prop ? jstring_to_utf8(env, name_prop, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) goto fail_re;
+    ap_c = aliases_prop ? jstring_to_utf8(env, aliases_prop, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) goto fail_re;
+    vp_c = vector_prop ? jstring_to_utf8(env, vector_prop, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) goto fail_re;
+
+    jsize v_dims = query_vec ? (*env)->GetArrayLength(env, query_vec) : 0;
+    if (v_dims > 0) {
+        vec_c = (float *)malloc(sizeof(float) * (size_t)v_dims);
+        if (vec_c == NULL) {
+            throw_lattice(env, LATTICE_ERROR_OUT_OF_MEMORY);
+            goto fail_re;
+        }
+        (*env)->GetFloatArrayRegion(env, query_vec, 0, v_dims, vec_c);
+    }
+
+    lattice_resolve_entity_options opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.struct_size = sizeof(lattice_resolve_entity_options);
+    opts.label = lbl_c;
+    opts.name = nm_c;
+    opts.name_len = name_len;
+    opts.name_property = np_c;
+    opts.aliases_property = ap_c;
+    opts.vector_property = vp_c;
+    opts.query_vector = vec_c;
+    opts.query_vector_dims = (uint32_t)v_dims;
+    opts.max_edit_distance = max_edit_distance > 0 ? (uint32_t)max_edit_distance : 0;
+    opts.max_vector_distance = (float)max_vector_distance;
+    opts.disable_fuzzy = disable_fuzzy ? true : false;
+    opts.use_hash_embed = use_hash_embed ? true : false;
+    opts.create_if_missing = create_if_missing ? true : false;
+    opts.record_alias = record_alias ? true : false;
+
+    lattice_resolve_entity_result res;
+    memset(&res, 0, sizeof(res));
+    lattice_error rc = lattice_resolve_entity(
+        (lattice_txn *)(uintptr_t)txn_handle, &opts, &res);
+
+    free(vec_c);
+    free(lbl_c); free(nm_c); free(np_c); free(ap_c); free(vp_c);
+    if (!check(env, rc)) return NULL;
+
+    jobject j_found = (*env)->NewObject(env, CLS_BOOL, MID_BOOL_INIT, res.found ? JNI_TRUE : JNI_FALSE);
+    jobject j_created = (*env)->NewObject(env, CLS_BOOL, MID_BOOL_INIT, res.created ? JNI_TRUE : JNI_FALSE);
+    jobject j_nid = (*env)->NewObject(env, CLS_LONG, MID_LONG_INIT, (jlong)res.node_id);
+    jobject j_kind = (*env)->NewObject(env, CLS_INTEGER, MID_INT_INIT, (jint)res.match_kind);
+    jobject j_conf = (*env)->NewObject(env, CLS_DOUBLE, MID_DOUBLE_INIT, (jdouble)res.confidence);
+
+    jobjectArray out = (*env)->NewObjectArray(env, 5, CLS_OBJECT, NULL);
+    if (out != NULL) {
+        (*env)->SetObjectArrayElement(env, out, 0, j_found);
+        (*env)->SetObjectArrayElement(env, out, 1, j_created);
+        (*env)->SetObjectArrayElement(env, out, 2, j_nid);
+        (*env)->SetObjectArrayElement(env, out, 3, j_kind);
+        (*env)->SetObjectArrayElement(env, out, 4, j_conf);
+    }
+    return out;
+
+fail_re:
+    free(vec_c);
+    free(lbl_c); free(nm_c); free(np_c); free(ap_c); free(vp_c);
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Incremental Directory / Codebase / Markdown Vault Graph Indexer     */
+/* ------------------------------------------------------------------ */
+
+JNIEXPORT jlongArray JNICALL
+Java_io_latticedb_Native_indexDirectory(
+        JNIEnv *env, jclass cls, jlong db_handle, jstring dir_path,
+        jlong max_file_bytes, jlong chunk_max_chars,
+        jstring embed_model, jint hash_embed_dims,
+        jboolean disable_prune_deleted, jboolean disable_gitignore,
+        jboolean use_hash_embed, jboolean use_local_embed) {
+    init_cache(env); (void)cls;
+    size_t dummy = 0;
+    char *dir_c = dir_path ? jstring_to_utf8(env, dir_path, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) { free(dir_c); return NULL; }
+    char *em_c = embed_model ? jstring_to_utf8(env, embed_model, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) { free(dir_c); free(em_c); return NULL; }
+
+    lattice_index_options opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.struct_size = sizeof(lattice_index_options);
+    opts.max_file_bytes = max_file_bytes > 0 ? (size_t)max_file_bytes : 0;
+    opts.chunk_max_chars = chunk_max_chars > 0 ? (size_t)chunk_max_chars : 0;
+    opts.embed_model = em_c;
+    opts.hash_embed_dims = hash_embed_dims > 0 ? (uint16_t)hash_embed_dims : 0;
+    opts.disable_prune_deleted = disable_prune_deleted ? true : false;
+    opts.disable_gitignore = disable_gitignore ? true : false;
+    opts.use_hash_embed = use_hash_embed ? true : false;
+    opts.use_local_embed = use_local_embed ? true : false;
+
+    lattice_index_stats stats;
+    memset(&stats, 0, sizeof(stats));
+    lattice_error rc = lattice_index_directory(
+        (lattice_database *)(uintptr_t)db_handle, dir_c, &opts, &stats);
+    free(dir_c);
+    free(em_c);
+    if (!check(env, rc)) return NULL;
+
+    jlong vals[11] = {
+        (jlong)stats.files_scanned,
+        (jlong)stats.files_added,
+        (jlong)stats.files_updated,
+        (jlong)stats.files_unchanged,
+        (jlong)stats.files_deleted,
+        (jlong)stats.files_skipped,
+        (jlong)stats.sections_created,
+        (jlong)stats.symbols_created,
+        (jlong)stats.links_created,
+        (jlong)stats.embeddings_computed,
+        (jlong)stats.duration_ns
+    };
+    jlongArray out = (*env)->NewLongArray(env, 11);
+    if (out != NULL) {
+        (*env)->SetLongArrayRegion(env, out, 0, 11, vals);
+    }
+    return out;
+}
+
+/* ------------------------------------------------------------------ */
+/* Embedded CLI Runner                                                 */
+/* ------------------------------------------------------------------ */
+
+JNIEXPORT jint JNICALL
+Java_io_latticedb_Native_cliRun(JNIEnv *env, jclass cls, jobjectArray argv) {
+    init_cache(env); (void)cls;
+    jsize n = argv ? (*env)->GetArrayLength(env, argv) : 0;
+    if (n == 0) {
+        const char *default_argv[1] = { "lattice" };
+        return (jint)lattice_cli_run(1, default_argv);
+    }
+
+    char **c_argv = (char **)calloc((size_t)n, sizeof(char *));
+    if (c_argv == NULL) {
+        throw_lattice(env, LATTICE_ERROR_OUT_OF_MEMORY);
+        return 1;
+    }
+
+    for (jsize i = 0; i < n; i++) {
+        jstring js = (jstring)(*env)->GetObjectArrayElement(env, argv, i);
+        size_t dummy = 0;
+        if (js != NULL) {
+            c_argv[i] = jstring_to_utf8(env, js, &dummy);
+            (*env)->DeleteLocalRef(env, js);
+            if ((*env)->ExceptionCheck(env)) {
+                for (jsize k = 0; k <= i; k++) free(c_argv[k]);
+                free(c_argv);
+                return 1;
+            }
+        } else {
+            c_argv[i] = (char *)calloc(1, 1);
+        }
+    }
+
+    int rc = lattice_cli_run((int)n, (const char *const *)c_argv);
+    for (jsize i = 0; i < n; i++) free(c_argv[i]);
+    free(c_argv);
+    return (jint)rc;
 }

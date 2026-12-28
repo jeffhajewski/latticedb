@@ -76,6 +76,20 @@ public final class AutoEmbedder implements AutoCloseable {
         return new Builder(db, label, sourceProperties, dimensions);
     }
 
+    public static Builder builderLocal(Database db, String label, String sourceProperty,
+                                       Embedding.LocalEmbedder localEmbedder) {
+        Objects.requireNonNull(localEmbedder, "localEmbedder");
+        return new Builder(db, label, List.of(sourceProperty), localEmbedder.dimensions())
+                .localEmbedder(localEmbedder);
+    }
+
+    public static Builder builderLocal(Database db, String label, Collection<String> sourceProperties,
+                                       Embedding.LocalEmbedder localEmbedder) {
+        Objects.requireNonNull(localEmbedder, "localEmbedder");
+        return new Builder(db, label, sourceProperties, localEmbedder.dimensions())
+                .localEmbedder(localEmbedder);
+    }
+
     public String consumer() { return worker.consumer(); }
     public boolean isRunning() { return worker.isRunning(); }
     public Optional<Throwable> lastError() { return worker.lastError(); }
@@ -241,6 +255,12 @@ public final class AutoEmbedder implements AutoCloseable {
         public Builder embeddingClient(Embedding.Client client) {
             Objects.requireNonNull(client, "client");
             this.embedder = client::embed;
+            return this;
+        }
+
+        public Builder localEmbedder(Embedding.LocalEmbedder localEmbedder) {
+            Objects.requireNonNull(localEmbedder, "localEmbedder");
+            this.embedder = localEmbedder;
             return this;
         }
 

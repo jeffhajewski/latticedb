@@ -38,6 +38,7 @@ bindings/typescript/coverage/
 
 # Java
 bindings/java/target/
+bindings/java/src/main/resources/META-INF/native/
 
 # Native addons
 build/

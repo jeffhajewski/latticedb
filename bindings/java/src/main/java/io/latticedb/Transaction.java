@@ -276,6 +276,43 @@ public final class Transaction implements AutoCloseable {
                 "insert nodes with vectors", () -> Native.batchInsert(handle, label, vectors)));
     }
 
+    /**
+     * Creates multiple labeled, property-bearing nodes in a single high-throughput FFI round-trip.
+     * A {@code null} property value is skipped, matching Cypher {@code CREATE} semantics.
+     */
+    public List<Long> batchInsertNodes(List<NodeSpec> nodes) {
+        ensureWritable();
+        if (nodes == null || nodes.isEmpty()) {
+            return List.of();
+        }
+        int n = nodes.size();
+        String[][] labels2d = new String[n][];
+        String[][] keys2d = new String[n][];
+        Object[][] vals2d = new Object[n][];
+        for (int i = 0; i < n; i++) {
+            NodeSpec spec = nodes.get(i);
+            List<String> lbls = spec.labels();
+            labels2d[i] = lbls.toArray(new String[0]);
+            Map<String, Object> props = spec.properties();
+            if (props.isEmpty()) {
+                keys2d[i] = new String[0];
+                vals2d[i] = new Object[0];
+            } else {
+                String[] ks = new String[props.size()];
+                Object[] vs = new Object[props.size()];
+                int k = 0;
+                for (Map.Entry<String, Object> entry : props.entrySet()) {
+                    ks[k] = entry.getKey();
+                    vs[k] = entry.getValue();
+                    k++;
+                }
+                keys2d[i] = ks;
+                vals2d[i] = vs;
+            }
+        }
+        return Database.toIdList(Native.batchInsertNodes(handle, labels2d, keys2d, vals2d));
+    }
+
     /* ------------------------------------------------------------------ */
     /* Edges                                                               */
     /* ------------------------------------------------------------------ */
@@ -301,6 +338,46 @@ public final class Transaction implements AutoCloseable {
 
     public Edge createEdge(long sourceId, long targetId, String type) {
         return createEdge(sourceId, targetId, type, null);
+    }
+
+    /**
+     * Creates multiple typed, property-bearing edges in a single high-throughput FFI round-trip.
+     * A {@code null} property value is skipped, matching Cypher {@code CREATE} semantics.
+     */
+    public List<Long> batchInsertEdges(List<EdgeSpec> edges) {
+        ensureWritable();
+        if (edges == null || edges.isEmpty()) {
+            return List.of();
+        }
+        int n = edges.size();
+        long[] sources = new long[n];
+        long[] targets = new long[n];
+        String[] types = new String[n];
+        String[][] keys2d = new String[n][];
+        Object[][] vals2d = new Object[n][];
+        for (int i = 0; i < n; i++) {
+            EdgeSpec spec = edges.get(i);
+            sources[i] = spec.sourceId();
+            targets[i] = spec.targetId();
+            types[i] = spec.type();
+            Map<String, Object> props = spec.properties();
+            if (props.isEmpty()) {
+                keys2d[i] = new String[0];
+                vals2d[i] = new Object[0];
+            } else {
+                String[] ks = new String[props.size()];
+                Object[] vs = new Object[props.size()];
+                int k = 0;
+                for (Map.Entry<String, Object> entry : props.entrySet()) {
+                    ks[k] = entry.getKey();
+                    vs[k] = entry.getValue();
+                    k++;
+                }
+                keys2d[i] = ks;
+                vals2d[i] = vs;
+            }
+        }
+        return Database.toIdList(Native.batchInsertEdges(handle, sources, targets, types, keys2d, vals2d));
     }
 
     public void deleteEdge(long sourceId, long targetId, String type) {
@@ -506,6 +583,9 @@ public final class Transaction implements AutoCloseable {
         ensureActive();
         ContextOptions opts = options != null ? options : new ContextOptions();
         Long asOf = opts.asOfMs();
+        Long refTime = opts.referenceTimeMs();
+        boolean useLocal = opts.useLocalEmbed() || (opts.embedModel() != null && !opts.embedModel().isEmpty());
+        boolean useRerank = opts.useLocalRerank() || (opts.rerankModel() != null && !opts.rerankModel().isEmpty());
         Object[] raw = Native.retrieveContextTxn(
                 handle,
                 opts.query(),
@@ -524,7 +604,67 @@ public final class Transaction implements AutoCloseable {
                 opts.penalizeHubs(),
                 opts.activeOnly(),
                 asOf != null,
-                asOf != null ? asOf : 0L);
+                asOf != null ? asOf : 0L,
+                opts.recencyHalfLifeMs(),
+                refTime != null,
+                refTime != null ? refTime : 0L,
+                opts.recencyProperty(),
+                opts.importanceProperty(),
+                opts.importanceWeight(),
+                useLocal,
+                opts.embedModel(),
+                useRerank,
+                opts.rerankModel(),
+                opts.rerankProperty());
         return ContextResult.fromNative(raw);
+    }
+
+    /**
+     * Resolves an entity surface form across exact/folded, alias, fuzzy, and semantic vector tiers
+     * inside this transaction.
+     */
+    public ResolveEntityResult resolveEntity(String label, String name) {
+        return resolveEntity(label, name, null);
+    }
+
+    public ResolveEntityResult resolveEntity(String label, String name, ResolveEntityOptions options) {
+        ensureActive();
+        ResolveEntityOptions opts = options != null ? options : ResolveEntityOptions.defaults();
+        boolean effectiveCreate = opts.createIfMissing() != null ? opts.createIfMissing() : !readOnly;
+        boolean effectiveRecord = opts.recordAlias() != null ? opts.recordAlias() : !readOnly;
+        if (readOnly && effectiveCreate) {
+            throw new LatticeException(ErrorCode.READ_ONLY,
+                    "cannot resolveEntity with createIfMissing=true in a read-only transaction");
+        }
+
+        float[] qVec = opts.queryVector();
+        if ((qVec == null || qVec.length == 0) && opts.useLocalEmbed() && name != null && !name.isEmpty()) {
+            qVec = Embedding.localEmbed(name, opts.embedModel());
+        }
+
+        String aliasesProp = opts.aliasesProperty() != null ? opts.aliasesProperty() : "";
+        boolean disableFuzzy = opts.disableFuzzy() || opts.maxEditDistance() <= 0;
+        int maxDist = disableFuzzy ? 0 : opts.maxEditDistance();
+
+        Object[] raw = Native.resolveEntity(
+                handle,
+                label,
+                name,
+                opts.nameProperty(),
+                aliasesProp,
+                opts.vectorProperty(),
+                qVec,
+                maxDist,
+                opts.maxVectorDistance(),
+                disableFuzzy,
+                opts.useHashEmbed(),
+                effectiveCreate,
+                effectiveRecord);
+        return new ResolveEntityResult(
+                (Boolean) raw[0],
+                (Boolean) raw[1],
+                (Long) raw[2],
+                EntityMatchKind.fromCode((Integer) raw[3]),
+                (Double) raw[4]);
     }
 }

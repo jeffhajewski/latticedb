@@ -1,26 +1,42 @@
-# LatticeDB Java Bindings
+# LatticeDB Java Bindings (`org.latticedb:latticedb`)
 
-Java 21+ bindings for LatticeDB via JNI, mirroring the Go binding's API surface.
+Java 17+ bindings for LatticeDB via a single self-contained Zig-compiled JNI binary (`lattice_jni`), supporting Linux (`x86_64`, `aarch64`), macOS (`x86_64`, `aarch64`), and Windows (`x86_64`, `aarch64`) with zero external native library setup.
 
-## Build & Test
+## Installation (Maven & Gradle)
 
-Prerequisites: JDK 21+, Maven, `zig` (to build `liblattice`), a C compiler (`cc`).
+### Maven (`pom.xml`)
+```xml
+<dependency>
+  <groupId>org.latticedb</groupId>
+  <artifactId>latticedb</artifactId>
+  <version>0.23.0</version>
+</dependency>
+```
+
+### Gradle (`build.gradle.kts`)
+```kotlin
+dependencies {
+    implementation("org.latticedb:latticedb:0.23.0")
+}
+```
+
+Published release JARs bundle prebuilt native binaries for all 6 supported platforms under `/META-INF/native/<os>-<arch>/` and extract them automatically into a content-addressed cache directory on first load.
+
+## Local Build & Test (from repository checkout)
+
+Prerequisites: JDK 17+, Maven, `zig` (`0.16.0`).
 
 ```bash
-# from the repository root: build the native library once
-zig build -Doptimize=ReleaseSafe
+# 1. From the repository root: build the self-contained JNI library
+zig build jni -Doptimize=ReleaseSafe
 
-# build + test the Java bindings (compiles the JNI bridge into target/native)
+# 2. (Optional) Stage the native binary into JAR resources, or let NativeLoader pick up ../../zig-out/lib automatically
+python3 bindings/java/scripts/stage_native.py --current zig-out/lib
+
+# 3. Build and test the Java client
 cd bindings/java
 mvn test
 ```
-
-The build compiles `native/lattice_jni.c` against `zig-out/lib/liblattice.dylib|so`,
-stages both libraries into `target/native`, and tests load them from there
-(override with `-Dlattice.lib.dir=` or `-Dlatticedb.native.dir=`).
-
-The Java binding is not published to Maven Central; build it from source as above.
-CI builds and tests it on Linux and macOS only; it has not been tested on Windows.
 
 ## Usage
 
@@ -73,22 +89,23 @@ mvn -q compile exec:java@run-example -Dexec.args=/tmp/knowledge.db
 
 ## API overview
 
-- `Database`: open/close, serialize/deserialize, online `backup` (`BackupStats`), instant Copy-on-Write `fork`, structural `diffJson`, atomic `mergeFork` (`MergeStats`), observability (`metricsJson`, `metricsPrometheus`, `resetMetrics`, `setSlowQueryThresholdMicros`, `clearSlowQueries`), `personalizedPageRank` / `retrieveContext` (`PprNode`, `ContextResult`), reactive `autoEmbed` (`AutoEmbedder`), `beginRead`/`beginWrite`, `read`/`write` (auto-managed
-  transactions), `query` (packed `LPR1` batch FFI with parallel multi-thread read execution and `EXPLAIN`/`PROFILE`/`rrf()` support), `vectorSearch` plus scoped per-`(label, property)` `createNodeVectorIndex`/`dropNodeVectorIndex`/`hasNodeVectorIndex`, full-text index create/drop/exists for node and
+- `Database`: open/close (`String` or `Path`), serialize/deserialize, online `backup` (`BackupStats`), instant Copy-on-Write `fork`, structural `diffJson`, atomic `mergeFork` (`MergeStats`), observability (`metricsJson`, `metricsPrometheus`, `resetMetrics`, `setSlowQueryThresholdMicros`, `clearSlowQueries`), `personalizedPageRank` / `retrieveContext` v3 (`PprNode`, `ContextResult`, Ebbinghaus recency decay, importance weighting, local GGUF embed & cross-encoder reranking), 4-tier `resolveEntity` (`ResolveEntityOptions`, `ResolveEntityResult`), incremental directory/codebase/Markdown vault `indexDirectory` (`IndexOptions`, `IndexStats`), reactive `autoEmbed` / `autoEmbedLocal` (`AutoEmbedder`), `beginRead`/`beginWrite`, `read`/`write` (auto-managed
+  transactions), `query` (packed `LPR1` batch FFI with parallel multi-thread read execution, Temporal Cypher `MATCH ... AS OF`, inline `embed()`/`rerank()`, and `EXPLAIN`/`PROFILE`/`rrf()` support), `vectorSearch` plus scoped per-`(label, property)` `createNodeVectorIndex`/`dropNodeVectorIndex`/`hasNodeVectorIndex`, full-text index create/drop/exists for node and
   edge properties, `ftsSearch`/`ftsSearchFuzzy`,
   `getNodesByLabel`, property-index create/drop, durable streams
   (`readStream`, `getLastSequence`, `getStreamOffset`, `changes`), changefeed
   retention (`changefeedStatus`, `trimChangefeed`),
   query-cache stats/clear, `checkpoint`/`setAutoCheckpoint`.
+- `LatticeChatMemory` & `LatticeCLI`: multi-turn graph-backed conversation memory (`addUserMessage`, `addAssistantMessage`, `messages(limit, asOfMs)`, `recall`, `clear`) and embedded `LatticeCLI.run(...)` runner.
 - `ChangefeedWorker`: durable, batch-atomic reactive worker (`ChangefeedWorker.builder(db, consumer, handler)`)
   with declarative `kinds`, `labels`, `edgeTypes`, `properties`, and `ignoreProperties` filtering,
   `OnTrimmedPolicy` (`ERROR` or `RESET`), synchronous `step()`/`drain()`, and daemon-thread `start()`/`stop()`.
 - `Transaction`: node/edge CRUD with properties (nested `List`/`Map` values,
-  `byte[]`, `float[]` supported), labels, vectors (`setVector`, `getVector`,
+  `byte[]`, `float[]` supported), high-throughput `batchInsertNodes` (`NodeSpec`) and `batchInsertEdges` (`EdgeSpec`), 4-tier `resolveEntity`, labels, vectors (`setVector`, `getVector`,
   `removeVector`), equality-index
   lookups, batch vector insert, stream publish/offsets/trim, Cypher queries,
   transaction-scoped search (`queryVector`, `ftsSearch`).
-- `Embedding`: deterministic `hashEmbed` plus native HTTP embedding `Client`
+- `Embedding`: deterministic `hashEmbed`, native local GGUF BERT embeddings & cross-encoder reranking (`localEmbed`, `localEmbedBatch`, `localModelInfo`, `localRerank`, `LocalEmbedder`), plus native HTTP embedding `Client`
   (Ollama/OpenAI wire formats).
 - Errors: unchecked `LatticeException` (with `ErrorCode`) and `QueryException`
   carrying stage/diagnostic-code/location diagnostics.

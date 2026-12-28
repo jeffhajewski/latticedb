@@ -42,6 +42,18 @@ public final class Database implements AutoCloseable {
         return open(path, OpenOptions.defaults());
     }
 
+    /** Opens (or creates) a database file at {@code path} with default options. */
+    public static Database open(Path path) {
+        Objects.requireNonNull(path, "path");
+        return open(path.toString(), OpenOptions.defaults());
+    }
+
+    /** Opens (or creates) a database file at {@code path}. */
+    public static Database open(Path path, OpenOptions options) {
+        Objects.requireNonNull(path, "path");
+        return open(path.toString(), options);
+    }
+
     public static Database open(String path, OpenOptions options) {
         long handle = Native.open(path, options.create(), options.readOnly(),
                 options.cacheSizeMB(), options.pageSize(), options.enableVectors(),
@@ -665,6 +677,12 @@ public final class Database implements AutoCloseable {
         return AutoEmbedder.builder(this, label, sourceProperty, dimensions);
     }
 
+    /** Starts building a declarative {@link AutoEmbedder} pipeline backed by a local GGUF {@link Embedding.LocalEmbedder}. */
+    public AutoEmbedder.Builder autoEmbedLocal(String label, String sourceProperty,
+                                               Embedding.LocalEmbedder localEmbedder) {
+        return AutoEmbedder.builderLocal(this, label, sourceProperty, localEmbedder);
+    }
+
     /* ------------------------------------------------------------------ */
     /* Personalized PageRank & GraphRAG Context Retrieval                  */
     /* ------------------------------------------------------------------ */
@@ -686,6 +704,9 @@ public final class Database implements AutoCloseable {
     public ContextResult retrieveContext(ContextOptions options) {
         ContextOptions opts = options != null ? options : new ContextOptions();
         Long asOf = opts.asOfMs();
+        Long refTime = opts.referenceTimeMs();
+        boolean useLocal = opts.useLocalEmbed() || (opts.embedModel() != null && !opts.embedModel().isEmpty());
+        boolean useRerank = opts.useLocalRerank() || (opts.rerankModel() != null && !opts.rerankModel().isEmpty());
         Object[] raw = Native.retrieveContext(
                 handle(),
                 opts.query(),
@@ -704,8 +725,77 @@ public final class Database implements AutoCloseable {
                 opts.penalizeHubs(),
                 opts.activeOnly(),
                 asOf != null,
-                asOf != null ? asOf : 0L);
+                asOf != null ? asOf : 0L,
+                opts.recencyHalfLifeMs(),
+                refTime != null,
+                refTime != null ? refTime : 0L,
+                opts.recencyProperty(),
+                opts.importanceProperty(),
+                opts.importanceWeight(),
+                useLocal,
+                opts.embedModel(),
+                useRerank,
+                opts.rerankModel(),
+                opts.rerankProperty());
         return ContextResult.fromNative(raw);
+    }
+
+    /**
+     * Resolves an entity surface form across exact/folded, alias, fuzzy, and semantic vector tiers,
+     * opening a write or read transaction automatically based on {@code options}.
+     */
+    public ResolveEntityResult resolveEntity(String label, String name) {
+        return resolveEntity(label, name, null);
+    }
+
+    public ResolveEntityResult resolveEntity(String label, String name, ResolveEntityOptions options) {
+        ResolveEntityOptions opts = options != null ? options : ResolveEntityOptions.defaults();
+        boolean shouldMutate = (opts.createIfMissing() == null || opts.createIfMissing())
+                || (opts.recordAlias() == null || opts.recordAlias());
+        if (shouldMutate) {
+            return write(tx -> tx.resolveEntity(label, name, opts));
+        }
+        return read(tx -> tx.resolveEntity(label, name, opts));
+    }
+
+    /**
+     * Incrementally indexes a local directory, codebase, or Markdown/Obsidian vault into a knowledge graph
+     * ({@code :Document}, {@code :Section}, {@code :Symbol}, {@code :HAS_SECTION}, {@code :NEXT_SECTION},
+     * {@code :LINKS_TO}, {@code :DEFINES}, {@code :DEFINED_IN}, {@code :IMPORTS}, {@code :MENTIONS})
+     * with O(1) SHA-256 unchanged-file skipping.
+     */
+    public IndexStats indexDirectory(String directoryPath) {
+        return indexDirectory(directoryPath, null);
+    }
+
+    public IndexStats indexDirectory(Path directoryPath) {
+        Objects.requireNonNull(directoryPath, "directoryPath");
+        return indexDirectory(directoryPath.toString(), null);
+    }
+
+    public IndexStats indexDirectory(Path directoryPath, IndexOptions options) {
+        Objects.requireNonNull(directoryPath, "directoryPath");
+        return indexDirectory(directoryPath.toString(), options);
+    }
+
+    public IndexStats indexDirectory(String directoryPath, IndexOptions options) {
+        if (directoryPath == null || directoryPath.isEmpty()) {
+            throw new LatticeException(ErrorCode.INVALID_ARG, "directoryPath must not be null or empty");
+        }
+        IndexOptions opts = options != null ? options : IndexOptions.defaults();
+        boolean useLocal = opts.useLocalEmbed() || (opts.embedModel() != null && !opts.embedModel().isEmpty());
+        long[] s = Native.indexDirectory(
+                handle(),
+                directoryPath,
+                Math.max(0L, opts.maxFileBytes()),
+                Math.max(0L, opts.chunkMaxChars()),
+                opts.embedModel(),
+                Math.max(0, opts.hashEmbedDimensions()),
+                !opts.pruneDeleted(),
+                !opts.respectGitignore(),
+                opts.useHashEmbed(),
+                useLocal);
+        return new IndexStats(s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10]);
     }
 
     static List<PprNode> zipPprResults(Object[] raw) {

@@ -274,12 +274,59 @@ final class Native {
             String ftsLabel, String ftsProperty, String vectorLabel, String vectorProperty,
             boolean useHashEmbed, double damping, double epsilon,
             int maxHops, int maxNodes, int maxTokens, boolean penalizeHubs,
-            boolean activeOnly, boolean hasAsOfMs, long asOfMs);
+            boolean activeOnly, boolean hasAsOfMs, long asOfMs,
+            long recencyHalfLifeMs, boolean hasReferenceTimeMs, long referenceTimeMs,
+            String recencyProperty, String importanceProperty, double importanceWeight,
+            boolean useLocalEmbed, String embedModel,
+            boolean useLocalRerank, String rerankModel, String rerankProperty);
 
     static native Object[] retrieveContextTxn(
             long txn, String query, float[] queryVector, long[] seeds,
             String ftsLabel, String ftsProperty, String vectorLabel, String vectorProperty,
             boolean useHashEmbed, double damping, double epsilon,
             int maxHops, int maxNodes, int maxTokens, boolean penalizeHubs,
-            boolean activeOnly, boolean hasAsOfMs, long asOfMs);
+            boolean activeOnly, boolean hasAsOfMs, long asOfMs,
+            long recencyHalfLifeMs, boolean hasReferenceTimeMs, long referenceTimeMs,
+            String recencyProperty, String importanceProperty, double importanceWeight,
+            boolean useLocalEmbed, String embedModel,
+            boolean useLocalRerank, String rerankModel, String rerankProperty);
+
+    /* Native GGUF local embeddings & cross-encoder reranking */
+    static native float[] localEmbed(String text, String model);
+
+    /** Returns Object[2]: float[] flatVectors, Integer dimensions. */
+    static native Object[] localEmbedBatch(String[] texts, String model);
+
+    /** Returns Object[3]: Integer dimensions, String backend, String path. */
+    static native Object[] localEmbedInfo(String model, boolean pullIfMissing);
+
+    static native float[] localRerank(String query, String[] documents, String model);
+
+    /* High-throughput batched node & edge writes */
+    static native long[] batchInsertNodes(long txn, String[][] labels,
+                                          String[][] propKeys, Object[][] propValues);
+
+    static native long[] batchInsertEdges(long txn, long[] sources, long[] targets,
+                                          String[] types, String[][] propKeys, Object[][] propValues);
+
+    /* 4-tier native entity resolution */
+    /** Returns Object[5]: Boolean found, Boolean created, Long nodeId, Integer matchKind, Double confidence. */
+    static native Object[] resolveEntity(
+            long txn, String label, String name,
+            String nameProperty, String aliasesProperty, String vectorProperty,
+            float[] queryVector, int maxEditDistance, float maxVectorDistance,
+            boolean disableFuzzy, boolean useHashEmbed,
+            boolean createIfMissing, boolean recordAlias);
+
+    /* Incremental directory / codebase / Markdown vault graph indexer */
+    /** Returns long[11]: scanned, added, updated, unchanged, deleted, skipped, sections, symbols, links, embeddings, durationNs. */
+    static native long[] indexDirectory(
+            long db, String dirPath,
+            long maxFileBytes, long chunkMaxChars,
+            String embedModel, int hashEmbedDims,
+            boolean disablePruneDeleted, boolean disableGitignore,
+            boolean useHashEmbed, boolean useLocalEmbed);
+
+    /* Embedded CLI entrypoint */
+    static native int cliRun(String[] argv);
 }

@@ -55,7 +55,7 @@ jobs:
       - name: Compile benchmarks
         run: zig build benchmark-build
 
-      - name: Build shared library
+      - name: Build shared and JNI libraries
         run: |
           case "${{ matrix.os }}-$(uname -m)" in
             ubuntu-latest-x86_64) target="x86_64-linux-gnu" ;;
@@ -67,6 +67,7 @@ jobs:
               ;;
           esac
           zig build shared -Dtarget="$target" -Doptimize=ReleaseSafe
+          zig build jni -Dtarget="$target" -Doptimize=ReleaseSafe
 
       - name: Upload shared library
         uses: actions/upload-artifact@v4
@@ -122,14 +123,18 @@ jobs:
       - name: Run deterministic fuzz corpus
         run: zig build fuzz -Dtarget=x86_64-windows-gnu
 
-      - name: Build shared library
-        run: zig build shared -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe
+      - name: Build shared and JNI libraries
+        run: |
+          zig build shared -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe
+          zig build jni -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseSafe
 
-      - name: Put the DLL beside the import library
+      - name: Put the DLLs beside the import libraries
         shell: bash
-        # Windows leaves only lattice.lib under lib/ and puts the DLL with the
+        # Windows leaves only *.lib under lib/ and puts the DLLs with the
         # executables. Everything that consumes this artifact looks in lib/.
-        run: cp zig-out/bin/lattice.dll zig-out/lib/
+        run: |
+          cp zig-out/bin/lattice.dll zig-out/lib/
+          cp zig-out/bin/lattice_jni.dll zig-out/lib/
 
       - name: Upload shared library
         uses: actions/upload-artifact@v4
@@ -285,38 +290,45 @@ jobs:
         run: go test -tags repolocal ./...
 
   # ============================================
-  # Java tests
+  # Java tests (Linux, macOS, and Windows)
   # ============================================
   java-test:
     name: Java Tests
-    needs: zig-build
+    needs: [zig-build, zig-build-windows]
     if: ${{ !cancelled() }} # see python-test
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15]
+        os: [ubuntu-latest, macos-15, windows-latest]
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download shared library
+      - name: Download shared and JNI libraries
         uses: actions/download-artifact@v4
         with:
           name: shared-lib-${{ matrix.os }}
           path: zig-out/lib
 
+      - name: Stage bundled JNI library into JAR resources
+        shell: bash
+        run: |
+          if python3 --version >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          "$PY" bindings/java/scripts/stage_native.py --current zig-out/lib
+          rm -rf zig-out
+
       - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '21'
+          java-version: '17'
           cache: maven
           cache-dependency-path: bindings/java/pom.xml
 
-      - name: Run tests
+      - name: Package and run tests
         working-directory: bindings/java
-        run: mvn --batch-mode clean test
+        run: mvn --batch-mode clean package test
 
   # ============================================
   # Go installed workflow smoke test

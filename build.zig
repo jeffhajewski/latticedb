@@ -65,6 +65,33 @@ pub fn build(b: *std.Build) void {
         .linkage = .dynamic,
     });
 
+    // Self-contained JNI shared library (embeds core Zig engine + lattice_jni.c
+    // into a single native binary per OS/arch for zero-config Maven/Gradle JARs)
+    const jni_lib_module = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = shared_target,
+        .optimize = optimize,
+    });
+    jni_lib_module.addImport("lattice", jni_lib_module);
+    jni_lib_module.addImport("compat", compat_module);
+    jni_lib_module.link_libc = true;
+    jni_lib_module.addIncludePath(b.path("include"));
+    jni_lib_module.addIncludePath(b.path("bindings/java/native/include"));
+    jni_lib_module.addCSourceFile(.{
+        .file = b.path("bindings/java/native/lattice_jni.c"),
+        .flags = &.{ "-std=c11", "-O2", "-Wall" },
+    });
+    if (optimize != .Debug) {
+        jni_lib_module.strip = true;
+    }
+    linkPlatformAccel(jni_lib_module);
+
+    const jni_lib = b.addLibrary(.{
+        .name = "lattice_jni",
+        .root_module = jni_lib_module,
+        .linkage = .dynamic,
+    });
+
     // CLI module - thin executable wrapper calling lattice.cli.runWithInit
     const cli_module = b.createModule(.{
         .root_source_file = b.path("src/cli/entry.zig"),
@@ -124,7 +151,7 @@ pub fn build(b: *std.Build) void {
 
     // ReleaseSmall: strip symbols, disable unwind tables, omit frame pointers
     if (optimize == .ReleaseSmall) {
-        for ([_]*std.Build.Module{ lib_module, shared_lib_module, cli_module }) |mod| {
+        for ([_]*std.Build.Module{ lib_module, shared_lib_module, jni_lib_module, cli_module }) |mod| {
             mod.strip = true;
             mod.unwind_tables = .none;
             mod.omit_frame_pointer = true;
@@ -172,6 +199,10 @@ pub fn build(b: *std.Build) void {
     shared_step.dependOn(&install_shared.step);
     shared_step.dependOn(&install_header.step);
     shared_step.dependOn(&install_pkg_config.step);
+
+    const jni_step = b.step("jni", "Build self-contained JNI shared library (for Java bindings)");
+    const install_jni = b.addInstallArtifact(jni_lib, .{});
+    jni_step.dependOn(&install_jni.step);
 
     const cli_step = b.step("cli", "Build CLI executable only");
     const install_cli = b.addInstallArtifact(cli, .{});

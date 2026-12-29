@@ -811,6 +811,53 @@ Java_io_latticedb_Native_open(JNIEnv *env, jclass cls, jstring path,
     return (jlong)(uintptr_t)db;
 }
 
+JNIEXPORT jlong JNICALL
+Java_io_latticedb_Native_openEncrypted(JNIEnv *env, jclass cls, jstring path,
+        jstring encryption_key, jboolean create, jboolean read_only,
+        jint cache_size_mb, jint page_size, jboolean enable_vector,
+        jint vector_dimensions, jboolean enable_wal,
+        jboolean enable_adjacency_cache, jboolean lock, jint sync_mode,
+        jint full_fsync, jint vector_metric, jint vector_m,
+        jint vector_ef_construction, jint changefeed_retention,
+        jlong changefeed_retention_value) {
+    init_cache(env);
+    (void)cls;
+    if (encryption_key == NULL) {
+        throw_lattice(env, LATTICE_ERROR_INVALID_ARG);
+        return 0;
+    }
+    lattice_open_options_v5 opts;
+    if (!fill_open_options_v5(env, &opts, create, read_only, cache_size_mb,
+            page_size, enable_vector, vector_dimensions, enable_wal,
+            enable_adjacency_cache, lock, sync_mode, full_fsync, vector_metric,
+            vector_m, vector_ef_construction, changefeed_retention,
+            changefeed_retention_value)) {
+        return 0;
+    }
+
+    size_t path_len = 0;
+    char *path_buf = jstring_to_utf8(env, path, &path_len);
+    if (path_buf == NULL && (*env)->ExceptionCheck(env)) return 0;
+
+    size_t key_len = 0;
+    char *key_buf = jstring_to_utf8(env, encryption_key, &key_len);
+    if (key_buf == NULL && (*env)->ExceptionCheck(env)) {
+        free(path_buf);
+        return 0;
+    }
+
+    lattice_database *db = NULL;
+    lattice_error rc = lattice_open_encrypted(
+        path_buf, (const uint8_t *)key_buf, key_len, &opts, &db);
+    if (key_buf != NULL && key_len > 0) {
+        memset(key_buf, 0, key_len);
+    }
+    free(key_buf);
+    free(path_buf);
+    if (!check(env, rc)) return 0;
+    return (jlong)(uintptr_t)db;
+}
+
 JNIEXPORT jbyteArray JNICALL
 Java_io_latticedb_Native_serialize(JNIEnv *env, jclass cls, jlong db_handle) {
     init_cache(env);
@@ -1251,6 +1298,21 @@ Java_io_latticedb_Native_nodeRemoveVector(JNIEnv *env, jclass cls, jlong txn_han
         (lattice_node_id)node_id, key_buf);
     free(key_buf);
     check(env, rc);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_io_latticedb_Native_nodeHasVector(JNIEnv *env, jclass cls, jlong txn_handle,
+                                       jlong node_id, jstring key) {
+    init_cache(env);
+    (void)cls;
+    char *key_buf = key ? jstring_to_utf8(env, key, &(size_t){0}) : NULL;
+    if ((*env)->ExceptionCheck(env)) return JNI_FALSE;
+    bool has_vec = false;
+    lattice_error rc = lattice_node_has_vector((lattice_txn *)(uintptr_t)txn_handle,
+        (lattice_node_id)node_id, key_buf, &has_vec);
+    free(key_buf);
+    if (!check(env, rc)) return JNI_FALSE;
+    return has_vec ? JNI_TRUE : JNI_FALSE;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1805,6 +1867,124 @@ Java_io_latticedb_Native_vectorSearchIndexTxn(JNIEnv *env, jclass cls, jlong txn
     return search_scoped_vectors(env, 0, txn_handle, 1, label, property, vector, k, ef_search);
 }
 
+static jobject search_filtered_vectors(JNIEnv *env, jlong db_handle, jlong txn_handle,
+                                       jint use_txn, jstring label, jstring vector_property,
+                                       jfloatArray vector, jint k, jint ef_search,
+                                       jstring filter_property, jobject filter_value) {
+    if (k < 0 || ef_search < 0 || ef_search > 65535) {
+        throw_lattice(env, LATTICE_ERROR_INVALID_ARG);
+        return NULL;
+    }
+    size_t l_len = 0, vp_len = 0, fp_len = 0;
+    char *l = NULL, *vp = NULL, *fp = NULL;
+    float *copy = NULL;
+    lattice_value fval = {0};
+
+    if (label != NULL) {
+        l = jstring_to_utf8(env, label, &l_len);
+        if ((*env)->ExceptionCheck(env)) goto fail_sfv;
+    }
+    if (vector_property != NULL) {
+        vp = jstring_to_utf8(env, vector_property, &vp_len);
+        if ((*env)->ExceptionCheck(env)) goto fail_sfv;
+    }
+    if (filter_property != NULL) {
+        fp = jstring_to_utf8(env, filter_property, &fp_len);
+        if ((*env)->ExceptionCheck(env)) goto fail_sfv;
+    }
+    if (!fill_value(env, &fval, filter_value)) {
+        goto fail_sfv;
+    }
+
+    jsize dims = vector ? (*env)->GetArrayLength(env, vector) : 0;
+    if (dims > 0) {
+        copy = (float *)malloc(sizeof(float) * (size_t)dims);
+        if (copy == NULL) {
+            throw_lattice(env, LATTICE_ERROR_OUT_OF_MEMORY);
+            goto fail_sfv;
+        }
+        (*env)->GetFloatArrayRegion(env, vector, 0, dims, copy);
+    }
+
+    const char *label_arg = (l != NULL && l_len > 0) ? l : NULL;
+    const char *vprop_arg = (vp != NULL && vp_len > 0) ? vp : NULL;
+
+    lattice_vector_result *res = NULL;
+    lattice_error rc;
+    if (use_txn) {
+        rc = lattice_vector_search_filtered_txn((lattice_txn *)(uintptr_t)txn_handle,
+            label_arg, vprop_arg, copy, (uint32_t)dims, (uint32_t)k, (uint16_t)ef_search,
+            fp, &fval, &res);
+    } else {
+        rc = lattice_vector_search_filtered((lattice_database *)(uintptr_t)db_handle,
+            label_arg, vprop_arg, copy, (uint32_t)dims, (uint32_t)k, (uint16_t)ef_search,
+            fp, &fval, &res);
+    }
+    release_value_tree(&fval);
+    free(l); free(vp); free(fp); free(copy);
+    if (!check(env, rc)) return NULL;
+
+    uint32_t n = res ? lattice_vector_result_count(res) : 0;
+    jlong *ids = (jlong *)malloc(sizeof(jlong) * (n > 0 ? n : 1));
+    float *dists = (float *)malloc(sizeof(float) * (n > 0 ? n : 1));
+    if (ids == NULL || dists == NULL) {
+        free(ids); free(dists); lattice_vector_result_free(res);
+        throw_lattice(env, LATTICE_ERROR_OUT_OF_MEMORY);
+        return NULL;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        lattice_node_id id = 0;
+        float d = 0.0f;
+        lattice_vector_result_get(res, i, &id, &d);
+        ids[i] = (jlong)id;
+        dists[i] = d;
+    }
+    lattice_vector_result_free(res);
+
+    jlongArray idsArr = (*env)->NewLongArray(env, (jsize)n);
+    jfloatArray distsArr = (*env)->NewFloatArray(env, (jsize)n);
+    if (idsArr == NULL || distsArr == NULL) {
+        free(ids); free(dists);
+        throw_lattice(env, LATTICE_ERROR_OUT_OF_MEMORY);
+        return NULL;
+    }
+    if (n > 0) {
+        (*env)->SetLongArrayRegion(env, idsArr, 0, (jsize)n, ids);
+        (*env)->SetFloatArrayRegion(env, distsArr, 0, (jsize)n, dists);
+    }
+    free(ids); free(dists);
+    jobjectArray out = (*env)->NewObjectArray(env, 2, CLS_OBJECT, NULL);
+    if (out == NULL) return NULL;
+    (*env)->SetObjectArrayElement(env, out, 0, idsArr);
+    (*env)->SetObjectArrayElement(env, out, 1, distsArr);
+    return out;
+
+fail_sfv:
+    release_value_tree(&fval);
+    free(l); free(vp); free(fp); free(copy);
+    return NULL;
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_io_latticedb_Native_vectorSearchFiltered(
+        JNIEnv *env, jclass cls, jlong db_handle,
+        jstring label, jstring vector_property, jfloatArray vector,
+        jint k, jint ef_search, jstring filter_property, jobject filter_value) {
+    init_cache(env); (void)cls;
+    return search_filtered_vectors(env, db_handle, 0, 0, label, vector_property,
+        vector, k, ef_search, filter_property, filter_value);
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_io_latticedb_Native_vectorSearchFilteredTxn(
+        JNIEnv *env, jclass cls, jlong txn_handle,
+        jstring label, jstring vector_property, jfloatArray vector,
+        jint k, jint ef_search, jstring filter_property, jobject filter_value) {
+    init_cache(env); (void)cls;
+    return search_filtered_vectors(env, 0, txn_handle, 1, label, vector_property,
+        vector, k, ef_search, filter_property, filter_value);
+}
+
 /* ------------------------------------------------------------------ */
 /* Full-text search                                                    */
 /* ------------------------------------------------------------------ */
@@ -2021,6 +2201,104 @@ Java_io_latticedb_Native_ftsSearchFuzzyTxn(JNIEnv *env, jclass cls, jlong txn_ha
     init_cache(env); (void)cls;
     return fts_search(env, 0, txn_handle, 1, label, property, query, limit, 1,
                       max_distance, min_term_length);
+}
+
+static jobject fts_search_filtered(JNIEnv *env, jlong db_handle, jlong txn_handle, jint use_txn,
+                                   jstring label, jstring property,
+                                   jstring query, jint limit,
+                                   jstring filter_property, jobject filter_value) {
+    if (limit < 0) {
+        throw_lattice(env, LATTICE_ERROR_INVALID_ARG);
+        return NULL;
+    }
+    size_t dummy = 0;
+    char *l = NULL, *pr = NULL, *q = NULL, *fp = NULL;
+    lattice_value fval = {0};
+
+    l = label ? jstring_to_utf8(env, label, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) goto fail_fsf;
+    pr = property ? jstring_to_utf8(env, property, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) goto fail_fsf;
+    q = query ? jstring_to_utf8(env, query, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) goto fail_fsf;
+    fp = filter_property ? jstring_to_utf8(env, filter_property, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) goto fail_fsf;
+    if (!fill_value(env, &fval, filter_value)) {
+        goto fail_fsf;
+    }
+
+    lattice_fts_result *res = NULL;
+    lattice_error rc;
+    if (use_txn) {
+        rc = lattice_fts_search_filtered_txn((lattice_txn *)(uintptr_t)txn_handle,
+            l, pr, q, (uint32_t)limit, fp, &fval, &res);
+    } else {
+        rc = lattice_fts_search_filtered((lattice_database *)(uintptr_t)db_handle,
+            l, pr, q, (uint32_t)limit, fp, &fval, &res);
+    }
+    release_value_tree(&fval);
+    free(l); free(pr); free(q); free(fp);
+    if (!check(env, rc)) return NULL;
+
+    uint32_t n = res ? lattice_fts_result_count(res) : 0;
+    jlong *ids = (jlong *)malloc(sizeof(jlong) * (n > 0 ? n : 1));
+    float *scores = (float *)malloc(sizeof(float) * (n > 0 ? n : 1));
+    if (ids == NULL || scores == NULL) {
+        free(ids); free(scores); lattice_fts_result_free(res);
+        throw_lattice(env, LATTICE_ERROR_OUT_OF_MEMORY);
+        return NULL;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        lattice_node_id id = 0;
+        float score = 0.0f;
+        lattice_fts_result_get(res, i, &id, &score);
+        ids[i] = (jlong)id;
+        scores[i] = score;
+    }
+    lattice_fts_result_free(res);
+
+    jlongArray idsArr = (*env)->NewLongArray(env, (jsize)n);
+    jfloatArray scoresArr = (*env)->NewFloatArray(env, (jsize)n);
+    if (idsArr == NULL || scoresArr == NULL) {
+        free(ids); free(scores);
+        throw_lattice(env, LATTICE_ERROR_OUT_OF_MEMORY);
+        return NULL;
+    }
+    if (n > 0) {
+        (*env)->SetLongArrayRegion(env, idsArr, 0, (jsize)n, ids);
+        (*env)->SetFloatArrayRegion(env, scoresArr, 0, (jsize)n, scores);
+    }
+    free(ids); free(scores);
+    jobjectArray out = (*env)->NewObjectArray(env, 2, CLS_OBJECT, NULL);
+    if (out == NULL) return NULL;
+    (*env)->SetObjectArrayElement(env, out, 0, idsArr);
+    (*env)->SetObjectArrayElement(env, out, 1, scoresArr);
+    return out;
+
+fail_fsf:
+    release_value_tree(&fval);
+    free(l); free(pr); free(q); free(fp);
+    return NULL;
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_io_latticedb_Native_ftsSearchFiltered(
+        JNIEnv *env, jclass cls, jlong db_handle,
+        jstring label, jstring property, jstring query, jint limit,
+        jstring filter_property, jobject filter_value) {
+    init_cache(env); (void)cls;
+    return fts_search_filtered(env, db_handle, 0, 0, label, property, query, limit,
+                               filter_property, filter_value);
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_io_latticedb_Native_ftsSearchFilteredTxn(
+        JNIEnv *env, jclass cls, jlong txn_handle,
+        jstring label, jstring property, jstring query, jint limit,
+        jstring filter_property, jobject filter_value) {
+    init_cache(env); (void)cls;
+    return fts_search_filtered(env, 0, txn_handle, 1, label, property, query, limit,
+                               filter_property, filter_value);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2859,10 +3137,15 @@ static jobjectArray run_retrieve_context(
         jlong recency_half_life_ms, jboolean has_reference_time_ms, jlong reference_time_ms,
         jstring recency_prop, jstring importance_prop, jdouble importance_weight,
         jboolean use_local_embed, jstring embed_model,
-        jboolean use_local_rerank, jstring rerank_model, jstring rerank_prop) {
+        jboolean use_local_rerank, jstring rerank_model, jstring rerank_prop,
+        jboolean has_window_start, jlong window_start_ms,
+        jboolean has_window_end, jlong window_end_ms, jboolean window_strict,
+        jstring filter_prop, jobject filter_val) {
     size_t q_len = 0, dummy = 0;
     char *q_c = NULL, *fl_c = NULL, *fp_c = NULL, *vl_c = NULL, *vp_c = NULL;
     char *rp_c = NULL, *ip_c = NULL, *em_c = NULL, *rm_c = NULL, *rprop_c = NULL;
+    char *fprop_c = NULL;
+    lattice_value fval_c = {0};
     float *vec_c = NULL;
     lattice_node_id *seeds_c = NULL;
 
@@ -2886,6 +3169,11 @@ static jobjectArray run_retrieve_context(
     if ((*env)->ExceptionCheck(env)) goto fail_early;
     rprop_c = rerank_prop ? jstring_to_utf8(env, rerank_prop, &dummy) : NULL;
     if ((*env)->ExceptionCheck(env)) goto fail_early;
+    fprop_c = filter_prop ? jstring_to_utf8(env, filter_prop, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) goto fail_early;
+    if (fprop_c != NULL && fprop_c[0] != '\0') {
+        if (!fill_value(env, &fval_c, filter_val)) goto fail_early;
+    }
 
     jsize v_dims = query_vec ? (*env)->GetArrayLength(env, query_vec) : 0;
     if (v_dims > 0) {
@@ -2911,9 +3199,9 @@ static jobjectArray run_retrieve_context(
         free(tmp);
     }
 
-    lattice_context_options_v3 opts;
+    lattice_context_options_v4 opts;
     memset(&opts, 0, sizeof(opts));
-    opts.struct_size = sizeof(lattice_context_options_v3);
+    opts.struct_size = sizeof(lattice_context_options_v4);
     opts.query_text = q_c;
     opts.query_text_len = q_len;
     opts.fts_label = fl_c;
@@ -2945,25 +3233,36 @@ static jobjectArray run_retrieve_context(
     opts.use_local_rerank = use_local_rerank ? true : false;
     opts.rerank_model = rm_c;
     opts.rerank_property = rprop_c;
+    opts.has_window_start = has_window_start ? true : false;
+    opts.window_start_ms = (int64_t)window_start_ms;
+    opts.has_window_end = has_window_end ? true : false;
+    opts.window_end_ms = (int64_t)window_end_ms;
+    opts.window_strict = window_strict ? true : false;
+    opts.filter_property = fprop_c;
+    opts.filter_value = fval_c;
 
     lattice_context_result *res = NULL;
     lattice_error rc;
     if (is_txn) {
-        rc = lattice_retrieve_context_txn_v3((lattice_txn *)(uintptr_t)handle, &opts, &res);
+        rc = lattice_retrieve_context_txn_v4((lattice_txn *)(uintptr_t)handle, &opts, &res);
     } else {
-        rc = lattice_retrieve_context_v3((lattice_database *)(uintptr_t)handle, &opts, &res);
+        rc = lattice_retrieve_context_v4((lattice_database *)(uintptr_t)handle, &opts, &res);
     }
 
+    release_value_tree(&fval_c);
     free(seeds_c); free(vec_c);
     free(q_c); free(fl_c); free(fp_c); free(vl_c); free(vp_c);
     free(rp_c); free(ip_c); free(em_c); free(rm_c); free(rprop_c);
+    free(fprop_c);
     if (!check(env, rc)) return NULL;
     goto decode_result;
 
 fail_early:
+    release_value_tree(&fval_c);
     free(seeds_c); free(vec_c);
     free(q_c); free(fl_c); free(fp_c); free(vl_c); free(vp_c);
     free(rp_c); free(ip_c); free(em_c); free(rm_c); free(rprop_c);
+    free(fprop_c);
     return NULL;
 
 decode_result:
@@ -3085,14 +3384,19 @@ Java_io_latticedb_Native_retrieveContext(
         jlong recency_half_life_ms, jboolean has_reference_time_ms, jlong reference_time_ms,
         jstring recency_prop, jstring importance_prop, jdouble importance_weight,
         jboolean use_local_embed, jstring embed_model,
-        jboolean use_local_rerank, jstring rerank_model, jstring rerank_prop) {
+        jboolean use_local_rerank, jstring rerank_model, jstring rerank_prop,
+        jboolean has_window_start, jlong window_start_ms,
+        jboolean has_window_end, jlong window_end_ms, jboolean window_strict,
+        jstring filter_prop, jobject filter_val) {
     init_cache(env); (void)cls;
     return run_retrieve_context(env, db_handle, 0, query, query_vec, seeds,
         fts_label, fts_prop, vec_label, vec_prop, use_hash_embed, damping, epsilon,
         max_hops, max_nodes, max_tokens, penalize_hubs, active_only, has_as_of_ms, as_of_ms,
         recency_half_life_ms, has_reference_time_ms, reference_time_ms,
         recency_prop, importance_prop, importance_weight,
-        use_local_embed, embed_model, use_local_rerank, rerank_model, rerank_prop);
+        use_local_embed, embed_model, use_local_rerank, rerank_model, rerank_prop,
+        has_window_start, window_start_ms, has_window_end, window_end_ms, window_strict,
+        filter_prop, filter_val);
 }
 
 JNIEXPORT jobjectArray JNICALL
@@ -3107,14 +3411,19 @@ Java_io_latticedb_Native_retrieveContextTxn(
         jlong recency_half_life_ms, jboolean has_reference_time_ms, jlong reference_time_ms,
         jstring recency_prop, jstring importance_prop, jdouble importance_weight,
         jboolean use_local_embed, jstring embed_model,
-        jboolean use_local_rerank, jstring rerank_model, jstring rerank_prop) {
+        jboolean use_local_rerank, jstring rerank_model, jstring rerank_prop,
+        jboolean has_window_start, jlong window_start_ms,
+        jboolean has_window_end, jlong window_end_ms, jboolean window_strict,
+        jstring filter_prop, jobject filter_val) {
     init_cache(env); (void)cls;
     return run_retrieve_context(env, txn_handle, 1, query, query_vec, seeds,
         fts_label, fts_prop, vec_label, vec_prop, use_hash_embed, damping, epsilon,
         max_hops, max_nodes, max_tokens, penalize_hubs, active_only, has_as_of_ms, as_of_ms,
         recency_half_life_ms, has_reference_time_ms, reference_time_ms,
         recency_prop, importance_prop, importance_weight,
-        use_local_embed, embed_model, use_local_rerank, rerank_model, rerank_prop);
+        use_local_embed, embed_model, use_local_rerank, rerank_model, rerank_prop,
+        has_window_start, window_start_ms, has_window_end, window_end_ms, window_strict,
+        filter_prop, filter_val);
 }
 
 /* ------------------------------------------------------------------ */
@@ -3660,6 +3969,243 @@ Java_io_latticedb_Native_batchInsertEdges(
     }
     free(out_ids);
     return j_out;
+}
+
+/* ------------------------------------------------------------------ */
+/* Keyed Node Upsert, Temporal Edge Assertion & Provenance Closure     */
+/* ------------------------------------------------------------------ */
+
+JNIEXPORT jlongArray JNICALL
+Java_io_latticedb_Native_nodeUpsertByKey(
+        JNIEnv *env, jclass cls, jlong txn_handle,
+        jstring label, jstring key_property, jobject key_value,
+        jobjectArray prop_keys, jobjectArray prop_vals) {
+    init_cache(env); (void)cls;
+    size_t dummy = 0;
+    char *lbl_c = label ? jstring_to_utf8(env, label, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) { free(lbl_c); return NULL; }
+    char *kp_c = key_property ? jstring_to_utf8(env, key_property, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) { free(lbl_c); free(kp_c); return NULL; }
+
+    lattice_value kv_c = {0};
+    if (!fill_value(env, &kv_c, key_value)) {
+        free(lbl_c); free(kp_c);
+        return NULL;
+    }
+
+    lattice_property_entry *entries = NULL;
+    uint32_t prop_count = 0;
+    if (!build_prop_entries(env, prop_keys, prop_vals, &entries, &prop_count)) {
+        release_value_tree(&kv_c);
+        free(lbl_c); free(kp_c);
+        return NULL;
+    }
+
+    lattice_node_id node_id = 0;
+    bool created = false;
+    lattice_error rc = lattice_node_upsert_by_key(
+        (lattice_txn *)(uintptr_t)txn_handle,
+        lbl_c, kp_c, &kv_c, entries, prop_count, &node_id, &created);
+
+    free_prop_entries(entries, prop_count);
+    release_value_tree(&kv_c);
+    free(lbl_c);
+    free(kp_c);
+    if (!check(env, rc)) return NULL;
+
+    jlong vals[2] = { (jlong)node_id, created ? 1 : 0 };
+    jlongArray out = (*env)->NewLongArray(env, 2);
+    if (out != NULL) {
+        (*env)->SetLongArrayRegion(env, out, 0, 2, vals);
+    }
+    return out;
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_io_latticedb_Native_edgeAssertTemporal(
+        JNIEnv *env, jclass cls, jlong txn_handle,
+        jlong source_id, jlong target_id, jstring edge_type, jlong valid_from_ms,
+        jobjectArray prop_keys, jobjectArray prop_vals,
+        jboolean disable_supersede_active, jboolean disable_coalesce_same_target,
+        jstring valid_from_key, jstring valid_to_key) {
+    init_cache(env); (void)cls;
+    size_t dummy = 0;
+    char *et_c = NULL, *vf_c = NULL, *vt_c = NULL;
+    lattice_property_entry *entries = NULL;
+    uint32_t prop_count = 0;
+
+    et_c = edge_type ? jstring_to_utf8(env, edge_type, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) goto fail_eat;
+    vf_c = valid_from_key ? jstring_to_utf8(env, valid_from_key, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) goto fail_eat;
+    vt_c = valid_to_key ? jstring_to_utf8(env, valid_to_key, &dummy) : NULL;
+    if ((*env)->ExceptionCheck(env)) goto fail_eat;
+
+    if (!build_prop_entries(env, prop_keys, prop_vals, &entries, &prop_count)) {
+        goto fail_eat;
+    }
+
+    lattice_temporal_edge_options opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.struct_size = sizeof(lattice_temporal_edge_options);
+    opts.source_id = (lattice_node_id)source_id;
+    opts.target_id = (lattice_node_id)target_id;
+    opts.edge_type = et_c;
+    opts.valid_from_ms = (int64_t)valid_from_ms;
+    opts.properties = entries;
+    opts.property_count = prop_count;
+    opts.disable_supersede_active = disable_supersede_active ? true : false;
+    opts.disable_coalesce_same_target = disable_coalesce_same_target ? true : false;
+    opts.valid_from_key = vf_c;
+    opts.valid_to_key = vt_c;
+
+    lattice_edge_id edge_id = 0;
+    uint32_t superseded_count = 0;
+    lattice_error rc = lattice_edge_assert_temporal(
+        (lattice_txn *)(uintptr_t)txn_handle, &opts, &edge_id, &superseded_count);
+
+    free_prop_entries(entries, prop_count);
+    free(et_c); free(vf_c); free(vt_c);
+    if (!check(env, rc)) return NULL;
+
+    jlong vals[2] = { (jlong)edge_id, (jlong)superseded_count };
+    jlongArray out = (*env)->NewLongArray(env, 2);
+    if (out != NULL) {
+        (*env)->SetLongArrayRegion(env, out, 0, 2, vals);
+    }
+    return out;
+
+fail_eat:
+    free_prop_entries(entries, prop_count);
+    free(et_c); free(vf_c); free(vt_c);
+    return NULL;
+}
+
+static void free_c_string_array(char **arr, size_t count) {
+    if (arr == NULL) return;
+    for (size_t i = 0; i < count; i++) {
+        free(arr[i]);
+    }
+    free(arr);
+}
+
+static int build_c_string_array(
+        JNIEnv *env, jobjectArray jarr, char ***out_arr, size_t *out_count) {
+    *out_arr = NULL;
+    *out_count = 0;
+    jsize n = jarr ? (*env)->GetArrayLength(env, jarr) : 0;
+    if (n == 0) return 1;
+
+    char **arr = (char **)calloc((size_t)n, sizeof(char *));
+    if (arr == NULL) {
+        throw_lattice(env, LATTICE_ERROR_OUT_OF_MEMORY);
+        return 0;
+    }
+    for (jsize i = 0; i < n; i++) {
+        jstring js = (jstring)(*env)->GetObjectArrayElement(env, jarr, i);
+        if ((*env)->ExceptionCheck(env)) {
+            if (js) (*env)->DeleteLocalRef(env, js);
+            free_c_string_array(arr, (size_t)i);
+            return 0;
+        }
+        if (js == NULL) {
+            free_c_string_array(arr, (size_t)i);
+            throw_lattice(env, LATTICE_ERROR_INVALID_ARG);
+            return 0;
+        }
+        size_t dummy = 0;
+        arr[i] = jstring_to_utf8(env, js, &dummy);
+        (*env)->DeleteLocalRef(env, js);
+        if ((*env)->ExceptionCheck(env) || arr[i] == NULL) {
+            free_c_string_array(arr, (size_t)(i + 1));
+            return 0;
+        }
+    }
+    *out_arr = arr;
+    *out_count = (size_t)n;
+    return 1;
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_io_latticedb_Native_forgetClosure(
+        JNIEnv *env, jclass cls, jlong txn_handle, jlongArray root_ids,
+        jint mode, jobjectArray child_edge_types, jboolean use_custom_child,
+        jobjectArray provenance_edge_types, jboolean use_custom_prov,
+        jstring preserve_property, jobjectArray remove_labels,
+        jboolean has_timestamp_ms, jlong timestamp_ms) {
+    init_cache(env); (void)cls;
+    char **child_c = NULL, **prov_c = NULL, **rem_c = NULL;
+    size_t child_count = 0, prov_count = 0, rem_count = 0;
+    char *pp_c = NULL;
+    lattice_node_id *roots_c = NULL;
+
+    if (!build_c_string_array(env, child_edge_types, &child_c, &child_count)) goto fail_fc;
+    if (!build_c_string_array(env, provenance_edge_types, &prov_c, &prov_count)) goto fail_fc;
+    if (!build_c_string_array(env, remove_labels, &rem_c, &rem_count)) goto fail_fc;
+
+    if (preserve_property != NULL) {
+        size_t dummy = 0;
+        pp_c = jstring_to_utf8(env, preserve_property, &dummy);
+        if ((*env)->ExceptionCheck(env)) goto fail_fc;
+    }
+
+    jsize r_count = root_ids ? (*env)->GetArrayLength(env, root_ids) : 0;
+    if (r_count > 0) {
+        roots_c = (lattice_node_id *)malloc(sizeof(lattice_node_id) * (size_t)r_count);
+        jlong *tmp = (jlong *)malloc(sizeof(jlong) * (size_t)r_count);
+        if (!roots_c || !tmp) {
+            free(tmp);
+            throw_lattice(env, LATTICE_ERROR_OUT_OF_MEMORY);
+            goto fail_fc;
+        }
+        (*env)->GetLongArrayRegion(env, root_ids, 0, r_count, tmp);
+        for (jsize i = 0; i < r_count; i++) roots_c[i] = (lattice_node_id)tmp[i];
+        free(tmp);
+    }
+
+    lattice_forget_closure_options opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.struct_size = sizeof(lattice_forget_closure_options);
+    opts.mode = (lattice_forget_mode)mode;
+    opts.child_edge_types = (const char *const *)child_c;
+    opts.child_edge_type_count = child_count;
+    opts.use_custom_child_edge_types = use_custom_child ? true : false;
+    opts.provenance_edge_types = (const char *const *)prov_c;
+    opts.provenance_edge_type_count = prov_count;
+    opts.use_custom_provenance_edge_types = use_custom_prov ? true : false;
+    opts.preserve_property = pp_c;
+    opts.remove_labels = (const char *const *)rem_c;
+    opts.remove_label_count = rem_count;
+    opts.has_timestamp_ms = has_timestamp_ms ? true : false;
+    opts.timestamp_ms = (int64_t)timestamp_ms;
+
+    uint32_t roots_processed = 0;
+    uint32_t derived_affected = 0;
+    lattice_error rc = lattice_forget_closure(
+        (lattice_txn *)(uintptr_t)txn_handle,
+        roots_c, (size_t)r_count, &opts, &roots_processed, &derived_affected);
+
+    free(roots_c);
+    free(pp_c);
+    free_c_string_array(child_c, child_count);
+    free_c_string_array(prov_c, prov_count);
+    free_c_string_array(rem_c, rem_count);
+    if (!check(env, rc)) return NULL;
+
+    jlong vals[2] = { (jlong)roots_processed, (jlong)derived_affected };
+    jlongArray out = (*env)->NewLongArray(env, 2);
+    if (out != NULL) {
+        (*env)->SetLongArrayRegion(env, out, 0, 2, vals);
+    }
+    return out;
+
+fail_fc:
+    free(roots_c);
+    free(pp_c);
+    free_c_string_array(child_c, child_count);
+    free_c_string_array(prov_c, prov_count);
+    free_c_string_array(rem_c, rem_count);
+    return NULL;
 }
 
 /* ------------------------------------------------------------------ */

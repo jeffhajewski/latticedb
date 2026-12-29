@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 
 /**
@@ -255,6 +256,44 @@ public final class Transaction implements AutoCloseable {
     }
 
     /**
+     * O(1) zero-float-copy check whether {@code nodeId} currently holds a vector
+     * under {@code key} ({@code "embedding"}, {@code ""}, {@code null}, or a
+     * declared scoped vector property name). Throws {@link ErrorCode#NOT_FOUND}
+     * when {@code nodeId} does not exist.
+     */
+    public boolean hasVector(long nodeId, String key) {
+        ensureActive();
+        return Native.nodeHasVector(handle, nodeId, key);
+    }
+
+    /** Convenience overload checking the default {@code "embedding"} vector slot. */
+    public boolean hasVector(long nodeId) {
+        return hasVector(nodeId, "embedding");
+    }
+
+    /**
+     * O(1) idempotent node create-or-update using a required declared
+     * {@code (label, keyProperty)} equality index. A {@code null} value in
+     * {@code properties} removes that property on an existing node.
+     * Throws {@link ErrorCode#UNSUPPORTED} if no {@code (label, keyProperty)}
+     * property index is declared.
+     */
+    public UpsertNodeResult upsertNodeByKey(String label, String keyProperty,
+                                            Object keyValue, Map<String, Object> properties) {
+        ensureWritable();
+        String[][] keysBox = new String[1][];
+        Object[][] valsBox = new Object[1][];
+        extractPropertyEntries(properties, keysBox, valsBox);
+        long[] raw = Native.nodeUpsertByKey(
+                handle, label, keyProperty, keyValue, keysBox[0], valsBox[0]);
+        return new UpsertNodeResult(raw[0], raw[1] != 0);
+    }
+
+    public UpsertNodeResult upsertNodeByKey(String label, String keyProperty, Object keyValue) {
+        return upsertNodeByKey(label, keyProperty, keyValue, null);
+    }
+
+    /**
      * Finds node ids through a required explicit equality index. Throws
      * {@link ErrorCode#UNSUPPORTED} when the index does not exist.
      */
@@ -439,6 +478,106 @@ public final class Transaction implements AutoCloseable {
         return toEdges(Native.edgesScan(handle, edgeType, limit));
     }
 
+    /**
+     * Asserts a temporal relationship with SQL:2011-style functional supersession
+     * and optional same-target coalescing ({@code lattice_edge_assert_temporal}).
+     */
+    public TemporalEdgeResult assertTemporalEdge(TemporalEdgeOptions options) {
+        Objects.requireNonNull(options, "options");
+        ensureWritable();
+        String[][] keysBox = new String[1][];
+        Object[][] valsBox = new Object[1][];
+        extractPropertyEntries(options.properties(), keysBox, valsBox);
+        long[] raw = Native.edgeAssertTemporal(
+                handle,
+                options.sourceId(),
+                options.targetId(),
+                options.edgeType(),
+                options.validFromMs(),
+                keysBox[0],
+                valsBox[0],
+                !options.supersedeActive(),
+                !options.coalesceSameTarget(),
+                options.validFromKey(),
+                options.validToKey());
+        return new TemporalEdgeResult(raw[0], raw[1]);
+    }
+
+    public TemporalEdgeResult assertTemporalEdge(long sourceId, long targetId,
+                                                 String edgeType, long validFromMs) {
+        return assertTemporalEdge(TemporalEdgeOptions.of(sourceId, targetId, edgeType, validFromMs));
+    }
+
+    public TemporalEdgeResult assertTemporalEdge(long sourceId, long targetId,
+                                                 String edgeType, long validFromMs,
+                                                 Map<String, Object> properties) {
+        return assertTemporalEdge(
+                TemporalEdgeOptions.of(sourceId, targetId, edgeType, validFromMs).properties(properties));
+    }
+
+    /**
+     * Invalidates {@code rootNodeIds} and their transitive provenance closure
+     * using {@link ForgetMode#TOMBSTONE}.
+     */
+    public ForgetClosureStats forgetClosure(List<Long> rootNodeIds) {
+        return forgetClosure(rootNodeIds, ForgetClosureOptions.defaults());
+    }
+
+    /**
+     * Invalidates {@code rootNodeIds} and their transitive provenance closure
+     * ({@code lattice_forget_closure}), scrubbing FTS and HNSW vector indexes
+     * with zero leakage.
+     */
+    public ForgetClosureStats forgetClosure(List<Long> rootNodeIds, ForgetClosureOptions options) {
+        ensureWritable();
+        ForgetClosureOptions opts = options != null ? options : ForgetClosureOptions.defaults();
+        long[] roots;
+        if (rootNodeIds == null || rootNodeIds.isEmpty()) {
+            roots = new long[0];
+        } else {
+            roots = new long[rootNodeIds.size()];
+            for (int i = 0; i < rootNodeIds.size(); i++) {
+                roots[i] = Objects.requireNonNull(rootNodeIds.get(i), "rootNodeId");
+            }
+        }
+        List<String> childTypes = opts.childEdgeTypes();
+        List<String> provTypes = opts.provenanceEdgeTypes();
+        List<String> remLabels = opts.removeLabels();
+        Long ts = opts.timestampMs();
+        long[] raw = Native.forgetClosure(
+                handle,
+                roots,
+                opts.mode().code(),
+                childTypes != null ? childTypes.toArray(new String[0]) : null,
+                childTypes != null,
+                provTypes != null ? provTypes.toArray(new String[0]) : null,
+                provTypes != null,
+                opts.preserveProperty(),
+                remLabels != null && !remLabels.isEmpty() ? remLabels.toArray(new String[0]) : null,
+                ts != null,
+                ts != null ? ts : 0L);
+        return new ForgetClosureStats(raw[0], raw[1]);
+    }
+
+    private static void extractPropertyEntries(Map<String, Object> props,
+                                               String[][] keysOut, Object[][] valsOut) {
+        if (props == null || props.isEmpty()) {
+            keysOut[0] = new String[0];
+            valsOut[0] = new Object[0];
+            return;
+        }
+        String[] ks = new String[props.size()];
+        Object[] vs = new Object[props.size()];
+        int i = 0;
+        for (Map.Entry<String, Object> entry : props.entrySet()) {
+            ks[i] = entry.getKey();
+            vs[i] = entry.getValue();
+            i++;
+        }
+        keysOut[0] = ks;
+        valsOut[0] = vs;
+    }
+
     /** A property map as the native side returns it: names to values. */
     @SuppressWarnings("unchecked")
     private static Map<String, Object> properties(Object map) {
@@ -480,6 +619,25 @@ public final class Transaction implements AutoCloseable {
                 Native.vectorSearchIndexTxn(handle, label, property, vector, k, efSearch));
     }
 
+    /**
+     * Pre-filtered HNSW vector similarity search within this transaction's snapshot.
+     * Pass {@code null} or {@code ""} for {@code label} and {@code vectorProperty}
+     * to search the global vector index.
+     */
+    public List<VectorSearchResult> vectorSearchFiltered(
+            String label, String vectorProperty, float[] queryVector,
+            int k, int efSearch, String filterProperty, Object filterValue) {
+        ensureActive();
+        boolean globalVec = (vectorProperty == null || vectorProperty.isEmpty());
+        Object[] out = globalVec
+                ? LatticeException.needingVectorIndex("search vectors", () ->
+                        Native.vectorSearchFilteredTxn(handle, label, vectorProperty, queryVector,
+                                k, efSearch, filterProperty, filterValue))
+                : Native.vectorSearchFilteredTxn(handle, label, vectorProperty, queryVector,
+                        k, efSearch, filterProperty, filterValue);
+        return Database.zipVectorResults(out);
+    }
+
     /** Searches one declared index within this transaction's snapshot. */
     public List<FTSSearchResult> ftsSearch(String label, String property,
                                            String query, FTSSearchOptions opts) {
@@ -502,6 +660,18 @@ public final class Transaction implements AutoCloseable {
                 opts == null ? 10 : opts.limit(),
                 opts == null ? 0 : opts.maxDistance(),
                 opts == null ? 0 : opts.minTermLength());
+        return Database.zipFtsResults(out);
+    }
+
+    /**
+     * Pre-filtered BM25 full-text search within this transaction's snapshot.
+     */
+    public List<FTSSearchResult> ftsSearchFiltered(
+            String label, String property, String query, int limit,
+            String filterProperty, Object filterValue) {
+        ensureActive();
+        Object[] out = Native.ftsSearchFilteredTxn(
+                handle, label, property, query, limit, filterProperty, filterValue);
         return Database.zipFtsResults(out);
     }
 
@@ -584,6 +754,8 @@ public final class Transaction implements AutoCloseable {
         ContextOptions opts = options != null ? options : new ContextOptions();
         Long asOf = opts.asOfMs();
         Long refTime = opts.referenceTimeMs();
+        Long winStart = opts.windowStartMs();
+        Long winEnd = opts.windowEndMs();
         boolean useLocal = opts.useLocalEmbed() || (opts.embedModel() != null && !opts.embedModel().isEmpty());
         boolean useRerank = opts.useLocalRerank() || (opts.rerankModel() != null && !opts.rerankModel().isEmpty());
         Object[] raw = Native.retrieveContextTxn(
@@ -615,7 +787,14 @@ public final class Transaction implements AutoCloseable {
                 opts.embedModel(),
                 useRerank,
                 opts.rerankModel(),
-                opts.rerankProperty());
+                opts.rerankProperty(),
+                winStart != null,
+                winStart != null ? winStart : 0L,
+                winEnd != null,
+                winEnd != null ? winEnd : 0L,
+                opts.windowStrict(),
+                opts.filterProperty(),
+                opts.filterValue());
         return ContextResult.fromNative(raw);
     }
 

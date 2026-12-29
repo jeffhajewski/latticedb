@@ -55,14 +55,34 @@ public final class Database implements AutoCloseable {
     }
 
     public static Database open(String path, OpenOptions options) {
-        long handle = Native.open(path, options.create(), options.readOnly(),
-                options.cacheSizeMB(), options.pageSize(), options.enableVectors(),
-                options.vectorDimensions(), options.enableWal(),
-                options.enableAdjacencyCache(), options.lock(),
-                options.syncModeCode(), options.fullFsyncCode(),
-                options.vectorMetricCode(), options.vectorM(),
-                options.vectorEfConstruction(), options.changefeedRetentionMode(),
-                options.changefeedRetentionValue());
+        Objects.requireNonNull(options, "options");
+        String encKey = options.encryptionKey();
+        if (encKey == null && path != null && !":memory:".equals(path)) {
+            String envKey = System.getenv("LATTICE_ENCRYPTION_KEY");
+            if (envKey != null && !envKey.isEmpty()) {
+                encKey = envKey;
+            }
+        }
+        long handle;
+        if (encKey != null) {
+            handle = Native.openEncrypted(path, encKey, options.create(), options.readOnly(),
+                    options.cacheSizeMB(), options.pageSize(), options.enableVectors(),
+                    options.vectorDimensions(), options.enableWal(),
+                    options.enableAdjacencyCache(), options.lock(),
+                    options.syncModeCode(), options.fullFsyncCode(),
+                    options.vectorMetricCode(), options.vectorM(),
+                    options.vectorEfConstruction(), options.changefeedRetentionMode(),
+                    options.changefeedRetentionValue());
+        } else {
+            handle = Native.open(path, options.create(), options.readOnly(),
+                    options.cacheSizeMB(), options.pageSize(), options.enableVectors(),
+                    options.vectorDimensions(), options.enableWal(),
+                    options.enableAdjacencyCache(), options.lock(),
+                    options.syncModeCode(), options.fullFsyncCode(),
+                    options.vectorMetricCode(), options.vectorM(),
+                    options.vectorEfConstruction(), options.changefeedRetentionMode(),
+                    options.changefeedRetentionValue());
+        }
         return new Database(path, options, handle);
     }
 
@@ -278,6 +298,26 @@ public final class Database implements AutoCloseable {
     }
 
     /**
+     * Pre-filtered HNSW vector similarity search pushing {@code filterProperty == filterValue}
+     * directly into the index search so multi-tenant or scoped queries never suffer top-K
+     * post-filter starvation. Pass {@code null} or {@code ""} for {@code label} and
+     * {@code vectorProperty} to search the global vector index.
+     */
+    public List<VectorSearchResult> vectorSearchFiltered(
+            String label, String vectorProperty, float[] queryVector,
+            int k, int efSearch, String filterProperty, Object filterValue) {
+        long db = handle();
+        boolean globalVec = (vectorProperty == null || vectorProperty.isEmpty());
+        Object[] out = globalVec
+                ? LatticeException.needingVectorIndex("search vectors", () ->
+                        Native.vectorSearchFiltered(db, label, vectorProperty, queryVector,
+                                k, efSearch, filterProperty, filterValue))
+                : Native.vectorSearchFiltered(db, label, vectorProperty, queryVector,
+                        k, efSearch, filterProperty, filterValue);
+        return zipVectorResults(out);
+    }
+
+    /**
      * Declares a full-text index over one label/property pair.
      *
      * <p>The property holds the text. Declaring reads it from every node already
@@ -339,6 +379,18 @@ public final class Database implements AutoCloseable {
         int minTermLength = opts == null ? 0 : opts.minTermLength();
         Object[] out = Native.ftsSearchFuzzy(handle(), label, property, query, limit,
                 maxDistance, minTermLength);
+        return zipFtsResults(out);
+    }
+
+    /**
+     * Pre-filtered BM25 full-text search pushing {@code filterProperty == filterValue}
+     * directly into posting-list Top-K evaluation.
+     */
+    public List<FTSSearchResult> ftsSearchFiltered(
+            String label, String property, String query, int limit,
+            String filterProperty, Object filterValue) {
+        Object[] out = Native.ftsSearchFiltered(
+                handle(), label, property, query, limit, filterProperty, filterValue);
         return zipFtsResults(out);
     }
 
@@ -705,6 +757,8 @@ public final class Database implements AutoCloseable {
         ContextOptions opts = options != null ? options : new ContextOptions();
         Long asOf = opts.asOfMs();
         Long refTime = opts.referenceTimeMs();
+        Long winStart = opts.windowStartMs();
+        Long winEnd = opts.windowEndMs();
         boolean useLocal = opts.useLocalEmbed() || (opts.embedModel() != null && !opts.embedModel().isEmpty());
         boolean useRerank = opts.useLocalRerank() || (opts.rerankModel() != null && !opts.rerankModel().isEmpty());
         Object[] raw = Native.retrieveContext(
@@ -736,7 +790,14 @@ public final class Database implements AutoCloseable {
                 opts.embedModel(),
                 useRerank,
                 opts.rerankModel(),
-                opts.rerankProperty());
+                opts.rerankProperty(),
+                winStart != null,
+                winStart != null ? winStart : 0L,
+                winEnd != null,
+                winEnd != null ? winEnd : 0L,
+                opts.windowStrict(),
+                opts.filterProperty(),
+                opts.filterValue());
         return ContextResult.fromNative(raw);
     }
 

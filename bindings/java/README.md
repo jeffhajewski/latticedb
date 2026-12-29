@@ -158,11 +158,57 @@ try (Database db = Database.open("agent.ltdb", OpenOptions.defaults().create(tru
 }
 ```
 
+### Encrypted Vaults, Temporal Assertions, Provenance Closure & Filtered Search (`0.24.0`)
+
+```java
+try (Database db = Database.open("vault.ltdb",
+        OpenOptions.defaults()
+                .create(true)
+                .encryptionKey("vault-passphrase") // or set LATTICE_ENCRYPTION_KEY
+                .enableVectors(true)
+                .vectorDimensions(128))) {
+
+    db.createNodePropertyIndex("Entity", "slug");
+    db.createNodePropertyIndex("Memory", "tenant_id");
+    db.createNodeFtsIndex("Memory", "text");
+
+    db.write(tx -> {
+        // O(1) keyed node upsert + O(1) zero-copy vector probe
+        UpsertNodeResult alice = tx.upsertNodeByKey("Entity", "slug", "alice", Map.of("name", "Alice"));
+        UpsertNodeResult corp = tx.upsertNodeByKey("Entity", "slug", "acme", Map.of("name", "Acme"));
+        if (!tx.hasVector(alice.nodeId())) {
+            tx.setVector(alice.nodeId(), "embedding", Embedding.hashEmbed("Alice", 128));
+        }
+
+        // SQL:2011 temporal relationship supersession & same-target coalescing
+        tx.assertTemporalEdge(TemporalEdgeOptions.of(alice.nodeId(), corp.nodeId(), "WORKS_AT", 1_700_000_000_000L)
+                .properties(Map.of("role", "Staff Engineer")));
+
+        // Transitive provenance cascade invalidation (TOMBSTONE or HARD_DELETE)
+        ForgetClosureStats forgotten = tx.forgetClosure(List.of(),
+                ForgetClosureOptions.of(ForgetMode.TOMBSTONE).preserveProperty("slug"));
+        return null;
+    });
+
+    // Multi-tenant pre-filtered vector, BM25 FTS, and numeric-window GraphRAG retrieval
+    List<VectorSearchResult> vecHits = db.vectorSearchFiltered(
+            null, null, Embedding.hashEmbed("billing", 128), 5, 64, "tenant_id", "acme");
+    List<FTSSearchResult> ftsHits = db.ftsSearchFiltered(
+            "Memory", "text", "billing", 5, "tenant_id", "acme");
+    ContextResult ctx = db.retrieveContext(new ContextOptions()
+            .query("quarterly billing")
+            .windowStartMs(1_700_000_000_000L)
+            .windowEndMs(1_710_000_000_000L)
+            .windowStrict(true)
+            .filter("tenant_id", "acme"));
+}
+```
+
 ## API overview
 
-- `Database`: open/close (`String` or `Path`), serialize/deserialize, online `backup` (`BackupStats`), instant Copy-on-Write `fork`, structural `diffJson`, atomic `mergeFork` (`MergeStats`), observability (`metricsJson`, `metricsPrometheus`, `resetMetrics`, `setSlowQueryThresholdMicros`, `clearSlowQueries`), `personalizedPageRank` / `retrieveContext` v3 (`PprNode`, `ContextResult`, Ebbinghaus recency decay, importance weighting, local GGUF embed & cross-encoder reranking), 4-tier `resolveEntity` (`ResolveEntityOptions`, `ResolveEntityResult`), incremental directory/codebase/Markdown vault `indexDirectory` (`IndexOptions`, `IndexStats`), reactive `autoEmbed` / `autoEmbedLocal` (`AutoEmbedder`), `beginRead`/`beginWrite`, `read`/`write` (auto-managed
-  transactions), `query` (packed `LPR1` batch FFI with parallel multi-thread read execution, Temporal Cypher `MATCH ... AS OF`, inline `embed()`/`rerank()`, and `EXPLAIN`/`PROFILE`/`rrf()` support), `vectorSearch` plus scoped per-`(label, property)` `createNodeVectorIndex`/`dropNodeVectorIndex`/`hasNodeVectorIndex`, full-text index create/drop/exists for node and
-  edge properties, `ftsSearch`/`ftsSearchFuzzy`,
+- `Database`: open/close (`String` or `Path`, with optional XChaCha20-Poly1305 encrypted-at-rest vaults via `OpenOptions.encryptionKey(...)` or `LATTICE_ENCRYPTION_KEY`), serialize/deserialize, online `backup` (`BackupStats`, preserving encryption with a fresh salt), instant Copy-on-Write `fork`, structural `diffJson`, atomic `mergeFork` (`MergeStats`), observability (`metricsJson`, `metricsPrometheus`, `resetMetrics`, `setSlowQueryThresholdMicros`, `clearSlowQueries`), `personalizedPageRank` / `retrieveContext` v4 (`PprNode`, `ContextResult`, Ebbinghaus recency decay, importance weighting, local GGUF embed & cross-encoder reranking, numeric temporal window `[windowStartMs, windowEndMs]` with `windowStrict`, and `filter(property, value)` multi-tenant pushdown), 4-tier `resolveEntity` (`ResolveEntityOptions`, `ResolveEntityResult`), incremental directory/codebase/Markdown vault `indexDirectory` (`IndexOptions`, `IndexStats`), reactive `autoEmbed` / `autoEmbedLocal` (`AutoEmbedder`), `beginRead`/`beginWrite`, `read`/`write` (auto-managed
+  transactions), `query` (packed `LPR1` batch FFI with parallel multi-thread read execution, Temporal Cypher `MATCH ... AS OF`, CSR graph analytics `CALL algo.pageRank()` / `CALL algo.leiden()` / `CALL algo.louvain()` / `CALL algo.wcc()` / `CALL algo.degree()`, inline `embed()`/`rerank()`, and `EXPLAIN`/`PROFILE`/`rrf()` support), `vectorSearch` and pre-filtered `vectorSearchFiltered` plus scoped per-`(label, property)` `createNodeVectorIndex`/`dropNodeVectorIndex`/`hasNodeVectorIndex`, full-text index create/drop/exists for node and
+  edge properties, `ftsSearch`/`ftsSearchFuzzy`/`ftsSearchFiltered`,
   `getNodesByLabel`, property-index create/drop, durable streams
   (`readStream`, `getLastSequence`, `getStreamOffset`, `changes`), changefeed
   retention (`changefeedStatus`, `trimChangefeed`),
@@ -172,10 +218,10 @@ try (Database db = Database.open("agent.ltdb", OpenOptions.defaults().create(tru
   with declarative `kinds`, `labels`, `edgeTypes`, `properties`, and `ignoreProperties` filtering,
   `OnTrimmedPolicy` (`ERROR` or `RESET`), synchronous `step()`/`drain()`, and daemon-thread `start()`/`stop()`.
 - `Transaction`: node/edge CRUD with properties (nested `List`/`Map` values,
-  `byte[]`, `float[]` supported), high-throughput `batchInsertNodes` (`NodeSpec`) and `batchInsertEdges` (`EdgeSpec`), 4-tier `resolveEntity`, labels, vectors (`setVector`, `getVector`,
-  `removeVector`), equality-index
+  `byte[]`, `float[]` supported), O(1) keyed `upsertNodeByKey` (`UpsertNodeResult`), SQL:2011 temporal `assertTemporalEdge` (`TemporalEdgeOptions`, `TemporalEdgeResult`), transitive provenance `forgetClosure` (`ForgetMode`, `ForgetClosureOptions`, `ForgetClosureStats`), high-throughput `batchInsertNodes` (`NodeSpec`) and `batchInsertEdges` (`EdgeSpec`), 4-tier `resolveEntity`, labels, vectors (`setVector`, `getVector`,
+  `removeVector`, `hasVector`), equality-index
   lookups, batch vector insert, stream publish/offsets/trim, Cypher queries,
-  transaction-scoped search (`queryVector`, `ftsSearch`).
+  transaction-scoped search (`queryVector`, `vectorSearchFiltered`, `ftsSearch`, `ftsSearchFuzzy`, `ftsSearchFiltered`, `retrieveContext`).
 - `Embedding`: deterministic `hashEmbed`, native local GGUF BERT embeddings & cross-encoder reranking (`localEmbed`, `localEmbedBatch`, `localModelInfo`, `localRerank`, `LocalEmbedder`), plus native HTTP embedding `Client`
   (Ollama/OpenAI wire formats).
 - Errors: unchecked `LatticeException` (with `ErrorCode`) and `QueryException`

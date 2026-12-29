@@ -66,6 +66,7 @@ const FtsIndex = fts_index_mod.FtsIndex;
 
 const database_mod = @import("../storage/database.zig");
 const Database = database_mod.Database;
+const community_hierarchy_mod = @import("../graph/community_hierarchy.zig");
 
 // ============================================================================
 // Types
@@ -193,6 +194,7 @@ pub const QueryPlanner = struct {
     /// that has some (`has_subqueries`).
     subquery_plans: std.ArrayList(subquery_ops.SubqueryPlan) = .empty,
     has_subqueries: bool = false,
+    is_explain: bool = false,
     /// Which scan the planner chose for the most recent node pattern.
     ///
     /// An index scan and a label scan return the same rows, so behaviour alone
@@ -336,6 +338,7 @@ pub const QueryPlanner = struct {
         self.query_sorts = hasOrderBy(query.clauses);
         self.subquery_plans = .empty;
         self.has_subqueries = query.subqueries.len > 0;
+        self.is_explain = (query.mode == .explain);
 
         var current_op: ?Operator = if (query.unions.len == 0)
             try self.planClauses(query.clauses)
@@ -537,7 +540,15 @@ pub const QueryPlanner = struct {
                     for (clauses[clause_idx + 1 ..]) |rest| {
                         if (rest != .where) standalone = false;
                     }
-                    current_op = try self.planCall(c, current_op orelse try self.singleRow(), standalone);
+                    const writes_proc = if (procedure_ops.Procedure.find(c.procedure)) |p| p.writesData() else false;
+                    var call_input = current_op orelse try self.singleRow();
+                    if (writes_proc and current_op != null) {
+                        call_input = try self.materializeInput(call_input);
+                    }
+                    current_op = try self.planCall(c, call_input, standalone);
+                    if (writes_proc) {
+                        pending_mutation_horizon = true;
+                    }
                 },
             }
         }
@@ -1198,7 +1209,7 @@ pub const QueryPlanner = struct {
             return "for BM25 full-text search use the @@ operator in WHERE (e.g. MATCH (n:Chunk) WHERE n.text @@ $query RETURN n)";
         }
         if (std.ascii.startsWithIgnoreCase(name, "apoc.") or std.ascii.startsWithIgnoreCase(name, "gds.")) {
-            return "APOC and GDS plugins are not used — built-in graph/RAG procedures are CALL algo.pageRank(), CALL algo.leiden(), CALL algo.louvain(), CALL algo.wcc(), CALL algo.degree(), CALL algo.ppr(), CALL algo.shortestPath(), and CALL db.retrieveContext()";
+            return "APOC and GDS plugins are not used — built-in graph/RAG procedures are CALL algo.pageRank(), CALL algo.leiden(), CALL algo.louvain(), CALL algo.wcc(), CALL algo.degree(), CALL algo.hierarchy.refresh(), CALL algo.hierarchy.dirty(), CALL algo.ppr(), CALL algo.shortestPath(), and CALL db.retrieveContext()";
         }
         return null;
     }
@@ -1209,12 +1220,12 @@ pub const QueryPlanner = struct {
         const procedure = procedure_ops.Procedure.find(call.procedure) orelse {
             if (unknownProcedureHint(call.procedure)) |hint| {
                 self.setPlanDetail(
-                    "Unknown procedure '{s}'; {s}. Built-in procedures: db.labels(), db.relationshipTypes(), db.propertyKeys(), db.indexes(), db.metrics(), db.retrieveContext(), algo.ppr(), algo.shortestPath(), algo.pageRank(), algo.louvain(), algo.leiden(), algo.wcc() and algo.degree()",
+                    "Unknown procedure '{s}'; {s}. Built-in procedures: db.labels(), db.relationshipTypes(), db.propertyKeys(), db.indexes(), db.metrics(), db.retrieveContext(), algo.ppr(), algo.shortestPath(), algo.pageRank(), algo.louvain(), algo.leiden(), algo.wcc(), algo.degree(), algo.hierarchy.refresh() and algo.hierarchy.dirty()",
                     .{ call.procedure, hint },
                 );
             } else {
                 self.setPlanDetail(
-                    "Unknown procedure '{s}'; the procedures are db.labels(), db.relationshipTypes(), db.propertyKeys(), db.indexes(), db.metrics(), db.retrieveContext(), algo.ppr(), algo.shortestPath(), algo.pageRank(), algo.louvain(), algo.leiden(), algo.wcc() and algo.degree()",
+                    "Unknown procedure '{s}'; the procedures are db.labels(), db.relationshipTypes(), db.propertyKeys(), db.indexes(), db.metrics(), db.retrieveContext(), algo.ppr(), algo.shortestPath(), algo.pageRank(), algo.louvain(), algo.leiden(), algo.wcc(), algo.degree(), algo.hierarchy.refresh() and algo.hierarchy.dirty()",
                     .{call.procedure},
                 );
             }
@@ -1298,6 +1309,9 @@ pub const QueryPlanner = struct {
         }
 
         const database = self.storage.database orelse return PlannerError.MissingStorage;
+        if (!self.is_explain and procedure == .hierarchy_refresh) {
+            community_hierarchy_mod.ensureHierarchyIndexes(database) catch {};
+        }
         const op = procedure_ops.ProcedureCall.init(self.allocator, input, procedure, call.arguments, slots, database) catch
             return PlannerError.OutOfMemory;
         return op.operator();
@@ -1317,6 +1331,8 @@ pub const QueryPlanner = struct {
             .louvain, .leiden => "`node`, `nodeId`, `communityId`, `communitySize` and `modularity`",
             .wcc => "`node`, `nodeId`, `componentId` and `componentSize`",
             .degree => "`node`, `nodeId`, `inDegree`, `outDegree` and `degree`",
+            .hierarchy_refresh => "`levelsBuilt`, `communitiesCreated`, `communitiesUpdated`, `communitiesUnchanged`, `communitiesRemoved` and `modularity`",
+            .hierarchy_dirty => "`node`, `nodeId`, `communityKey`, `level`, `memberCount` and `summary`",
         };
     }
 

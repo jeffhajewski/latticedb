@@ -15,6 +15,8 @@
 //! - `algo.leiden([options])` -> `node`, `nodeId`, `communityId`, `communitySize`, `modularity`
 //! - `algo.wcc([options])` -> `node`, `nodeId`, `componentId`, `componentSize`
 //! - `algo.degree([options])` -> `node`, `nodeId`, `inDegree`, `outDegree`, `degree`
+//! - `algo.hierarchy.refresh([options])` -> `levelsBuilt`, `communitiesCreated`, `communitiesUpdated`, `communitiesUnchanged`, `communitiesRemoved`, `modularity`
+//! - `algo.hierarchy.dirty([options])` -> `node`, `nodeId`, `communityKey`, `level`, `memberCount`, `summary`
 //! - `db.retrieveContext(queryText[, options])` -> `rank`, `node`, `nodeId`, `score`, `hop`, `isSeed`, `renderedText`, `estimatedTokens`
 
 const std = @import("std");
@@ -44,6 +46,7 @@ const fts_catalog_mod = @import("../../fts/catalog.zig");
 const symbols = @import("../../graph/symbols.zig");
 const context_mod = @import("../../graph/context.zig");
 const analytics_mod = @import("../../graph/analytics.zig");
+const community_hierarchy_mod = @import("../../graph/community_hierarchy.zig");
 const expand_ops = @import("expand.zig");
 
 /// The procedures a query can CALL, their names and columns.
@@ -227,6 +230,14 @@ pub const ProcedureCall = struct {
             },
             .degree => {
                 try self.computeDegree(row, ctx, &rows);
+                return rows.toOwnedSlice(self.allocator) catch return OperatorError.OutOfMemory;
+            },
+            .hierarchy_refresh => {
+                try self.computeHierarchyRefresh(row, ctx, &rows);
+                return rows.toOwnedSlice(self.allocator) catch return OperatorError.OutOfMemory;
+            },
+            .hierarchy_dirty => {
+                try self.computeHierarchyDirty(row, ctx, &rows);
                 return rows.toOwnedSlice(self.allocator) catch return OperatorError.OutOfMemory;
             },
         }
@@ -921,6 +932,12 @@ pub const ProcedureCall = struct {
                 if (mapLookup(entries, "filter_value", "filterValue")) |v| {
                     opts.filter_value = v.toPropertyValue(ctx.row_arena.allocator()) catch return OperatorError.OutOfMemory;
                 }
+                if (mapLookup(entries, "include_communities", "includeCommunities")) |v| {
+                    if (v == .bool_val) opts.include_communities = v.bool_val;
+                }
+                if (mapLookup(entries, "global_community_limit", "globalCommunityLimit")) |v| {
+                    if (extractInt(v)) |i| opts.global_community_limit = @intCast(std.math.clamp(i, 0, 100));
+                }
                 if (mapLookup(entries, "fts_label", "ftsLabel")) |v| {
                     if (v == .string_val) opts.fts_label = v.string_val;
                 }
@@ -1221,6 +1238,142 @@ pub const ProcedureCall = struct {
         }
     }
 
+    // ========================================================================
+    // Incremental Multi-Level Leiden Hierarchy Procedures
+    // (`algo.hierarchy.refresh`, `algo.hierarchy.dirty`)
+    // ========================================================================
+
+    fn computeHierarchyRefresh(self: *Self, row: *const Row, ctx: *ExecutionContext, rows: *AnswerRows) OperatorError!void {
+        var opts = community_hierarchy_mod.HierarchyOptions{};
+        var opt_loc = ast.SourceLocation{ .line = 1, .column = 1 };
+
+        if (self.arguments.len >= 1) {
+            opt_loc = self.arguments[0].getLocation();
+            const opts_val = try self.evalArg(0, row, ctx);
+            if (opts_val != .null_val) {
+                if (opts_val != .map_val) {
+                    return ctx.fail(OperatorError.TypeError, opt_loc, "algo.hierarchy.refresh() options must be a map", .{});
+                }
+                const entries = opts_val.map_val;
+                if (mapLookup(entries, "levels", "")) |v| {
+                    const i = extractInt(v) orelse return ctx.fail(OperatorError.TypeError, opt_loc, "algo.hierarchy.refresh() `levels` must be an integer", .{});
+                    if (i < 1 or i > 4) {
+                        return ctx.fail(OperatorError.TypeError, opt_loc, "algo.hierarchy.refresh() `levels` must be in 1..4", .{});
+                    }
+                    opts.levels = @intCast(i);
+                }
+                if (mapLookup(entries, "base_resolution", "baseResolution") orelse mapLookup(entries, "resolution", "")) |v| {
+                    const f = extractFloat(v) orelse return ctx.fail(OperatorError.TypeError, opt_loc, "algo.hierarchy.refresh() `baseResolution` must be a number", .{});
+                    if (!std.math.isFinite(f) or f <= 0.0) {
+                        return ctx.fail(OperatorError.TypeError, opt_loc, "algo.hierarchy.refresh() `baseResolution` must be positive", .{});
+                    }
+                    opts.base_resolution = f;
+                }
+                if (mapLookup(entries, "resolution_scale", "resolutionScale")) |v| {
+                    const f = extractFloat(v) orelse return ctx.fail(OperatorError.TypeError, opt_loc, "algo.hierarchy.refresh() `resolutionScale` must be a number", .{});
+                    if (!std.math.isFinite(f) or f <= 0.0) {
+                        return ctx.fail(OperatorError.TypeError, opt_loc, "algo.hierarchy.refresh() `resolutionScale` must be positive", .{});
+                    }
+                    opts.resolution_scale = f;
+                }
+                if (mapLookup(entries, "label", "")) |v| {
+                    opts.label = try extractOptionalString(v, ctx, opt_loc, "algo.hierarchy.refresh", "label");
+                    if (opts.label) |lbl| {
+                        if (std.mem.eql(u8, lbl, community_hierarchy_mod.COMMUNITY_LABEL)) {
+                            return ctx.fail(OperatorError.TypeError, opt_loc, "algo.hierarchy.refresh() `label` cannot target reserved `:Community` nodes", .{});
+                        }
+                    }
+                }
+                if (mapLookup(entries, "relationship_type", "relationshipType") orelse mapLookup(entries, "type", "")) |v| {
+                    opts.relationship_type = try extractOptionalString(v, ctx, opt_loc, "algo.hierarchy.refresh", "relationshipType");
+                }
+                if (mapLookup(entries, "incremental", "")) |v| {
+                    switch (v) {
+                        .null_val => {},
+                        .bool_val => |b| opts.incremental = b,
+                        else => return ctx.fail(OperatorError.TypeError, opt_loc, "algo.hierarchy.refresh() `incremental` must be a boolean", .{}),
+                    }
+                }
+                if (mapLookup(entries, "summary_max_entities", "summaryMaxEntities")) |v| {
+                    const i = extractInt(v) orelse return ctx.fail(OperatorError.TypeError, opt_loc, "algo.hierarchy.refresh() `summaryMaxEntities` must be an integer", .{});
+                    opts.summary_max_entities = @intCast(std.math.clamp(i, 1, 256));
+                }
+            }
+        }
+
+        const stats = (if (ctx.txn) |t|
+            community_hierarchy_mod.refreshHierarchyInTxn(self.allocator, self.database, t, opts)
+        else
+            community_hierarchy_mod.refreshHierarchy(self.allocator, self.database, opts)) catch |err| switch (err) {
+            database_mod.DatabaseError.InvalidArgument => return ctx.fail(OperatorError.TypeError, opt_loc, "invalid options for algo.hierarchy.refresh()", .{}),
+            else => return ctx.storageFailure(err, "running algo.hierarchy.refresh()", .{}),
+        };
+
+        try self.addSlotRow(rows, &.{
+            .{ .property = .{ .int_val = @intCast(stats.levels_built) } },
+            .{ .property = .{ .int_val = @intCast(stats.communities_created) } },
+            .{ .property = .{ .int_val = @intCast(stats.communities_updated) } },
+            .{ .property = .{ .int_val = @intCast(stats.communities_unchanged) } },
+            .{ .property = .{ .int_val = @intCast(stats.communities_removed) } },
+            .{ .property = .{ .float_val = stats.modularity } },
+        });
+    }
+
+    fn computeHierarchyDirty(self: *Self, row: *const Row, ctx: *ExecutionContext, rows: *AnswerRows) OperatorError!void {
+        var level_opt: ?u8 = null;
+        var limit: usize = std.math.maxInt(usize);
+
+        if (self.arguments.len >= 1) {
+            const opt_loc = self.arguments[0].getLocation();
+            const opts_val = try self.evalArg(0, row, ctx);
+            if (opts_val != .null_val) {
+                if (opts_val != .map_val) {
+                    return ctx.fail(OperatorError.TypeError, opt_loc, "algo.hierarchy.dirty() options must be a map", .{});
+                }
+                const entries = opts_val.map_val;
+                if (mapLookup(entries, "level", "")) |v| {
+                    if (v != .null_val) {
+                        const i = extractInt(v) orelse return ctx.fail(OperatorError.TypeError, opt_loc, "algo.hierarchy.dirty() `level` must be an integer", .{});
+                        if (i < 0 or i > 255) {
+                            return ctx.fail(OperatorError.TypeError, opt_loc, "algo.hierarchy.dirty() `level` must be in 0..255", .{});
+                        }
+                        level_opt = @intCast(i);
+                    }
+                }
+                if (mapLookup(entries, "max_results", "maxResults") orelse mapLookup(entries, "limit", "")) |v| {
+                    if (v != .null_val) {
+                        const i = extractInt(v) orelse return ctx.fail(OperatorError.TypeError, opt_loc, "algo.hierarchy.dirty() `limit` must be an integer", .{});
+                        limit = @intCast(std.math.clamp(i, 0, 1_000_000));
+                    }
+                }
+            }
+        }
+
+        const dirty_items = community_hierarchy_mod.getDirtyCommunities(
+            self.allocator,
+            self.database,
+            ctx.txn,
+            level_opt,
+        ) catch |err| {
+            return ctx.storageFailure(err, "running algo.hierarchy.dirty()", .{});
+        };
+        defer community_hierarchy_mod.freeDirtyCommunities(self.allocator, dirty_items);
+
+        const take = @min(dirty_items.len, limit);
+        for (dirty_items[0..take]) |item| {
+            const key_copy = self.allocator.dupe(u8, item.community_key) catch return OperatorError.OutOfMemory;
+            const sum_copy = self.allocator.dupe(u8, item.extractive_summary) catch return OperatorError.OutOfMemory;
+            try self.addSlotRow(rows, &.{
+                .{ .node_ref = item.node_id },
+                .{ .property = .{ .int_val = @intCast(item.node_id) } },
+                .{ .property = .{ .string_val = key_copy } },
+                .{ .property = .{ .int_val = @intCast(item.level) } },
+                .{ .property = .{ .int_val = @intCast(item.member_count) } },
+                .{ .property = .{ .string_val = sum_copy } },
+            });
+        }
+    }
+
     fn close(ptr: *anyopaque, ctx: *ExecutionContext) void {
         const self: *Self = @ptrCast(@alignCast(ptr));
         self.input.close(ctx);
@@ -1244,5 +1397,9 @@ test "procedures are found by name in any case" {
     try std.testing.expectEqual(Procedure.leiden, Procedure.find("ALGO.LEIDEN").?);
     try std.testing.expectEqual(Procedure.wcc, Procedure.find("algo.wcc").?);
     try std.testing.expectEqual(Procedure.degree, Procedure.find("ALGO.DEGREE").?);
+    try std.testing.expectEqual(Procedure.hierarchy_refresh, Procedure.find("ALGO.HIERARCHY.REFRESH").?);
+    try std.testing.expectEqual(Procedure.hierarchy_dirty, Procedure.find("algo.hierarchy.dirty").?);
+    try std.testing.expect(Procedure.hierarchy_refresh.writesData());
+    try std.testing.expect(!Procedure.hierarchy_dirty.writesData());
     try std.testing.expect(Procedure.find("db.nope") == null);
 }

@@ -7,6 +7,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const parser_types = @import("parser.zig");
+const procedures_mod = @import("procedures.zig");
 pub const BinaryOp = parser_types.BinaryOp;
 pub const UnaryOp = parser_types.UnaryOp;
 pub const EdgeDirection = parser_types.EdgeDirection;
@@ -82,7 +83,12 @@ pub const Query = struct {
                         if (clausesWriteData(branch.clauses)) return true;
                     }
                 },
-                .match, .where, .return_, .order_by, .limit, .skip, .with, .unwind, .call => {},
+                .call => |c| {
+                    if (procedures_mod.Procedure.find(c.procedure)) |proc| {
+                        if (proc.writesData()) return true;
+                    }
+                },
+                .match, .where, .return_, .order_by, .limit, .skip, .with, .unwind => {},
             }
         }
         return false;

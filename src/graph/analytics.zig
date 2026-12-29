@@ -101,6 +101,31 @@ pub const DegreeEntry = struct {
     degree: u64,
 };
 
+pub const CsrBuildOptions = struct {
+    label: ?[]const u8 = null,
+    exclude_label: ?[]const u8 = null,
+    relationship_type: ?[]const u8 = null,
+    exclude_relationship_types: []const []const u8 = &.{},
+    exclude_tombstoned: bool = false,
+};
+
+fn csrNodeIsTombstoned(
+    db: *Database,
+    txn: ?*Transaction,
+    node_id: NodeId,
+    deleted_sym_opt: ?symbols_mod.SymbolId,
+) bool {
+    const sym = deleted_sym_opt orelse return false;
+    var stack_buf: [64]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+    if (db.getNodePropertyByKeyInTxn(txn, node_id, sym, fba.allocator(), null)) |val_opt| {
+        if (val_opt) |val| {
+            return val == .bool_val and val.bool_val;
+        }
+    } else |_| {}
+    return false;
+}
+
 /// Compact, cache-friendly Compressed Sparse Row snapshot of a (sub)graph.
 ///
 /// Maps dense `0..N` `u32` vertex indices <-> ascending `NodeId` (`u64`), storing:
@@ -135,7 +160,19 @@ pub const CsrGraph = struct {
         label: ?[]const u8,
         relationship_type: ?[]const u8,
     ) DatabaseError!Self {
-        const raw_nodes = if (label) |lbl|
+        return buildWithOptions(allocator, db, txn, .{
+            .label = label,
+            .relationship_type = relationship_type,
+        });
+    }
+
+    pub fn buildWithOptions(
+        allocator: Allocator,
+        db: *Database,
+        txn: ?*Transaction,
+        opts: CsrBuildOptions,
+    ) DatabaseError!Self {
+        const raw_nodes = if (opts.label) |lbl|
             try db.getNodesByLabelInTxn(txn, lbl)
         else
             try db.getAllNodeIdsInTxn(txn);
@@ -145,12 +182,48 @@ pub const CsrGraph = struct {
             return DatabaseError.InvalidArgument;
         }
 
-        const node_ids = allocator.dupe(NodeId, raw_nodes) catch return DatabaseError.OutOfMemory;
-        errdefer allocator.free(node_ids);
+        const deleted_sym: ?symbols_mod.SymbolId = if (opts.exclude_tombstoned)
+            (db.symbol_table.lookup("deleted") catch null)
+        else
+            null;
 
-        if (!std.sort.isSorted(NodeId, node_ids, {}, std.sort.asc(NodeId))) {
-            std.mem.sort(NodeId, node_ids, {}, std.sort.asc(NodeId));
-        }
+        const node_ids: []NodeId = blk: {
+            if (opts.exclude_label == null and deleted_sym == null) {
+                const copied = allocator.dupe(NodeId, raw_nodes) catch return DatabaseError.OutOfMemory;
+                if (!std.sort.isSorted(NodeId, copied, {}, std.sort.asc(NodeId))) {
+                    std.mem.sort(NodeId, copied, {}, std.sort.asc(NodeId));
+                }
+                break :blk copied;
+            }
+
+            if (!std.sort.isSorted(NodeId, raw_nodes, {}, std.sort.asc(NodeId))) {
+                std.mem.sort(NodeId, raw_nodes, {}, std.sort.asc(NodeId));
+            }
+
+            const excl_nodes: []NodeId = if (opts.exclude_label) |excl_lbl|
+                try db.getNodesByLabelInTxn(txn, excl_lbl)
+            else
+                try db.allocator.alloc(NodeId, 0);
+            defer db.allocator.free(excl_nodes);
+
+            if (!std.sort.isSorted(NodeId, excl_nodes, {}, std.sort.asc(NodeId))) {
+                std.mem.sort(NodeId, excl_nodes, {}, std.sort.asc(NodeId));
+            }
+
+            var kept: std.ArrayListUnmanaged(NodeId) = .empty;
+            errdefer kept.deinit(allocator);
+            kept.ensureTotalCapacity(allocator, raw_nodes.len) catch return DatabaseError.OutOfMemory;
+
+            var excl_idx: usize = 0;
+            for (raw_nodes) |nid| {
+                while (excl_idx < excl_nodes.len and excl_nodes[excl_idx] < nid) : (excl_idx += 1) {}
+                if (excl_idx < excl_nodes.len and excl_nodes[excl_idx] == nid) continue;
+                if (csrNodeIsTombstoned(db, txn, nid, deleted_sym)) continue;
+                kept.appendAssumeCapacity(nid);
+            }
+            break :blk kept.toOwnedSlice(allocator) catch return DatabaseError.OutOfMemory;
+        };
+        errdefer allocator.free(node_ids);
 
         const n: u32 = @intCast(node_ids.len);
         if (n == 0) {
@@ -232,7 +305,7 @@ pub const CsrGraph = struct {
         // the graph still contains all N vertices with 0 edges.
         var rt_sym: ?symbols_mod.SymbolId = null;
         var missing_rel_type = false;
-        if (relationship_type) |rt| {
+        if (opts.relationship_type) |rt| {
             rt_sym = db.symbol_table.lookup(rt) catch |err| switch (err) {
                 symbols_mod.SymbolError.NotFound => blk: {
                     missing_rel_type = true;
@@ -242,10 +315,20 @@ pub const CsrGraph = struct {
             };
         }
 
+        var excl_rt_syms: std.ArrayListUnmanaged(symbols_mod.SymbolId) = .empty;
+        for (opts.exclude_relationship_types) |ert| {
+            if (ert.len == 0) continue;
+            const sid = db.symbol_table.lookup(ert) catch |err| switch (err) {
+                symbols_mod.SymbolError.NotFound => continue,
+                else => return DatabaseError.IoError,
+            };
+            excl_rt_syms.append(a, sid) catch return DatabaseError.OutOfMemory;
+        }
+
         var pairs: std.ArrayListUnmanaged(DirectedPair) = .empty;
         if (!missing_rel_type) {
             const total_db_edges = db.edgeCount();
-            if (label != null and @as(u64, n) * 8 < total_db_edges) {
+            if ((opts.label != null or opts.exclude_label != null) and @as(u64, n) * 8 < total_db_edges) {
                 // Small label-projected induced subgraph: expand outgoing edges only for V.
                 for (node_ids, 0..) |src_nid, u_usize| {
                     const u: u32 = @intCast(u_usize);
@@ -256,17 +339,27 @@ pub const CsrGraph = struct {
                     defer db.allocator.free(refs);
 
                     for (refs) |ref| {
+                        if (excl_rt_syms.items.len > 0 and
+                            std.mem.indexOfScalar(symbols_mod.SymbolId, excl_rt_syms.items, ref.edge_type) != null)
+                        {
+                            continue;
+                        }
                         const v = mapNode(use_dense, dense_lookup, &sparse_lookup, ref.target) orelse continue;
                         pairs.append(a, .{ .src = u, .dst = v }) catch return DatabaseError.OutOfMemory;
                     }
                 }
             } else {
                 // Single linear scan across the edge ID B+Tree + MVCC overlay.
-                const refs = try db.scanEdgeRefsInTxn(txn, relationship_type);
+                const refs = try db.scanEdgeRefsInTxn(txn, opts.relationship_type);
                 defer db.allocator.free(refs);
                 pairs.ensureTotalCapacity(a, @min(refs.len, std.math.maxInt(u32))) catch return DatabaseError.OutOfMemory;
 
                 for (refs) |ref| {
+                    if (excl_rt_syms.items.len > 0 and
+                        std.mem.indexOfScalar(symbols_mod.SymbolId, excl_rt_syms.items, ref.edge_type) != null)
+                    {
+                        continue;
+                    }
                     const u = mapNode(use_dense, dense_lookup, &sparse_lookup, ref.source) orelse continue;
                     const v = mapNode(use_dense, dense_lookup, &sparse_lookup, ref.target) orelse continue;
                     pairs.append(a, .{ .src = u, .dst = v }) catch return DatabaseError.OutOfMemory;
@@ -497,6 +590,78 @@ pub const CsrGraph = struct {
 // 1. Global PageRank
 // ============================================================================
 
+/// Computes global PageRank scores indexed directly by CSR vertex `0..csr.nodeCount()`.
+/// Caller owns the returned slice (`allocator.free(scores)`).
+pub fn pageRankScoresOnCsr(
+    allocator: Allocator,
+    csr: *const CsrGraph,
+    damping: f64,
+    max_iterations: u32,
+    tolerance: f64,
+) DatabaseError![]f64 {
+    if (!std.math.isFinite(damping) or damping <= 0.0 or damping >= 1.0) {
+        return DatabaseError.InvalidArgument;
+    }
+    if (!std.math.isFinite(tolerance) or tolerance <= 0.0) {
+        return DatabaseError.InvalidArgument;
+    }
+
+    const n = csr.nodeCount();
+    if (n == 0) {
+        return allocator.alloc(f64, 0) catch return DatabaseError.OutOfMemory;
+    }
+
+    var pr = allocator.alloc(f64, n) catch return DatabaseError.OutOfMemory;
+    errdefer allocator.free(pr);
+
+    var next_pr = allocator.alloc(f64, n) catch return DatabaseError.OutOfMemory;
+    defer allocator.free(next_pr);
+    const contrib = allocator.alloc(f64, n) catch return DatabaseError.OutOfMemory;
+    defer allocator.free(contrib);
+
+    const n_f: f64 = @floatFromInt(n);
+    const inv_n: f64 = 1.0 / n_f;
+    @memset(pr, inv_n);
+
+    var iter: u32 = 0;
+    while (iter < max_iterations) : (iter += 1) {
+        var dangling_sum: f64 = 0.0;
+        for (0..n) |u| {
+            const out_deg = csr.out_offsets[u + 1] - csr.out_offsets[u];
+            if (out_deg == 0) {
+                dangling_sum += pr[u];
+                contrib[u] = 0.0;
+            } else {
+                contrib[u] = pr[u] / @as(f64, @floatFromInt(out_deg));
+            }
+        }
+
+        const base: f64 = (1.0 - damping) * inv_n + damping * dangling_sum * inv_n;
+        var l1_diff: f64 = 0.0;
+
+        for (0..n) |v| {
+            var incoming_sum: f64 = 0.0;
+            for (csr.in_sources[csr.in_offsets[v]..csr.in_offsets[v + 1]]) |u| {
+                incoming_sum += contrib[u];
+            }
+            const updated = base + damping * incoming_sum;
+            next_pr[v] = updated;
+            l1_diff += @abs(updated - pr[v]);
+        }
+
+        std.mem.swap([]f64, &pr, &next_pr);
+        if (l1_diff < tolerance) break;
+    }
+
+    var total_mass: f64 = 0.0;
+    for (pr) |s| total_mass += s;
+    if (total_mass > 0.0) {
+        const inv_mass = 1.0 / total_mass;
+        for (pr) |*s| s.* *= inv_mass;
+    }
+    return pr;
+}
+
 pub fn pageRankOnCsr(
     allocator: Allocator,
     csr: *const CsrGraph,
@@ -518,52 +683,7 @@ pub fn pageRankOnCsr(
     defer arena.deinit();
     const a = arena.allocator();
 
-    const n_f: f64 = @floatFromInt(n);
-    const inv_n: f64 = 1.0 / n_f;
-    const d = options.damping;
-
-    var pr = a.alloc(f64, n) catch return DatabaseError.OutOfMemory;
-    var next_pr = a.alloc(f64, n) catch return DatabaseError.OutOfMemory;
-    const contrib = a.alloc(f64, n) catch return DatabaseError.OutOfMemory;
-    @memset(pr, inv_n);
-
-    var iter: u32 = 0;
-    while (iter < options.max_iterations) : (iter += 1) {
-        var dangling_sum: f64 = 0.0;
-        for (0..n) |u| {
-            const out_deg = csr.out_offsets[u + 1] - csr.out_offsets[u];
-            if (out_deg == 0) {
-                dangling_sum += pr[u];
-                contrib[u] = 0.0;
-            } else {
-                contrib[u] = pr[u] / @as(f64, @floatFromInt(out_deg));
-            }
-        }
-
-        const base: f64 = (1.0 - d) * inv_n + d * dangling_sum * inv_n;
-        var l1_diff: f64 = 0.0;
-
-        for (0..n) |v| {
-            var incoming_sum: f64 = 0.0;
-            for (csr.in_sources[csr.in_offsets[v]..csr.in_offsets[v + 1]]) |u| {
-                incoming_sum += contrib[u];
-            }
-            const updated = base + d * incoming_sum;
-            next_pr[v] = updated;
-            l1_diff += @abs(updated - pr[v]);
-        }
-
-        std.mem.swap([]f64, &pr, &next_pr);
-        if (l1_diff < options.tolerance) break;
-    }
-
-    // Re-normalize against microscopic IEEE-754 drift so probability sums to 1.0.
-    var total_mass: f64 = 0.0;
-    for (pr) |s| total_mass += s;
-    if (total_mass > 0.0) {
-        const inv_mass = 1.0 / total_mass;
-        for (pr) |*s| s.* *= inv_mass;
-    }
+    const pr = try pageRankScoresOnCsr(a, csr, options.damping, options.max_iterations, options.tolerance);
 
     const order = a.alloc(u32, n) catch return DatabaseError.OutOfMemory;
     for (0..n) |i| order[i] = @intCast(i);

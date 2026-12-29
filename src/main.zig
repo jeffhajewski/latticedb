@@ -122,6 +122,7 @@ pub const graph = struct {
     pub const adjacency_cache = @import("graph/adjacency_cache.zig");
     pub const context = @import("graph/context.zig");
     pub const analytics = @import("graph/analytics.zig");
+    pub const community_hierarchy = @import("graph/community_hierarchy.zig");
     pub const diff = @import("graph/diff.zig");
     pub const entity_resolution = @import("graph/entity_resolution.zig");
     pub const indexer = @import("graph/indexer.zig");

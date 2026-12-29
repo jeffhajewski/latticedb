@@ -192,6 +192,10 @@ export interface VectorSearchOptions {
   label?: string;
   /** Optional property name for searching a declared scoped `(label, property)` vector index */
   property?: string;
+  /** Optional equality filter property pushed directly into HNSW search */
+  filterProperty?: string;
+  /** Expected value for `filterProperty` */
+  filterValue?: PropertyValue;
 }
 
 /**
@@ -200,6 +204,10 @@ export interface VectorSearchOptions {
 export interface FtsSearchOptions {
   /** Maximum results */
   limit?: number;
+  /** Optional equality filter property pushed directly into BM25 TopK evaluation */
+  filterProperty?: string;
+  /** Expected value for `filterProperty` */
+  filterValue?: PropertyValue;
 }
 
 /**
@@ -292,6 +300,82 @@ export interface ContextOptions {
   rerankModel?: string;
   /** Optional string property name preferred when assembling candidate text for reranking */
   rerankProperty?: string;
+  /** Lower bound of temporal interval overlap `[windowStartMs, windowEndMs]` in epoch ms */
+  windowStartMs?: number | bigint;
+  /** Upper bound of temporal interval overlap `[windowStartMs, windowEndMs]` in epoch ms */
+  windowEndMs?: number | bigint;
+  /** Restrict candidate nodes and PPR graph traversal strictly to nodes overlapping `[windowStartMs, windowEndMs]` */
+  windowStrict?: boolean;
+  /** Pre-filtered equality property pushed into FTS, HNSW, and PPR traversal (e.g. `'tenant_id'`) */
+  filterProperty?: string;
+  /** Expected value for `filterProperty` */
+  filterValue?: PropertyValue;
+}
+
+/**
+ * Result of O(1) keyed node upsert ({@link Transaction.upsertNodeByKey}).
+ */
+export interface UpsertNodeResult {
+  nodeId: bigint;
+  created: boolean;
+}
+
+/**
+ * Options for SQL:2011 functional temporal relationship assertion ({@link Transaction.assertTemporalEdge}).
+ */
+export interface AssertTemporalEdgeOptions {
+  sourceId: bigint;
+  targetId: bigint;
+  type: string;
+  validFromMs: number | bigint;
+  properties?: Record<string, PropertyValue>;
+  /** Close active outgoing edges of `type` from `sourceId` to `validFromMs`. Default: true */
+  supersedeActive?: boolean;
+  /** Update existing active edge to `targetId` in place instead of creating a duplicate. Default: true */
+  coalesceSameTarget?: boolean;
+  /** Start-validity property name. Default: `'valid_from'` */
+  validFromKey?: string;
+  /** End-validity property name. Default: `'valid_to'` */
+  validToKey?: string;
+}
+
+/**
+ * Result of {@link Transaction.assertTemporalEdge}.
+ */
+export interface TemporalEdgeResult {
+  edgeId: bigint;
+  supersededCount: number;
+}
+
+/**
+ * Invalidation mode for {@link Transaction.forgetClosure}.
+ */
+export type ForgetMode = 'hard_delete' | 'tombstone';
+
+/**
+ * Options for transitive provenance closure invalidation ({@link Transaction.forgetClosure}).
+ */
+export interface ForgetClosureOptions {
+  /** `'tombstone'` (default) strips vectors/properties while keeping audit edges; `'hard_delete'` detach-deletes */
+  mode?: ForgetMode;
+  /** Outgoing owned-child edge types to follow (defaults to `['HAS_CHUNK']` when omitted) */
+  childEdgeTypes?: string[];
+  /** Incoming provenance edge types to follow (defaults to `['EVIDENCED_BY', 'DERIVED_FROM', 'COMPILED_FROM']` when omitted) */
+  provenanceEdgeTypes?: string[];
+  /** Optional non-vector identifier property to retain on tombstoned nodes (e.g. `'id'` or `'qid'`) */
+  preserveProperty?: string;
+  /** Optional labels to strip from tombstoned nodes */
+  removeLabels?: string[];
+  /** Optional epoch-ms deletion timestamp recorded as `deleted_at` in `'tombstone'` mode */
+  timestampMs?: number | bigint;
+}
+
+/**
+ * Summary statistics returned by {@link Transaction.forgetClosure}.
+ */
+export interface ForgetClosureStats {
+  rootsProcessed: number;
+  derivedAffected: number;
 }
 
 /**

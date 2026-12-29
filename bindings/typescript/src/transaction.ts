@@ -21,6 +21,11 @@ import {
   ContextResult,
   ResolveEntityOptions,
   ResolveEntityResult,
+  UpsertNodeResult,
+  AssertTemporalEdgeOptions,
+  TemporalEdgeResult,
+  ForgetClosureOptions,
+  ForgetClosureStats,
 } from './types';
 import {
   LatticeFFI,
@@ -316,6 +321,54 @@ export class Transaction {
   async removeVector(nodeId: bigint, key: string = 'embedding'): Promise<void> {
     this.ensureWritable();
     this.ffi.removeVector(this.txnHandle!, nodeId, key);
+  }
+
+  /**
+   * O(1) zero-float-copy existence probe checking whether `nodeId` currently holds a vector.
+   */
+  async hasVector(nodeId: bigint, key: string = 'embedding'): Promise<boolean> {
+    this.ensureActive();
+    return this.ffi.hasVector(this.txnHandle!, nodeId, key);
+  }
+
+  /**
+   * O(1) idempotent node create-or-update using a required `(label, keyProperty)` index.
+   */
+  async upsertNodeByKey(
+    label: string,
+    keyProperty: string,
+    keyValue: PropertyValue,
+    properties?: Record<string, PropertyValue>
+  ): Promise<UpsertNodeResult> {
+    this.ensureWritable();
+    return this.ffi.upsertNodeByKey(
+      this.txnHandle!,
+      label,
+      keyProperty,
+      keyValue,
+      properties
+    );
+  }
+
+  /**
+   * SQL:2011 functional temporal relationship assertion and supersession.
+   */
+  async assertTemporalEdge(
+    options: AssertTemporalEdgeOptions
+  ): Promise<TemporalEdgeResult> {
+    this.ensureWritable();
+    return this.ffi.assertTemporalEdge(this.txnHandle!, options);
+  }
+
+  /**
+   * Transitive provenance cascade invalidation (`'tombstone'` or `'hard_delete'`).
+   */
+  async forgetClosure(
+    rootNodeIds: bigint[],
+    options: ForgetClosureOptions = {}
+  ): Promise<ForgetClosureStats> {
+    this.ensureWritable();
+    return this.ffi.forgetClosure(this.txnHandle!, rootNodeIds, options);
   }
 
   /**
@@ -690,20 +743,39 @@ export class Transaction {
     const efSearch = options?.efSearch ?? 0;
     const hasLabel = options?.label !== undefined;
     const hasProp = options?.property !== undefined;
-    if (hasLabel !== hasProp) {
+    const hasFilter = options?.filterProperty !== undefined;
+    if (!hasFilter && options?.filterValue !== undefined) {
+      throw new TypeError('filterProperty is required when filterValue is provided');
+    }
+    if (hasFilter) {
+      if (!hasLabel && hasProp) {
+        throw new TypeError('label is required when property is provided');
+      }
+    } else if (hasLabel !== hasProp) {
       throw new TypeError('label and property must be provided together or both omitted');
     }
 
-    const resultHandle = hasLabel
-      ? this.ffi.vectorSearchIndexInTxn(
+    const resultHandle = hasFilter
+      ? this.ffi.vectorSearchFilteredInTxn(
           this.txnHandle!,
-          options!.label!,
-          options!.property!,
+          options!.label ?? null,
+          options!.property ?? null,
           vector,
           k,
-          efSearch
+          efSearch,
+          options!.filterProperty!,
+          options!.filterValue ?? null
         )
-      : this.ffi.vectorSearchInTxn(this.txnHandle!, vector, k, efSearch);
+      : hasLabel
+        ? this.ffi.vectorSearchIndexInTxn(
+            this.txnHandle!,
+            options!.label!,
+            options!.property!,
+            vector,
+            k,
+            efSearch
+          )
+        : this.ffi.vectorSearchInTxn(this.txnHandle!, vector, k, efSearch);
     try {
       const count = this.ffi.vectorResultCount(resultHandle);
       const results: VectorSearchResult[] = [];
@@ -718,6 +790,22 @@ export class Transaction {
   }
 
   /**
+   * Pre-filtered HNSW vector similarity search inside this transaction.
+   */
+  async vectorSearchFiltered(
+    vector: Float32Array,
+    filterProperty: string,
+    filterValue: PropertyValue,
+    options?: Omit<VectorSearchOptions, 'filterProperty' | 'filterValue'>
+  ): Promise<VectorSearchResult[]> {
+    return this.vectorSearch(vector, {
+      ...options,
+      filterProperty,
+      filterValue,
+    });
+  }
+
+  /**
    * Search full-text documents inside this transaction.
    */
   async ftsSearch(
@@ -728,8 +816,22 @@ export class Transaction {
   ): Promise<Array<{ nodeId: bigint; score: number }>> {
     this.ensureActive();
     const limit = options?.limit ?? 10;
+    const hasFilter = options?.filterProperty !== undefined;
+    if (!hasFilter && options?.filterValue !== undefined) {
+      throw new TypeError('filterProperty is required when filterValue is provided');
+    }
 
-    const resultHandle = this.ffi.ftsSearchInTxn(this.txnHandle!, label, property, query, limit);
+    const resultHandle = hasFilter
+      ? this.ffi.ftsSearchFilteredInTxn(
+          this.txnHandle!,
+          label,
+          property,
+          query,
+          limit,
+          options!.filterProperty!,
+          options!.filterValue ?? null
+        )
+      : this.ffi.ftsSearchInTxn(this.txnHandle!, label, property, query, limit);
     try {
       const count = this.ffi.ftsResultCount(resultHandle);
       const results: Array<{ nodeId: bigint; score: number }> = [];
@@ -740,6 +842,24 @@ export class Transaction {
     } finally {
       this.ffi.ftsResultFree(resultHandle);
     }
+  }
+
+  /**
+   * Pre-filtered BM25 full-text search inside this transaction.
+   */
+  async ftsSearchFiltered(
+    label: string,
+    property: string,
+    query: string,
+    filterProperty: string,
+    filterValue: PropertyValue,
+    options?: Omit<FtsSearchOptions, 'filterProperty' | 'filterValue'>
+  ): Promise<Array<{ nodeId: bigint; score: number }>> {
+    return this.ftsSearch(label, property, query, {
+      ...options,
+      filterProperty,
+      filterValue,
+    });
   }
 
   /**

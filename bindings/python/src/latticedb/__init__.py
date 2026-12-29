@@ -46,6 +46,9 @@ from latticedb.types import (
     ContextEdge,
     ContextResult,
     EntityResolutionResult,
+    UpsertNodeResult,
+    TemporalEdgeResult,
+    ForgetClosureStats,
     IndexStats,
 )
 from latticedb.embedding import (
@@ -151,6 +154,9 @@ __all__ = [
     "ContextEdge",
     "ContextResult",
     "EntityResolutionResult",
+    "UpsertNodeResult",
+    "TemporalEdgeResult",
+    "ForgetClosureStats",
     "IndexStats",
     # Exceptions
     "LatticeError",

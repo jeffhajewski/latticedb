@@ -11,16 +11,20 @@ from latticedb._bindings import (
     LATTICE_ERROR_NOT_FOUND,
     LATTICE_ERROR_TXN_ABORTED,
     LATTICE_ERROR_UNSUPPORTED,
+    LATTICE_FORGET_HARD_DELETE,
+    LATTICE_FORGET_TOMBSTONE,
     LATTICE_TXN_READ_ONLY,
     LATTICE_TXN_READ_WRITE,
     LATTICE_VALUE_NULL,
     LatticeEdgeId,
     LatticeEdgeSpec,
+    LatticeForgetClosureOptions,
     LatticeNodeId,
     LatticeNodeSpec,
     LatticePropertyEntry,
     LatticeResolveEntityOptions,
     LatticeResolveEntityResult,
+    LatticeTemporalEdgeOptions,
     LatticeUnsupportedError,
     LatticeValue,
     NodeWithVector,
@@ -38,11 +42,14 @@ from latticedb.types import (
     ContextResult,
     Edge,
     EntityResolutionResult,
+    ForgetClosureStats,
     FtsSearchResult,
     Node,
     PprNode,
     PropertyValue,
     QueryResult,
+    TemporalEdgeResult,
+    UpsertNodeResult,
     VectorSearchResult,
 )
 
@@ -792,6 +799,306 @@ class Transaction:
         )
         check_error(code)
 
+    def has_vector(
+        self,
+        node_id: int,
+        key: str = "embedding",
+    ) -> bool:
+        """O(1) zero-float-copy existence probe checking whether ``node_id`` holds a vector."""
+        if self._handle is None:
+            raise RuntimeError("Transaction not started")
+
+        lib = get_lib()
+        if not getattr(lib, "_has_node_has_vector", False):
+            raise LatticeUnsupportedError(
+                "the native library does not support has_vector",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+        has_vec = ctypes.c_bool(False)
+        code = lib._lib.lattice_node_has_vector(
+            self._handle,
+            node_id,
+            key.encode("utf-8"),
+            byref(has_vec),
+        )
+        check_error(code)
+        return bool(has_vec.value)
+
+    def upsert_node_by_key(
+        self,
+        label: str,
+        key_property: str,
+        key_value: PropertyValue,
+        properties: Optional[Mapping[str, PropertyValue]] = None,
+    ) -> UpsertNodeResult:
+        """O(1) idempotent node create-or-update using a required ``(label, key_property)`` index.
+
+        When an existing node matches ``key_property == key_value``, updates ``properties``
+        in place (a ``None`` value removes that property) and returns ``created=False``.
+        When no node matches, creates a node carrying ``label``, ``key_property=key_value``,
+        and ``properties``, returning ``created=True``.
+        Raises :class:`LatticeUnsupportedError` if no ``(label, key_property)`` property
+        index is declared.
+        """
+        if self._read_only:
+            raise RuntimeError("Cannot upsert node in read-only transaction")
+        if self._handle is None:
+            raise RuntimeError("Transaction not started")
+
+        lib = get_lib()
+        if not getattr(lib, "_has_node_upsert_by_key", False):
+            raise LatticeUnsupportedError(
+                "the native library does not support upsert_node_by_key",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+
+        refs: List[Any] = []
+        label_bytes = label.encode("utf-8")
+        key_prop_bytes = key_property.encode("utf-8")
+        refs.extend([label_bytes, key_prop_bytes])
+
+        c_key_val = LatticeValue()
+        _python_to_value(key_value, c_key_val, refs)
+
+        prop_entry_ptr = ctypes.POINTER(LatticePropertyEntry)
+        if properties:
+            prop_items = list(properties.items())
+            m = len(prop_items)
+            prop_arr = (LatticePropertyEntry * m)()
+            for pi, (pkey, pval) in enumerate(prop_items):
+                if not isinstance(pkey, str):
+                    raise TypeError("Property keys must be strings")
+                encoded_key = pkey.encode("utf-8")
+                refs.append(encoded_key)
+                prop_arr[pi].key = encoded_key
+                _python_to_value(pval, prop_arr[pi].value, refs)
+            refs.append(prop_arr)
+            props_ptr = ctypes.cast(prop_arr, prop_entry_ptr)
+            prop_count = m
+        else:
+            props_ptr = prop_entry_ptr()
+            prop_count = 0
+
+        node_id_out = LatticeNodeId(0)
+        created_out = ctypes.c_bool(False)
+        code = lib._lib.lattice_node_upsert_by_key(
+            self._handle,
+            label_bytes,
+            key_prop_bytes,
+            byref(c_key_val),
+            props_ptr,
+            prop_count,
+            byref(node_id_out),
+            byref(created_out),
+        )
+        del refs
+        check_error(code)
+        return UpsertNodeResult(
+            node_id=int(node_id_out.value),
+            created=bool(created_out.value),
+        )
+
+    def assert_temporal_edge(
+        self,
+        source_id: int,
+        target_id: int,
+        edge_type: str,
+        valid_from_ms: int,
+        *,
+        properties: Optional[Mapping[str, PropertyValue]] = None,
+        supersede_active: bool = True,
+        coalesce_same_target: bool = True,
+        valid_from_key: str = "valid_from",
+        valid_to_key: str = "valid_to",
+    ) -> TemporalEdgeResult:
+        """Assert a temporal relationship with SQL:2011 functional supersession."""
+        if self._read_only:
+            raise RuntimeError("Cannot assert temporal edge in read-only transaction")
+        if self._handle is None:
+            raise RuntimeError("Transaction not started")
+
+        lib = get_lib()
+        if not getattr(lib, "_has_edge_assert_temporal", False):
+            raise LatticeUnsupportedError(
+                "the native library does not support assert_temporal_edge",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+
+        refs: List[Any] = []
+        opts = LatticeTemporalEdgeOptions()
+        opts.struct_size = ctypes.sizeof(LatticeTemporalEdgeOptions)
+        opts.source_id = int(source_id)
+        opts.target_id = int(target_id)
+
+        et_bytes = edge_type.encode("utf-8")
+        vf_bytes = valid_from_key.encode("utf-8")
+        vt_bytes = valid_to_key.encode("utf-8")
+        refs.extend([et_bytes, vf_bytes, vt_bytes])
+
+        opts.edge_type = et_bytes
+        opts.valid_from_ms = int(valid_from_ms)
+        opts.disable_supersede_active = not bool(supersede_active)
+        opts.disable_coalesce_same_target = not bool(coalesce_same_target)
+        opts.valid_from_key = vf_bytes
+        opts.valid_to_key = vt_bytes
+
+        prop_entry_ptr = ctypes.POINTER(LatticePropertyEntry)
+        if properties:
+            prop_items = list(properties.items())
+            m = len(prop_items)
+            prop_arr = (LatticePropertyEntry * m)()
+            for pi, (pkey, pval) in enumerate(prop_items):
+                if not isinstance(pkey, str):
+                    raise TypeError("Property keys must be strings")
+                encoded_key = pkey.encode("utf-8")
+                refs.append(encoded_key)
+                prop_arr[pi].key = encoded_key
+                _python_to_value(pval, prop_arr[pi].value, refs)
+            refs.append(prop_arr)
+            opts.properties = ctypes.cast(prop_arr, prop_entry_ptr)
+            opts.property_count = m
+        else:
+            opts.properties = prop_entry_ptr()
+            opts.property_count = 0
+
+        edge_id_out = LatticeEdgeId(0)
+        superseded_out = ctypes.c_uint32(0)
+        code = lib._lib.lattice_edge_assert_temporal(
+            self._handle,
+            byref(opts),
+            byref(edge_id_out),
+            byref(superseded_out),
+        )
+        del refs
+        check_error(code)
+        return TemporalEdgeResult(
+            edge_id=int(edge_id_out.value),
+            superseded_count=int(superseded_out.value),
+        )
+
+    def forget_closure(
+        self,
+        root_node_ids: Sequence[int],
+        *,
+        mode: str = "tombstone",
+        child_edge_types: Optional[Sequence[str]] = None,
+        provenance_edge_types: Optional[Sequence[str]] = None,
+        preserve_property: Optional[str] = None,
+        remove_labels: Optional[Sequence[str]] = None,
+        timestamp_ms: Optional[int] = None,
+    ) -> ForgetClosureStats:
+        """Invalidate ``root_node_ids`` and their transitive provenance closure."""
+        if self._read_only:
+            raise RuntimeError("Cannot forget closure in read-only transaction")
+        if self._handle is None:
+            raise RuntimeError("Transaction not started")
+
+        if mode == "hard_delete":
+            mode_code = LATTICE_FORGET_HARD_DELETE
+        elif mode == "tombstone":
+            mode_code = LATTICE_FORGET_TOMBSTONE
+        else:
+            raise ValueError(f"mode must be 'tombstone' or 'hard_delete', not {mode!r}")
+
+        lib = get_lib()
+        if not getattr(lib, "_has_forget_closure", False):
+            raise LatticeUnsupportedError(
+                "the native library does not support forget_closure",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+
+        refs: List[Any] = []
+        c_char_p_ptr = ctypes.POINTER(ctypes.c_char_p)
+        opts = LatticeForgetClosureOptions()
+        opts.struct_size = ctypes.sizeof(LatticeForgetClosureOptions)
+        opts.mode = mode_code
+
+        if child_edge_types is not None:
+            opts.use_custom_child_edge_types = True
+            child_list = list(child_edge_types)
+            opts.child_edge_type_count = len(child_list)
+            if child_list:
+                c_arr = (ctypes.c_char_p * len(child_list))()
+                for idx, et in enumerate(child_list):
+                    eb = et.encode("utf-8")
+                    refs.append(eb)
+                    c_arr[idx] = eb
+                refs.append(c_arr)
+                opts.child_edge_types = ctypes.cast(c_arr, c_char_p_ptr)
+            else:
+                opts.child_edge_types = c_char_p_ptr()
+        else:
+            opts.use_custom_child_edge_types = False
+            opts.child_edge_types = c_char_p_ptr()
+            opts.child_edge_type_count = 0
+
+        if provenance_edge_types is not None:
+            opts.use_custom_provenance_edge_types = True
+            prov_list = list(provenance_edge_types)
+            opts.provenance_edge_type_count = len(prov_list)
+            if prov_list:
+                p_arr = (ctypes.c_char_p * len(prov_list))()
+                for idx, et in enumerate(prov_list):
+                    eb = et.encode("utf-8")
+                    refs.append(eb)
+                    p_arr[idx] = eb
+                refs.append(p_arr)
+                opts.provenance_edge_types = ctypes.cast(p_arr, c_char_p_ptr)
+            else:
+                opts.provenance_edge_types = c_char_p_ptr()
+        else:
+            opts.use_custom_provenance_edge_types = False
+            opts.provenance_edge_types = c_char_p_ptr()
+            opts.provenance_edge_type_count = 0
+
+        if preserve_property is not None:
+            pp_bytes = preserve_property.encode("utf-8")
+            refs.append(pp_bytes)
+            opts.preserve_property = pp_bytes
+
+        if remove_labels:
+            lbl_list = list(remove_labels)
+            l_arr = (ctypes.c_char_p * len(lbl_list))()
+            for idx, lbl in enumerate(lbl_list):
+                lb = lbl.encode("utf-8")
+                refs.append(lb)
+                l_arr[idx] = lb
+            refs.append(l_arr)
+            opts.remove_labels = ctypes.cast(l_arr, c_char_p_ptr)
+            opts.remove_label_count = len(lbl_list)
+        else:
+            opts.remove_labels = c_char_p_ptr()
+            opts.remove_label_count = 0
+
+        opts.has_timestamp_ms = timestamp_ms is not None
+        opts.timestamp_ms = int(timestamp_ms) if timestamp_ms is not None else 0
+
+        roots_list = [int(nid) for nid in root_node_ids]
+        root_count = len(roots_list)
+        if root_count > 0:
+            root_arr = (LatticeNodeId * root_count)(*roots_list)
+            refs.append(root_arr)
+            roots_ptr = ctypes.cast(root_arr, ctypes.POINTER(LatticeNodeId))
+        else:
+            roots_ptr = ctypes.POINTER(LatticeNodeId)()
+
+        roots_out = ctypes.c_uint32(0)
+        derived_out = ctypes.c_uint32(0)
+        code = lib._lib.lattice_forget_closure(
+            self._handle,
+            roots_ptr,
+            root_count,
+            byref(opts),
+            byref(roots_out),
+            byref(derived_out),
+        )
+        del refs
+        check_error(code)
+        return ForgetClosureStats(
+            roots_processed=int(roots_out.value),
+            derived_affected=int(derived_out.value),
+        )
+
     def batch_insert_vectors(
         self,
         label: str,
@@ -1192,16 +1499,25 @@ class Transaction:
         ef_search: int = 64,
         label: Optional[str] = None,
         prop: Optional[str] = None,
+        filter_property: Optional[str] = None,
+        filter_value: PropertyValue = None,
     ) -> List[VectorSearchResult]:
         """
         Search for similar vectors within this transaction.
 
         When ``label`` and ``prop`` are provided, searches that declared scoped
         ``(label, prop)`` vector index within this transaction's snapshot.
+        When ``filter_property`` is provided, pushes ``filter_property == filter_value``
+        directly into the index search to eliminate top-K post-filter starvation.
         """
         if self._handle is None:
             raise RuntimeError("Transaction not started")
-        if (label is None) != (prop is None):
+        if filter_property is None and filter_value is not None:
+            raise ValueError("filter_property is required when filter_value is provided")
+        if filter_property is not None:
+            if label is None and prop is not None:
+                raise ValueError("label is required when prop is provided")
+        elif (label is None) != (prop is None):
             raise ValueError("label and prop must be provided together or both omitted")
 
         import numpy as np
@@ -1215,7 +1531,32 @@ class Transaction:
 
         lib = get_lib()
         result_ptr = c_void_p()
-        if label is not None and prop is not None:
+        if filter_property is not None:
+            if not getattr(lib, "_has_vector_search_filtered", False):
+                raise LatticeUnsupportedError(
+                    "the native library does not support filtered vector search",
+                    LATTICE_ERROR_UNSUPPORTED,
+                )
+            c_fval = LatticeValue()
+            _fref = python_to_value(filter_value, c_fval)
+            code = lib._lib.lattice_vector_search_filtered_txn(
+                self._handle,
+                label.encode("utf-8") if label is not None else None,
+                prop.encode("utf-8") if prop is not None else None,
+                vector.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                len(vector),
+                k,
+                ef_search,
+                filter_property.encode("utf-8"),
+                byref(c_fval),
+                byref(result_ptr),
+            )
+            del _fref
+            if prop is None:
+                check_vector_error(code, "search vectors")
+            else:
+                check_error(code)
+        elif label is not None and prop is not None:
             if not getattr(lib, "_has_scoped_vector_index", False):
                 raise LatticeUnsupportedError(
                     "the native library does not support scoped vector indexes",
@@ -1261,6 +1602,28 @@ class Transaction:
             if result_ptr.value:
                 lib._lib.lattice_vector_result_free(result_ptr)
 
+    def vector_search_filtered(
+        self,
+        vector: "NDArray[np.float32]",
+        filter_property: str,
+        filter_value: PropertyValue,
+        *,
+        k: int = 10,
+        ef_search: int = 64,
+        label: Optional[str] = None,
+        prop: Optional[str] = None,
+    ) -> List[VectorSearchResult]:
+        """Pre-filtered HNSW vector similarity search within this transaction."""
+        return self.vector_search(
+            vector,
+            k=k,
+            ef_search=ef_search,
+            label=label,
+            prop=prop,
+            filter_property=filter_property,
+            filter_value=filter_value,
+        )
+
     def fts_search(
         self,
         label: str,
@@ -1268,26 +1631,50 @@ class Transaction:
         query: str,
         *,
         limit: int = 10,
+        filter_property: Optional[str] = None,
+        filter_value: PropertyValue = None,
     ) -> List[FtsSearchResult]:
         """
         Full-text search within this transaction.
         """
         if self._handle is None:
             raise RuntimeError("Transaction not started")
+        if filter_property is None and filter_value is not None:
+            raise ValueError("filter_property is required when filter_value is provided")
 
         lib = get_lib()
         result_ptr = c_void_p()
         query_bytes = query.encode("utf-8")
 
-        code = lib._lib.lattice_fts_search_txn(
-            self._handle,
-            label.encode("utf-8"),
-            prop.encode("utf-8"),
-            query_bytes,
-            len(query_bytes),
-            limit,
-            byref(result_ptr),
-        )
+        if filter_property is not None:
+            if not getattr(lib, "_has_fts_search_filtered", False):
+                raise LatticeUnsupportedError(
+                    "the native library does not support filtered FTS search",
+                    LATTICE_ERROR_UNSUPPORTED,
+                )
+            c_fval = LatticeValue()
+            _fref = python_to_value(filter_value, c_fval)
+            code = lib._lib.lattice_fts_search_filtered_txn(
+                self._handle,
+                label.encode("utf-8"),
+                prop.encode("utf-8"),
+                query_bytes,
+                limit,
+                filter_property.encode("utf-8"),
+                byref(c_fval),
+                byref(result_ptr),
+            )
+            del _fref
+        else:
+            code = lib._lib.lattice_fts_search_txn(
+                self._handle,
+                label.encode("utf-8"),
+                prop.encode("utf-8"),
+                query_bytes,
+                len(query_bytes),
+                limit,
+                byref(result_ptr),
+            )
         check_error(code)
 
         try:
@@ -1305,6 +1692,26 @@ class Transaction:
         finally:
             if result_ptr.value:
                 lib._lib.lattice_fts_result_free(result_ptr)
+
+    def fts_search_filtered(
+        self,
+        label: str,
+        prop: str,
+        query: str,
+        filter_property: str,
+        filter_value: PropertyValue,
+        *,
+        limit: int = 10,
+    ) -> List[FtsSearchResult]:
+        """Pre-filtered BM25 full-text search within this transaction."""
+        return self.fts_search(
+            label,
+            prop,
+            query,
+            limit=limit,
+            filter_property=filter_property,
+            filter_value=filter_value,
+        )
 
     def fts_search_fuzzy(
         self,
@@ -1769,6 +2176,11 @@ class Transaction:
         use_local_rerank: bool = False,
         rerank_model: Optional[str] = None,
         rerank_property: Optional[str] = None,
+        window_start_ms: Optional[int] = None,
+        window_end_ms: Optional[int] = None,
+        window_strict: bool = False,
+        filter_property: Optional[str] = None,
+        filter_value: PropertyValue = None,
     ) -> ContextResult:
         """Retrieve token-budgeted GraphRAG context inside this transaction snapshot."""
         if self._handle is None:
@@ -1802,6 +2214,11 @@ class Transaction:
             use_local_rerank=use_local_rerank,
             rerank_model=rerank_model,
             rerank_property=rerank_property,
+            window_start_ms=window_start_ms,
+            window_end_ms=window_end_ms,
+            window_strict=window_strict,
+            filter_property=filter_property,
+            filter_value=filter_value,
         )
 
     @property

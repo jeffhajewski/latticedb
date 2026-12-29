@@ -18,6 +18,7 @@ import {
   LatticeCheckpointMode,
 } from './types';
 import type {
+  AssertTemporalEdgeOptions,
   BackupStats,
   BatchEdgeSpec,
   CheckpointStats,
@@ -29,7 +30,11 @@ import type {
   DatabaseMetrics,
   Edge,
   EntityMatchKind,
+  ForgetClosureOptions,
+  ForgetClosureStats,
   GraphDiff,
+  IndexOptions,
+  IndexStats,
   MergeStats,
   PprNode,
   PprOptions,
@@ -38,8 +43,8 @@ import type {
   ResolveEntityOptions,
   ResolveEntityResult,
   StreamRecord,
-  IndexOptions,
-  IndexStats,
+  TemporalEdgeResult,
+  UpsertNodeResult,
 } from '../types';
 
 export {
@@ -1467,6 +1472,176 @@ export class LatticeFFI {
   }
 
   /**
+   * O(1) zero-float-copy existence probe checking whether `nodeId` holds a vector under `key`.
+   */
+  hasVector(txn: TransactionHandle, nodeId: bigint, key: string): boolean {
+    if (!this.bindings.lattice_node_has_vector) {
+      throw new LatticeError(
+        'lattice_node_has_vector is not available in the native library',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    const hasOut = Buffer.alloc(1);
+    const err = this.bindings.lattice_node_has_vector(txn, nodeId, key, hasOut);
+    this.checkError(err);
+    return hasOut.readUInt8(0) !== 0;
+  }
+
+  /**
+   * O(1) idempotent node create-or-update using a required `(label, keyProperty)` index.
+   */
+  upsertNodeByKey(
+    txn: TransactionHandle,
+    label: string,
+    keyProperty: string,
+    keyValue: PropertyValue,
+    properties?: Record<string, PropertyValue>
+  ): UpsertNodeResult {
+    if (!this.bindings.lattice_node_upsert_by_key) {
+      throw new LatticeError(
+        'lattice_node_upsert_by_key is not available in the native library',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    const cKeyValue = this.jsToLatticeValue(keyValue);
+    const propEntries = properties ? Object.entries(properties) : [];
+    const cProps = propEntries.map(([key, value]) => ({
+      key,
+      value: this.jsToLatticeValue(value),
+    }));
+    const nodeIdOut = Buffer.alloc(8);
+    const createdOut = Buffer.alloc(1);
+    const err = this.bindings.lattice_node_upsert_by_key(
+      txn,
+      label,
+      keyProperty,
+      cKeyValue,
+      cProps.length > 0 ? cProps : null,
+      cProps.length,
+      nodeIdOut,
+      createdOut
+    );
+    this.checkError(err);
+    return {
+      nodeId: nodeIdOut.readBigUInt64LE(0),
+      created: createdOut.readUInt8(0) !== 0,
+    };
+  }
+
+  /**
+   * SQL:2011 functional temporal relationship assertion and supersession.
+   */
+  assertTemporalEdge(
+    txn: TransactionHandle,
+    options: AssertTemporalEdgeOptions
+  ): TemporalEdgeResult {
+    if (!this.bindings.lattice_edge_assert_temporal) {
+      throw new LatticeError(
+        'lattice_edge_assert_temporal is not available in the native library',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    const propEntries = options.properties ? Object.entries(options.properties) : [];
+    const cProps = propEntries.map(([key, value]) => ({
+      key,
+      value: this.jsToLatticeValue(value),
+    }));
+    const cOpts = {
+      struct_size: koffi.sizeof('lattice_temporal_edge_options'),
+      source_id: options.sourceId,
+      target_id: options.targetId,
+      edge_type: options.type,
+      valid_from_ms: BigInt(options.validFromMs),
+      properties: cProps.length > 0 ? cProps : null,
+      property_count: cProps.length,
+      disable_supersede_active: options.supersedeActive === false,
+      disable_coalesce_same_target: options.coalesceSameTarget === false,
+      valid_from_key: options.validFromKey ?? 'valid_from',
+      valid_to_key: options.validToKey ?? 'valid_to',
+    };
+    const edgeIdOut = Buffer.alloc(8);
+    const supersededOut = Buffer.alloc(4);
+    const err = this.bindings.lattice_edge_assert_temporal(
+      txn,
+      cOpts,
+      edgeIdOut,
+      supersededOut
+    );
+    this.checkError(err);
+    return {
+      edgeId: edgeIdOut.readBigUInt64LE(0),
+      supersededCount: supersededOut.readUInt32LE(0),
+    };
+  }
+
+  /**
+   * Transitive provenance cascade invalidation (`'tombstone'` or `'hard_delete'`).
+   */
+  forgetClosure(
+    txn: TransactionHandle,
+    rootNodeIds: bigint[],
+    options: ForgetClosureOptions = {}
+  ): ForgetClosureStats {
+    if (!this.bindings.lattice_forget_closure) {
+      throw new LatticeError(
+        'lattice_forget_closure is not available in the native library',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    const mode = options.mode ?? 'tombstone';
+    if (mode !== 'hard_delete' && mode !== 'tombstone') {
+      throw new TypeError(`mode must be 'tombstone' or 'hard_delete', not ${String(mode)}`);
+    }
+    const modeCode = mode === 'hard_delete' ? 0 : 1;
+    const hasCustomChild = options.childEdgeTypes !== undefined;
+    const childList = options.childEdgeTypes ?? [];
+    const hasCustomProv = options.provenanceEdgeTypes !== undefined;
+    const provList = options.provenanceEdgeTypes ?? [];
+    const removeLabels = options.removeLabels ?? [];
+    const hasTimestamp = options.timestampMs !== undefined;
+
+    const cOpts = {
+      struct_size: koffi.sizeof('lattice_forget_closure_options'),
+      mode: modeCode,
+      child_edge_types: childList.length > 0 ? childList : null,
+      child_edge_type_count: childList.length,
+      use_custom_child_edge_types: hasCustomChild,
+      provenance_edge_types: provList.length > 0 ? provList : null,
+      provenance_edge_type_count: provList.length,
+      use_custom_provenance_edge_types: hasCustomProv,
+      preserve_property: options.preserveProperty ?? null,
+      remove_labels: removeLabels.length > 0 ? removeLabels : null,
+      remove_label_count: removeLabels.length,
+      has_timestamp_ms: hasTimestamp,
+      timestamp_ms: hasTimestamp ? BigInt(options.timestampMs!) : 0n,
+    };
+
+    let rootsBuf: Buffer | null = null;
+    if (rootNodeIds.length > 0) {
+      rootsBuf = Buffer.alloc(rootNodeIds.length * 8);
+      for (let i = 0; i < rootNodeIds.length; i++) {
+        rootsBuf.writeBigUInt64LE(rootNodeIds[i]!, i * 8);
+      }
+    }
+
+    const rootsOut = Buffer.alloc(4);
+    const derivedOut = Buffer.alloc(4);
+    const err = this.bindings.lattice_forget_closure(
+      txn,
+      rootsBuf,
+      rootNodeIds.length,
+      cOpts,
+      rootsOut,
+      derivedOut
+    );
+    this.checkError(err);
+    return {
+      rootsProcessed: rootsOut.readUInt32LE(0),
+      derivedAffected: derivedOut.readUInt32LE(0),
+    };
+  }
+
+  /**
    * Batch insert multiple nodes with vectors.
    */
   batchInsert(
@@ -2406,6 +2581,82 @@ export class LatticeFFI {
     return resultOut[0];
   }
 
+  vectorSearchFiltered(
+    db: DatabaseHandle,
+    label: string | null,
+    vectorProperty: string | null,
+    vector: Float32Array,
+    k: number,
+    efSearch: number,
+    filterProperty: string,
+    filterValue: PropertyValue
+  ): VectorResultHandle {
+    if (!this.bindings.lattice_vector_search_filtered) {
+      throw new LatticeError(
+        'the native library does not support filtered vector search',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    const resultOut: unknown[] = [null];
+    const cVal = this.jsToLatticeValue(filterValue);
+    const err = this.bindings.lattice_vector_search_filtered(
+      db,
+      label,
+      vectorProperty,
+      vector,
+      vector.length,
+      k,
+      efSearch,
+      filterProperty,
+      cVal,
+      resultOut
+    );
+    if (vectorProperty === null) {
+      this.checkVectorError(err, 'search vectors');
+    } else {
+      this.checkError(err);
+    }
+    return resultOut[0];
+  }
+
+  vectorSearchFilteredInTxn(
+    txn: TransactionHandle,
+    label: string | null,
+    vectorProperty: string | null,
+    vector: Float32Array,
+    k: number,
+    efSearch: number,
+    filterProperty: string,
+    filterValue: PropertyValue
+  ): VectorResultHandle {
+    if (!this.bindings.lattice_vector_search_filtered_txn) {
+      throw new LatticeError(
+        'the native library does not support filtered vector search',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    const resultOut: unknown[] = [null];
+    const cVal = this.jsToLatticeValue(filterValue);
+    const err = this.bindings.lattice_vector_search_filtered_txn(
+      txn,
+      label,
+      vectorProperty,
+      vector,
+      vector.length,
+      k,
+      efSearch,
+      filterProperty,
+      cVal,
+      resultOut
+    );
+    if (vectorProperty === null) {
+      this.checkVectorError(err, 'search vectors');
+    } else {
+      this.checkError(err);
+    }
+    return resultOut[0];
+  }
+
   /**
    * Get the count of vector search results.
    */
@@ -2596,6 +2847,68 @@ export class LatticeFFI {
       limit,
       maxDistance,
       minTermLength,
+      resultOut
+    );
+    this.checkError(err);
+    return resultOut[0];
+  }
+
+  ftsSearchFiltered(
+    db: DatabaseHandle,
+    label: string,
+    property: string,
+    query: string,
+    limit: number,
+    filterProperty: string,
+    filterValue: PropertyValue
+  ): FtsResultHandle {
+    if (!this.bindings.lattice_fts_search_filtered) {
+      throw new LatticeError(
+        'the native library does not support filtered FTS search',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    const resultOut: unknown[] = [null];
+    const cVal = this.jsToLatticeValue(filterValue);
+    const err = this.bindings.lattice_fts_search_filtered(
+      db,
+      label,
+      property,
+      query,
+      limit,
+      filterProperty,
+      cVal,
+      resultOut
+    );
+    this.checkError(err);
+    return resultOut[0];
+  }
+
+  ftsSearchFilteredInTxn(
+    txn: TransactionHandle,
+    label: string,
+    property: string,
+    query: string,
+    limit: number,
+    filterProperty: string,
+    filterValue: PropertyValue
+  ): FtsResultHandle {
+    if (!this.bindings.lattice_fts_search_filtered_txn) {
+      throw new LatticeError(
+        'the native library does not support filtered FTS search',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    const resultOut: unknown[] = [null];
+    const cVal = this.jsToLatticeValue(filterValue);
+    const err = this.bindings.lattice_fts_search_filtered_txn(
+      txn,
+      label,
+      property,
+      query,
+      limit,
+      filterProperty,
+      cVal,
       resultOut
     );
     this.checkError(err);
@@ -3311,6 +3624,13 @@ export class LatticeFFI {
     isTxn: boolean,
     options: ContextOptions = {}
   ): ContextResult {
+    if (options.filterProperty === undefined && options.filterValue !== undefined) {
+      throw new TypeError('filterProperty is required when filterValue is provided');
+    }
+
+    const fnV4 = isTxn
+      ? this.bindings.lattice_retrieve_context_txn_v4
+      : this.bindings.lattice_retrieve_context_v4;
     const fnV3 = isTxn
       ? this.bindings.lattice_retrieve_context_txn_v3
       : this.bindings.lattice_retrieve_context_v3;
@@ -3320,7 +3640,7 @@ export class LatticeFFI {
     const fnV1 = isTxn
       ? this.bindings.lattice_retrieve_context_txn
       : this.bindings.lattice_retrieve_context;
-    const fn = fnV3 ?? fnV2 ?? fnV1;
+    const fn = fnV4 ?? fnV3 ?? fnV2 ?? fnV1;
     if (
       !fn ||
       !this.bindings.lattice_context_result_node_count ||
@@ -3332,6 +3652,19 @@ export class LatticeFFI {
     ) {
       throw new LatticeError(
         'the native library does not support retrieveContext',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    if (
+      !fnV4 &&
+      (options.windowStartMs !== undefined ||
+        options.windowEndMs !== undefined ||
+        Boolean(options.windowStrict) ||
+        options.filterProperty !== undefined)
+    ) {
+      throw new LatticeError(
+        'lattice_retrieve_context_v4 is required for windowStartMs, windowEndMs, ' +
+          'windowStrict, and filterProperty',
         LatticeErrorCode.Unsupported
       );
     }
@@ -3393,22 +3726,44 @@ export class LatticeFFI {
       importance_weight: options.importanceWeight ?? 0.0,
     };
 
-    const cOpts = fnV3
+    const v3Fields = {
+      ...v2Fields,
+      use_local_embed: options.useLocalEmbed ?? false,
+      embed_model: options.embedModel ?? null,
+      use_local_rerank: options.useLocalRerank ?? false,
+      rerank_model: options.rerankModel ?? null,
+      rerank_property: options.rerankProperty ?? null,
+    };
+
+    const hasWindowStart = options.windowStartMs !== undefined;
+    const hasWindowEnd = options.windowEndMs !== undefined;
+
+    const cOpts = fnV4
       ? {
-          struct_size: koffi.sizeof('lattice_context_options_v3'),
-          ...v2Fields,
-          use_local_embed: options.useLocalEmbed ?? false,
-          embed_model: options.embedModel ?? null,
-          use_local_rerank: options.useLocalRerank ?? false,
-          rerank_model: options.rerankModel ?? null,
-          rerank_property: options.rerankProperty ?? null,
+          struct_size: koffi.sizeof('lattice_context_options_v4'),
+          ...v3Fields,
+          has_window_start: hasWindowStart,
+          window_start_ms: hasWindowStart ? BigInt(options.windowStartMs!) : 0n,
+          has_window_end: hasWindowEnd,
+          window_end_ms: hasWindowEnd ? BigInt(options.windowEndMs!) : 0n,
+          window_strict: options.windowStrict ?? false,
+          filter_property: options.filterProperty ?? null,
+          filter_value:
+            options.filterProperty !== undefined
+              ? this.jsToLatticeValue(options.filterValue ?? null)
+              : this.jsToLatticeValue(null),
         }
-      : fnV2
+      : fnV3
         ? {
-            struct_size: koffi.sizeof('lattice_context_options_v2'),
-            ...v2Fields,
+            struct_size: koffi.sizeof('lattice_context_options_v3'),
+            ...v3Fields,
           }
-        : baseOpts;
+        : fnV2
+          ? {
+              struct_size: koffi.sizeof('lattice_context_options_v2'),
+              ...v2Fields,
+            }
+          : baseOpts;
 
     const resultOut: unknown[] = [null];
     this.checkError(fn(handle, cOpts, resultOut));

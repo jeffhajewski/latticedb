@@ -880,6 +880,21 @@ pub const ProcedureCall = struct {
                 if (mapLookup(entries, "importance_weight", "importanceWeight")) |v| {
                     if (extractFloat(v)) |f| opts.importance_weight = f;
                 }
+                if (mapLookup(entries, "window_start_ms", "windowStartMs")) |v| {
+                    if (extractInt(v)) |i| opts.window_start_ms = i;
+                }
+                if (mapLookup(entries, "window_end_ms", "windowEndMs")) |v| {
+                    if (extractInt(v)) |i| opts.window_end_ms = i;
+                }
+                if (mapLookup(entries, "window_strict", "windowStrict")) |v| {
+                    if (v == .bool_val) opts.window_strict = v.bool_val;
+                }
+                if (mapLookup(entries, "filter_property", "filterProperty")) |v| {
+                    if (v == .string_val and v.string_val.len > 0) opts.filter_property = v.string_val;
+                }
+                if (mapLookup(entries, "filter_value", "filterValue")) |v| {
+                    opts.filter_value = v.toPropertyValue(ctx.row_arena.allocator()) catch return OperatorError.OutOfMemory;
+                }
                 if (mapLookup(entries, "fts_label", "ftsLabel")) |v| {
                     if (v == .string_val) opts.fts_label = v.string_val;
                 }

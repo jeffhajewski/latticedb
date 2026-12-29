@@ -9,13 +9,16 @@ from typing import TYPE_CHECKING, Any, List, Mapping, Optional, Sequence, Union
 
 from latticedb._bindings import (
     LATTICE_ERROR_UNSUPPORTED,
+    LATTICE_VALUE_NULL,
     LatticeContextOptions,
     LatticeContextOptionsV2,
     LatticeContextOptionsV3,
+    LatticeContextOptionsV4,
     LatticeNodeId,
     LatticeUnsupportedError,
     check_error,
     get_lib,
+    python_to_value,
 )
 from latticedb.types import ContextEdge, ContextNode, ContextResult, PprNode
 
@@ -142,6 +145,11 @@ def exec_retrieve_context(
     use_local_rerank: bool = False,
     rerank_model: Optional[str] = None,
     rerank_property: Optional[str] = None,
+    window_start_ms: Optional[int] = None,
+    window_end_ms: Optional[int] = None,
+    window_strict: bool = False,
+    filter_property: Optional[str] = None,
+    filter_value: Any = None,
 ) -> ContextResult:
     lib = get_lib()
     if not getattr(lib, "_has_context_retrieval", False):
@@ -149,12 +157,30 @@ def exec_retrieve_context(
             "the native library does not support retrieve_context",
             LATTICE_ERROR_UNSUPPORTED,
         )
+    if filter_property is None and filter_value is not None:
+        raise ValueError("filter_property is required when filter_value is provided")
 
+    use_v4 = bool(getattr(lib, "_has_context_retrieval_v4", False))
     use_v3 = bool(getattr(lib, "_has_context_retrieval_v3", False))
     use_v2 = bool(getattr(lib, "_has_context_retrieval_v2", False))
+    if not use_v4 and (
+        window_start_ms is not None
+        or window_end_ms is not None
+        or window_strict
+        or filter_property is not None
+    ):
+        raise LatticeUnsupportedError(
+            "lattice_retrieve_context_v4 is required for window_start_ms, "
+            "window_end_ms, window_strict, and filter_property",
+            LATTICE_ERROR_UNSUPPORTED,
+        )
+
     keepalive: List[Any] = []
-    if use_v3:
-        opts: Any = LatticeContextOptionsV3()
+    if use_v4:
+        opts: Any = LatticeContextOptionsV4()
+        opts.struct_size = ctypes.sizeof(LatticeContextOptionsV4)
+    elif use_v3:
+        opts = LatticeContextOptionsV3()
         opts.struct_size = ctypes.sizeof(LatticeContextOptionsV3)
     elif use_v2:
         opts = LatticeContextOptionsV2()
@@ -214,7 +240,7 @@ def exec_retrieve_context(
     opts.has_as_of_ms = as_of_ms is not None
     opts.as_of_ms = int(as_of_ms) if as_of_ms is not None else 0
 
-    if use_v3 or use_v2:
+    if use_v4 or use_v3 or use_v2:
         opts.recency_half_life_ms = max(0, int(recency_half_life_ms))
         opts.has_reference_time_ms = reference_time_ms is not None
         opts.reference_time_ms = int(reference_time_ms) if reference_time_ms is not None else 0
@@ -228,7 +254,7 @@ def exec_retrieve_context(
             opts.importance_property = ip_bytes
         opts.importance_weight = float(importance_weight)
 
-    if use_v3:
+    if use_v4 or use_v3:
         opts.use_local_embed = bool(use_local_embed)
         if embed_model is not None:
             em_bytes = embed_model.encode("utf-8")
@@ -244,8 +270,28 @@ def exec_retrieve_context(
             keepalive.append(rprop_bytes)
             opts.rerank_property = rprop_bytes
 
+    if use_v4:
+        opts.has_window_start = window_start_ms is not None
+        opts.window_start_ms = int(window_start_ms) if window_start_ms is not None else 0
+        opts.has_window_end = window_end_ms is not None
+        opts.window_end_ms = int(window_end_ms) if window_end_ms is not None else 0
+        opts.window_strict = bool(window_strict)
+        if filter_property is not None:
+            fprop_bytes = filter_property.encode("utf-8")
+            keepalive.append(fprop_bytes)
+            opts.filter_property = fprop_bytes
+            keepalive.extend(python_to_value(filter_value, opts.filter_value))
+        else:
+            opts.filter_value.type = LATTICE_VALUE_NULL
+
     result_ptr = c_void_p()
-    if use_v3:
+    if use_v4:
+        fn = (
+            lib._lib.lattice_retrieve_context_txn_v4
+            if is_txn
+            else lib._lib.lattice_retrieve_context_v4
+        )
+    elif use_v3:
         fn = (
             lib._lib.lattice_retrieve_context_txn_v3
             if is_txn

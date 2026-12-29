@@ -8,17 +8,17 @@ Migration note: embedding helpers now live in the dedicated Go embedding subpack
 
 This is a cgo-backed client built on the stable C ABI. The current API supports:
 
-- database open/close
+- database open/close, including XChaCha20-Poly1305 AEAD encrypted-at-rest database vaults (`OpenOptions.EncryptionKey` and `LATTICE_ENCRYPTION_KEY`) covering the main file, `-wal`, `-journal`, and online backups
 - read/write transactions
-- nodes, edges, and nested property values
+- nodes, edges, nested property values, O(1) keyed node upsert (`Tx.UpsertNodeByKey`), zero-copy vector existence probes (`Tx.HasVector`), SQL:2011 temporal relationship assertion (`Tx.AssertTemporalEdge`), and transitive provenance cascade invalidation (`Tx.ForgetClosure`)
 - explicit node and edge property indexes with equality lookup
-- Cypher queries with nested parameters, packed `LPR1` batch materialization, `EXPLAIN`/`PROFILE` plan inspection, and `rrf()` hybrid rank fusion
+- Cypher queries with nested parameters, packed `LPR1` batch materialization, `EXPLAIN`/`PROFILE` plan inspection, `AS OF` temporal pattern queries, `rrf()` hybrid rank fusion, and built-in graph analytics (`CALL algo.pageRank()`, `CALL algo.louvain()`, `CALL algo.leiden()`, `CALL algo.wcc()`, `CALL algo.bfs()`, `CALL algo.shortestPath()`, `CALL algo.kHop()`, `CALL algo.PersonalizedPageRank()`)
 - parallel multi-core read queries across goroutines via shared `RwLock`
-- database-wide and scoped per-`(Label, property)` two-tier `VSQ8` + exact `f32` HNSW vector indexes (`CreateNodeVectorIndex`, `VectorSearchIndex`)
+- database-wide and scoped per-`(Label, property)` two-tier `VSQ8` + exact `f32` HNSW vector indexes (`CreateNodeVectorIndex`, `VectorSearchIndex`) and pre-filtered HNSW vector / BM25 full-text search (`VectorSearchFiltered`, `FTSSearchFiltered`)
 - non-blocking online hot backup (`DB.Backup` -> `BackupStats`)
 - instant Copy-on-Write writable database branching (`DB.Fork`), structural diffing (`DB.Diff`, `DB.DiffJSON`), and atomic ACID fork merging (`DB.MergeFork` -> `MergeStats`)
 - engine observability snapshots (`DB.Metrics`, `DB.MetricsJSON`), Prometheus/OpenMetrics export (`DB.MetricsPrometheus`), counter reset (`DB.ResetMetrics`), and slow-query flight recorder controls (`DB.SetSlowQueryThresholdMicros`, `DB.ClearSlowQueries`)
-- Forward-Push Local Personalized PageRank (`DB.PersonalizedPageRank`, `Tx.PersonalizedPageRank`) and token-budgeted GraphRAG context retrieval (`DB.RetrieveContext`, `Tx.RetrieveContext`)
+- Forward-Push Local Personalized PageRank (`DB.PersonalizedPageRank`, `Tx.PersonalizedPageRank`) and token-budgeted GraphRAG context retrieval (`DB.RetrieveContext`, `Tx.RetrieveContext`) with temporal window overlap (`WindowStartMS`, `WindowEndMS`, `WindowStrict`) and multi-tenant property pushdown (`FilterProperty`, `FilterValue`)
 - declarative reactive `AutoEmbedder` pipelines (`DB.AutoEmbed` / `NewAutoEmbedder`)
 - full-text search and fuzzy search
 - bulk insertion of vector-bearing nodes
@@ -180,7 +180,10 @@ For a larger end-to-end example, see [examples/go](../../examples/go).
   - `map[string]any`
 - Query results are materialized into `[]map[string]Value`.
 - A node has one vector, which Cypher reads as `n.embedding`. `Tx.SetVector` takes a key that must be `"embedding"` (or `""`); any other key returns `ErrorUnsupported`, and a vector with NaN or infinite components returns `ErrorInvalidArg`. On a database created without a vector index, `SetVector`, `BatchInsertVectors` (before it creates any node) and `VectorSearch` return `ErrorUnsupported` with a message that says so; before 0.18.1 they returned `ErrorIO`. Opening the database with `EnableVectors` and `VectorDimensions` adds an index.
-- `Tx.GetVector(nodeID, key)` returns the node's vector, with `ok` false when it has none; under the cosine metric, the default, a committed vector reads back normalised to unit length. `Tx.RemoveVector(nodeID, key)` removes it, and removing a vector the node does not have does nothing. Both return `ErrorNotFound` for a missing node.
+- `Tx.GetVector(nodeID, key)` returns the node's vector, with `ok` false when it has none; under the cosine metric, the default, a committed vector reads back normalised to unit length. `Tx.HasVector(nodeID, key)` performs an O(1) zero-copy existence probe (defaulting `""` to `"embedding"`, or probing a declared scoped vector index on the node's labels). `Tx.RemoveVector(nodeID, key)` removes it, and removing a vector the node does not have does nothing. All three return `ErrorNotFound` for a missing node.
+- `OpenOptions.EncryptionKey` (or `LATTICE_ENCRYPTION_KEY` when `EncryptionKey` is empty and `path != ":memory:"`) opens or creates an XChaCha20-Poly1305 AEAD encrypted-at-rest vault via `lattice_open_encrypted`, encrypting the database file, `-wal`, `-journal`, and `DB.Backup` snapshots with per-file random salts and per-block nonces. Opening an encrypted file with the wrong key or without a key returns `ErrorCorruption`.
+- `Tx.UpsertNodeByKey(label, keyProperty, keyValue, properties)` performs an O(1) idempotent node create-or-update backed by a required declared `(label, keyProperty)` property index (`ErrorUnsupported` if missing). `Tx.AssertTemporalEdge(opts)` atomically supersedes active outgoing edges of `EdgeType` (`valid_to` closed to `ValidFromMS`) and coalesces in-place updates onto an active edge to the same target unless disabled. `Tx.ForgetClosure(rootNodeIDs, opts)` cascades across owned child edges (default `HAS_CHUNK`) and incoming provenance edges (default `EVIDENCED_BY`, `DERIVED_FROM`, `COMPILED_FROM`) in `ForgetTombstone` mode (the zero-value default) or `ForgetHardDelete` mode.
+- `DB.VectorSearchFiltered` / `Tx.VectorSearchFiltered` (pass `""` for `label` and `vectorProperty` to search the global vector index) and `DB.FTSSearchFiltered` / `Tx.FTSSearchFiltered` push `filterProperty == filterValue` directly into index traversal so multi-tenant top-K queries never starve. `ContextOptions` v4 similarly supports `WindowStartMS`, `WindowEndMS`, `WindowStrict`, `FilterProperty`, and `FilterValue` via `lattice_retrieve_context_v4`.
 - `DB.Update` (and `DB.Query` for a query that writes) rolls the transaction back when its commit fails, so a failed commit does not keep the single writer slot.
 - `Tx.Commit` that fails with `ErrorTxnAborted` ends the transaction: the native handle is gone, so `IsActive` is false and `Rollback` is a no-op. Any other commit failure leaves it open for `Rollback`.
 - `Tx.DeleteNode` refuses a node that still has relationships with `ErrorHasRelationships` and deletes nothing, as Cypher's `DELETE` does; `Tx.DetachDeleteNode` deletes the node and all its relationships, as `DETACH DELETE` does. Deleting a node that does not exist succeeds. `Tx.CreateEdge` returns `ErrorNotFound` if either end does not exist as the transaction sees it.

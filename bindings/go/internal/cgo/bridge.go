@@ -97,6 +97,7 @@ type OpenOptions struct {
 	// A lattice_changefeed_retention and its value (events or milliseconds).
 	ChangefeedRetention      uint8
 	ChangefeedRetentionValue uint64
+	EncryptionKey            string
 }
 
 type QueryResult struct {
@@ -213,8 +214,23 @@ func Open(path string, opts OpenOptions) (*DB, error) {
 	}
 
 	var db *C.lattice_database
-	if err := errorFromCode(ErrorCode(C.lattice_open_v5(cPath, &cOpts, &db))); err != nil {
-		return nil, err
+	if opts.EncryptionKey != "" {
+		keyBytes := []byte(opts.EncryptionKey)
+		keyPtr := (*C.uint8_t)(C.CBytes(keyBytes))
+		defer C.free(unsafe.Pointer(keyPtr))
+		if err := errorFromCode(ErrorCode(C.lattice_open_encrypted(
+			cPath,
+			keyPtr,
+			C.size_t(len(keyBytes)),
+			&cOpts,
+			&db,
+		))); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := errorFromCode(ErrorCode(C.lattice_open_v5(cPath, &cOpts, &db))); err != nil {
+			return nil, err
+		}
 	}
 
 	return &DB{ptr: db}, nil
@@ -742,6 +758,28 @@ func (tx *Tx) RemoveNodeVector(nodeID uint64, key string) error {
 	)))
 }
 
+func (tx *Tx) HasNodeVector(nodeID uint64, key string) (bool, error) {
+	if tx == nil || tx.ptr == nil {
+		return false, &Error{Code: ErrorInvalidArg, Message: "transaction is closed"}
+	}
+	var cKey *C.char
+	if key != "" {
+		cKey = C.CString(key)
+		defer C.free(unsafe.Pointer(cKey))
+	}
+
+	var hasVec C.bool
+	if err := errorFromCode(ErrorCode(C.lattice_node_has_vector(
+		tx.ptr,
+		C.lattice_node_id(nodeID),
+		cKey,
+		&hasVec,
+	))); err != nil {
+		return false, err
+	}
+	return bool(hasVec), nil
+}
+
 func (tx *Tx) BatchInsert(label string, vectors [][]float32) ([]uint64, error) {
 	if len(vectors) == 0 {
 		return []uint64{}, nil
@@ -1015,6 +1053,280 @@ func (tx *Tx) BatchInsertEdges(edges []BatchEdgeSpec) ([]uint64, error) {
 		out[i] = uint64(edgeID)
 	}
 	return out, nil
+}
+
+func encodePropertyEntries(properties map[string]any, alloc *cAlloc) (*C.lattice_property_entry, C.uint32_t, error) {
+	if len(properties) == 0 {
+		return nil, 0, nil
+	}
+	propEntrySize := uintptr(C.lattice_go_property_entry_size())
+	rawProps, err := alloc.malloc(uintptr(len(properties)) * propEntrySize)
+	if err != nil {
+		return nil, 0, err
+	}
+	C.memset(rawProps, 0, C.size_t(uintptr(len(properties))*propEntrySize))
+	pi := 0
+	for key, rawVal := range properties {
+		normalized, normErr := normalizeValue(rawVal)
+		if normErr != nil {
+			return nil, 0, normErr
+		}
+		cKey, allocErr := alloc.cString(key)
+		if allocErr != nil {
+			return nil, 0, allocErr
+		}
+		entryElem := (*C.lattice_property_entry)(unsafe.Add(rawProps, uintptr(pi)*propEntrySize))
+		C.lattice_go_property_entry_set_key(entryElem, cKey)
+		if fillErr := fillValue(C.lattice_go_property_entry_value(entryElem), normalized, alloc); fillErr != nil {
+			return nil, 0, fillErr
+		}
+		pi++
+	}
+	return (*C.lattice_property_entry)(rawProps), C.uint32_t(len(properties)), nil
+}
+
+func encodeCStringArray(items []string, alloc *cAlloc) (**C.char, C.size_t, error) {
+	if len(items) == 0 {
+		return nil, 0, nil
+	}
+	ptrSize := unsafe.Sizeof((*C.char)(nil))
+	raw, err := alloc.malloc(uintptr(len(items)) * ptrSize)
+	if err != nil {
+		return nil, 0, err
+	}
+	slice := unsafe.Slice((**C.char)(raw), len(items))
+	for i, s := range items {
+		cs, allocErr := alloc.cString(s)
+		if allocErr != nil {
+			return nil, 0, allocErr
+		}
+		slice[i] = cs
+	}
+	return (**C.char)(raw), C.size_t(len(items)), nil
+}
+
+func (tx *Tx) UpsertNodeByKey(label, keyProperty string, keyValue any, properties map[string]any) (uint64, bool, error) {
+	if tx == nil || tx.ptr == nil {
+		return 0, false, &Error{Code: ErrorInvalidArg, Message: "transaction is closed"}
+	}
+	alloc := &cAlloc{}
+	defer alloc.freeAll()
+
+	cLabel, err := alloc.cString(label)
+	if err != nil {
+		return 0, false, err
+	}
+	cKeyProp, err := alloc.cString(keyProperty)
+	if err != nil {
+		return 0, false, err
+	}
+
+	normKey, err := normalizeValue(keyValue)
+	if err != nil {
+		return 0, false, err
+	}
+	cKeyValPtr, err := alloc.malloc(C.sizeof_struct_lattice_value)
+	if err != nil {
+		return 0, false, err
+	}
+	cKeyVal := (*C.lattice_value)(cKeyValPtr)
+	if err := fillValue(cKeyVal, normKey, alloc); err != nil {
+		return 0, false, err
+	}
+
+	cProps, cPropCount, err := encodePropertyEntries(properties, alloc)
+	if err != nil {
+		return 0, false, err
+	}
+
+	var nodeID C.lattice_node_id
+	var created C.bool
+	rc := C.lattice_node_upsert_by_key(
+		tx.ptr,
+		cLabel,
+		cKeyProp,
+		cKeyVal,
+		cProps,
+		cPropCount,
+		&nodeID,
+		&created,
+	)
+	if err := errorFromCode(ErrorCode(rc)); err != nil {
+		return 0, false, err
+	}
+	return uint64(nodeID), bool(created), nil
+}
+
+type TemporalEdgeOptions struct {
+	SourceID                  uint64
+	TargetID                  uint64
+	EdgeType                  string
+	ValidFromMS               int64
+	Properties                map[string]any
+	DisableSupersedeActive    bool
+	DisableCoalesceSameTarget bool
+	ValidFromKey              string
+	ValidToKey                string
+}
+
+func (tx *Tx) AssertTemporalEdge(opts TemporalEdgeOptions) (uint64, uint32, error) {
+	if tx == nil || tx.ptr == nil {
+		return 0, 0, &Error{Code: ErrorInvalidArg, Message: "transaction is closed"}
+	}
+	alloc := &cAlloc{}
+	defer alloc.freeAll()
+
+	optSize := unsafe.Sizeof(C.lattice_temporal_edge_options{})
+	cOptsPtr, err := alloc.malloc(optSize)
+	if err != nil {
+		return 0, 0, err
+	}
+	C.memset(cOptsPtr, 0, C.size_t(optSize))
+	cOpts := (*C.lattice_temporal_edge_options)(cOptsPtr)
+	cOpts.struct_size = C.size_t(optSize)
+	cOpts.source_id = C.lattice_node_id(opts.SourceID)
+	cOpts.target_id = C.lattice_node_id(opts.TargetID)
+
+	cEdgeType, err := alloc.cString(opts.EdgeType)
+	if err != nil {
+		return 0, 0, err
+	}
+	cOpts.edge_type = cEdgeType
+	cOpts.valid_from_ms = C.int64_t(opts.ValidFromMS)
+
+	cProps, cPropCount, err := encodePropertyEntries(opts.Properties, alloc)
+	if err != nil {
+		return 0, 0, err
+	}
+	cOpts.properties = cProps
+	cOpts.property_count = cPropCount
+	cOpts.disable_supersede_active = C.bool(opts.DisableSupersedeActive)
+	cOpts.disable_coalesce_same_target = C.bool(opts.DisableCoalesceSameTarget)
+
+	if opts.ValidFromKey != "" {
+		cVF, allocErr := alloc.cString(opts.ValidFromKey)
+		if allocErr != nil {
+			return 0, 0, allocErr
+		}
+		cOpts.valid_from_key = cVF
+	}
+	if opts.ValidToKey != "" {
+		cVT, allocErr := alloc.cString(opts.ValidToKey)
+		if allocErr != nil {
+			return 0, 0, allocErr
+		}
+		cOpts.valid_to_key = cVT
+	}
+
+	var edgeID C.lattice_edge_id
+	var superseded C.uint32_t
+	rc := C.lattice_edge_assert_temporal(tx.ptr, cOpts, &edgeID, &superseded)
+	if err := errorFromCode(ErrorCode(rc)); err != nil {
+		return 0, 0, err
+	}
+	return uint64(edgeID), uint32(superseded), nil
+}
+
+type ForgetClosureOptions struct {
+	HardDelete                   bool
+	ChildEdgeTypes               []string
+	UseCustomChildEdgeTypes      bool
+	ProvenanceEdgeTypes          []string
+	UseCustomProvenanceEdgeTypes bool
+	PreserveProperty             string
+	RemoveLabels                 []string
+	HasTimestampMS               bool
+	TimestampMS                  int64
+}
+
+func (tx *Tx) ForgetClosure(rootIDs []uint64, opts ForgetClosureOptions) (uint32, uint32, error) {
+	if tx == nil || tx.ptr == nil {
+		return 0, 0, &Error{Code: ErrorInvalidArg, Message: "transaction is closed"}
+	}
+	alloc := &cAlloc{}
+	defer alloc.freeAll()
+
+	optSize := unsafe.Sizeof(C.lattice_forget_closure_options{})
+	cOptsPtr, err := alloc.malloc(optSize)
+	if err != nil {
+		return 0, 0, err
+	}
+	C.memset(cOptsPtr, 0, C.size_t(optSize))
+	cOpts := (*C.lattice_forget_closure_options)(cOptsPtr)
+	cOpts.struct_size = C.size_t(optSize)
+	if opts.HardDelete {
+		cOpts.mode = C.LATTICE_FORGET_HARD_DELETE
+	} else {
+		cOpts.mode = C.LATTICE_FORGET_TOMBSTONE
+	}
+
+	if len(opts.ChildEdgeTypes) > 0 {
+		arr, count, allocErr := encodeCStringArray(opts.ChildEdgeTypes, alloc)
+		if allocErr != nil {
+			return 0, 0, allocErr
+		}
+		cOpts.child_edge_types = arr
+		cOpts.child_edge_type_count = count
+	}
+	cOpts.use_custom_child_edge_types = C.bool(opts.UseCustomChildEdgeTypes)
+
+	if len(opts.ProvenanceEdgeTypes) > 0 {
+		arr, count, allocErr := encodeCStringArray(opts.ProvenanceEdgeTypes, alloc)
+		if allocErr != nil {
+			return 0, 0, allocErr
+		}
+		cOpts.provenance_edge_types = arr
+		cOpts.provenance_edge_type_count = count
+	}
+	cOpts.use_custom_provenance_edge_types = C.bool(opts.UseCustomProvenanceEdgeTypes)
+
+	if opts.PreserveProperty != "" {
+		cPreserve, allocErr := alloc.cString(opts.PreserveProperty)
+		if allocErr != nil {
+			return 0, 0, allocErr
+		}
+		cOpts.preserve_property = cPreserve
+	}
+
+	if len(opts.RemoveLabels) > 0 {
+		arr, count, allocErr := encodeCStringArray(opts.RemoveLabels, alloc)
+		if allocErr != nil {
+			return 0, 0, allocErr
+		}
+		cOpts.remove_labels = arr
+		cOpts.remove_label_count = count
+	}
+
+	cOpts.has_timestamp_ms = C.bool(opts.HasTimestampMS)
+	cOpts.timestamp_ms = C.int64_t(opts.TimestampMS)
+
+	var rootsPtr *C.lattice_node_id
+	if len(rootIDs) > 0 {
+		rawRoots, allocErr := alloc.malloc(uintptr(len(rootIDs)) * unsafe.Sizeof(C.lattice_node_id(0)))
+		if allocErr != nil {
+			return 0, 0, allocErr
+		}
+		dst := unsafe.Slice((*C.lattice_node_id)(rawRoots), len(rootIDs))
+		for i, id := range rootIDs {
+			dst[i] = C.lattice_node_id(id)
+		}
+		rootsPtr = (*C.lattice_node_id)(rawRoots)
+	}
+
+	var rootsProcessed C.uint32_t
+	var derivedAffected C.uint32_t
+	rc := C.lattice_forget_closure(
+		tx.ptr,
+		rootsPtr,
+		C.size_t(len(rootIDs)),
+		cOpts,
+		&rootsProcessed,
+		&derivedAffected,
+	)
+	if err := errorFromCode(ErrorCode(rc)); err != nil {
+		return 0, 0, err
+	}
+	return uint32(rootsProcessed), uint32(derivedAffected), nil
 }
 
 func (tx *Tx) PublishStream(stream, kind string, payload any) error {
@@ -1618,6 +1930,182 @@ func (tx *Tx) VectorSearchIndex(label, property string, vector []float32, k uint
 	return out, nil
 }
 
+func decodeVectorResultHandle(result *C.lattice_vector_result) ([]VectorSearchResult, error) {
+	count := int(C.lattice_vector_result_count(result))
+	out := make([]VectorSearchResult, 0, count)
+	for i := 0; i < count; i++ {
+		var nodeID C.lattice_node_id
+		var distance C.float
+		if err := errorFromCode(ErrorCode(C.lattice_vector_result_get(
+			result,
+			C.uint32_t(i),
+			&nodeID,
+			&distance,
+		))); err != nil {
+			return nil, err
+		}
+		out = append(out, VectorSearchResult{
+			NodeID:   uint64(nodeID),
+			Distance: float32(distance),
+		})
+	}
+	return out, nil
+}
+
+func (db *DB) VectorSearchFiltered(
+	label, vectorProperty string,
+	vector []float32,
+	k uint32,
+	efSearch uint16,
+	filterProperty string,
+	filterValue any,
+) ([]VectorSearchResult, error) {
+	if db == nil || db.ptr == nil {
+		return nil, &Error{Code: ErrorInvalidArg, Message: "database is not open"}
+	}
+	alloc := &cAlloc{}
+	defer alloc.freeAll()
+
+	var cLabel *C.char
+	if label != "" {
+		var err error
+		cLabel, err = alloc.cString(label)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var cVecProp *C.char
+	if vectorProperty != "" {
+		var err error
+		cVecProp, err = alloc.cString(vectorProperty)
+		if err != nil {
+			return nil, err
+		}
+	}
+	cFilterProp, err := alloc.cString(filterProperty)
+	if err != nil {
+		return nil, err
+	}
+
+	normVal, err := normalizeValue(filterValue)
+	if err != nil {
+		return nil, err
+	}
+	cValPtr, err := alloc.malloc(C.sizeof_struct_lattice_value)
+	if err != nil {
+		return nil, err
+	}
+	cVal := (*C.lattice_value)(cValPtr)
+	if err := fillValue(cVal, normVal, alloc); err != nil {
+		return nil, err
+	}
+
+	var vectorPtr *C.float
+	if len(vector) > 0 {
+		rawVec, allocErr := alloc.malloc(uintptr(len(vector)) * unsafe.Sizeof(float32(0)))
+		if allocErr != nil {
+			return nil, allocErr
+		}
+		copy(unsafe.Slice((*float32)(rawVec), len(vector)), vector)
+		vectorPtr = (*C.float)(rawVec)
+	}
+
+	var result *C.lattice_vector_result
+	if err := errorFromCode(ErrorCode(C.lattice_vector_search_filtered(
+		db.ptr,
+		cLabel,
+		cVecProp,
+		vectorPtr,
+		C.uint32_t(len(vector)),
+		C.uint32_t(k),
+		C.uint16_t(efSearch),
+		cFilterProp,
+		cVal,
+		&result,
+	))); err != nil {
+		return nil, err
+	}
+	defer C.lattice_vector_result_free(result)
+	return decodeVectorResultHandle(result)
+}
+
+func (tx *Tx) VectorSearchFiltered(
+	label, vectorProperty string,
+	vector []float32,
+	k uint32,
+	efSearch uint16,
+	filterProperty string,
+	filterValue any,
+) ([]VectorSearchResult, error) {
+	if tx == nil || tx.ptr == nil {
+		return nil, &Error{Code: ErrorInvalidArg, Message: "transaction is closed"}
+	}
+	alloc := &cAlloc{}
+	defer alloc.freeAll()
+
+	var cLabel *C.char
+	if label != "" {
+		var err error
+		cLabel, err = alloc.cString(label)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var cVecProp *C.char
+	if vectorProperty != "" {
+		var err error
+		cVecProp, err = alloc.cString(vectorProperty)
+		if err != nil {
+			return nil, err
+		}
+	}
+	cFilterProp, err := alloc.cString(filterProperty)
+	if err != nil {
+		return nil, err
+	}
+
+	normVal, err := normalizeValue(filterValue)
+	if err != nil {
+		return nil, err
+	}
+	cValPtr, err := alloc.malloc(C.sizeof_struct_lattice_value)
+	if err != nil {
+		return nil, err
+	}
+	cVal := (*C.lattice_value)(cValPtr)
+	if err := fillValue(cVal, normVal, alloc); err != nil {
+		return nil, err
+	}
+
+	var vectorPtr *C.float
+	if len(vector) > 0 {
+		rawVec, allocErr := alloc.malloc(uintptr(len(vector)) * unsafe.Sizeof(float32(0)))
+		if allocErr != nil {
+			return nil, allocErr
+		}
+		copy(unsafe.Slice((*float32)(rawVec), len(vector)), vector)
+		vectorPtr = (*C.float)(rawVec)
+	}
+
+	var result *C.lattice_vector_result
+	if err := errorFromCode(ErrorCode(C.lattice_vector_search_filtered_txn(
+		tx.ptr,
+		cLabel,
+		cVecProp,
+		vectorPtr,
+		C.uint32_t(len(vector)),
+		C.uint32_t(k),
+		C.uint16_t(efSearch),
+		cFilterProp,
+		cVal,
+		&result,
+	))); err != nil {
+		return nil, err
+	}
+	defer C.lattice_vector_result_free(result)
+	return decodeVectorResultHandle(result)
+}
+
 func (db *DB) FTSSearch(label, property, query string, limit uint32) ([]FTSSearchResult, error) {
 	return db.ftsSearch(label, property, query, limit, 0, 0, false)
 }
@@ -1796,6 +2284,146 @@ func (db *DB) ftsSearch(label, property, query string, limit, maxDistance, minTe
 	}
 
 	return out, nil
+}
+
+func decodeFTSResultHandle(result *C.lattice_fts_result) ([]FTSSearchResult, error) {
+	count := int(C.lattice_fts_result_count(result))
+	out := make([]FTSSearchResult, 0, count)
+	for i := 0; i < count; i++ {
+		var nodeID C.lattice_node_id
+		var score C.float
+		if err := errorFromCode(ErrorCode(C.lattice_fts_result_get(
+			result,
+			C.uint32_t(i),
+			&nodeID,
+			&score,
+		))); err != nil {
+			return nil, err
+		}
+		out = append(out, FTSSearchResult{
+			NodeID: uint64(nodeID),
+			Score:  float32(score),
+		})
+	}
+	return out, nil
+}
+
+func (db *DB) FTSSearchFiltered(
+	label, property, query string,
+	limit uint32,
+	filterProperty string,
+	filterValue any,
+) ([]FTSSearchResult, error) {
+	if db == nil || db.ptr == nil {
+		return nil, &Error{Code: ErrorInvalidArg, Message: "database is not open"}
+	}
+	alloc := &cAlloc{}
+	defer alloc.freeAll()
+
+	cLabel, err := alloc.cString(label)
+	if err != nil {
+		return nil, err
+	}
+	cProp, err := alloc.cString(property)
+	if err != nil {
+		return nil, err
+	}
+	cQuery, err := alloc.cString(query)
+	if err != nil {
+		return nil, err
+	}
+	cFilterProp, err := alloc.cString(filterProperty)
+	if err != nil {
+		return nil, err
+	}
+
+	normVal, err := normalizeValue(filterValue)
+	if err != nil {
+		return nil, err
+	}
+	cValPtr, err := alloc.malloc(C.sizeof_struct_lattice_value)
+	if err != nil {
+		return nil, err
+	}
+	cVal := (*C.lattice_value)(cValPtr)
+	if err := fillValue(cVal, normVal, alloc); err != nil {
+		return nil, err
+	}
+
+	var result *C.lattice_fts_result
+	if err := errorFromCode(ErrorCode(C.lattice_fts_search_filtered(
+		db.ptr,
+		cLabel,
+		cProp,
+		cQuery,
+		C.uint32_t(limit),
+		cFilterProp,
+		cVal,
+		&result,
+	))); err != nil {
+		return nil, err
+	}
+	defer C.lattice_fts_result_free(result)
+	return decodeFTSResultHandle(result)
+}
+
+func (tx *Tx) FTSSearchFiltered(
+	label, property, query string,
+	limit uint32,
+	filterProperty string,
+	filterValue any,
+) ([]FTSSearchResult, error) {
+	if tx == nil || tx.ptr == nil {
+		return nil, &Error{Code: ErrorInvalidArg, Message: "transaction is closed"}
+	}
+	alloc := &cAlloc{}
+	defer alloc.freeAll()
+
+	cLabel, err := alloc.cString(label)
+	if err != nil {
+		return nil, err
+	}
+	cProp, err := alloc.cString(property)
+	if err != nil {
+		return nil, err
+	}
+	cQuery, err := alloc.cString(query)
+	if err != nil {
+		return nil, err
+	}
+	cFilterProp, err := alloc.cString(filterProperty)
+	if err != nil {
+		return nil, err
+	}
+
+	normVal, err := normalizeValue(filterValue)
+	if err != nil {
+		return nil, err
+	}
+	cValPtr, err := alloc.malloc(C.sizeof_struct_lattice_value)
+	if err != nil {
+		return nil, err
+	}
+	cVal := (*C.lattice_value)(cValPtr)
+	if err := fillValue(cVal, normVal, alloc); err != nil {
+		return nil, err
+	}
+
+	var result *C.lattice_fts_result
+	if err := errorFromCode(ErrorCode(C.lattice_fts_search_filtered_txn(
+		tx.ptr,
+		cLabel,
+		cProp,
+		cQuery,
+		C.uint32_t(limit),
+		cFilterProp,
+		cVal,
+		&result,
+	))); err != nil {
+		return nil, err
+	}
+	defer C.lattice_fts_result_free(result)
+	return decodeFTSResultHandle(result)
 }
 
 func HashEmbed(text string, dimensions uint16) ([]float32, error) {
@@ -2603,6 +3231,13 @@ type ContextOptions struct {
 	UseLocalRerank     bool
 	RerankModel        string
 	RerankProperty     string
+	HasWindowStart     bool
+	WindowStartMS      int64
+	HasWindowEnd       bool
+	WindowEndMS        int64
+	WindowStrict       bool
+	FilterProperty     string
+	FilterValue        any
 }
 
 type ContextNode struct {
@@ -2810,9 +3445,15 @@ func decodeContextResult(res *C.lattice_context_result) (ContextResult, error) {
 	}, nil
 }
 
-func buildCContextOptionsV3(opts ContextOptions, alloc *cAlloc) (C.lattice_context_options_v3, error) {
-	var cOpts C.lattice_context_options_v3
-	cOpts.struct_size = C.size_t(unsafe.Sizeof(cOpts))
+func buildCContextOptionsV4(opts ContextOptions, alloc *cAlloc) (*C.lattice_context_options_v4, error) {
+	optSize := unsafe.Sizeof(C.lattice_context_options_v4{})
+	rawPtr, err := alloc.malloc(optSize)
+	if err != nil {
+		return nil, err
+	}
+	C.memset(rawPtr, 0, C.size_t(optSize))
+	cOpts := (*C.lattice_context_options_v4)(rawPtr)
+	cOpts.struct_size = C.size_t(optSize)
 	if len(opts.Query) > 0 {
 		ptr := C.CBytes([]byte(opts.Query))
 		alloc.ptrs = append(alloc.ptrs, ptr)
@@ -2820,30 +3461,30 @@ func buildCContextOptionsV3(opts ContextOptions, alloc *cAlloc) (C.lattice_conte
 		cOpts.query_text_len = C.size_t(len(opts.Query))
 	}
 	if opts.FTSLabel != "" {
-		ptr, err := alloc.cString(opts.FTSLabel)
-		if err != nil {
-			return cOpts, err
+		ptr, allocErr := alloc.cString(opts.FTSLabel)
+		if allocErr != nil {
+			return nil, allocErr
 		}
 		cOpts.fts_label = ptr
 	}
 	if opts.FTSProperty != "" {
-		ptr, err := alloc.cString(opts.FTSProperty)
-		if err != nil {
-			return cOpts, err
+		ptr, allocErr := alloc.cString(opts.FTSProperty)
+		if allocErr != nil {
+			return nil, allocErr
 		}
 		cOpts.fts_property = ptr
 	}
 	if opts.VectorLabel != "" {
-		ptr, err := alloc.cString(opts.VectorLabel)
-		if err != nil {
-			return cOpts, err
+		ptr, allocErr := alloc.cString(opts.VectorLabel)
+		if allocErr != nil {
+			return nil, allocErr
 		}
 		cOpts.vector_label = ptr
 	}
 	if opts.VectorProperty != "" {
-		ptr, err := alloc.cString(opts.VectorProperty)
-		if err != nil {
-			return cOpts, err
+		ptr, allocErr := alloc.cString(opts.VectorProperty)
+		if allocErr != nil {
+			return nil, allocErr
 		}
 		cOpts.vector_property = ptr
 	}
@@ -2851,7 +3492,7 @@ func buildCContextOptionsV3(opts ContextOptions, alloc *cAlloc) (C.lattice_conte
 		byteLen := len(opts.QueryVector) * 4
 		ptr := C.malloc(C.size_t(byteLen))
 		if ptr == nil {
-			return cOpts, &Error{Code: ErrorOutOfMemory, Message: errorMessage(ErrorOutOfMemory)}
+			return nil, &Error{Code: ErrorOutOfMemory, Message: errorMessage(ErrorOutOfMemory)}
 		}
 		alloc.ptrs = append(alloc.ptrs, ptr)
 		copy(unsafe.Slice((*float32)(ptr), len(opts.QueryVector)), opts.QueryVector)
@@ -2862,7 +3503,7 @@ func buildCContextOptionsV3(opts ContextOptions, alloc *cAlloc) (C.lattice_conte
 		byteLen := len(opts.Seeds) * 8
 		ptr := C.malloc(C.size_t(byteLen))
 		if ptr == nil {
-			return cOpts, &Error{Code: ErrorOutOfMemory, Message: errorMessage(ErrorOutOfMemory)}
+			return nil, &Error{Code: ErrorOutOfMemory, Message: errorMessage(ErrorOutOfMemory)}
 		}
 		alloc.ptrs = append(alloc.ptrs, ptr)
 		dst := unsafe.Slice((*C.lattice_node_id)(ptr), len(opts.Seeds))
@@ -2886,42 +3527,63 @@ func buildCContextOptionsV3(opts ContextOptions, alloc *cAlloc) (C.lattice_conte
 	cOpts.has_reference_time_ms = C.bool(opts.HasReferenceTimeMS)
 	cOpts.reference_time_ms = C.int64_t(opts.ReferenceTimeMS)
 	if opts.RecencyProperty != "" {
-		ptr, err := alloc.cString(opts.RecencyProperty)
-		if err != nil {
-			return cOpts, err
+		ptr, allocErr := alloc.cString(opts.RecencyProperty)
+		if allocErr != nil {
+			return nil, allocErr
 		}
 		cOpts.recency_property = ptr
 	}
 	if opts.ImportanceProperty != "" {
-		ptr, err := alloc.cString(opts.ImportanceProperty)
-		if err != nil {
-			return cOpts, err
+		ptr, allocErr := alloc.cString(opts.ImportanceProperty)
+		if allocErr != nil {
+			return nil, allocErr
 		}
 		cOpts.importance_property = ptr
 	}
 	cOpts.importance_weight = C.double(opts.ImportanceWeight)
 	cOpts.use_local_embed = C.bool(opts.UseLocalEmbed)
 	if opts.EmbedModel != "" {
-		ptr, err := alloc.cString(opts.EmbedModel)
-		if err != nil {
-			return cOpts, err
+		ptr, allocErr := alloc.cString(opts.EmbedModel)
+		if allocErr != nil {
+			return nil, allocErr
 		}
 		cOpts.embed_model = ptr
 	}
 	cOpts.use_local_rerank = C.bool(opts.UseLocalRerank)
 	if opts.RerankModel != "" {
-		ptr, err := alloc.cString(opts.RerankModel)
-		if err != nil {
-			return cOpts, err
+		ptr, allocErr := alloc.cString(opts.RerankModel)
+		if allocErr != nil {
+			return nil, allocErr
 		}
 		cOpts.rerank_model = ptr
 	}
 	if opts.RerankProperty != "" {
-		ptr, err := alloc.cString(opts.RerankProperty)
-		if err != nil {
-			return cOpts, err
+		ptr, allocErr := alloc.cString(opts.RerankProperty)
+		if allocErr != nil {
+			return nil, allocErr
 		}
 		cOpts.rerank_property = ptr
+	}
+	cOpts.has_window_start = C.bool(opts.HasWindowStart)
+	cOpts.window_start_ms = C.int64_t(opts.WindowStartMS)
+	cOpts.has_window_end = C.bool(opts.HasWindowEnd)
+	cOpts.window_end_ms = C.int64_t(opts.WindowEndMS)
+	cOpts.window_strict = C.bool(opts.WindowStrict)
+	if opts.FilterProperty != "" {
+		ptr, allocErr := alloc.cString(opts.FilterProperty)
+		if allocErr != nil {
+			return nil, allocErr
+		}
+		cOpts.filter_property = ptr
+		normVal, normErr := normalizeValue(opts.FilterValue)
+		if normErr != nil {
+			return nil, normErr
+		}
+		if fillErr := fillValue(&cOpts.filter_value, normVal, alloc); fillErr != nil {
+			return nil, fillErr
+		}
+	} else {
+		C.lattice_go_value_set_null(&cOpts.filter_value)
 	}
 	return cOpts, nil
 }
@@ -2933,13 +3595,13 @@ func (db *DB) RetrieveContext(opts ContextOptions) (ContextResult, error) {
 	alloc := &cAlloc{}
 	defer alloc.freeAll()
 
-	cOpts, err := buildCContextOptionsV3(opts, alloc)
+	cOpts, err := buildCContextOptionsV4(opts, alloc)
 	if err != nil {
 		return ContextResult{}, err
 	}
 
 	var res *C.lattice_context_result
-	rc := C.lattice_retrieve_context_v3(db.ptr, &cOpts, &res)
+	rc := C.lattice_retrieve_context_v4(db.ptr, cOpts, &res)
 	if err := errorFromCode(ErrorCode(rc)); err != nil {
 		return ContextResult{}, err
 	}
@@ -2954,13 +3616,13 @@ func (tx *Tx) RetrieveContext(opts ContextOptions) (ContextResult, error) {
 	alloc := &cAlloc{}
 	defer alloc.freeAll()
 
-	cOpts, err := buildCContextOptionsV3(opts, alloc)
+	cOpts, err := buildCContextOptionsV4(opts, alloc)
 	if err != nil {
 		return ContextResult{}, err
 	}
 
 	var res *C.lattice_context_result
-	rc := C.lattice_retrieve_context_txn_v3(tx.ptr, &cOpts, &res)
+	rc := C.lattice_retrieve_context_txn_v4(tx.ptr, cOpts, &res)
 	if err := errorFromCode(ErrorCode(rc)); err != nil {
 		return ContextResult{}, err
 	}

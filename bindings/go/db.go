@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"time"
 
 	cgobridge "github.com/jeffhajewski/latticedb/bindings/go/internal/cgo"
@@ -27,6 +28,11 @@ func Open(path string, opts OpenOptions) (*DB, error) {
 		return nil, err
 	}
 
+	encryptionKey := opts.EncryptionKey
+	if encryptionKey == "" && path != ":memory:" {
+		encryptionKey = os.Getenv("LATTICE_ENCRYPTION_KEY")
+	}
+
 	raw, err := cgobridge.Open(path, cgobridge.OpenOptions{
 		Create:                   opts.Create,
 		ReadOnly:                 opts.ReadOnly,
@@ -44,6 +50,7 @@ func Open(path string, opts OpenOptions) (*DB, error) {
 		VectorEfConstruction:     opts.VectorEfConstruction,
 		ChangefeedRetention:      retention,
 		ChangefeedRetentionValue: retentionValue,
+		EncryptionKey:            encryptionKey,
 	})
 	if err != nil {
 		return nil, wrapError(err)
@@ -656,6 +663,55 @@ func (db *DB) FTSSearchFuzzy(label, property, query string, opts FTSSearchOption
 	return convertFTSResults(results), nil
 }
 
+// VectorSearchFiltered runs a pre-filtered HNSW vector similarity search pushing
+// filterProperty == filterValue directly into the index search. Pass "" for
+// label and vectorProperty to search the global vector index.
+func (db *DB) VectorSearchFiltered(
+	label, vectorProperty string,
+	vector []float32,
+	k uint32,
+	efSearch uint16,
+	filterProperty string,
+	filterValue Value,
+) ([]VectorSearchResult, error) {
+	if db == nil || db.raw == nil {
+		return nil, ErrDatabaseClosed
+	}
+	results, err := db.raw.VectorSearchFiltered(label, vectorProperty, vector, k, efSearch, filterProperty, filterValue)
+	if err != nil {
+		if label == "" && vectorProperty == "" {
+			return nil, wrapVectorError(err, "search vectors")
+		}
+		return nil, wrapError(err)
+	}
+	out := make([]VectorSearchResult, 0, len(results))
+	for _, result := range results {
+		out = append(out, VectorSearchResult{
+			NodeID:   NodeID(result.NodeID),
+			Distance: result.Distance,
+		})
+	}
+	return out, nil
+}
+
+// FTSSearchFiltered runs a pre-filtered BM25 full-text search pushing
+// filterProperty == filterValue directly into posting-list top-K evaluation.
+func (db *DB) FTSSearchFiltered(
+	label, property, query string,
+	limit uint32,
+	filterProperty string,
+	filterValue Value,
+) ([]FTSSearchResult, error) {
+	if db == nil || db.raw == nil {
+		return nil, ErrDatabaseClosed
+	}
+	results, err := db.raw.FTSSearchFiltered(label, property, query, limit, filterProperty, filterValue)
+	if err != nil {
+		return nil, wrapError(err)
+	}
+	return convertFTSResults(results), nil
+}
+
 func (db *DB) ReadStream(stream string, afterSequence uint64, limit uint, timeoutMs uint32) ([]StreamRecord, error) {
 	if db == nil || db.raw == nil {
 		return nil, ErrDatabaseClosed
@@ -969,6 +1025,16 @@ func toCGOContextOptions(opts ContextOptions) cgobridge.ContextOptions {
 	if hasRef {
 		refTime = *opts.ReferenceTimeMS
 	}
+	hasWinStart := opts.WindowStartMS != nil
+	var winStart int64
+	if hasWinStart {
+		winStart = *opts.WindowStartMS
+	}
+	hasWinEnd := opts.WindowEndMS != nil
+	var winEnd int64
+	if hasWinEnd {
+		winEnd = *opts.WindowEndMS
+	}
 	return cgobridge.ContextOptions{
 		Query:              opts.Query,
 		QueryVector:        opts.QueryVector,
@@ -998,6 +1064,13 @@ func toCGOContextOptions(opts ContextOptions) cgobridge.ContextOptions {
 		UseLocalRerank:     opts.UseLocalRerank,
 		RerankModel:        opts.RerankModel,
 		RerankProperty:     opts.RerankProperty,
+		HasWindowStart:     hasWinStart,
+		WindowStartMS:      winStart,
+		HasWindowEnd:       hasWinEnd,
+		WindowEndMS:        winEnd,
+		WindowStrict:       opts.WindowStrict,
+		FilterProperty:     opts.FilterProperty,
+		FilterValue:        opts.FilterValue,
 	}
 }
 

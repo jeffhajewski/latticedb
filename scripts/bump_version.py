@@ -732,6 +732,24 @@ def _collect_version_observations(
         VersionObservation("Java artifact version", java_pom_path, java_version)
     )
 
+    rust_cargo_path = root / "bindings/rust/Cargo.toml"
+    rust_cargo = _load(rust_cargo_path)
+    rust_version = _extract_exactly_one(
+        rust_cargo,
+        r'^version = "([^"]+)"$',
+        rust_cargo_path,
+        "Rust crate version",
+    )
+    observations.append(
+        VersionObservation("Rust crate version", rust_cargo_path, rust_version)
+    )
+
+    wasm_package_json_path = root / "bindings/wasm/package.json"
+    _, wasm_version, _ = _extract_package_json_metadata(wasm_package_json_path)
+    observations.append(
+        VersionObservation("WASM package version", wasm_package_json_path, wasm_version)
+    )
+
     website_path = root / "website/index.html"
     website = _load(website_path)
     website_version = _extract_exactly_one(
@@ -878,6 +896,12 @@ def _compute_changes(root: Path, version: str) -> Tuple[FileChange, ...]:
         ),
         root / "bindings/java/pom.xml": lambda t: _update_java_pom(
             t, version, root / "bindings/java/pom.xml"
+        ),
+        root / "bindings/rust/Cargo.toml": lambda t: _update_pyproject_toml(
+            t, version, root / "bindings/rust/Cargo.toml"
+        ),
+        root / "bindings/wasm/package.json": lambda t: _update_package_json(
+            t, version, root / "bindings/wasm/package.json"
         ),
     }
 

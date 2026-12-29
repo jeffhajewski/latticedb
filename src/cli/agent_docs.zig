@@ -160,7 +160,7 @@ pub fn installSkill(target_dir: []const u8) !void {
 pub const SKILL_HEADER =
     \\---
     \\name: latticedb
-    \\description: "Write accurate client code, Cypher queries, GraphRAG retrieval pipelines, and local embedding workflows with LatticeDB (Python, TypeScript/Node.js, Java/Kotlin, Go, Swift, and CLI/MCP). Activate whenever a project imports latticedb, @hajewski/latticedb, io.latticedb, LatticeDB Swift, .ltdb/.lattice files, or asks for an embedded graph + vector + BM25 database."
+    \\description: "Write accurate client code, Cypher queries, GraphRAG retrieval pipelines, and local embedding workflows with LatticeDB (Python, TypeScript/Node.js, Browser/WASM, Java/Kotlin, Go, Swift, Rust, and CLI/MCP). Activate whenever a project imports latticedb, @hajewski/latticedb, @hajewski/latticedb-wasm, io.latticedb, LatticeDB Swift, .ltdb/.lattice files, or asks for an embedded graph + vector + BM25 database."
     \\---
     \\
     \\
@@ -169,7 +169,7 @@ pub const SKILL_HEADER =
 pub const OVERVIEW_MD =
     \\# LatticeDB — Agent Quick Reference & Guardrails
     \\
-    \\LatticeDB is an **embedded, single-file (`.ltdb` or `:memory:`) ACID database** combining a labeled property graph, two-tier `VSQ8` + exact `f32` HNSW vector search, BM25 + fuzzy full-text search, Personalized PageRank GraphRAG, Copy-on-Write branching (`fork`/`diff`/`merge`), and durable event streams in one engine (no daemon, no Docker, single-writer + parallel multi-core readers).
+    \\LatticeDB is an **embedded, single-file (`.ltdb` or `:memory:`) ACID database** combining a labeled property graph, two-tier `VSQ8` + exact `f32` HNSW vector search, BM25 + fuzzy full-text search, Personalized PageRank & CSR GraphRAG analytics (`algo.leiden`, `algo.pageRank`), Copy-on-Write branching (`fork`/`diff`/`merge`), optional `XChaCha20-Poly1305` encrypted-at-rest vaults, and durable event streams in one engine (no daemon, no Docker, single-writer + concurrent multi-thread and cross-process WAL snapshot readers).
     \\
     \\## Critical Guardrails: LatticeDB vs Neo4j / SQL (DO vs DON'T)
     \\
@@ -181,21 +181,24 @@ pub const OVERVIEW_MD =
     \\| `CALL db.index.vector.queryNodes(...)` or `cosineSimilarity()` | Use `<=>` vector distance operator (smaller = closer): `WHERE n.embedding <=> $vec < 0.35 ORDER BY n.embedding <=> $vec LIMIT 10` |
     \\| External OpenAI/PyTorch setup just for local embeddings | Use built-in zero-dep GGUF engine: `LocalEmbedder("bge-small")` or inline Cypher `WHERE n.embedding <=> embed($q) < 0.35` |
     \\| `CALL db.index.fulltext.queryNodes(...)` | Declare FTS index on `(Label, prop)` first, then `WHERE n.text @@ "phrase OR prefix* -excluded"` |
+    \\| `CALL gds.pageRank.stream(...)` / `gds.louvain.*` / `apoc.*` | Use built-in zero-setup CSR procedures: `CALL algo.pageRank()`, `CALL algo.leiden()`, `CALL algo.louvain()`, `CALL algo.wcc()`, `CALL algo.degree()`, `CALL algo.ppr()`, `CALL algo.shortestPath()` |
     \\| `elementId(n)` | Use `id(n)` (returns 64-bit integer node/edge ID) |
     \\| `'a' \|\| 'b'` or `len(s)` / `char_length(s)` | Use `'a' + 'b'` for string/list concatenation and `size(x)` for string/list length (`length(p)` is path hop count) |
-    \\| `datetime()` / Neo4j temporal types | Store Unix millisecond `i64` timestamps (`valid_from` / `valid_to`) and query point-in-time with `MATCH (a)-[r]->(b) AS OF $ts_ms` |
+    \\| `datetime()` / Neo4j temporal types | Store Unix millisecond `i64` timestamps (`valid_from` / `valid_to`), assert facts via `assert_temporal_edge`, and query point-in-time with `MATCH (a)-[r]->(b) AS OF $ts_ms` |
     \\| Looping `create_node` 10,000 times | Use single-call `batch_insert_nodes` / `batchInsertNodes` & `batch_insert_edges` / `batchInsertEdges` (~2.09M nodes/s) |
-    \\| Hand-rolling BM25 + vector RRF + BFS in application code | Call `retrieve_context` / `retrieveContext` (one-call BM25 + HNSW + RRF + Forward-Push Personalized PageRank + token budget) |
-    \\| Duplicate entity nodes (`"Postgre-SQL"` vs `"PostgreSQL"`) | Call `resolve_entity` / `resolveEntity` (4-tier folded exact -> `aliases` -> Levenshtein fuzzy -> HNSW semantic) |
+    \\| Hand-rolling BM25 + vector RRF + BFS in application code | Call `retrieve_context` / `retrieveContext` (one-call BM25 + HNSW + RRF + Forward-Push Personalized PageRank + pre-filtering + token budget) |
+    \\| Duplicate entity nodes (`"Postgre-SQL"` vs `"PostgreSQL"`) | Call `resolve_entity` / `resolveEntity` (4-tier folded exact -> `aliases` -> Levenshtein fuzzy -> HNSW semantic) or `upsert_node_by_key` for deterministic keys |
     \\
     \\## Package Coordinates & Offline Reference Commands
     \\
     \\- **Python (`3.9+`):** `pip install latticedb` (`uvx latticedb docs python`)
     \\- **TypeScript / Node (`18+`):** `npm install @hajewski/latticedb` (`npx @hajewski/latticedb docs typescript`)
+    \\- **Browser / Edge WASM:** `npm install @hajewski/latticedb-wasm` (2.1 MB `wasm32-wasi` + SIMD128 with Memory, IndexedDB & OPFS persistence)
     \\- **Java / Kotlin (`JDK 17+`):** Maven/Gradle `org.latticedb:latticedb:0.23.0` (bundles Linux/macOS/Windows x64+arm64 JNI)
     \\- **Swift (`Swift 6`, macOS 13+ / iOS 16+):** `.package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.23.0")`
     \\- **Go (`cgo`):** `go get github.com/jeffhajewski/latticedb/bindings/go@v0.23.0`
-    \\- **CLI / MCP / Studio:** `lattice docs [cypher|python|typescript|java|go|swift]`, `lattice mcp app.ltdb --embed-model=bge-small --studio`
+    \\- **Rust (`edition 2021`, zero external deps):** `latticedb = "0.23.0"` (`bindings/rust`, links `liblattice` for CLI/Tauri/desktop apps)
+    \\- **CLI / MCP / Studio:** `lattice docs [cypher|python|typescript|java|go|swift]`, `lattice mcp app.ltdb --embed-model=bge-small --studio`, `lattice query app.ltdb --read-only "..."`
     \\
 ;
 
@@ -261,7 +264,12 @@ pub const CYPHER_MD =
     \\| `CALL db.metrics()` | `name`, `category`, `value` | Storage, cache, WAL, and latency telemetry |
     \\| `CALL algo.ppr(seeds[, opts])` | `node`, `nodeId`, `score`, `hop`, `isSeed` | Forward-Push Local Personalized PageRank (`{damping, epsilon, maxHops, maxResults, penalizeHubs}`) |
     \\| `CALL algo.shortestPath(src, dst[, opts])` | `step`, `node`, `nodeId`, `edge`, `edgeId`, `relationshipType` | Unweighted BFS shortest path (`{maxHops, direction, relationshipType}`) |
-    \\| `CALL db.retrieveContext(query[, opts])` | `rank`, `node`, `nodeId`, `score`, `hop`, `isSeed`, `renderedText`, `estimatedTokens` | One-call BM25 + HNSW + RRF + Local PPR GraphRAG (`{maxHops, maxNodes, maxTokens, useLocalEmbed, embedModel, useLocalRerank, rerankModel, asOfMs}`) |
+    \\| `CALL algo.pageRank([opts])` | `node`, `nodeId`, `score` | Sub-10ms CSR global PageRank (`{damping, iterations, tolerance, label, relationshipType}`) |
+    \\| `CALL algo.leiden([opts])` | `node`, `nodeId`, `communityId`, `modularity` | Leiden community detection with connectivity refinement (`{resolution, maxPasses, label, relationshipType}`) |
+    \\| `CALL algo.louvain([opts])` | `node`, `nodeId`, `communityId`, `modularity` | Multi-level Louvain modularity community detection (`{resolution, maxPasses, label, relationshipType}`) |
+    \\| `CALL algo.wcc([opts])` | `node`, `nodeId`, `componentId` | Weakly Connected Components (`{label, relationshipType}`) |
+    \\| `CALL algo.degree([opts])` | `node`, `nodeId`, `inDegree`, `outDegree`, `degree` | In/out/total degree centrality (`{label, relationshipType}`) |
+    \\| `CALL db.retrieveContext(query[, opts])` | `rank`, `node`, `nodeId`, `score`, `hop`, `isSeed`, `renderedText`, `estimatedTokens` | One-call BM25 + HNSW + RRF + Local PPR GraphRAG (`{maxHops, maxNodes, maxTokens, useLocalEmbed, embedModel, useLocalRerank, rerankModel, asOfMs, windowStartMs, windowEndMs, windowStrict, filterProperty, filterValue}`) |
     \\
     \\`YIELD node` and `YIELD edge` bind real graph entities (`node.title`, `labels(node)`, `id(node)` work downstream).
     \\
@@ -302,14 +310,16 @@ pub const PYTHON_MD =
     \\
     \\| Task | Exact Python Call | Notes |
     \\|---|---|---|
-    \\| Open file / memory | `with Database("app.ltdb", create=True) as db:` or `Database(":memory:")` | Pass `enable_vectors=True, vector_dimensions=384` for global vector index, or use scoped `create_node_vector_index` |
+    \\| Open file / memory | `with Database("app.ltdb", create=True) as db:` or `Database(":memory:")` | Pass `read_only=True` for concurrent cross-process WAL snapshot readers; `encryption_key="..."` (or `LATTICE_ENCRYPTION_KEY`) for XChaCha20-Poly1305 encrypted vaults |
     \\| Declare indexes | `db.create_node_property_index("Entity", "name")`<br>`db.create_node_fts_index("Chunk", "text")`<br>`db.create_node_vector_index("Chunk", "vec", dimensions=384)` | Idempotent schema setup belongs in app init, never Cypher DDL |
     \\| Write transaction | `with db.write() as txn: ... txn.commit()` | Rolls back automatically on exception or exit if `commit()` is not reached |
     \\| Bulk insert | `ids = txn.batch_insert_nodes([{"labels": ["Chunk"], "properties": {"text": "..."}}])`<br>`eids = txn.batch_insert_edges([{"source": src, "target": dst, "type": "PART_OF"}])` | Single FFI round-trip (~2.09M nodes/s); prefer over loops of `create_node` |
+    \\| Keyed upsert & vector probe | `u = txn.upsert_node_by_key("Entity", "slug", "pg", {"title": "Postgres"})`<br>`has = txn.has_vector(u.node_id)` | O(1) create-or-update (requires declared `(Label, key)` property index) & zero-copy vector check |
+    \\| Temporal & provenance | `txn.assert_temporal_edge(src, dst, "WORKS_AT", valid_from_ms=t_ms)`<br>`txn.forget_closure([msg_id], mode="tombstone")` | SQL:2011 `[valid_from, valid_to)` supersession & transitive provenance DAG cascade purge |
     \\| Entity resolution | `res = txn.resolve_entity("Entity", "Postgre-SQL")` | 4-tier exact/folded -> `aliases` -> fuzzy -> vector; returns `res.node_id`, `res.created`, `res.match_kind` |
     \\| Cypher query | `rows = db.query("MATCH (n:Chunk) WHERE n.id = $id RETURN n.text AS t", parameters={"id": 1})` | Auto-picks read vs write txn; `for row in rows:` yields `dict[str, Any]` |
     \\| Local GGUF embed | `embedder = LocalEmbedder(model="bge-small")`<br>`auto = db.auto_embed("Chunk", ["title", "text"], embedder=embedder)`<br>`auto.sync_once()` | Uses built-in Apple Accelerate AMX / Metal GPU / SIMD engine (384-d `bge-small`) |
-    \\| GraphRAG context | `ctx = db.retrieve_context(query="...", use_local_embed=True, embed_model="bge-small", max_hops=2, max_tokens=1500)` | Fuses BM25 + HNSW + RRF + Local PPR; `ctx.text`, `ctx.nodes`, `ctx.edges` |
+    \\| GraphRAG context | `ctx = db.retrieve_context(query="...", use_local_embed=True, embed_model="bge-small", max_hops=2, max_tokens=1500)` | Fuses BM25 + HNSW + RRF + Local PPR; also supports `filter_property`/`filter_value` & `window_start_ms`/`window_end_ms` |
     \\| Index directory | `stats = db.index_directory("./docs", embed_model="bge-small", use_local_embed=True)` | Indexes Markdown (`[[WikiLinks]]`, headings) + code (11 languages) incrementally |
     \\| Chat memory | `chat = LatticeChatMemory(db, session_id="s1")`<br>`chat.add_user_message("...", entities=["LatticeDB"])`<br>`chat.recall("...")` | Supports `chat.get_messages(as_of_ms=...)` and `chat.to_openai_messages()` |
     \\| CoW fork & merge | `fork = db.fork()` -> `delta = fork.diff(db)` -> `stats = db.merge_fork(fork)` | Instant zero-copy in-memory sandbox; `fork.close()` when done |
@@ -376,13 +386,15 @@ pub const TYPESCRIPT_MD =
     \\
     \\| Task | Exact TypeScript Call | Notes |
     \\|---|---|---|
-    \\| Open & close | `const db = new Database("app.ltdb", { create: true }); await db.open(); ... await db.close();` | Use `":memory:"` for ephemeral in-memory DBs |
+    \\| Open & close | `const db = new Database("app.ltdb", { create: true }); await db.open(); ... await db.close();` | Pass `readOnly: true` for cross-process WAL snapshot readers; `encryptionKey: "..."` for AEAD encrypted vaults |
     \\| Declare indexes | `await db.createNodePropertyIndex("Entity", "name");`<br>`await db.createNodeFtsIndex("Note", "body");`<br>`await db.createNodeVectorIndex("Note", "embedding", 384);` | Declare via SDK, never Cypher `CREATE INDEX` |
     \\| Write & batch | `await db.write(async (txn) => { const ids = await txn.batchInsertNodes([{ labels: ["Note"], properties: { body: "..." } }]); await txn.batchInsertEdges([{ sourceId: ids[0]!, targetId: ids[1]!, type: "RELATES_TO" }]); });` | Single FFI round-trip (`ids` are `bigint[]`) |
+    \\| Keyed upsert & vector probe | `const u = await txn.upsertNodeByKey("Entity", "slug", "pg", { title: "Postgres" });`<br>`const has = await txn.hasVector(u.nodeId);` | O(1) create-or-update (requires declared `(Label, key)` property index) & zero-copy vector check |
+    \\| Temporal & provenance | `await txn.assertTemporalEdge({ sourceId, targetId, edgeType: "WORKS_AT", validFromMs });`<br>`await txn.forgetClosure([msgId], { mode: "tombstone" });` | SQL:2011 `[valid_from, valid_to)` supersession & transitive provenance DAG cascade purge |
     \\| Entity resolution | `const ent = await txn.resolveEntity({ label: "Entity", name: "Postgre-SQL" });` | Returns `{ found, created, nodeId, matchKind, confidence }` |
     \\| Cypher query | `const res = await db.query("MATCH (n:Note) WHERE n.id = $id RETURN n.body AS b", { id: 1 });` | Rows are in `res.rows` (`Record<string, PropertyValue>[]`) |
     \\| Local GGUF embed | `const embedder = new LocalEmbedder({ model: "bge-small" });`<br>`const auto = await db.autoEmbed({ label: "Note", sourceProperty: ["title", "body"], embedder });`<br>`await auto.syncOnce();` | Uses built-in Apple AMX / Metal / SIMD GGUF engine |
-    \\| GraphRAG context | `const ctx = await db.retrieveContext({ query: "...", useLocalEmbed: true, embedModel: "bge-small", maxHops: 2, maxTokens: 1500 });` | Returns `{ text, nodes, edges, estimatedTokens, truncated }` |
+    \\| GraphRAG context | `const ctx = await db.retrieveContext({ query: "...", useLocalEmbed: true, embedModel: "bge-small", maxHops: 2, maxTokens: 1500 });` | Returns `{ text, nodes, edges, estimatedTokens, truncated }`; supports `filterProperty`/`filterValue` & `windowStartMs`/`windowEndMs` |
     \\| Index directory | `const stats = await db.indexDirectory("./docs", { embedModel: "bge-small", useLocalEmbed: true });` | Incremental Markdown + 11-language code graph indexer |
     \\| Chat & Vercel AI | `const chat = new LatticeChatMemory(db, { sessionId: "s1" });`<br>`const tools = createVercelAiTools(db);` | Drop-in tools for Vercel AI SDK `generateText` / `streamText` |
     \\| CoW fork & merge | `const fork = await db.fork(); const diff = await fork.diff(db); await db.mergeFork(fork); await fork.close();` | Instant Copy-on-Write sandbox |

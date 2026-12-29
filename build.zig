@@ -11,6 +11,7 @@ fn linkPlatformAccel(mod: *std.Build.Module) void {
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const test_filters = b.option([]const []const u8, "test-filter", "Skip tests that do not match any filter") orelse &.{};
     const compat_module = b.createModule(.{
         .root_source_file = b.path("src/compat.zig"),
         .target = target,
@@ -127,6 +128,7 @@ pub fn build(b: *std.Build) void {
     // Unit tests
     const unit_tests = b.addTest(.{
         .root_module = unit_test_module,
+        .filters = test_filters,
     });
     const run_unit_tests = b.addRunArtifact(unit_tests);
 
@@ -146,6 +148,7 @@ pub fn build(b: *std.Build) void {
     // Library tests (tests within src/, including src/cli/ imported via src/main.zig)
     const lib_tests = b.addTest(.{
         .root_module = lib_test_module,
+        .filters = test_filters,
     });
     const run_lib_tests = b.addRunArtifact(lib_tests);
 
@@ -233,6 +236,7 @@ pub fn build(b: *std.Build) void {
     // Integration tests
     const integration_tests = b.addTest(.{
         .root_module = integration_test_module,
+        .filters = test_filters,
     });
     const run_integration_tests = b.addRunArtifact(integration_tests);
 
@@ -279,6 +283,7 @@ pub fn build(b: *std.Build) void {
     // Crash tests
     const crash_tests = b.addTest(.{
         .root_module = crash_test_module,
+        .filters = test_filters,
     });
     const run_crash_tests = b.addRunArtifact(crash_tests);
 

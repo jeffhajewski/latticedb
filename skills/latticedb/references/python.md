@@ -21,14 +21,16 @@
 
 | Task | Exact Python Call | Notes |
 |---|---|---|
-| Open file / memory | `with Database("app.ltdb", create=True) as db:` or `Database(":memory:")` | Pass `enable_vectors=True, vector_dimensions=384` for global vector index, or use scoped `create_node_vector_index` |
+| Open file / memory | `with Database("app.ltdb", create=True) as db:` or `Database(":memory:")` | Pass `read_only=True` for concurrent cross-process WAL snapshot readers; `encryption_key="..."` (or `LATTICE_ENCRYPTION_KEY`) for XChaCha20-Poly1305 encrypted vaults |
 | Declare indexes | `db.create_node_property_index("Entity", "name")`<br>`db.create_node_fts_index("Chunk", "text")`<br>`db.create_node_vector_index("Chunk", "vec", dimensions=384)` | Idempotent schema setup belongs in app init, never Cypher DDL |
 | Write transaction | `with db.write() as txn: ... txn.commit()` | Rolls back automatically on exception or exit if `commit()` is not reached |
 | Bulk insert | `ids = txn.batch_insert_nodes([{"labels": ["Chunk"], "properties": {"text": "..."}}])`<br>`eids = txn.batch_insert_edges([{"source": src, "target": dst, "type": "PART_OF"}])` | Single FFI round-trip (~2.09M nodes/s); prefer over loops of `create_node` |
+| Keyed upsert & vector probe | `u = txn.upsert_node_by_key("Entity", "slug", "pg", {"title": "Postgres"})`<br>`has = txn.has_vector(u.node_id)` | O(1) create-or-update (requires declared `(Label, key)` property index) & zero-copy vector check |
+| Temporal & provenance | `txn.assert_temporal_edge(src, dst, "WORKS_AT", valid_from_ms=t_ms)`<br>`txn.forget_closure([msg_id], mode="tombstone")` | SQL:2011 `[valid_from, valid_to)` supersession & transitive provenance DAG cascade purge |
 | Entity resolution | `res = txn.resolve_entity("Entity", "Postgre-SQL")` | 4-tier exact/folded -> `aliases` -> fuzzy -> vector; returns `res.node_id`, `res.created`, `res.match_kind` |
 | Cypher query | `rows = db.query("MATCH (n:Chunk) WHERE n.id = $id RETURN n.text AS t", parameters={"id": 1})` | Auto-picks read vs write txn; `for row in rows:` yields `dict[str, Any]` |
 | Local GGUF embed | `embedder = LocalEmbedder(model="bge-small")`<br>`auto = db.auto_embed("Chunk", ["title", "text"], embedder=embedder)`<br>`auto.sync_once()` | Uses built-in Apple Accelerate AMX / Metal GPU / SIMD engine (384-d `bge-small`) |
-| GraphRAG context | `ctx = db.retrieve_context(query="...", use_local_embed=True, embed_model="bge-small", max_hops=2, max_tokens=1500)` | Fuses BM25 + HNSW + RRF + Local PPR; `ctx.text`, `ctx.nodes`, `ctx.edges` |
+| GraphRAG context | `ctx = db.retrieve_context(query="...", use_local_embed=True, embed_model="bge-small", max_hops=2, max_tokens=1500)` | Fuses BM25 + HNSW + RRF + Local PPR; also supports `filter_property`/`filter_value` & `window_start_ms`/`window_end_ms` |
 | Index directory | `stats = db.index_directory("./docs", embed_model="bge-small", use_local_embed=True)` | Indexes Markdown (`[[WikiLinks]]`, headings) + code (11 languages) incrementally |
 | Chat memory | `chat = LatticeChatMemory(db, session_id="s1")`<br>`chat.add_user_message("...", entities=["LatticeDB"])`<br>`chat.recall("...")` | Supports `chat.get_messages(as_of_ms=...)` and `chat.to_openai_messages()` |
 | CoW fork & merge | `fork = db.fork()` -> `delta = fork.diff(db)` -> `stats = db.merge_fork(fork)` | Instant zero-copy in-memory sandbox; `fork.close()` when done |

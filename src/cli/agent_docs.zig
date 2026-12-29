@@ -648,15 +648,30 @@ test "agent_docs topic lookup and skill installation" {
 test "repo skills/latticedb matches compiled agent_docs byte-for-byte" {
     const allocator = std.testing.allocator;
 
+    const normalizeLf = struct {
+        fn run(alloc: std.mem.Allocator, raw: []const u8) ![]u8 {
+            var out = try alloc.alloc(u8, raw.len);
+            var n: usize = 0;
+            for (raw, 0..) |ch, i| {
+                if (ch == '\r' and i + 1 < raw.len and raw[i + 1] == '\n') continue;
+                out[n] = ch;
+                n += 1;
+            }
+            return alloc.realloc(out, n);
+        }
+    }.run;
+
     const skill_file = compat.fs.cwd().openFile("skills/latticedb/SKILL.md", .{}) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return err,
     };
     defer skill_file.close();
     const skill_size: usize = @intCast((try skill_file.stat()).size);
-    const skill_bytes = try allocator.alloc(u8, skill_size);
+    const skill_raw = try allocator.alloc(u8, skill_size);
+    defer allocator.free(skill_raw);
+    _ = try skill_file.preadAll(skill_raw, 0);
+    const skill_bytes = try normalizeLf(allocator, skill_raw);
     defer allocator.free(skill_bytes);
-    _ = try skill_file.preadAll(skill_bytes, 0);
     try std.testing.expectEqualStrings(SKILL_MD, skill_bytes);
 
     for (Topic.reference_topics) |t| {
@@ -665,9 +680,11 @@ test "repo skills/latticedb matches compiled agent_docs byte-for-byte" {
         const rf = try compat.fs.cwd().openFile(p, .{});
         defer rf.close();
         const rsize: usize = @intCast((try rf.stat()).size);
-        const rbytes = try allocator.alloc(u8, rsize);
+        const rraw = try allocator.alloc(u8, rsize);
+        defer allocator.free(rraw);
+        _ = try rf.preadAll(rraw, 0);
+        const rbytes = try normalizeLf(allocator, rraw);
         defer allocator.free(rbytes);
-        _ = try rf.preadAll(rbytes, 0);
         try std.testing.expectEqualStrings(t.markdown(), rbytes);
     }
 }

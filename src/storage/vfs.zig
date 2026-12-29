@@ -360,6 +360,38 @@ fn getPathInodeKey(path: []const u8) ?InodeKey {
 
 fn posixFcntlLock(fd: std.posix.fd_t, start: i64, len: i64, lock_type: i16, wait: bool) VfsError!bool {
     if (comptime !is_posix_locking) unreachable;
+    if (comptime builtin.os.tag == .linux) {
+        // Work around Zig 0.16 stdlib `std.os.linux.F.GET_SET_LK`, which checks
+        // `@sizeOf(usize) == 64` (bytes) instead of `@sizeOf(usize) == 8` and
+        // returns 32-bit `F_SETLK64` (13, `EINVAL` on 64-bit kernels) instead of `F_SETLK` (6).
+        var fl = std.mem.zeroes(std.os.linux.Flock);
+        fl.type = @intCast(lock_type);
+        fl.whence = @intCast(std.c.SEEK.SET);
+        fl.start = @intCast(start);
+        fl.len = @intCast(len);
+        const is_mips = comptime builtin.cpu.arch.isMIPS();
+        const is_sparc = comptime builtin.cpu.arch.isSPARC();
+        const cmd: i32 = if (@sizeOf(usize) == 8)
+            (if (wait)
+                (if (is_mips) @as(i32, 7) else if (is_sparc) @as(i32, 9) else @as(i32, 7))
+            else
+                (if (is_mips) @as(i32, 6) else if (is_sparc) @as(i32, 8) else @as(i32, 6)))
+        else
+            (if (wait)
+                (if (is_mips) @as(i32, 35) else @as(i32, 14))
+            else
+                (if (is_mips) @as(i32, 34) else @as(i32, 13)));
+        while (true) {
+            const rc = std.os.linux.fcntl(fd, cmd, @intFromPtr(&fl));
+            switch (std.os.linux.errno(rc)) {
+                .SUCCESS => return true,
+                .INTR => continue,
+                .ACCES, .AGAIN => return false,
+                .NOLCK, .OPNOTSUPP, .NOSYS => return true,
+                else => return VfsError.Unexpected,
+            }
+        }
+    }
     var fl = std.mem.zeroes(std.c.Flock);
     fl.type = @intCast(lock_type);
     fl.whence = @intCast(std.c.SEEK.SET);
@@ -373,7 +405,7 @@ fn posixFcntlLock(fd: std.posix.fd_t, start: i64, len: i64, lock_type: i16, wait
             .INTR => continue,
             .ACCES, .AGAIN => return false,
             // Filesystems without POSIX record locking behave like unlocked FS.
-            .NOLCK, .OPNOTSUPP, .NOSYS, .INVAL => return true,
+            .NOLCK, .OPNOTSUPP, .NOSYS => return true,
             else => return VfsError.Unexpected,
         }
     }
@@ -571,6 +603,7 @@ pub const PosixFile = struct {
     held_writer: bool = false,
     held_reader: bool = false,
     held_checkpoint: bool = false,
+    held_os_lock: bool = false,
 
     const Self = @This();
 
@@ -762,10 +795,12 @@ pub const PosixFile = struct {
     /// Lock file (blocking).
     pub fn lockFile(self: *Self, mode: LockMode) VfsError!void {
         if (comptime !is_posix_locking) {
+            if (self.held_os_lock) return;
             self.handle.lock(switch (mode) {
                 .shared => .shared,
                 .writer, .exclusive => .exclusive,
             }) catch return VfsError.Unexpected;
+            self.held_os_lock = true;
             return;
         }
 
@@ -778,7 +813,8 @@ pub const PosixFile = struct {
     /// Take the file lock if it is free.
     pub fn tryLockFile(self: *Self, mode: LockMode) VfsError!bool {
         if (comptime !is_posix_locking) {
-            return self.handle.tryLock(switch (mode) {
+            if (self.held_os_lock) return true;
+            const acquired = self.handle.tryLock(switch (mode) {
                 .shared => .shared,
                 .writer, .exclusive => .exclusive,
             }) catch |err| {
@@ -787,6 +823,8 @@ pub const PosixFile = struct {
                     else => VfsError.Unexpected,
                 };
             };
+            if (acquired) self.held_os_lock = true;
+            return acquired;
         }
 
         // For `.shared` (reader opening Byte 1), another OS process may hold
@@ -983,6 +1021,8 @@ pub const PosixFile = struct {
     /// Unlock file (all slots held by this handle).
     pub fn unlockFile(self: *Self) void {
         if (comptime !is_posix_locking) {
+            if (!self.held_os_lock) return;
+            self.held_os_lock = false;
             self.handle.unlock();
             return;
         }

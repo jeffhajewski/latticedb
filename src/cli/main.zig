@@ -170,6 +170,9 @@ pub fn runArgv(io: std.Io, allocator: std.mem.Allocator, argv: []const []const u
             error.InvalidHost => output.printError(stderr, "Invalid --host. Must be a non-empty bind address.", .{}),
             error.InvalidEncryptionKey => output.printError(stderr, "Invalid --encryption-key. Must be a non-empty secret or passphrase.", .{}),
             error.InvalidInterval => output.printError(stderr, "Invalid interval. Must be a whole number of seconds, at least 1.", .{}),
+            error.InvalidWatchDir => output.printError(stderr, "Invalid --watch directory. Must be a non-empty path.", .{}),
+            error.InvalidWatchInterval => output.printError(stderr, "Invalid --watch-interval-ms. Must be a positive integer in milliseconds.", .{}),
+            error.InvalidPrintConfig => output.printError(stderr, "Invalid --print-config. Expected editor name: claude, cursor, codex, or zed.", .{}),
             error.InvalidTimestamp => output.printError(stderr, "Invalid time. Use a UTC time such as 2026-08-25T14:30:00Z or a date such as 2026-08-25.", .{}),
             error.InvalidRdfOption => output.printError(stderr, "Invalid RDF option. See 'lattice import --help' for the values each --rdf-* option takes; --base takes an absolute IRI.", .{}),
             else => output.printError(stderr, "Failed to parse arguments", .{}),
@@ -2633,38 +2636,131 @@ fn cmdMcp(
     stderr: anytype,
     parsed_args: *const Args,
 ) !void {
-    const path = parsed_args.path.?;
+    var resolved = (try mcp_mod.resolveMcpPaths(allocator, .{
+        .explicit_path = parsed_args.path,
+        .memory = parsed_args.memory,
+        .watch = parsed_args.watch,
+        .watch_dir = parsed_args.watch_dir,
+        .allow_default = parsed_args.print_config != null,
+    })) orelse {
+        output.printError(stderr, "Missing database path", .{});
+        try stderr.writeAll("Usage: lattice mcp [<path>] [--memory] [--watch <dir>] [--print-config <editor>]\n");
+        return error.CommandFailed;
+    };
+    defer resolved.deinit(allocator);
+
+    if (parsed_args.print_config) |editor_raw| {
+        const editor = mcp_mod.ConfigEditor.fromString(editor_raw) orelse {
+            return failCommand(
+                stderr,
+                "Unknown editor '{s}' for --print-config. Supported editors: claude, cursor, codex, zed",
+                .{editor_raw},
+            );
+        };
+
+        const exe_alloc = std.process.executablePathAlloc(io, allocator) catch null;
+        defer if (exe_alloc) |ep| allocator.free(ep);
+        const exe_path: []const u8 = if (exe_alloc) |ep| ep else "lattice";
+
+        const cwd_alloc = std.process.currentPathAlloc(io, allocator) catch null;
+        defer if (cwd_alloc) |cp| allocator.free(cp);
+
+        const cfg_db_path = if (!std.fs.path.isAbsolute(resolved.db_path) and
+            !lattice.storage.database.isMemoryPath(resolved.db_path) and
+            cwd_alloc != null)
+            try std.fs.path.resolve(allocator, &.{ cwd_alloc.?, resolved.db_path })
+        else
+            try allocator.dupe(u8, resolved.db_path);
+        defer allocator.free(cfg_db_path);
+
+        const cfg_watch_dir: ?[]u8 = if (resolved.watch_dir) |wd|
+            (if (!std.fs.path.isAbsolute(wd) and cwd_alloc != null)
+                try std.fs.path.resolve(allocator, &.{ cwd_alloc.?, wd })
+            else
+                try allocator.dupe(u8, wd))
+        else
+            null;
+        defer if (cfg_watch_dir) |wd| allocator.free(wd);
+
+        const config_text = try mcp_mod.formatEditorConfig(allocator, editor, .{
+            .exe_path = exe_path,
+            .db_path = cfg_db_path,
+            .memory = parsed_args.memory,
+            .watch_dir = cfg_watch_dir,
+            .watch_interval_ms = if (parsed_args.watch_interval_ms_set) parsed_args.watch_interval_ms else null,
+            .embed_model = parsed_args.embed_model,
+            .read_only = parsed_args.read_only,
+            .studio_enabled = parsed_args.studio_enabled,
+            .studio_port = parsed_args.studio_port,
+        });
+        defer allocator.free(config_text);
+
+        try stdout.writeAll(config_text);
+        try stdout.flush();
+        return;
+    }
+
+    const path = resolved.db_path;
+    if (!parsed_args.read_only and !lattice.storage.database.isMemoryPath(path)) {
+        if (std.fs.path.dirname(path)) |parent_dir| {
+            if (parent_dir.len > 0 and !pathIsExistingDir(parent_dir)) {
+                compat.fs.cwd().makePath(parent_dir) catch |err| {
+                    if (!pathIsExistingDir(parent_dir)) {
+                        return failCommand(stderr, "Failed to create parent directory '{s}': {s}", .{ parent_dir, @errorName(err) });
+                    }
+                };
+            }
+        }
+    }
+
+    var effective_args = parsed_args.*;
+    effective_args.path = path;
+
     const mode: OpenMode = if (parsed_args.read_only) .read_only else .read_write;
-    var opts = openOptions(parsed_args, mode);
-    // For zero-friction MCP client configs (`lattice mcp ~/.agent/memory.ltdb`),
-    // auto-create the database file when running writable unless it already exists.
+    var opts = openOptions(&effective_args, mode);
+    // For zero-friction MCP client configs (`lattice mcp ~/.agent/memory.ltdb` or
+    // `lattice mcp --memory --watch .`), auto-create the database file when running writable.
     if (!parsed_args.read_only) {
         opts.create = true;
     }
 
     const db = Database.open(allocator, path, opts) catch |err| blk: {
         if (!parsed_args.read_only and err == DatabaseError.NeedsNewerWriter) {
-            break :blk try openDatabase(allocator, stderr, parsed_args, .read_only);
+            break :blk try openDatabase(allocator, stderr, &effective_args, .read_only);
         }
         return failOpen(stderr, path, err, parsed_args.enable_vector);
     };
     defer db.close();
-    applyAutoCheckpoint(db, parsed_args);
+    applyAutoCheckpoint(db, &effective_args);
 
     const effective_read_only = parsed_args.read_only or db.isReadOnly();
+    if (parsed_args.memory and !effective_read_only) {
+        mcp_mod.ensureMemorySchema(db) catch |err| {
+            return failCommand(stderr, "Failed to initialize --memory indexes: {s}", .{@errorName(err)});
+        };
+    }
+
     var shared_rwlock: compat.RwLock = .{};
     var bg_studio: ?*studio_mod.BackgroundStudio = null;
     defer if (bg_studio) |bg| bg.stop();
 
-    var bg_watcher: ?*BackgroundDirWatcher = null;
+    var bg_watcher: ?*mcp_mod.LiveDirWatcher = null;
     defer if (bg_watcher) |bw| bw.stop();
+    var watch_idx_opts_opt: ?lattice.graph.indexer.IndexOptions = null;
 
-    if (parsed_args.watch_dir) |wdir| {
+    if (resolved.watch_dir) |wdir| {
         if (effective_read_only) {
             return failCommand(stderr, "Cannot use --watch on a read-only database", .{});
         }
-        const idx_opts = buildCliIndexOptions(parsed_args);
-        if (db.indexDirectory(allocator, wdir, idx_opts)) |st| {
+        const idx_opts = mcp_mod.resolveWatchIndexOptions(
+            db,
+            parsed_args.embed_model,
+            parsed_args.use_local_embed,
+            parsed_args.use_hash_embed,
+            !parsed_args.no_prune,
+        );
+        watch_idx_opts_opt = idx_opts;
+        if (mcp_mod.runWatchIndexPass(allocator, db, wdir, idx_opts)) |st| {
             stderr.print(
                 "Indexed '{s}': +{d} added, ~{d} updated, ={d} unchanged, -{d} deleted ({d} sections, {d} symbols, {d} links)\n",
                 .{ wdir, st.files_added, st.files_updated, st.files_unchanged, st.files_deleted, st.sections_created, st.symbols_created, st.links_created },
@@ -2674,13 +2770,19 @@ fn cmdMcp(
             return failCommand(stderr, "Failed initial index of '{s}': {s}", .{ wdir, @errorName(err) });
         }
 
-        const watch_secs: u32 = if (parsed_args.interval_set) parsed_args.interval_secs else 5;
-        bg_watcher = BackgroundDirWatcher.start(
+        const watch_interval_ms: u64 = if (parsed_args.watch_interval_ms_set)
+            parsed_args.watch_interval_ms
+        else if (parsed_args.interval_set)
+            @as(u64, parsed_args.interval_secs) * 1000
+        else
+            parsed_args.watch_interval_ms;
+
+        bg_watcher = mcp_mod.LiveDirWatcher.start(
             allocator,
             db,
             wdir,
             idx_opts,
-            watch_secs,
+            watch_interval_ms,
             &shared_rwlock,
         ) catch |err| {
             return failCommand(stderr, "Failed to start directory watcher for '{s}': {s}", .{ wdir, @errorName(err) });
@@ -2718,6 +2820,9 @@ fn cmdMcp(
         .read_only = effective_read_only,
         .rwlock = if (bg_studio != null or bg_watcher != null) &shared_rwlock else null,
         .embed_model = parsed_args.embed_model,
+        .watch_dir = resolved.watch_dir,
+        .watch_index_options = watch_idx_opts_opt,
+        .watcher = bg_watcher,
     });
 }
 
@@ -3062,64 +3167,6 @@ fn cmdRerank(
 // ============================================
 // Incremental Directory / Repo Graph Indexer
 // ============================================
-
-const BackgroundDirWatcher = struct {
-    allocator: std.mem.Allocator,
-    db: *Database,
-    dir_path: []u8,
-    options: lattice.graph.indexer.IndexOptions,
-    interval_secs: u32,
-    rwlock: *compat.RwLock,
-    stop_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    thread: ?std.Thread = null,
-
-    fn start(
-        allocator: std.mem.Allocator,
-        db: *Database,
-        dir_path: []const u8,
-        options: lattice.graph.indexer.IndexOptions,
-        interval_secs: u32,
-        rwlock: *compat.RwLock,
-    ) !*BackgroundDirWatcher {
-        const self = try allocator.create(BackgroundDirWatcher);
-        errdefer allocator.destroy(self);
-        const dir_copy = try allocator.dupe(u8, dir_path);
-        errdefer allocator.free(dir_copy);
-
-        self.* = .{
-            .allocator = allocator,
-            .db = db,
-            .dir_path = dir_copy,
-            .options = options,
-            .interval_secs = if (interval_secs > 0) interval_secs else 3,
-            .rwlock = rwlock,
-        };
-        self.thread = try std.Thread.spawn(.{}, workerLoop, .{self});
-        return self;
-    }
-
-    fn stop(self: *BackgroundDirWatcher) void {
-        self.stop_flag.store(true, .release);
-        if (self.thread) |t| t.join();
-        self.allocator.free(self.dir_path);
-        self.allocator.destroy(self);
-    }
-
-    fn workerLoop(self: *BackgroundDirWatcher) void {
-        const step_ns: u64 = 100 * std.time.ns_per_ms;
-        const total_steps: u64 = @as(u64, self.interval_secs) * 10;
-        while (!self.stop_flag.load(.acquire)) {
-            var s: u64 = 0;
-            while (s < total_steps and !self.stop_flag.load(.acquire)) : (s += 1) {
-                compat.sleep(step_ns);
-            }
-            if (self.stop_flag.load(.acquire)) break;
-            self.rwlock.lock();
-            _ = self.db.indexDirectory(self.allocator, self.dir_path, self.options) catch {};
-            self.rwlock.unlock();
-        }
-    }
-};
 
 fn buildCliIndexOptions(parsed_args: *const Args) lattice.graph.indexer.IndexOptions {
     const want_local = parsed_args.use_local_embed or parsed_args.embed_model != null;
@@ -3595,12 +3642,21 @@ fn printCommandHelp(writer: anytype, command: Command) void {
             \\
         ) catch {},
         .mcp => writer.writeAll(
-            \\Usage: lattice mcp <path> [options]
+            \\Usage: lattice mcp [<path>] [options]
             \\
             \\Run a Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio.
-            \\Creates <path> automatically if it does not exist yet (unless --read-only).
+            \\When <path> is omitted with --memory or --watch <dir>, defaults to
+            \\<watch_dir>/.lattice/memory.ltdb (or .lattice/memory.ltdb) and creates
+            \\missing parent directories automatically.
             \\
             \\Options:
+            \\  --memory              Turnkey agent memory mode (auto-creates database and
+            \\                        Memory(key), Memory(text) FTS, Entity(name) + FTS indexes)
+            \\  --watch <dir>         Index <dir> on startup and watch for live repo changes
+            \\  --watch-interval-ms=<ms>
+            \\                        Watcher polling interval in milliseconds (default: 2000)
+            \\  --print-config <ed>   Print ready-to-paste MCP config for claude, cursor,
+            \\                        codex, or zed and exit
             \\  --embed-model=<spec>  Enable native local GGUF embeddings for memories,
             \\                        recall, vector search, and entity resolution
             \\                        (e.g. bge-small, minilm, or path/to/model.gguf)
@@ -3615,8 +3671,10 @@ fn printCommandHelp(writer: anytype, command: Command) void {
             \\  --cache-size=<mb>     Buffer pool size in MB
             \\  --no-lock             Skip the file lock, for filesystems without one
             \\
-            \\Example Claude Code / Cursor config:
-            \\  {"command": "lattice", "args": ["mcp", "/path/to/memory.ltdb", "--embed-model=bge-small", "--studio"]}
+            \\Examples:
+            \\  lattice mcp --memory --watch .
+            \\  lattice mcp --memory --watch . --print-config claude
+            \\  lattice mcp /path/to/memory.ltdb --embed-model=bge-small --studio
             \\
         ) catch {},
         .models => writer.writeAll(

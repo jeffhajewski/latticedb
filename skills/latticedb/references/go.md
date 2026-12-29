@@ -1,6 +1,6 @@
 # LatticeDB Go SDK Reference (`github.com/jeffhajewski/latticedb/bindings/go`)
 
-- **Install:** `go get github.com/jeffhajewski/latticedb/bindings/go@v0.23.0` (uses `cgo` + `pkg-config` against installed `liblattice`, or `-tags repolocal` in a repo checkout).
+- **Install:** `go get github.com/jeffhajewski/latticedb/bindings/go@v0.24.0` (uses `cgo` + `pkg-config` against installed `liblattice`, or `-tags repolocal` in a repo checkout).
 - **Imports:**
   ```go
   import (

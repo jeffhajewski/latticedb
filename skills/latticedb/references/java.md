@@ -1,8 +1,8 @@
 # LatticeDB Java 17+ SDK Reference (`org.latticedb:latticedb`)
 
 - **Install (Maven Central, JDK 17+, zero native setup — bundles Linux/macOS/Windows x64+arm64 JNI):**
-  - Maven: `<groupId>org.latticedb</groupId><artifactId>latticedb</artifactId><version>0.23.0</version>`
-  - Gradle: `implementation("org.latticedb:latticedb:0.23.0")`
+  - Maven: `<groupId>org.latticedb</groupId><artifactId>latticedb</artifactId><version>0.24.0</version>`
+  - Gradle: `implementation("org.latticedb:latticedb:0.24.0")`
 - **Package:** `import io.latticedb.*;` *(Maven groupId is `org.latticedb`, Java package is `io.latticedb` — do not write `import org.latticedb.*`)*
 - **Gotchas:**
   1. `Database`, `Transaction`, `AutoEmbedder`, and `Embedding.Client` implement `AutoCloseable` — always wrap in `try (...)`.

@@ -586,8 +586,8 @@ footer .footer-links {
       <code id="install-python">pip install latticedb</code>
       <code id="install-npm">npm install @hajewski/latticedb</code>
       <code id="install-wasm">npm install @hajewski/latticedb-wasm</code>
-      <code id="install-java">implementation("org.latticedb:latticedb:0.23.0")</code>
-      <code id="install-swift">.package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.23.0")</code>
+      <code id="install-java">implementation("org.latticedb:latticedb:0.24.0")</code>
+      <code id="install-swift">.package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.24.0")</code>
     </div>
     <div style="margin-top:22px;">
       <a href="./playground.html" style="display:inline-block;background:#4a90d9;color:#fff;font-weight:600;font-size:15px;padding:11px 24px;border-radius:7px;text-decoration:none;box-shadow:0 2px 8px rgba(74,144,217,0.25);">Try Live in Browser (WASM) &rarr;</a>
@@ -763,12 +763,12 @@ footer .footer-links {
         </ul>
       </div>
       <div class="feature-card">
-        <h3>Safe by Default</h3>
+        <h3>Safe &amp; Encrypted</h3>
         <ul>
-          <li>One process at a time, enforced with a lock on the file</li>
-          <li>A second writer is refused rather than left to corrupt the data</li>
-          <li>The write-ahead log is checkpointed as it grows, not only on close</li>
-          <li>Every write goes through the log, including plain Cypher</li>
+          <li>Single-writer file lock with concurrent cross-process WAL snapshot readers</li>
+          <li>Optional zero-dependency <code>XChaCha20-Poly1305</code> AEAD encrypted-at-rest vaults</li>
+          <li>The write-ahead log is checkpointed as it grows, deferring safely while readers inspect</li>
+          <li>Every write goes through the log, tested against simulated power loss</li>
         </ul>
       </div>
     </div>
@@ -778,40 +778,40 @@ footer .footer-links {
 <!-- Release Notes -->
 <section class="release-notes">
   <div class="container">
-    <h2>What's new in 0.23.0</h2>
-    <p class="caption">Native GGUF cross-encoder reranking, Temporal Cypher <code>AS OF</code>, incremental codebase &amp; vault graph indexing, WebAssembly browser engine, and full 5-language SDK parity.</p>
+    <h2>What's new in 0.24.0</h2>
+    <p class="caption">AEAD encrypted vaults, cross-process WAL snapshot readers, CSR graph analytics (<code>algo.leiden</code> / <code>algo.pageRank</code>), temporal &amp; provenance primitives, <code>@hajewski/latticedb-wasm</code>, Rust SDK, and agent-native docs.</p>
     <div class="release-grid">
       <div class="release-card">
-        <h3>GGUF Reranker &amp; Temporal <code>AS OF</code></h3>
+        <h3>AEAD Encryption &amp; Live Readers</h3>
         <ul>
-          <li>Built-in GGUF cross-encoder reranker (<code>ms-marco-minilm</code>, Metal + AMX + SIMD)</li>
-          <li>Inline Cypher <code>rerank()</code> &amp; 2nd-stage <code>retrieveContext</code> reranking</li>
-          <li>Point-in-time <code>MATCH ... AS OF $ts</code> over <code>[valid_from, valid_to)</code></li>
-          <li>Time-travel <code>LatticeChatMemory</code> &amp; bitemporal GraphRAG recall</li>
+          <li>Zero-dependency <code>XChaCha20-Poly1305</code> encrypted vaults (<code>--encryption-key</code>)</li>
+          <li>Concurrent cross-process WAL snapshot readers alongside an active writer</li>
+          <li><code>lattice query --read-only</code>, Studio &amp; MCP live inspection with zero lock conflicts</li>
+          <li>Encrypted hot <code>backup()</code> and 32-byte AAD anti-splice page authentication</li>
         </ul>
       </div>
       <div class="release-card">
-        <h3>Codebase &amp; Vault Graph Indexer</h3>
+        <h3>CSR Analytics &amp; Temporal GraphRAG</h3>
         <ul>
-          <li>Zero-config <code>lattice index &lt;dir&gt; &lt;db&gt;</code> &amp; <code>indexDirectory()</code> API</li>
-          <li>Materializes <code>:Document</code>, <code>:Section</code> &amp; <code>:Symbol</code> graphs across 11 languages</li>
-          <li>Parses <code>[[WikiLinks]]</code>, YAML frontmatter, <code>:IMPORTS</code> &amp; inline <code>:MENTIONS</code></li>
-          <li>O(1) SHA-256 unchanged-file skipping &amp; deleted-file pruning</li>
+          <li>Sub-10ms <code>CALL algo.pageRank()</code>, <code>leiden()</code>, <code>louvain()</code>, <code>wcc()</code> &amp; <code>degree()</code></li>
+          <li><code>assert_temporal_edge</code> supersession, <code>forget_closure</code> &amp; O(1) <code>upsert_node_by_key</code></li>
+          <li>Pre-filtered HNSW &amp; BM25 pushdown + numeric <code>[window_start_ms, window_end_ms]</code></li>
+          <li>91.7% multi-hop GraphRAG chain recall at 0.13 ms p50 (vs 8.3% flat BM25)</li>
         </ul>
       </div>
       <div class="release-card">
-        <h3>WASM SDK, Playground &amp; 5-SDK Parity</h3>
+        <h3>WASM, Rust &amp; Agent-Native Docs</h3>
         <ul>
-          <li><code>@hajewski/latticedb-wasm</code> for Browsers (OPFS/IDB) &amp; Cloudflare Workers</li>
-          <li>1.9 MB pure-Zig <code>lattice.wasm</code> engine running <a href="./playground.html">live in the browser</a></li>
-          <li>Drop-in LangChain, LlamaIndex &amp; Vercel AI SDK framework adapters</li>
-          <li>Zero-config 6-platform Maven JAR &amp; universal macOS/iOS Swift 6 XCFramework</li>
+          <li><code>@hajewski/latticedb-wasm</code> with OPFS, IndexedDB &amp; Cloudflare Worker support</li>
+          <li>Zero-dependency <code>Send + Sync</code> Rust crate (<code>latticedb</code>) for CLI &amp; Tauri v2</li>
+          <li><code>lattice docs</code>, <code>install-skill</code>, MCP <code>lattice://docs/*</code> &amp; <code>llms-*.txt</code> twins</li>
+          <li>Self-repairing Cypher diagnostic hints for Neo4j / SQL hallucinations</li>
         </ul>
       </div>
     </div>
     <p class="release-meta">
-      0.23.0 follows 0.22.1. No file format change and no migration.
-      <a href="https://github.com/jeffhajewski/latticedb/blob/main/docs/release_notes_0.23.0.md">Read the 0.23.0 release notes</a>
+      0.24.0 follows 0.23.0. No file format change and no migration for unencrypted databases.
+      <a href="https://github.com/jeffhajewski/latticedb/blob/main/docs/release_notes_0.24.0.md">Read the 0.24.0 release notes</a>
     </p>
   </div>
 </section>
@@ -948,7 +948,7 @@ db.query(
 
     <div class="quickstart-block">
       <h3>Java</h3>
-      <div class="install-cmd" style="margin-bottom:12px"><code class="active">implementation("org.latticedb:latticedb:0.23.0")</code></div>
+      <div class="install-cmd" style="margin-bottom:12px"><code class="active">implementation("org.latticedb:latticedb:0.24.0")</code></div>
       <pre><span class="kw">import</span> io.latticedb.*;
 <span class="kw">import</span> java.util.List;
 <span class="kw">import</span> java.util.Map;

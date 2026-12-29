@@ -27,7 +27,7 @@ LatticeDB is an embedded graph + HNSW vector + BM25 engine rather than a Neo4j s
 | `'a' \|\| 'b'` or `CONCAT(a, b)` | `'a' + 'b'` (works for both strings and lists) |
 | `len(s)` / `char_length(s)` | `size(x)` for string character count or list length (`length(p)` is path hop count) |
 | `datetime()` / `date()` temporal types | Store Unix epoch millisecond `i64` properties (`valid_from`, `valid_to`) and query point-in-time with `MATCH (a)-[r]->(b) AS OF $ts_ms` |
-| `CALL apoc.*` / `CALL gds.*` | Built-in `CALL algo.ppr(...)`, `CALL algo.shortestPath(...)`, and `CALL db.retrieveContext(...)` |
+| `CALL apoc.*` / `CALL gds.*` | Built-in `CALL algo.pageRank(...)`, `CALL algo.leiden(...)`, `CALL algo.louvain(...)`, `CALL algo.wcc(...)`, `CALL algo.degree(...)`, `CALL algo.ppr(...)`, `CALL algo.shortestPath(...)`, and `CALL db.retrieveContext(...)` |
 | `LOAD CSV FROM ...` | `lattice import` CLI or SDK `batch_insert_nodes` / `batch_insert_edges` (~2.09M nodes/s) |
 
 ## Supported Clauses
@@ -92,7 +92,12 @@ RETURN label ORDER BY label
 | `CALL db.metrics()` | `name`, `category`, `value` | Live storage, buffer pool, WAL, transaction, query cache, stream, and microsecond latency metrics |
 | `CALL algo.ppr(seeds[, options])` | `node`, `nodeId`, `score`, `hop`, `isSeed` | Forward-Push Local Personalized PageRank from a seed node, node ID, or list (`{damping, epsilon, maxHops, maxResults, penalizeHubs}`) |
 | `CALL algo.shortestPath(source, target[, options])` | `step`, `node`, `nodeId`, `edge`, `edgeId`, `relationshipType` | Unweighted BFS shortest path (`{maxHops, direction: 'outgoing' \| 'incoming' \| 'both', relationshipType}`) |
-| `CALL db.retrieveContext(queryText[, options])` | `rank`, `node`, `nodeId`, `score`, `hop`, `isSeed`, `renderedText`, `estimatedTokens` | One-call hybrid BM25 + HNSW vector + RRF + Local PPR token-budgeted GraphRAG retrieval (`{maxHops, maxNodes, maxTokens, useHashEmbed, ftsLabel, ftsProperty, vectorLabel, vectorProperty, seeds, penalizeHubs, activeOnly, asOfMs}`) |
+| `CALL algo.pageRank([options])` | `node`, `nodeId`, `score` | Sub-10ms CSR global PageRank centrality (`{damping, iterations, tolerance, label, relationshipType}`) |
+| `CALL algo.leiden([options])` | `node`, `nodeId`, `communityId`, `modularity` | Leiden community detection with connectivity refinement (`{resolution, maxPasses, label, relationshipType}`) |
+| `CALL algo.louvain([options])` | `node`, `nodeId`, `communityId`, `modularity` | Multi-level Louvain modularity community detection (`{resolution, maxPasses, label, relationshipType}`) |
+| `CALL algo.wcc([options])` | `node`, `nodeId`, `componentId` | Weakly Connected Components (`{label, relationshipType}`) |
+| `CALL algo.degree([options])` | `node`, `nodeId`, `inDegree`, `outDegree`, `degree` | Exact incoming, outgoing, and total degree centrality (`{label, relationshipType}`) |
+| `CALL db.retrieveContext(queryText[, options])` | `rank`, `node`, `nodeId`, `score`, `hop`, `isSeed`, `renderedText`, `estimatedTokens` | One-call hybrid BM25 + HNSW vector + RRF + Local PPR token-budgeted GraphRAG retrieval (`{maxHops, maxNodes, maxTokens, useHashEmbed, useLocalEmbed, embedModel, useLocalRerank, rerankModel, ftsLabel, ftsProperty, vectorLabel, vectorProperty, seeds, penalizeHubs, activeOnly, asOfMs, windowStartMs, windowEndMs, windowStrict, filterProperty, filterValue}`) |
 
 Yielded `node` and `edge` variables bind as first-class graph entities, so downstream `WHERE` and `RETURN` expressions can project `node.title`, `labels(node)`, `id(node)`, and `type(edge)` directly.
 

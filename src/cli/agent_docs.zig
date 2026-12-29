@@ -194,10 +194,10 @@ pub const OVERVIEW_MD =
     \\- **Python (`3.9+`):** `pip install latticedb` (`uvx latticedb docs python`)
     \\- **TypeScript / Node (`18+`):** `npm install @hajewski/latticedb` (`npx @hajewski/latticedb docs typescript`)
     \\- **Browser / Edge WASM:** `npm install @hajewski/latticedb-wasm` (2.1 MB `wasm32-wasi` + SIMD128 with Memory, IndexedDB & OPFS persistence)
-    \\- **Java / Kotlin (`JDK 17+`):** Maven/Gradle `org.latticedb:latticedb:0.23.0` (bundles Linux/macOS/Windows x64+arm64 JNI)
-    \\- **Swift (`Swift 6`, macOS 13+ / iOS 16+):** `.package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.23.0")`
-    \\- **Go (`cgo`):** `go get github.com/jeffhajewski/latticedb/bindings/go@v0.23.0`
-    \\- **Rust (`edition 2021`, zero external deps):** `latticedb = "0.23.0"` (`bindings/rust`, links `liblattice` for CLI/Tauri/desktop apps)
+    \\- **Java / Kotlin (`JDK 17+`):** Maven/Gradle `org.latticedb:latticedb:0.24.0` (bundles Linux/macOS/Windows x64+arm64 JNI)
+    \\- **Swift (`Swift 6`, macOS 13+ / iOS 16+):** `.package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.24.0")`
+    \\- **Go (`cgo`):** `go get github.com/jeffhajewski/latticedb/bindings/go@v0.24.0`
+    \\- **Rust (`edition 2021`, zero external deps):** `latticedb = "0.24.0"` (`bindings/rust`, links `liblattice` for CLI/Tauri/desktop apps)
     \\- **CLI / MCP / Studio:** `lattice docs [cypher|python|typescript|java|go|swift]`, `lattice mcp app.ltdb --embed-model=bge-small --studio`, `lattice query app.ltdb --read-only "..."`
     \\
 ;
@@ -448,8 +448,8 @@ pub const JAVA_MD =
     \\# LatticeDB Java 17+ SDK Reference (`org.latticedb:latticedb`)
     \\
     \\- **Install (Maven Central, JDK 17+, zero native setup — bundles Linux/macOS/Windows x64+arm64 JNI):**
-    \\  - Maven: `<groupId>org.latticedb</groupId><artifactId>latticedb</artifactId><version>0.23.0</version>`
-    \\  - Gradle: `implementation("org.latticedb:latticedb:0.23.0")`
+    \\  - Maven: `<groupId>org.latticedb</groupId><artifactId>latticedb</artifactId><version>0.24.0</version>`
+    \\  - Gradle: `implementation("org.latticedb:latticedb:0.24.0")`
     \\- **Package:** `import io.latticedb.*;` *(Maven groupId is `org.latticedb`, Java package is `io.latticedb` — do not write `import org.latticedb.*`)*
     \\- **Gotchas:**
     \\  1. `Database`, `Transaction`, `AutoEmbedder`, and `Embedding.Client` implement `AutoCloseable` — always wrap in `try (...)`.
@@ -515,7 +515,7 @@ pub const JAVA_MD =
 pub const GO_MD =
     \\# LatticeDB Go SDK Reference (`github.com/jeffhajewski/latticedb/bindings/go`)
     \\
-    \\- **Install:** `go get github.com/jeffhajewski/latticedb/bindings/go@v0.23.0` (uses `cgo` + `pkg-config` against installed `liblattice`, or `-tags repolocal` in a repo checkout).
+    \\- **Install:** `go get github.com/jeffhajewski/latticedb/bindings/go@v0.24.0` (uses `cgo` + `pkg-config` against installed `liblattice`, or `-tags repolocal` in a repo checkout).
     \\- **Imports:**
     \\  ```go
     \\  import (
@@ -549,7 +549,7 @@ pub const SWIFT_MD =
     \\
     \\- **Install (SwiftPM, macOS 13+ & iOS 16+, downloads prebuilt universal `LatticeDBCore.xcframework`):**
     \\  ```swift
-    \\  .package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.23.0")
+    \\  .package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.24.0")
     \\  // Target dependency: .product(name: "LatticeDB", package: "latticedb-swift")
     \\  ```
     \\- **Gotchas:**

@@ -7,7 +7,7 @@ Idiomatic, zero-dependency Rust bindings for [LatticeDB](https://github.com/jeff
 - **Zero Runtime Crate Dependencies:** Uses `core::ffi` and `std::ffi` directly (`[dependencies]` is empty), so `cargo build` and `cargo test` work 100% offline/air-gapped without fetching external crates.
 - **Thread-Safe (`Send + Sync`) for Tauri & Async Servers:** Wrap `Database` in `Arc<Database>` (or `tauri::State<Database>`) and run parallel multi-core `db.query(...)` and `db.retrieve_context(...)` readers concurrently under LatticeDB's native shared `RwLock`.
 - **Panic-Safe RAII Transactions:** `db.write(|tx| { ... })` commits automatically on `Ok(T)` and rolls back automatically on `Err` or panic unwind via `Drop`, never wedging the writer lock.
-- **Full `0.23.0` Feature Parity:**
+- **Full `0.24.0` Feature Parity:**
   - Single-round-trip `tx.batch_insert_nodes` & `tx.batch_insert_edges`
   - Lexical, alias, fuzzy, and semantic `tx.resolve_entity`
   - Parameterized Cypher (`<=>` vector distance, `@@` BM25 FTS, `AS OF` temporal queries, `rrf()`, `rerank()`) packed via binary `LPR1` batches

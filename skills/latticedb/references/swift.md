@@ -2,7 +2,7 @@
 
 - **Install (SwiftPM, macOS 13+ & iOS 16+, downloads prebuilt universal `LatticeDBCore.xcframework`):**
   ```swift
-  .package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.23.0")
+  .package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.24.0")
   // Target dependency: .product(name: "LatticeDB", package: "latticedb-swift")
   ```
 - **Gotchas:**

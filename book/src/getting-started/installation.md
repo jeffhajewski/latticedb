@@ -55,7 +55,7 @@ Electron apps must unpack the native library from `app.asar`; see the
 <dependency>
   <groupId>org.latticedb</groupId>
   <artifactId>latticedb</artifactId>
-  <version>0.23.0</version>
+  <version>0.24.0</version>
 </dependency>
 ```
 
@@ -63,7 +63,7 @@ Electron apps must unpack the native library from `app.asar`; see the
 
 ```kotlin
 dependencies {
-    implementation("org.latticedb:latticedb:0.23.0")
+    implementation("org.latticedb:latticedb:0.24.0")
 }
 ```
 
@@ -76,7 +76,7 @@ and extracts the matching binary automatically on first load; see
 ## Go
 
 ```bash
-go get github.com/jeffhajewski/latticedb/bindings/go@v0.23.0
+go get github.com/jeffhajewski/latticedb/bindings/go@v0.24.0
 ```
 
 The Go binding links via `cgo` against an installed `liblattice` (`pkg-config`)
@@ -85,13 +85,35 @@ or a repo checkout (`-tags repolocal`); see [Go](../api/go.md).
 ## Swift (macOS & iOS)
 
 ```swift
-.package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.23.0")
+.package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.24.0")
 ```
 
 Tagged Swift Package Manager releases download a prebuilt universal
 `LatticeDBCore.xcframework` for macOS (`arm64`, `x86_64`), iOS (`arm64`) and iOS
 Simulator (`arm64`, `x86_64`); see
 [`latticedb-swift`](https://github.com/jeffhajewski/latticedb-swift).
+
+## Rust
+
+```toml
+[dependencies]
+latticedb = "0.24.0"
+```
+
+Safe, zero-dependency (`Send + Sync`) Rust bindings linking `liblattice` via
+`LATTICE_LIB_DIR`, repo-local `zig-out/lib`, or `pkg-config`; see
+[Rust](../api/rust.md).
+
+## Browser & Edge WebAssembly
+
+```bash
+npm install @hajewski/latticedb-wasm
+```
+
+Runs the full `wasm32-wasi` + `simd128` engine in Browsers (with
+`OpfsStorageAdapter` and `IndexedDBStorageAdapter`), WebWorkers, Cloudflare
+Workers, Deno, Bun, and Node.js with zero native addons and zero COOP/COEP
+header requirements; see [WebAssembly](../api/wasm.md).
 
 ## Platforms
 

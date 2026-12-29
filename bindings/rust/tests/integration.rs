@@ -28,7 +28,7 @@ fn unique_temp_dir(prefix: &str) -> PathBuf {
 #[test]
 fn version_and_embedded_cli() {
     let ver = version();
-    assert!(ver.starts_with("0.23."), "unexpected version: {ver}");
+    assert_eq!(ver, env!("CARGO_PKG_VERSION"), "unexpected version: {ver}");
     let exit_code = run_cli(&["--version"]);
     assert_eq!(exit_code, 0);
 }

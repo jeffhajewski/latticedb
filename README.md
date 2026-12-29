@@ -6,11 +6,11 @@ LatticeDB is a single-file local database for connected, semantic, and textual d
 
 LatticeDB is an embedded, single-file graph database that lets local applications query the same data by relationship, semantics, and text, then consume durable graph and application events from the same file. Workloads like Graph RAG, agent memory, and local knowledge tools are examples built on those primitives, not the definition of the engine.
 
-- **One file.** Your entire database is a single portable file. No server, no configuration.
-- **One query layer.** Graph traversal, HNSW vector similarity, and BM25 full-text — in the same query language.
-- **One event log.** Durable named streams and a built-in graph changefeed share the same transaction/WAL path as graph writes.
-- **Local-first.** Designed for one owning process on one machine, with WAL-backed durability.
-- **Fast.** 0.2 μs reads by node id and 2.3 μs Cypher lookups through the C API; top-10 vector search over 100K vectors in 0.12 ms (see [Performance](#performance)).
+- **One portable file — optionally encrypted at rest.** Your entire graph, vector index, BM25 index, and event log live in one `.ltdb` file (or `:memory:`). Pass an encryption key for zero-dependency **256-bit `XChaCha20-Poly1305` AEAD on-disk encryption** across every 4 KB page and WAL block — no server, no SQLCipher/OpenSSL build step.
+- **One query & GraphRAG layer.** Cypher traversal, two-tier `VSQ8` + `f32` HNSW vector similarity (`<=>`), BM25 full-text (`@@`), point-in-time `MATCH ... AS OF`, built-in local GGUF embeddings/reranking (`embed()`, `rerank()`), Forward-Push Personalized PageRank (`retrieveContext`), and sub-10ms CSR community detection (`CALL algo.leiden()`, `CALL algo.pageRank()`).
+- **Single writer + live cross-process readers & CoW forks.** One owning writer with WAL durability, concurrent multi-thread and cross-process WAL snapshot readers (`--read-only`), and microsecond Copy-on-Write `fork()` / `diff()` / `mergeFork()` sandboxes.
+- **One event log & agent runtime.** Durable named streams, a built-in graph changefeed, zero-dependency `lattice mcp`, embedded visual `lattice studio`, and compiled-in AI coding agent skills (`lattice docs`, `install-skill`, `llms.txt`).
+- **Fast.** 0.24 μs reads by node id, 2.5 μs indexed Cypher lookups, 2.09M nodes/s durable batch inserts, 0.12 ms top-10 search over 100K vectors, and 91.7% multi-hop GraphRAG chain recall at 0.13 ms p50 (see [Performance](#performance)).
 
 ```cypher
 // Find chunks similar to a query, traverse to their document, then to the author
@@ -56,12 +56,12 @@ Electron apps run the bindings in the main process and must unpack the native li
 <dependency>
   <groupId>org.latticedb</groupId>
   <artifactId>latticedb</artifactId>
-  <version>0.23.0</version>
+  <version>0.24.0</version>
 </dependency>
 ```
 
 ```kotlin
-implementation("org.latticedb:latticedb:0.23.0")
+implementation("org.latticedb:latticedb:0.24.0")
 ```
 
 Requires JDK 17+. The published JAR on Maven Central bundles prebuilt native binaries for Linux (`x86_64`, `aarch64`), macOS (`x86_64`, `aarch64`), and Windows (`x86_64`, `aarch64`) — plus the embedded CLI (`LatticeCLI.run(...)`) — and auto-extracts the matching binary on first load with zero native setup. See [bindings/java/README.md](bindings/java/README.md).
@@ -69,7 +69,7 @@ Requires JDK 17+. The published JAR on Maven Central bundles prebuilt native bin
 **Go**
 
 ```bash
-go get github.com/jeffhajewski/latticedb/bindings/go@v0.23.0
+go get github.com/jeffhajewski/latticedb/bindings/go@v0.24.0
 ```
 
 See [bindings/go/README.md](bindings/go/README.md) for the current cgo workflow (`pkg-config` for installed `liblattice`, or `-tags repolocal` against `zig-out/lib`) and [examples/go](examples/go) for a runnable retrieval example.
@@ -77,19 +77,46 @@ See [bindings/go/README.md](bindings/go/README.md) for the current cgo workflow 
 **Swift (macOS & iOS)**
 
 ```swift
-.package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.23.0")
+.package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.24.0")
 ```
 
 Ships a prebuilt universal `LatticeDBCore.xcframework` (macOS `arm64` + `x86_64`, iOS `arm64`, and iOS Simulator `arm64` + `x86_64`) via Swift Package Manager; see [`latticedb-swift`](https://github.com/jeffhajewski/latticedb-swift).
+
+**Rust**
+
+```toml
+[dependencies]
+latticedb = "0.24.0"
+```
+
+Safe, zero-dependency (`Send + Sync`) Rust bindings for CLI, server, and Tauri v2 desktop applications; see [bindings/rust/README.md](bindings/rust/README.md).
+
+**Browser & Edge WebAssembly**
+
+```bash
+npm install @hajewski/latticedb-wasm
+```
+
+Runs the full `wasm32-wasi` + `simd128` engine in Browsers (with OPFS and IndexedDB persistence adapters), WebWorkers, Cloudflare Workers, Deno, Bun, and Node.js with zero native addons and zero COOP/COEP headers; see [bindings/wasm/README.md](bindings/wasm/README.md).
 
 Version 0.5 moved embedding helpers into dedicated modules and subpackages. See [docs/client_api_migration.md](docs/client_api_migration.md) for the preferred imports and current compatibility aliases.
 
 ## Start Here
 
-- [Live Browser Playground](https://latticedb.org/playground.html) runs the full LatticeDB engine client-side in your browser (`1.9 MB` `wasm32-wasi` + `simd128`, zero server).
-- [Getting Started](docs/getting_started.md) maps the shortest path for CLI, Python, TypeScript, Go, and Java.
-- [CLI Quickstart](examples/cli/README.md) is the smallest copy-paste example in the repo.
-- [Examples Overview](examples/README.md) covers the larger graph/vector/text retrieval demos.
+- **[Full Documentation (`docs.latticedb.org`)](https://docs.latticedb.org)** — Complete guides, Cypher reference, storage architecture, and API docs for Python, TypeScript, Browser/WASM, Java, Go, Swift, Rust, and C.
+- **[Live Browser Playground (`latticedb.org/playground.html`)](https://latticedb.org/playground.html)** — Run Cypher, HNSW vector search, BM25, Personalized PageRank, and `EXPLAIN`/`PROFILE` client-side in your browser (`wasm32-wasi` + `simd128`, zero server).
+- **[For AI Coding Agents & LLMs](#for-ai-coding-agents-skills-cli-docs-mcp--llmstxt)** — Equip Claude Code, Cursor, Codex, Windsurf, or Antigravity in one command (`npx skills add jeffhajewski/latticedb` or `lattice docs install-skill`), query offline CLI/MCP docs (`lattice docs`), or point agents at [`docs.latticedb.org/llms.txt`](https://docs.latticedb.org/llms.txt) (every docs URL also serves a raw `.md` twin).
+- **[On-Disk AEAD Encryption](#on-disk-encryption-xchacha20-poly1305-vaults)** — Encrypt `.ltdb` and `-wal` files at rest with `--encryption-key` / `LATTICE_ENCRYPTION_KEY` / `encryption_key`.
+- **[Getting Started](docs/getting_started.md)** & **[Examples](examples/README.md)** — Fastest copy-paste paths for CLI and every language SDK.
+
+```bash
+# Zero-to-running in 30 seconds (works with `lattice`, `uvx latticedb`, or `npx @hajewski/latticedb`):
+lattice index ./docs knowledge.ltdb --embed-model=bge-small        # build a semantic repo/Markdown graph
+lattice studio knowledge.ltdb --open                               # inspect visually at http://127.0.0.1:7474
+lattice mcp memory.ltdb --embed-model=bge-small --studio           # start MCP agent memory + live Studio UI
+lattice exec memory.ltdb --read-only --query="CALL algo.leiden()"  # query live snapshot while writer is active
+lattice docs install-skill                                         # install SKILL.md + SDK refs for AI agents
+```
 
 ## Example
 
@@ -293,6 +320,42 @@ try (Database db = Database.open("knowledge.db",
 
 See [bindings/java/README.md](bindings/java/README.md) for the full Java API guide (local GGUF embeddings, GraphRAG `retrieveContext`, `batchInsertNodes`, `resolveEntity`, `indexDirectory`, `LatticeChatMemory`, and `fork`/`mergeFork`).
 
+## On-Disk Encryption (`XChaCha20-Poly1305` Vaults)
+
+LatticeDB builds **authenticated, page-level on-disk encryption (`EncryptedVfs`)** directly into `liblattice` with **zero external cryptographic dependencies** — no OpenSSL, no `libsodium`, and no separate SQLCipher build:
+
+- **Full-file + WAL AEAD coverage:** Every 4 KB database page and every `-wal` block is encrypted and authenticated with **256-bit `XChaCha20-Poly1305`** (`"LENC"` header, `HKDF-SHA256` per-vault subkey derivation, fresh 192-bit CSPRNG nonces on every block write, and 32-byte AAD binding block offset and file role so swapped, spliced, or truncated blocks fail authentication immediately).
+- **Drop-in everywhere:** Works transparently across graph B+Trees, two-tier HNSW vectors, BM25 postings, durable streams, hot `backup()`, and concurrent cross-process `--read-only` WAL snapshot readers. Pass an explicit key or set `LATTICE_ENCRYPTION_KEY` in the environment.
+- **Quantum-resistant symmetric security at rest:** Public-key algorithms (RSA, ECDH/ECDSA) require post-quantum replacements like ML-KEM because Shor's algorithm breaks them, whereas 256-bit symmetric AEAD (`XChaCha20-Poly1305`) and `SHA-256` are immune to Shor's algorithm and retain **128-bit post-quantum security** against Grover's quadratic search bound ($\mathcal{O}(2^{128})$) when keyed with a high-entropy 256-bit secret (matching NIST Category 5 / CNSA 2.0 standards for data at rest).
+
+```bash
+# CLI — explicit flag or LATTICE_ENCRYPTION_KEY environment variable
+export LATTICE_ENCRYPTION_KEY="$(openssl rand -hex 32)"
+lattice create vault.ltdb
+lattice exec vault.ltdb --query="CREATE (:Secret {note: 'Zero plaintext bytes on disk'})"
+lattice backup vault.ltdb vault-backup.ltdb   # backup stays encrypted at rest
+```
+
+```python
+# Python — pass encryption_key=... (or set LATTICE_ENCRYPTION_KEY)
+from latticedb import Database
+
+with Database("vault.ltdb", create=True, encryption_key=secret_256bit_hex) as db:
+    db.query("CREATE (:Secret {owner: 'alice', token_hash: 'sha256:...'})")
+```
+
+```typescript
+// TypeScript — pass encryptionKey (or set LATTICE_ENCRYPTION_KEY)
+import { Database } from "@hajewski/latticedb";
+
+const db = new Database("vault.ltdb", { create: true, encryptionKey: secret256BitHex });
+await db.open();
+await db.query("CREATE (:Secret {owner: 'alice'})");
+await db.close();
+```
+
+See [Opening a Database — Encryption at rest](https://docs.latticedb.org/configuration/opening#encryption-at-rest-encryption_key--encryptedvfs) for full details.
+
 ## Performance
 
 Measured on **0.21** through the public C API (`ReleaseFast`) on an Apple M5 (10 cores, 24 GB RAM, macOS 26.5, 2026-12-26) with default ACID durability (`WAL` on, `fsync` on every commit, `100 MB` page cache). Full tables, run spreads, and commands live in [Benchmarks](book/src/performance/benchmarks.md) (`zig build capi-benchmark`).
@@ -371,10 +434,13 @@ See [Competitive Analysis](book/src/performance/competitive-analysis.md) and the
 **Operations**
 - Single-file storage with write-ahead log for crash recovery, tested by cutting
   the power at every sync point of a simulated disk
-- Parallel multi-core in-process readers (`RwLock`) alongside a single serialized writer
-- Packed `LPR1` batch query FFI and single-call `batch_insert_nodes` / `batch_insert_edges` across Python, TypeScript, Go, Java, and Swift, with non-blocking worker-thread query execution in Node.js
+- Optional zero-dependency `XChaCha20-Poly1305` AEAD encrypted-at-rest `.ltdb` and `-wal` vaults (`EncryptedVfs`, `--encryption-key`, `LATTICE_ENCRYPTION_KEY`, `encryption_key` / `encryptionKey`)
+- Parallel multi-core in-process readers (`RwLock`) plus concurrent cross-process POSIX WAL snapshot readers (`read_only=True` / `--read-only`) alongside a single serialized writer
+- Packed `LPR1` batch query FFI and single-call `batch_insert_nodes` / `batch_insert_edges` across Python, TypeScript, Go, Java, Swift, and Rust, with non-blocking worker-thread query execution in Node.js
 - Scoped per-`(Label, property)` two-tier `VSQ8` + exact `f32` HNSW vector indexes alongside declarative `AutoEmbedder` pipelines (with batched local inference via `LocalEmbedder`)
-- Forward-Push Local Personalized PageRank and one-call token-budgeted GraphRAG `retrieveContext` with optional native GGUF cross-encoder reranking (`use_local_rerank`), Ebbinghaus recency time-decay (`recency_half_life_ms`), and numeric importance weighting (plus Cypher `CALL db.retrieveContext`, `CALL algo.ppr`, `CALL algo.shortestPath`, and `CALL db.metrics`)
+- Forward-Push Local Personalized PageRank and one-call token-budgeted GraphRAG `retrieveContext` with pre-filtered HNSW/BM25 predicate pushdown (`filter_property`/`filter_value`), numeric `[window_start_ms, window_end_ms]` windowing, optional native GGUF cross-encoder reranking (`use_local_rerank`), Ebbinghaus recency time-decay (`recency_half_life_ms`), and numeric importance weighting (plus Cypher `CALL db.retrieveContext`, `CALL algo.ppr`, `CALL algo.shortestPath`, `CALL algo.pageRank`, `CALL algo.leiden`, `CALL algo.louvain`, `CALL algo.wcc`, `CALL algo.degree`, and `CALL db.metrics`)
+- Language-agnostic temporal relationship supersession (`assert_temporal_edge` over `[valid_from, valid_to)`), transitive provenance cascade invalidation (`forget_closure` in `.tombstone` and `.hard_delete` modes), O(1) indexed keyed upserts (`upsert_node_by_key`), and zero-copy `has_vector` probes
+- Agent-native documentation & self-repairing Cypher diagnostics: `lattice docs` & `lattice docs install-skill`, MCP `lattice://docs/*` resources and prompts, wheel/npm-bundled `LLM_REFERENCE.md`, and raw `.md` page twins + `llms-*.txt` bundles on `docs.latticedb.org`
 - Incremental directory, codebase, and Markdown/Obsidian graph indexer (`lattice index ./repo knowledge.ltdb --watch --studio`, `lattice mcp memory.ltdb --watch=./docs`, `db.index_directory(...)`) extracting YAML frontmatter, heading hierarchies, `[[WikiLinks]]`, lexical source symbols across 11 languages, resolved cross-file `:IMPORTS`, and inline `:MENTIONS` with O(1) SHA-256 unchanged-file skipping
 - Native 4-tier lexical & semantic entity resolution (`resolve_entity` / `resolveEntity` / `ResolveEntity` / `lattice_resolve_entity`) fusing folded exact lookup, recorded aliases, length-guarded Levenshtein fuzzy search, and HNSW vector similarity
 - Instant Copy-on-Write in-memory database branching (`db.fork()`), structural `diff()`, atomic ACID `mergeFork()`, and 3-way object-store snapshot rebasing (`SnapshotSession` / `sync_snapshot` / `syncSnapshot`)
@@ -479,6 +545,10 @@ The links below are the in-repo copies and design notes.
 - [Examples Overview](examples/README.md)
 - [CLI Quickstart](examples/cli/README.md)
 - [Architecture Overview](docs/00_introduction.md)
+- [Multi-Hop GraphRAG Evaluation Benchmark](docs/graphrag_benchmark.md)
+- [0.24.0 Release Notes](docs/release_notes_0.24.0.md)
+- [0.23.0 Release Notes](docs/release_notes_0.23.0.md)
+- [0.22.1 Release Notes](docs/release_notes_0.22.1.md)
 - [0.22.0 Release Notes](docs/release_notes_0.22.0.md)
 - [0.21.0 Release Notes](docs/release_notes_0.21.0.md)
 - [0.20.0 Release Notes](docs/release_notes_0.20.0.md)
@@ -507,8 +577,10 @@ The links below are the in-repo copies and design notes.
 - [Client API Migration Notes](docs/client_api_migration.md)
 - [Python API Reference](bindings/python/README.md)
 - [TypeScript API Reference](bindings/typescript/README.md)
+- [WebAssembly API Reference](bindings/wasm/README.md)
 - [Go API Reference](bindings/go/README.md)
 - [Java API Reference](bindings/java/README.md)
+- [Rust API Reference](bindings/rust/README.md)
 - [C API Header](include/lattice.h)
 
 ## License

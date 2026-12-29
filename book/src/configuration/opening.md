@@ -70,7 +70,7 @@ does not keep 0.16.0 out, though other things do, the changefeed above all; see
 | Option | Default | What it does |
 |--------|---------|--------------|
 | `create` | off | Create the database if it is not there. Ignored for `:memory:`, which always creates. |
-| `read_only` | off | Open without the ability to write. Takes a shared lock, so several readers can share a database nobody is writing. |
+| `read_only` | off | Open without the ability to write. On POSIX systems, takes a shared snapshot lock on byte `[1, 2)` and replays any committed `-wal` frames in memory via `OverlayVfs`, so CLI commands (`--read-only`), Studio, MCP, and reader processes can query live committed snapshots concurrently alongside an active writer process. |
 | `enable_vectors` | off | Create vector storage and the HNSW index if the database has none. A database that has one opens with it without this. |
 | `enable_fts` | on | Turn on full-text search (Zig API only). |
 | `enable_wal` | on | Write-ahead logging. See below before turning this off. |
@@ -115,21 +115,30 @@ the cache grows past its size if it has to hold them. The database flushes early
 when half the cache holds changes, so this only shows during a single large
 transaction or a long recovery.
 
-## Safety
+## Safety & Cross-Process Snapshot Readers
 
 | Option | Default | What it does |
 |--------|---------|--------------|
-| `lock` | on | Take a lock on the file so two processes cannot tread on each other. |
+| `lock` | on | Take OS file locks so multiple writers cannot corrupt the database and active readers coordinate safely with checkpoints. |
 
-A database can only be open in one process at a time. Opening takes a lock: a
-read-write handle takes it exclusively and a read-only handle shares it, so
-opening returns an error rather than waiting.
+LatticeDB enforces a **single-writer, multi-reader** model across both threads and processes:
+
+- **Single active writer:** Opening for writing acquires an exclusive lock on byte `[0, 1)` without blocking (`LATTICE_ERROR_DATABASE_LOCKED` if another writer already owns the file).
+- **Concurrent cross-process readers (POSIX):** Opening with `read_only=True` (`readOnly: true`, `lattice query <db> --read-only`, `lattice info <db>`, `lattice studio <db> --read-only`) acquires a shared snapshot lock on byte `[1, 2)` and replays committed `-wal` frames into an in-memory `OverlayVfs` without touching disk. While any reader process holds byte `[1, 2)`, the active writer continues committing new transactions to `-wal` and defers passive/automatic main-file checkpoint flushes until readers release byte `[1, 2)`.
 
 Turn `lock` off only where locking does not work, such as some network
 filesystems. It does not make concurrent access safe; it removes the thing that
 was going to tell you it was not. Go phrases this as `DisableLock` because a Go
 `bool` cannot tell an omitted field from a deliberate `false`, and locking has to
 stay on when the caller says nothing.
+
+## Encryption at rest (`encryption_key` / `EncryptedVfs`)
+
+| Option | Default | What it does |
+|--------|---------|--------------|
+| `encryption_key` | `LATTICE_ENCRYPTION_KEY` if set, else unencrypted | Encrypts every 4 KB database page and WAL block on disk with `XChaCha20-Poly1305` AEAD (`"LENC"` container header, HKDF-SHA256 key derivation, per-block 192-bit CSPRNG nonces, and 32-byte AAD binding block index and file role against splice/reorder tampering). |
+
+Zero external cryptographic libraries (`OpenSSL`, `libsodium`) are required. Pass `encryption_key="..."` in Python, `encryptionKey: "..."` in TypeScript, `--encryption-key=...` on the `lattice` CLI, `lattice_open_encrypted(...)` in C, or set the `LATTICE_ENCRYPTION_KEY` environment variable. Hot `backup()` copies of encrypted databases remain encrypted at rest automatically. Opening an encrypted vault without a key or with the wrong key fails immediately on header authentication (`LATTICE_ERROR_CORRUPTION`).
 
 ## The changefeed
 

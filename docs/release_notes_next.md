@@ -1,23 +1,13 @@
-# LatticeDB Next Release Notes
+# LatticeDB Next Release Notes (Draft)
 
-Use this file as the draft for the next release after `0.23.0`.
+Use this file as the draft for the next release after `0.24.0`.
 
 ## Summary
 
-- Nothing queued yet.
-
 ## Highlights
-
-- None yet.
 
 ## API Notes
 
-- None yet.
-
 ## Upgrade Notes
 
-- None yet.
-
 ## Validation Notes
-
-- None yet.

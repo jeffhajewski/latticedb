@@ -30,13 +30,15 @@ from latticedb.embedding import (
 
 | Task | Exact Python Call |
 |------|-------------------|
-| Open file / `:memory:` | `with Database("app.ltdb", create=True) as db:` / `with Database(":memory:") as db:` |
+| Open file / `:memory:` | `with Database("app.ltdb", create=True) as db:` (`read_only=True` for cross-process snapshot readers; `encryption_key="..."` for AEAD vaults) |
 | Declare indexes | `db.create_node_property_index("Entity", "name")`<br>`db.create_node_fts_index("Note", "body")`<br>`db.create_node_vector_index("Note", "embedding", dimensions=384)` |
 | Bulk insert nodes & edges | `ids = txn.batch_insert_nodes([{"labels": ["Note"], "properties": {"body": "..."}}])`<br>`txn.batch_insert_edges([{"source": ids[0], "target": ids[1], "type": "RELATES_TO"}])` |
+| Keyed upsert & vector probe | `u = txn.upsert_node_by_key("Entity", "slug", "pg", {"title": "Postgres"})` / `txn.has_vector(u.node_id)` |
+| Temporal & provenance | `txn.assert_temporal_edge(src, dst, "WORKS_AT", valid_from_ms=t_ms)` / `txn.forget_closure([msg_id], mode="tombstone")` |
 | Entity resolution | `ent = txn.resolve_entity("Entity", "Postgre-SQL")` (`ent.node_id`, `ent.created`, `ent.match_kind`) |
 | Parameterized Cypher | `rows = db.query("MATCH (n:Note) WHERE n.k = $k RETURN n.body AS b", parameters={"k": "v"})` |
 | On-device GGUF auto-embed | `auto = db.auto_embed("Note", ["title", "body"], embedder=LocalEmbedder(model="bge-small")); auto.sync_once()` |
-| One-call GraphRAG context | `ctx = db.retrieve_context(query="...", use_local_embed=True, embed_model="bge-small", max_hops=2, max_tokens=1500)` |
+| One-call GraphRAG context | `ctx = db.retrieve_context(query="...", use_local_embed=True, embed_model="bge-small", max_hops=2, max_tokens=1500)` (`filter_property`, `filter_value`, `window_start_ms`, `window_end_ms`) |
 | Index repo / Markdown folder | `stats = db.index_directory("./docs", embed_model="bge-small", use_local_embed=True)` |
 | Temporal chat memory | `chat = LatticeChatMemory(db, session_id="s1"); chat.add_user_message("...", entities=["LatticeDB"])` |
 | Copy-on-Write branch | `fork = db.fork()` → `delta = fork.diff(db)` → `db.merge_fork(fork)` → `fork.close()` |
@@ -114,6 +116,7 @@ Database(
     vector_m: int | None = None,        # HNSW connections per node, 2..32 (default 16)
     vector_ef_construction: int | None = None, # HNSW build candidate list, 1..4096 (default 200)
     changefeed_retention: str | None = None, # "all", "off", "last:N", "age:7d"; None = the file's
+    encryption_key: str | None = None,  # XChaCha20-Poly1305 vault key; None = LATTICE_ENCRYPTION_KEY or unencrypted
 )
 ```
 

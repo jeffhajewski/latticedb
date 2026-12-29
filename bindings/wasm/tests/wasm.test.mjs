@@ -21,8 +21,9 @@ import {
 } from '../dist/esm/index.js';
 
 const require = createRequire(import.meta.url);
+const pkg = require('../package.json');
 
-test('dual ESM + CommonJS entrypoints expose identical v0.23.0 runtime', async () => {
+test(`dual ESM + CommonJS entrypoints expose identical v${pkg.version} runtime`, async () => {
   const cjs = require('../dist/cjs/index.js');
   assert.equal(typeof cjs.LatticeDatabase.open, 'function');
   assert.equal(typeof cjs.MemoryStorageAdapter, 'function');
@@ -32,11 +33,11 @@ test('dual ESM + CommonJS entrypoints expose identical v0.23.0 runtime', async (
   assert.equal(Database, LatticeDatabase);
 
   const ver = await version();
-  assert.equal(ver, '0.23.0');
+  assert.equal(ver, pkg.version);
 
   const cjsDb = await cjs.LatticeDatabase.open(':memory:');
   try {
-    assert.equal(cjsDb.version(), '0.23.0');
+    assert.equal(cjsDb.version(), pkg.version);
     const res = cjsDb.query('RETURN 40 + 2 AS answer');
     assert.deepEqual(res.columns, ['answer']);
     assert.equal(res.rows[0].answer, 42n);
@@ -601,7 +602,7 @@ test('website/playground.html presets & website/index.html WASM links execute cl
   const { LatticeWasmEngine } = await import('../../../website/assets/lattice-wasm.js');
   const wasmBytes = fs.readFileSync(path.join(here, '..', 'wasm', 'lattice.wasm'));
   const engine = await LatticeWasmEngine.load(wasmBytes);
-  assert.equal(engine.version(), '0.23.0');
+  assert.equal(engine.version(), pkg.version);
 
   const db = engine.openMemory({ enableVectors: false });
   try {

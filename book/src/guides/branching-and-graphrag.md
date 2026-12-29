@@ -57,6 +57,34 @@ ORDER BY score DESC
 LIMIT 10
 ```
 
+### Global GraphRAG & Sub-10ms CSR Graph Analytics (`CALL algo.*`)
+
+For corpus-wide structural summarization ("What are the major themes across this knowledge base?"), LatticeDB materializes compressed-sparse-row (`CsrGraph`) adjacency arrays directly inside the MVCC read snapshot and runs global community detection and centrality in single-digit milliseconds—with zero external GDS server or graph export:
+
+```cypher
+// Discover well-connected thematic communities via Leiden refinement
+CALL algo.leiden({resolution: 1.0, label: "Entity"})
+YIELD node, communityId, modularity
+RETURN communityId, count(node) AS members, collect(node.name)[0..5] AS sample
+ORDER BY members DESC
+
+// Global PageRank, Louvain, Weakly Connected Components, and Degree Centrality
+CALL algo.pageRank({damping: 0.85, iterations: 20}) YIELD node, score RETURN node.name, score ORDER BY score DESC LIMIT 10
+CALL algo.wcc() YIELD node, componentId RETURN componentId, count(node) AS size ORDER BY size DESC
+CALL algo.degree({relationshipType: "IMPORTS"}) YIELD node, inDegree, outDegree RETURN node.name, inDegree ORDER BY inDegree DESC LIMIT 10
+```
+
+### Temporal Relationship Supersession, Provenance Closure & Pre-Filtered Search
+
+LatticeDB includes language-agnostic transactional primitives for evolving agent facts, GDPR/memory forgetting, and multi-tenant GraphRAG isolation:
+
+- **O(1) Keyed Upsert (`upsert_node_by_key` / `upsertNodeByKey`)**: Idempotently creates or updates a node using a declared `(Label, key)` `PropertyIndex` (refusing unindexed keys with `MissingIndex` rather than degrading to $O(N)$ scans), paired with zero-copy `has_vector` / `hasVector` probes.
+- **SQL:2011 Functional Temporal Supersession (`assert_temporal_edge` / `assertTemporalEdge`)**: Closes active outgoing `edge_type` intervals to `valid_from_ms` (`[valid_from, valid_to)` half-open intervals aligned with Cypher `MATCH ... AS OF`) and coalesces repeated assertions to the same target.
+- **Transitive Provenance Cascade Forget (`forget_closure` / `forgetClosure`)**: Walks owned-child (`HAS_CHUNK`) and incoming provenance (`EVIDENCED_BY`, `DERIVED_FROM`, `COMPILED_FROM`) edges in `.tombstone` (purging HNSW vectors and BM25 postings while preserving audit edges) or `.hard_delete` mode with zero index leakage.
+- **Pre-Filtered Search & Numeric Windowing**: `filter_property`/`filter_value` pushdown in `vector_search_filtered`, `fts_search_filtered`, and `retrieve_context` prevents high-volume tenants from starving smaller tenants out of top-$K$ search beams, while `[window_start_ms, window_end_ms]` surfaces events overlapping a numeric time window.
+
+In LatticeDB's reproducible 3-hop incident/temporal GraphRAG benchmark (`tests/benchmark/graphrag_eval.py`), one-call `retrieve_context` achieves **91.7% complete multi-hop chain answerability at 0.13 ms p50**, compared to **8.3%** for flat BM25 and **2.1%** for flat hybrid RRF.
+
 ## Instant Copy-on-Write Branching, Diff, and Atomic Merge
 
 `db.fork()` creates an isolated writable in-memory branch of any `:memory:`, deserialized, read-only, or file-backed database in microseconds without copying 4 KB pages upfront. Unmodified pages are shared via atomic reference counting or faulted lazily from disk; mutations copy only the touched 4 KB pages.
@@ -194,8 +222,8 @@ Both Python and TypeScript bindings include zero-hard-dependency adapters that p
 - **Java (`org.latticedb:latticedb`), Go (`bindings/go`), and Swift (`latticedb-swift`)**:
   - Native `LatticeChatMemory` (`NewChatMemory` in Go) with 4-tier entity resolution (`:MENTIONS`), Personalized PageRank `recall()`, and Temporal Cypher `MATCH ... AS OF` history queries.
 
-## Browser & Edge WebAssembly Target (`wasm32-wasi` + `simd128`)
+## Browser & Edge WebAssembly SDK (`@hajewski/latticedb-wasm`)
 
-`zig build wasm` compiles the complete LatticeDB storage, B+Tree, BM25 FTS, two-tier `VSQ8` + `f32` HNSW, Forward-Push PPR GraphRAG, Temporal `AS OF`, and Copy-on-Write `fork`/`diff`/`merge` engine into a standalone **1.9 MB** `lattice.wasm` binary (`wasm32-wasi` + `simd128`).
+`zig build wasm` compiles the complete LatticeDB storage, B+Tree, BM25 FTS, two-tier `VSQ8` + `f32` HNSW, Forward-Push PPR, CSR graph analytics, Temporal `AS OF`, and Copy-on-Write `fork`/`diff`/`merge` engine into a standalone `lattice.wasm` binary (`wasm32-wasi` + `simd128`), packaged for npm as `@hajewski/latticedb-wasm` (`npm install @hajewski/latticedb-wasm`).
 
-Because it runs single-threaded without requiring WebAssembly shared-memory atomics, it executes on any static web host (GitHub Pages, Cloudflare Pages, S3, local dev servers, or embedded docs iframes) with **zero `Cross-Origin-Opener-Policy` / `Cross-Origin-Embedder-Policy` header requirements**, persisted locally via OPFS or IndexedDB, and can import/export binary `.ltdb` snapshots interchangeable with native Python, TypeScript, Go, Java, and CLI builds. Try it live at **[latticedb.org/playground.html](https://latticedb.org/playground.html)**.
+Because it runs single-threaded without requiring WebAssembly shared-memory atomics, it executes on any static web host (GitHub Pages, Cloudflare Pages/Workers, S3, local dev servers, or embedded docs iframes) with **zero `Cross-Origin-Opener-Policy` / `Cross-Origin-Embedder-Policy` header requirements**, persists `.ltdb` databases via `OpfsStorageAdapter` or `IndexedDBStorageAdapter`, and imports/exports binary `.ltdb` snapshots interchangeable with native Python, TypeScript, Go, Java, Swift, Rust, and CLI builds. Try it live at **[latticedb.org/playground.html](https://latticedb.org/playground.html)**.

@@ -25,13 +25,15 @@ import { LatticeChatMemory, LatticeRetriever, createVercelAiTools } from "@hajew
 
 | Task | Exact TypeScript Call |
 |------|-----------------------|
-| Open & close | `const db = new Database("app.ltdb", { create: true }); await db.open(); ... await db.close();` |
+| Open & close | `const db = new Database("app.ltdb", { create: true }); await db.open(); ... await db.close();` (`readOnly: true`, `encryptionKey: "..."`) |
 | Declare indexes | `await db.createNodePropertyIndex("Entity", "name");`<br>`await db.createNodeFtsIndex("Note", "body");`<br>`await db.createNodeVectorIndex("Note", "embedding", 384);` |
 | Bulk insert nodes & edges | `const ids = await txn.batchInsertNodes([{ labels: ["Note"], properties: { body: "..." } }]);`<br>`await txn.batchInsertEdges([{ sourceId: ids[0]!, targetId: ids[1]!, type: "RELATES_TO" }]);` |
+| Keyed upsert & vector probe | `const u = await txn.upsertNodeByKey("Entity", "slug", "pg", { title: "Postgres" });` / `await txn.hasVector(u.nodeId);` |
+| Temporal & provenance | `await txn.assertTemporalEdge({ sourceId, targetId, edgeType: "WORKS_AT", validFromMs });`<br>`await txn.forgetClosure([msgId], { mode: "tombstone" });` |
 | Entity resolution | `const ent = await txn.resolveEntity({ label: "Entity", name: "Postgre-SQL" });` (`ent.nodeId`) |
 | Parameterized Cypher | `const res = await db.query("MATCH (n:Note) WHERE n.k = $k RETURN n.body AS b", { k: "v" });` (`res.rows`) |
 | On-device GGUF auto-embed | `const auto = await db.autoEmbed({ label: "Note", sourceProperty: ["title", "body"], embedder: new LocalEmbedder({ model: "bge-small" }) }); await auto.syncOnce();` |
-| One-call GraphRAG context | `const ctx = await db.retrieveContext({ query: "...", useLocalEmbed: true, embedModel: "bge-small", maxHops: 2, maxTokens: 1500 });` |
+| One-call GraphRAG context | `const ctx = await db.retrieveContext({ query: "...", useLocalEmbed: true, embedModel: "bge-small", maxHops: 2, maxTokens: 1500 });` (`filterProperty`, `filterValue`, `windowStartMs`, `windowEndMs`) |
 | Index repo / Markdown folder | `const stats = await db.indexDirectory("./docs", { embedModel: "bge-small", useLocalEmbed: true });` |
 | Chat memory & Vercel AI SDK | `const chat = new LatticeChatMemory(db, { sessionId: "s1" });` / `const tools = createVercelAiTools(db);` |
 | Copy-on-Write branch | `const fork = await db.fork(); const diff = await fork.diff(db); await db.mergeFork(fork); await fork.close();` |
@@ -136,6 +138,7 @@ interface DatabaseOptions {
   vectorM?: number;               // HNSW connections per node, 2..32 (default: 16)
   vectorEfConstruction?: number;  // HNSW build candidate list, 1..4096 (default: 200)
   changefeedRetention?: ChangefeedRetention; // 'all', 'off', 'last:N', 'age:7d' (default: the file's)
+  encryptionKey?: string;         // XChaCha20-Poly1305 vault key; unset: LATTICE_ENCRYPTION_KEY, else unencrypted
 }
 ```
 

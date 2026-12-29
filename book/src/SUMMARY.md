@@ -68,6 +68,8 @@
 - [TypeScript / Node.js](./api/typescript.md)
 - [Go](./api/go.md)
 - [Java](./api/java.md)
+- [Rust](./api/rust.md)
+- [WebAssembly](./api/wasm.md)
 
 # Architecture
 

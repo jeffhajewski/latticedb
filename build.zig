@@ -455,6 +455,30 @@ pub fn build(b: *std.Build) void {
     const space_report_step = b.step("space-report", "Report each B+Tree's pages and fill: zig build space-report -- <db>");
     space_report_step.dependOn(&run_space_report.step);
 
+    // Generic Spans & Blobs go/no-go benchmark (Variant A inline vs Variant B split)
+    const span_bench_module = b.createModule(.{
+        .root_source_file = b.path("tests/benchmark/span_blob_benchmark.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+        .imports = &.{
+            .{ .name = "lattice", .module = bench_lib_module },
+        },
+    });
+    span_bench_module.addImport("compat", compat_module);
+    span_bench_module.link_libc = true;
+
+    const span_bench_exe = b.addExecutable(.{
+        .name = "span-benchmark",
+        .root_module = span_bench_module,
+    });
+
+    const run_span_bench = b.addRunArtifact(span_bench_exe);
+    if (b.args) |args| {
+        run_span_bench.addArgs(args);
+    }
+    const span_bench_step = b.step("span-benchmark", "Run generic Spans & Blobs Variant A vs B go/no-go benchmarks");
+    span_bench_step.dependOn(&run_span_bench.step);
+
     // SQLite comparison benchmark module
     const sqlite_bench_module = b.createModule(.{
         .root_source_file = b.path("tests/benchmark/sqlite_comparison.zig"),

@@ -30,6 +30,10 @@ on:
         description: 'Publish latticedb crate to crates.io'
         type: boolean
         default: false
+      publish_nuget:
+        description: 'Publish LatticeDB NuGet package to nuget.org'
+        type: boolean
+        default: false
       reuse_run_id:
         description: 'Optional workflow run ID to reuse prebuilt release artifacts from'
         required: false
@@ -1104,3 +1108,160 @@ jobs:
           fi
 
           cargo publish --manifest-path bindings/rust/Cargo.toml --no-verify --token "${CARGO_TOKEN}"
+
+  # ============================================
+  # Build multi-RID .NET NuGet package (win/linux/osx x64+arm64)
+  # ============================================
+  build-nuget:
+    name: Build NuGet Package
+    needs: build-native
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all native artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: native-artifacts
+
+      - name: Stage all 6 platform native libraries into NuGet runtimes/
+        run: |
+          RUNTIMES=bindings/dotnet/src/LatticeDB/runtimes
+          mkdir -p "$RUNTIMES/linux-x64/native" \
+                   "$RUNTIMES/linux-arm64/native" \
+                   "$RUNTIMES/osx-x64/native" \
+                   "$RUNTIMES/osx-arm64/native" \
+                   "$RUNTIMES/win-x64/native" \
+                   "$RUNTIMES/win-arm64/native"
+
+          cp native-artifacts/native-x86_64-linux-gnu/lib/liblattice.so "$RUNTIMES/linux-x64/native/"
+          cp native-artifacts/native-aarch64-linux-gnu/lib/liblattice.so "$RUNTIMES/linux-arm64/native/"
+          cp native-artifacts/native-x86_64-macos/lib/liblattice.dylib "$RUNTIMES/osx-x64/native/"
+          cp native-artifacts/native-aarch64-macos/lib/liblattice.dylib "$RUNTIMES/osx-arm64/native/"
+          cp native-artifacts/native-x86_64-windows-gnu/lib/lattice.dll "$RUNTIMES/win-x64/native/"
+          cp native-artifacts/native-aarch64-windows-gnu/lib/lattice.dll "$RUNTIMES/win-arm64/native/"
+
+          find "$RUNTIMES" -type f | sort
+
+      - name: Set up .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Pack multi-RID NuGet package
+        run: |
+          dotnet pack bindings/dotnet/src/LatticeDB/LatticeDB.csproj -c Release -o dist/nuget
+          unzip -l dist/nuget/LatticeDB.*.nupkg | grep "runtimes/" | sort
+
+      - name: Upload NuGet package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nuget-package
+          path: dist/nuget/*.nupkg
+
+  # ============================================
+  # Smoke test standalone NuGet package on Linux, macOS, and Windows
+  # ============================================
+  smoke-test-nuget:
+    name: Smoke Test NuGet (${{ matrix.os }})
+    needs: build-nuget
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+
+    steps:
+      - name: Download NuGet package
+        uses: actions/download-artifact@v4
+        with:
+          name: nuget-package
+          path: nuget-feed
+
+      - name: Set up .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Install from local NuGet package and run smoke test
+        shell: bash
+        run: |
+          NUPKG="$(ls nuget-feed/LatticeDB.*.nupkg | head -1)"
+          VERSION="$(basename "$NUPKG" | sed -E 's/^LatticeDB\.([0-9]+\.[0-9]+\.[0-9]+)\.nupkg$/\1/')"
+          mkdir -p smoke-dotnet
+          cd smoke-dotnet
+          dotnet new console -f net8.0 --no-restore
+          dotnet add package LatticeDB --version "$VERSION" --source "$GITHUB_WORKSPACE/nuget-feed"
+          cat > Program.cs <<'CS'
+          using LatticeDB;
+
+          using var db = Database.OpenMemory();
+          db.Query("CREATE (:Smoke {ok: true})");
+          var res = db.Query("MATCH (s:Smoke) RETURN s.ok AS ok");
+          if (res.Rows.Count != 1 || !res.Rows[0]["ok"].AsBool())
+          {
+              throw new Exception("Unexpected NuGet smoke query result");
+          }
+          Console.WriteLine($"NuGet smoke test passed (v{Database.Version()})");
+          CS
+          dotnet run -c Release
+
+  # ============================================
+  # Attach NuGet .nupkg to GitHub Release & Publish to nuget.org
+  # ============================================
+  publish-nuget:
+    name: Publish to NuGet
+    needs: [version-check, build-nuget, smoke-test-nuget, release-github]
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_nuget)
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download NuGet package
+        uses: actions/download-artifact@v4
+        with:
+          name: nuget-package
+          path: nuget-pkg
+
+      - name: Determine version
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Attach .nupkg to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          TAG="v${VERSION}"
+          gh release upload "$TAG" \
+            "nuget-pkg/LatticeDB.${VERSION}.nupkg" \
+            --clobber \
+            --repo "${{ github.repository }}"
+
+      - name: Set up .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Publish to nuget.org (if NUGET_API_KEY is configured)
+        env:
+          NUGET_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          if [[ -z "${NUGET_KEY}" ]]; then
+            echo "::notice::Skipping nuget.org push (configure NUGET_API_KEY repository secret to enable automated NuGet publishing). Attached LatticeDB.${VERSION}.nupkg to the GitHub Release."
+            exit 0
+          fi
+
+          dotnet nuget push "nuget-pkg/LatticeDB.${VERSION}.nupkg" \
+            --api-key "${NUGET_KEY}" \
+            --source https://api.nuget.org/v3/index.json \
+            --skip-duplicate

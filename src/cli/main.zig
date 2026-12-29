@@ -3430,7 +3430,10 @@ fn cmdDocs(
             try w.writeAll("}\n");
             try stdout.writeAll(jbuf.list.items);
         } else {
-            try stdout.print("Installed LatticeDB agent skill -> {s}/SKILL.md (+ 6 SDK/Cypher reference files)\n", .{target_dir});
+            try stdout.print("Installed LatticeDB agent skill -> {s}/SKILL.md (+ {d} SDK/Cypher reference files)\n", .{
+                target_dir,
+                agent_docs.Topic.reference_topics.len,
+            });
         }
         stdout.flush() catch {};
         return;
@@ -3497,7 +3500,7 @@ fn cmdDocs(
     const topic = agent_docs.Topic.fromString(sub) orelse {
         return failCommand(
             stderr,
-            "Unknown docs topic '{s}'. Available topics: overview, cypher, python, typescript, java, go, swift, all, list, install-skill",
+            "Unknown docs topic '{s}'. Available topics: overview, cypher, python, typescript, java, go, swift, dotnet, all, list, install-skill",
             .{sub},
         );
     };
@@ -4620,10 +4623,14 @@ test "cli docs command prints agent topics, json metadata, and installs skill bu
     try std.testing.expect(std.mem.indexOf(u8, out.written(), "org.latticedb:latticedb") != null);
 
     out.clearRetainingCapacity();
+    try runForTest(allocator, &.{ "lattice", "docs", "dotnet" }, &out);
+    try std.testing.expect(std.mem.indexOf(u8, out.written(), "using LatticeDB;") != null);
+
+    out.clearRetainingCapacity();
     try runForTest(allocator, &.{ "lattice", "docs", "list", "--format=json" }, &out);
     var parsed_list = try std.json.parseFromSlice(std.json.Value, allocator, out.written(), .{});
     defer parsed_list.deinit();
-    try std.testing.expectEqual(@as(usize, 7), parsed_list.value.object.get("topics").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, agent_docs.Topic.all.len), parsed_list.value.object.get("topics").?.array.items.len);
 
     const tmp_skill = "/tmp/lattice_cli_docs_skill";
     compat.fs.cwd().deleteTree(tmp_skill) catch {};

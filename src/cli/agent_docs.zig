@@ -1,7 +1,7 @@
 //! Agent- and LLM-optimized reference guides compiled into the LatticeDB CLI & MCP server.
 //!
 //! Powers:
-//! - `lattice docs [overview|cypher|python|typescript|java|go|swift|all|list]`
+//! - `lattice docs [overview|cypher|python|typescript|java|go|swift|dotnet|all|list]`
 //! - `lattice docs install-skill [target_dir]`
 //! - `lattice mcp` resources (`lattice://docs/<topic>`) and `client-sdk-guide` prompt
 
@@ -16,6 +16,7 @@ pub const Topic = enum {
     java,
     go,
     swift,
+    dotnet,
 
     pub const all = [_]Topic{
         .overview,
@@ -25,6 +26,7 @@ pub const Topic = enum {
         .java,
         .go,
         .swift,
+        .dotnet,
     };
 
     pub const reference_topics = [_]Topic{
@@ -34,6 +36,7 @@ pub const Topic = enum {
         .java,
         .go,
         .swift,
+        .dotnet,
     };
 
     pub fn slug(self: Topic) []const u8 {
@@ -45,6 +48,7 @@ pub const Topic = enum {
             .java => "java",
             .go => "go",
             .swift => "swift",
+            .dotnet => "dotnet",
         };
     }
 
@@ -57,6 +61,7 @@ pub const Topic = enum {
             .java => "LatticeDB Java 17+ SDK Reference (org.latticedb:latticedb)",
             .go => "LatticeDB Go SDK Reference (bindings/go)",
             .swift => "LatticeDB Swift 6 SDK Reference (latticedb-swift)",
+            .dotnet => "LatticeDB .NET 8+ / C# SDK Reference (LatticeDB)",
         };
     }
 
@@ -69,6 +74,7 @@ pub const Topic = enum {
             .java => "Maven/Gradle setup (Java 17+), try-with-resources transactions, NodeSpec/EdgeSpec, LocalEmbedder, retrieveContext, and LatticeChatMemory.",
             .go => "Go cgo client setup, db.Update transactions, BatchInsertNodes, ResolveEntity, Native embeddings, and NewChatMemory.",
             .swift => "SwiftPM setup (macOS 13+ / iOS 16+), Sendable APIs, PropertyValue.vector, LocalEmbedder, retrieveContext, and LatticeChatMemory.",
+            .dotnet => "NuGet setup (.NET 8+ / C#), IDisposable Database/Transaction, NodeSpec/EdgeSpec, EncryptedVfs, RetrieveContext, and SnapshotDiff.",
         };
     }
 
@@ -81,6 +87,7 @@ pub const Topic = enum {
             .java => "lattice://docs/java",
             .go => "lattice://docs/go",
             .swift => "lattice://docs/swift",
+            .dotnet => "lattice://docs/dotnet",
         };
     }
 
@@ -112,6 +119,13 @@ pub const Topic = enum {
             std.ascii.eqlIgnoreCase(s, "ios") or
             std.ascii.eqlIgnoreCase(s, "macos") or
             std.ascii.eqlIgnoreCase(s, "spm")) return .swift;
+        if (std.ascii.eqlIgnoreCase(s, "dotnet") or
+            std.ascii.eqlIgnoreCase(s, ".net") or
+            std.ascii.eqlIgnoreCase(s, "net") or
+            std.ascii.eqlIgnoreCase(s, "csharp") or
+            std.ascii.eqlIgnoreCase(s, "c#") or
+            std.ascii.eqlIgnoreCase(s, "cs") or
+            std.ascii.eqlIgnoreCase(s, "nuget")) return .dotnet;
         return null;
     }
 
@@ -130,11 +144,12 @@ pub const Topic = enum {
             .java => JAVA_MD,
             .go => GO_MD,
             .swift => SWIFT_MD,
+            .dotnet => DOTNET_MD,
         };
     }
 };
 
-/// Installs `SKILL.md` and `references/{cypher,python,typescript,java,go,swift}.md` into `target_dir`.
+/// Installs `SKILL.md` and `references/{cypher,python,typescript,java,go,swift,dotnet}.md` into `target_dir`.
 pub fn installSkill(target_dir: []const u8) !void {
     try compat.fs.cwd().makePath(target_dir);
 
@@ -160,7 +175,7 @@ pub fn installSkill(target_dir: []const u8) !void {
 pub const SKILL_HEADER =
     \\---
     \\name: latticedb
-    \\description: "Write accurate client code, Cypher queries, GraphRAG retrieval pipelines, and local embedding workflows with LatticeDB (Python, TypeScript/Node.js, Browser/WASM, Java/Kotlin, Go, Swift, Rust, and CLI/MCP). Activate whenever a project imports latticedb, @hajewski/latticedb, @hajewski/latticedb-wasm, io.latticedb, LatticeDB Swift, .ltdb/.lattice files, or asks for an embedded graph + vector + BM25 database."
+    \\description: "Write accurate client code, Cypher queries, GraphRAG retrieval pipelines, and local embedding workflows with LatticeDB (Python, TypeScript/Node.js, Browser/WASM, Java/Kotlin, .NET/C#, Go, Swift, Rust, and CLI/MCP). Activate whenever a project imports latticedb, @hajewski/latticedb, @hajewski/latticedb-wasm, io.latticedb, LatticeDB (.NET or Swift), .ltdb/.lattice files, or asks for an embedded graph + vector + BM25 database."
     \\---
     \\
     \\
@@ -195,10 +210,11 @@ pub const OVERVIEW_MD =
     \\- **TypeScript / Node (`18+`):** `npm install @hajewski/latticedb` (`npx @hajewski/latticedb docs typescript`)
     \\- **Browser / Edge WASM:** `npm install @hajewski/latticedb-wasm` (2.1 MB `wasm32-wasi` + SIMD128 with Memory, IndexedDB & OPFS persistence)
     \\- **Java / Kotlin (`JDK 17+`):** Maven/Gradle `org.latticedb:latticedb:0.24.0` (bundles Linux/macOS/Windows x64+arm64 JNI)
+    \\- **.NET (`net8.0+`, C# & F#):** `dotnet add package LatticeDB` (bundles Linux/macOS/Windows x64+arm64 native RID libraries)
     \\- **Swift (`Swift 6`, macOS 13+ / iOS 16+):** `.package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.24.0")`
     \\- **Go (`cgo`):** `go get github.com/jeffhajewski/latticedb/bindings/go@v0.24.0`
     \\- **Rust (`edition 2021`, zero external deps):** `latticedb = "0.24.0"` (`bindings/rust`, links `liblattice` for CLI/Tauri/desktop apps)
-    \\- **CLI / MCP / Studio / Snapshots:** `lattice docs [cypher|python|typescript|java|go|swift]`, `lattice mcp --memory --watch . --embed-model=bge-small --studio`, `lattice mcp --memory --watch . --print-config claude`, `lattice snapshot manifest|diff|apply|inspect`, `lattice query app.ltdb --read-only`
+    \\- **CLI / MCP / Studio / Snapshots:** `lattice docs [cypher|python|typescript|java|go|swift|dotnet]`, `lattice mcp --memory --watch . --embed-model=bge-small --studio`, `lattice mcp --memory --watch . --print-config claude`, `lattice snapshot manifest|diff|apply|inspect`, `lattice query app.ltdb --read-only`
     \\
 ;
 
@@ -214,6 +230,7 @@ pub const SKILL_MD = SKILL_HEADER ++ OVERVIEW_MD ++
     \\- [references/java.md](references/java.md) — Java 17+ SDK (`org.latticedb:latticedb`) signatures and complete recipes
     \\- [references/go.md](references/go.md) — Go SDK (`github.com/jeffhajewski/latticedb/bindings/go`) signatures and complete recipes
     \\- [references/swift.md](references/swift.md) — Swift 6 SDK (`latticedb-swift`) signatures and complete recipes
+    \\- [references/dotnet.md](references/dotnet.md) — .NET 8+ / C# SDK (`LatticeDB`) signatures and complete recipes
     \\
 ;
 
@@ -626,11 +643,86 @@ pub const SWIFT_MD =
     \\
 ;
 
+pub const DOTNET_MD =
+    \\# LatticeDB .NET / C# SDK Reference (`LatticeDB`)
+    \\
+    \\Target framework: `net8.0+` across Windows (`win-x64`, `win-arm64`), macOS (`osx-arm64`, `osx-x64`), and Linux (`linux-x64`, `linux-arm64`).
+    \\
+    \\## Guardrails for AI Coding Agents
+    \\
+    \\1. **Always dispose `Database` and explicit `Transaction` handles** (`using var db = ...`) or prefer `db.Write(tx => ...)` / `db.Read(tx => ...)`.
+    \\2. **Declare indexes through methods, never Cypher DDL**:
+    \\   - `db.CreateNodePropertyIndex("Entity", "key")`
+    \\   - `db.CreateNodeFtsIndex("Note", "body")`
+    \\   - `db.CreateNodeVectorIndex("Note", "vec", dimensions: 384)`
+    \\3. **Cypher operators**:
+    \\   - Vector distance: `WHERE n.vec <=> $q < 0.35 ORDER BY n.vec <=> $q`
+    \\   - BM25 full-text: `WHERE n.body @@ 'encryption OR HNSW'`
+    \\   - Node primary ID: `id(n)` (never Neo4j `elementId(n)`)
+    \\   - Temporal point-in-time: `MATCH (a)-[:WORKS_AT]->(b) AS OF $ts RETURN b`
+    \\
+    \\## Canonical Usage Pattern
+    \\
+    \\```csharp
+    \\using LatticeDB;
+    \\
+    \\using var db = Database.Open("vault.ltdb", new OpenOptions
+    \\{
+    \\    Create = true,
+    \\    EncryptionKey = secretKey, // XChaCha20-Poly1305 page + WAL AEAD
+    \\});
+    \\
+    \\db.CreateNodePropertyIndex("Entity", "key");
+    \\db.CreateNodeFtsIndex("Memory", "text");
+    \\db.CreateNodeVectorIndex("Memory", "vec", 128);
+    \\
+    \\db.Write(tx =>
+    \\{
+    \\    var ent = tx.UpsertNodeByKey("Entity", "key", "svc:auth", new Dictionary<string, Value>
+    \\    {
+    \\        ["name"] = "AuthGateway",
+    \\    });
+    \\
+    \\    ulong[] ids = tx.BatchInsertNodes([
+    \\        new NodeSpec(["Memory"], new Dictionary<string, Value>
+    \\        {
+    \\            ["tenant"] = "prod",
+    \\            ["text"] = "Rotated Ed25519 signing keys inside XChaCha20 vault",
+    \\        }),
+    \\    ]);
+    \\    tx.SetVector(ids[0], Embedding.HashEmbed("rotated signing keys vault", 128), "vec");
+    \\    tx.AssertTemporalEdge(ids[0], ent.NodeId, "ABOUT", validFromMs: 1_735_000_000_000L);
+    \\});
+    \\
+    \\// Pre-filtered HNSW search:
+    \\VectorSearchHit[] hits = db.VectorSearchFiltered(
+    \\    "Memory", "vec", Embedding.HashEmbed("signing keys", 128),
+    \\    filterProperty: "tenant", filterValue: "prod", k: 5);
+    \\
+    \\// Incremental hierarchical Leiden + one-call GraphRAG:
+    \\HierarchyStats h = db.RefreshHierarchy(new HierarchyOptions { Levels = 2 });
+    \\ContextResult ctx = db.RetrieveContext(new ContextOptions("how were signing keys rotated?")
+    \\{
+    \\    FtsLabel = "Memory",
+    \\    FtsProperty = "text",
+    \\    FilterProperty = "tenant",
+    \\    FilterValue = "prod",
+    \\});
+    \\
+    \\// Zero-knowledge encrypted snapshot delta sync:
+    \\byte[] manifest = db.SnapshotManifest();
+    \\byte[] delta = db.SnapshotDiff(manifest);
+    \\SnapshotDeltaInfo info = Database.SnapshotInspectDelta(delta);
+    \\```
+    \\
+;
+
 test "agent_docs topic lookup and skill installation" {
     try std.testing.expectEqual(Topic.overview, Topic.fromString("").?);
     try std.testing.expectEqual(Topic.typescript, Topic.fromString("ts").?);
     try std.testing.expectEqual(Topic.java, Topic.fromString("gradle").?);
     try std.testing.expectEqual(Topic.swift, Topic.fromString("ios").?);
+    try std.testing.expectEqual(Topic.dotnet, Topic.fromString("csharp").?);
     try std.testing.expectEqual(Topic.cypher, Topic.fromMcpUri("lattice://docs/cypher").?);
     try std.testing.expect(Topic.fromMcpUri("lattice://schema") == null);
 

@@ -283,6 +283,317 @@ a {
   transform: translateY(-1px);
 }
 
+.nav-search-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: rgba(255, 255, 255, 0.78);
+  color: var(--ink-secondary);
+  font-family: var(--font-sans, inherit);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.2s ease, color 0.2s ease, background 0.2s ease;
+}
+.nav-search-btn:hover {
+  border-color: var(--accent);
+  color: var(--ink);
+  background: #fff;
+}
+.nav-search-kbd {
+  font-family: var(--font-mono, monospace);
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1.5px 5px;
+  border-radius: 5px;
+  background: rgba(15, 25, 48, 0.05);
+  border: 1px solid var(--line);
+  color: var(--ink-muted);
+}
+
+/* Live In-Browser SQLite vs LatticeDB WASM Race Arena */
+.race-arena {
+  margin-bottom: 24px;
+}
+.race-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+  flex-wrap: wrap;
+  margin-bottom: 18px;
+}
+.race-top h3 {
+  font-size: 20px;
+  font-weight: 800;
+  letter-spacing: -0.025em;
+  color: #f8fafc;
+  margin-bottom: 5px;
+}
+.race-top p {
+  font-size: 13.5px;
+  color: #9bb0d0;
+  max-width: 62ch;
+  line-height: 1.55;
+}
+.race-controls {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+}
+.race-select {
+  height: 38px;
+  padding: 0 11px;
+  border-radius: 10px;
+  border: 1px solid rgba(148, 163, 184, 0.26);
+  background: #131e35;
+  color: #e6eefc;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.race-run-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 38px;
+  padding: 0 16px;
+  border-radius: 10px;
+  border: 1px solid #3b82f6;
+  background: linear-gradient(180deg, #2563eb 0%, #1d4ed8 100%);
+  color: #fff;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  box-shadow: 0 8px 20px -6px rgba(37, 99, 235, 0.65);
+  transition: transform 0.14s var(--ease-spring), filter 0.14s ease;
+}
+.race-run-btn:hover:not(:disabled) {
+  filter: brightness(1.08);
+  transform: translateY(-1px);
+}
+.race-run-btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+.race-status-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 13px;
+  border-radius: 10px;
+  background: rgba(15, 25, 46, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  color: #a9bee0;
+  margin-bottom: 14px;
+}
+.race-prog-track {
+  width: 150px;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.16);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.race-prog-fill {
+  height: 100%;
+  width: 0%;
+  background: #38bdf8;
+  transition: width 0.22s ease;
+}
+.race-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.race-card {
+  padding: 14px 15px;
+  border-radius: 12px;
+  background: rgba(16, 26, 48, 0.82);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.race-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.race-card-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #f1f5f9;
+}
+.race-card-sub {
+  font-size: 11.5px;
+  color: #8ba2c5;
+  margin-top: 2px;
+  line-height: 1.4;
+}
+.race-speedup-pill {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  font-weight: 800;
+  padding: 3.5px 9px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.16);
+  border: 1px solid rgba(16, 185, 129, 0.42);
+  color: #6ee7b7;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.race-lane {
+  display: grid;
+  grid-template-columns: 92px 1fr 74px;
+  align-items: center;
+  gap: 9px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+}
+.race-lane-name {
+  color: #cbd5e1;
+  font-weight: 600;
+}
+.race-bar-bg {
+  height: 10px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.13);
+  overflow: hidden;
+}
+.race-bar-fg {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.45s var(--ease-spring);
+}
+.race-bar-fg.lattice {
+  background: linear-gradient(90deg, #38bdf8, #34d399);
+}
+.race-bar-fg.sqlite {
+  background: rgba(148, 163, 184, 0.55);
+}
+.race-lane-ms {
+  text-align: right;
+  font-weight: 700;
+  color: #e2e8f0;
+  font-variant-numeric: tabular-nums;
+}
+.race-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  color: #7c93b6;
+}
+.race-sql-toggle {
+  background: none;
+  border: none;
+  color: #7cc0ff;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  padding: 0;
+}
+.race-sql-toggle:hover {
+  text-decoration: underline;
+}
+.race-code-compare {
+  display: none;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(148, 163, 184, 0.14);
+}
+.race-code-compare.open {
+  display: grid;
+}
+.race-code-compare pre {
+  margin: 0;
+  padding: 8px 9px;
+  border-radius: 7px;
+  background: #080d18;
+  border: 1px solid rgba(148, 163, 184, 0.14);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  line-height: 1.45;
+  color: #cbd5e1;
+  white-space: pre-wrap;
+  overflow-x: auto;
+}
+
+/* First-Class Agent & Human Documentation Section */
+.agent-docs-grid {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 18px;
+}
+.agent-card-half {
+  grid-column: span 6;
+}
+.agent-bundle-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 14px;
+}
+.agent-bundle-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: rgba(15, 25, 48, 0.04);
+  border: 1px solid var(--line-strong);
+  color: var(--ink);
+  text-decoration: none;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.agent-bundle-pill:hover {
+  border-color: var(--accent);
+  background: #eef4ff;
+  color: var(--accent);
+}
+.agent-cli-box {
+  margin-top: 14px;
+  padding: 13px 14px;
+  border-radius: 11px;
+  background: #0b1220;
+  border: 1px solid #1e2b45;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  line-height: 1.65;
+  color: #dbeafe;
+  overflow-x: auto;
+}
+.agent-cli-box .cm {
+  color: #7c93b6;
+}
+@media (max-width: 920px) {
+  .race-grid, .race-code-compare {
+    grid-template-columns: 1fr;
+  }
+  .agent-card-half {
+    grid-column: span 12;
+  }
+}
+
 /* Button-in-Button CTA Architecture */
 .btn-island {
   display: inline-flex;
@@ -1505,13 +1816,20 @@ footer {
     <div class="nav-links">
       <a href="#pillars">Why LatticeDB</a>
       <a href="#use-cases">Use cases</a>
-      <a href="#sdks">7 SDKs</a>
-      <a href="#benchmarks">Benchmarks</a>
+      <a href="#sdks">8 SDKs</a>
+      <a href="#benchmarks">Live Race</a>
+      <a href="#agent-docs">Agents &amp; Docs</a>
       <a href="https://docs.latticedb.org">Docs</a>
-      <a href="/llms.txt">llms.txt</a>
     </div>
 
     <div class="nav-actions">
+      <button type="button" class="nav-search-btn" data-lattice-doc-search title="Search docs locally with embedded LatticeDB WASM (Cmd/Ctrl + K)">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
+        </svg>
+        <span>Search</span>
+        <span class="nav-search-kbd">⌘K</span>
+      </button>
       <a href="https://github.com/jeffhajewski/latticedb" class="nav-gh">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.4 5.4 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4"/>
@@ -1599,17 +1917,18 @@ footer {
               </svg>
             </span>
             <div>
-              <h3>7 native SDKs + 1.9 MB WASM</h3>
-              <p>Swift, Maven, TypeScript, Rust, Python, Go &amp; Web</p>
+              <h3>8 native SDKs + WASM</h3>
+              <p>Swift, Maven, .NET, TS, Rust, Python, Go &amp; Web</p>
             </div>
           </div>
         </div>
 
-        <!-- 8-Runtime Copyable Install Switcher -->
+        <!-- 9-Runtime Copyable Install Switcher -->
         <div class="install-dock">
           <div class="install-tabs" role="tablist" aria-label="Install LatticeDB">
             <button class="active" type="button" onclick="showInstall('swift', this)">Swift</button>
             <button type="button" onclick="showInstall('java', this)">Maven / Gradle</button>
+            <button type="button" onclick="showInstall('dotnet', this)">.NET / C#</button>
             <button type="button" onclick="showInstall('npm', this)">TypeScript</button>
             <button type="button" onclick="showInstall('rust', this)">Rust</button>
             <button type="button" onclick="showInstall('python', this)">Python</button>
@@ -1621,6 +1940,7 @@ footer {
             <div class="install-cmd">
               <code id="install-swift" class="active">.package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.24.0")</code>
               <code id="install-java">implementation("org.latticedb:latticedb:0.24.0")</code>
+              <code id="install-dotnet">dotnet add package LatticeDB --version 0.24.0</code>
               <code id="install-npm">npm install @hajewski/latticedb</code>
               <code id="install-rust">cargo add latticedb</code>
               <code id="install-python">pip install latticedb</code>
@@ -1673,6 +1993,7 @@ footer {
           <div class="hero-lang-pills" role="tablist" aria-label="Preview LatticeDB in your language">
             <button class="hero-lang-pill active" type="button" data-hero-lang="swift" onclick="selectHeroLang('swift')">Swift</button>
             <button class="hero-lang-pill" type="button" data-hero-lang="java" onclick="selectHeroLang('java')">Java / Maven</button>
+            <button class="hero-lang-pill" type="button" data-hero-lang="dotnet" onclick="selectHeroLang('dotnet')">.NET / C#</button>
             <button class="hero-lang-pill" type="button" data-hero-lang="npm" onclick="selectHeroLang('npm')">TypeScript</button>
             <button class="hero-lang-pill" type="button" data-hero-lang="rust" onclick="selectHeroLang('rust')">Rust</button>
             <button class="hero-lang-pill" type="button" data-hero-lang="python" onclick="selectHeroLang('python')">Python</button>
@@ -1863,9 +2184,9 @@ footer {
               </svg>
               <span>04 &middot; Universal Native SDK Parity</span>
             </div>
-            <h3 class="pillar-title">First-class libraries for Swift, Maven, TypeScript, Rust, Python, Go, and Browser WASM.</h3>
+            <h3 class="pillar-title">First-class libraries for Swift, Maven, .NET, TypeScript, Rust, Python, Go, and Browser WASM.</h3>
             <p class="pillar-copy">
-              Every release ships prebuilt zero-toolchain binaries across all major package managers—and a portable <code>.ltdb</code> file created in Python or Rust opens unchanged on an iPhone in Swift, inside a Spring Boot service in Java, or inside a browser WebWorker via WebAssembly.
+              Every release ships prebuilt zero-toolchain binaries across all major package managers—and a portable <code>.ltdb</code> file created in Python or Rust opens unchanged on an iPhone in Swift, inside an ASP.NET or Windows service in C#, inside Spring Boot in Java, or inside a browser WebWorker via WebAssembly.
             </p>
 
             <div class="sdk-pills-grid">
@@ -1882,6 +2203,13 @@ footer {
                   <span class="sdk-coord">org.latticedb:latticedb:0.24.0</span>
                 </div>
                 <span class="sdk-channel">Maven Central</span>
+              </a>
+              <a href="#sdks" class="sdk-tile" onclick="selectWorkbench('dotnet')">
+                <div>
+                  <span class="sdk-name">.NET 8+ (C# &amp; F#)</span>
+                  <span class="sdk-coord">LatticeDB &middot; Win, macOS &amp; Linux</span>
+                </div>
+                <span class="sdk-channel">NuGet</span>
               </a>
               <a href="#sdks" class="sdk-tile" onclick="selectWorkbench('ts')">
                 <div>
@@ -1904,12 +2232,19 @@ footer {
                 </div>
                 <span class="sdk-channel">PyPI Wheels</span>
               </a>
+              <a href="#sdks" class="sdk-tile" onclick="selectWorkbench('go')">
+                <div>
+                  <span class="sdk-name">Go (cgo Client)</span>
+                  <span class="sdk-coord">github.com/jeffhajewski/latticedb/bindings/go</span>
+                </div>
+                <span class="sdk-channel">Go Modules</span>
+              </a>
               <a href="#sdks" class="sdk-tile" onclick="selectWorkbench('wasm')">
                 <div>
                   <span class="sdk-name">Browser &amp; Edge WASM</span>
                   <span class="sdk-coord">@hajewski/latticedb-wasm &middot; OPFS</span>
                 </div>
-                <span class="sdk-channel">1.9 MB SIMD</span>
+                <span class="sdk-channel">2.2 MB SIMD</span>
               </a>
             </div>
           </div>
@@ -2020,9 +2355,9 @@ footer {
           <span class="eyebrow-dot"></span>
           <span>Write In Your Stack</span>
         </div>
-        <h2 class="section-title">One C ABI. Seven idiomatic client libraries kept in lockstep on every release.</h2>
+        <h2 class="section-title">One C ABI. Eight idiomatic client libraries kept in lockstep on every release.</h2>
         <p class="section-sub">
-          Encrypted vaults, temporal facts, pre-filtered HNSW/BM25 search, Copy-on-Write branching, and one-call GraphRAG retrieval work identically everywhere.
+          Encrypted vaults, temporal facts, pre-filtered HNSW/BM25 search, Copy-on-Write branching, zero-knowledge snapshot deltas, and one-call GraphRAG work identically everywhere.
         </p>
       </div>
 
@@ -2031,6 +2366,7 @@ footer {
           <div class="workbench-tabs" role="tablist" aria-label="SDK Code Examples">
             <button class="wb-tab active" type="button" data-sdk="swift" onclick="selectWorkbench('swift')">Swift 6</button>
             <button class="wb-tab" type="button" data-sdk="java" onclick="selectWorkbench('java')">Java / Maven</button>
+            <button class="wb-tab" type="button" data-sdk="dotnet" onclick="selectWorkbench('dotnet')">.NET / C#</button>
             <button class="wb-tab" type="button" data-sdk="ts" onclick="selectWorkbench('ts')">TypeScript</button>
             <button class="wb-tab" type="button" data-sdk="rust" onclick="selectWorkbench('rust')">Rust</button>
             <button class="wb-tab" type="button" data-sdk="python" onclick="selectWorkbench('python')">Python</button>
@@ -2130,6 +2466,51 @@ print(ctx.text)</pre></div>
         .query(<span class="str">"what impacted checkout?"</span>).embedModel(<span class="str">"bge-small"</span>).filter(<span class="str">"tenant"</span>, <span class="str">"enterprise"</span>));
     System.out.println(ctx.text());
 }</pre></div>
+          </div>
+
+          <!-- .NET / C# -->
+          <div class="wb-panel" id="wb-dotnet">
+            <div class="wb-meta">
+              <div>
+                <h3>.NET 8+ (C# &amp; F# across Windows, macOS &amp; Linux)</h3>
+                <p>Zero-dependency source-generated P/Invoke client bundling native RID libraries (<code>win-x64</code>, <code>linux-x64</code>, <code>linux-arm64</code>, <code>osx-arm64</code>, <code>osx-x64</code>) inside a single NuGet package.</p>
+                <div class="wb-install-box">dotnet add package LatticeDB --version 0.24.0</div>
+                <ul class="wb-bullets">
+                  <li><code>IDisposable</code> transactions &amp; NativeAOT-ready interop</li>
+                  <li>XChaCha20-Poly1305 encrypted vaults &amp; LSD1 snapshot sync</li>
+                  <li>Hierarchical Leiden Global GraphRAG &amp; local GGUF embeddings</li>
+                </ul>
+              </div>
+              <a href="https://docs.latticedb.org/api/dotnet" class="btn-island" style="align-self:flex-start;">
+                <span>.NET SDK Docs</span>
+                <span class="btn-cap">&rarr;</span>
+              </a>
+            </div>
+            <div class="wb-code"><pre><span class="kw">using</span> LatticeDB;
+
+<span class="kw">using var</span> db = Database.Open(<span class="str">"service.ltdb"</span>, <span class="kw">new</span> OpenOptions {
+    Create = <span class="kw">true</span>,
+    EncryptionKey = Environment.GetEnvironmentVariable(<span class="str">"VAULT_KEY"</span>),
+});
+
+db.CreateNodeFtsIndex(<span class="str">"Note"</span>, <span class="str">"body"</span>);
+db.CreateNodePropertyIndex(<span class="str">"Service"</span>, <span class="str">"key"</span>);
+
+db.Write(tx =&gt; {
+    <span class="kw">var</span> (svcId, _) = tx.UpsertNodeByKey(<span class="str">"Service"</span>, <span class="str">"key"</span>, <span class="str">"svc:checkout"</span>,
+        <span class="kw">new</span> Dictionary&lt;<span class="kw">string</span>, Value&gt; { [<span class="str">"tier"</span>] = <span class="num-lit">1</span> });
+    <span class="kw">var</span> noteId = tx.CreateNode(<span class="str">"Note"</span>,
+        <span class="kw">new</span> Dictionary&lt;<span class="kw">string</span>, Value&gt; { [<span class="str">"body"</span>] = <span class="str">"Retry storm saturated connection pool"</span> });
+    tx.AssertTemporalEdge(noteId, svcId, <span class="str">"IMPACTS"</span>, validFromMs: <span class="num-lit">1735000000000L</span>);
+});
+
+<span class="kw">var</span> ctx = db.RetrieveContext(<span class="kw">new</span> ContextOptions(<span class="str">"what impacted checkout?"</span>) {
+    FtsLabel = <span class="str">"Note"</span>,
+    FtsProperty = <span class="str">"body"</span>,
+    UseLocalEmbed = <span class="kw">true</span>,
+    EmbedModel = <span class="str">"bge-small"</span>,
+});
+Console.WriteLine(ctx.Text);</pre></div>
           </div>
 
           <!-- TypeScript -->
@@ -2402,6 +2783,87 @@ db.query(
         </div>
       </div>
 
+      <!-- Live In-Browser SQLite WASM vs LatticeDB WASM Speed Race -->
+      <div class="bezel-dark race-arena reveal" id="live-race">
+        <div class="bezel-dark-core" style="padding: 22px 24px;">
+          <div class="race-top">
+            <div>
+              <div class="eyebrow" style="margin-bottom:8px;">
+                <span class="eyebrow-dot"></span>
+                <span>Zero-Egress Client-Side WASM Benchmark</span>
+              </div>
+              <h3>Don't take a chart's word for it — race SQLite vs. LatticeDB live on your CPU</h3>
+              <p>
+                Click <strong>Run Live Browser Race</strong> to lazy-load official <code>sqlite3.wasm</code> alongside <code>lattice.wasm</code>, procedurally generate the exact same 384-d vector + knowledge graph in browser RAM (0 KB dataset download), and feel the difference across four real retrieval &amp; graph workloads.
+              </p>
+            </div>
+            <div class="race-controls">
+              <select class="race-select" id="race-scale-select" aria-label="Benchmark graph scale">
+                <option value="2500">2,500 Nodes &middot; 12.5K Edges (Fast)</option>
+                <option value="5000" selected>5,000 Nodes &middot; 25K Edges (Default)</option>
+                <option value="8000">8,000 Nodes &middot; 40K Edges (Heavy)</option>
+              </select>
+              <button type="button" class="race-run-btn" id="btn-run-sqlite-race">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6,4 20,12 6,20"/></svg>
+                <span id="race-btn-label">Run Live Browser Race</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="race-status-strip">
+            <span id="race-status-text">Ready &middot; Both engines run 100% locally in WebAssembly inside this tab (SQLite gets full B-Tree src/dst covering indexes + FTS5).</span>
+            <div class="race-prog-track"><div class="race-prog-fill" id="race-prog-fill"></div></div>
+          </div>
+
+          <div class="race-grid" id="race-results-grid">
+            <div class="race-card">
+              <div class="race-card-head">
+                <div>
+                  <div class="race-card-title">384-d Vector Top-10 + 2-Hop Graph Expansion</div>
+                  <div class="race-card-sub">Two-tier SQ8/f32 HNSW + pointer-free adjacency vs. SQLite BLOB scan + 2-way JOIN</div>
+                </div>
+                <span class="race-speedup-pill">Click Run &uarr;</span>
+              </div>
+              <div class="race-lane"><span class="race-lane-name">LatticeDB</span><div class="race-bar-bg"><div class="race-bar-fg lattice" style="width:12%"></div></div><span class="race-lane-ms">&mdash;</span></div>
+              <div class="race-lane"><span class="race-lane-name">SQLite WASM</span><div class="race-bar-bg"><div class="race-bar-fg sqlite" style="width:100%"></div></div><span class="race-lane-ms">&mdash;</span></div>
+            </div>
+            <div class="race-card">
+              <div class="race-card-head">
+                <div>
+                  <div class="race-card-title">Multi-Hop Shortest Path Discovery</div>
+                  <div class="race-card-sub">Bidirectional BFS shortestPath() vs. SQLite WITH RECURSIVE cycle-checked CTE</div>
+                </div>
+                <span class="race-speedup-pill">Click Run &uarr;</span>
+              </div>
+              <div class="race-lane"><span class="race-lane-name">LatticeDB</span><div class="race-bar-bg"><div class="race-bar-fg lattice" style="width:11%"></div></div><span class="race-lane-ms">&mdash;</span></div>
+              <div class="race-lane"><span class="race-lane-name">SQLite WASM</span><div class="race-bar-bg"><div class="race-bar-fg sqlite" style="width:100%"></div></div><span class="race-lane-ms">&mdash;</span></div>
+            </div>
+            <div class="race-card">
+              <div class="race-card-head">
+                <div>
+                  <div class="race-card-title">Hybrid GraphRAG (BM25 + 384-d Vector + PPR)</div>
+                  <div class="race-card-sub">Fused BM25 + HNSW seeds + Forward-Push PPR vs. SQLite FTS5 + vector scan + JOIN</div>
+                </div>
+                <span class="race-speedup-pill">Click Run &uarr;</span>
+              </div>
+              <div class="race-lane"><span class="race-lane-name">LatticeDB</span><div class="race-bar-bg"><div class="race-bar-fg lattice" style="width:45%"></div></div><span class="race-lane-ms">&mdash;</span></div>
+              <div class="race-lane"><span class="race-lane-name">SQLite WASM</span><div class="race-bar-bg"><div class="race-bar-fg sqlite" style="width:100%"></div></div><span class="race-lane-ms">&mdash;</span></div>
+            </div>
+            <div class="race-card">
+              <div class="race-card-head">
+                <div>
+                  <div class="race-card-title">Whole-Graph PageRank Centrality (20 Iterations)</div>
+                  <div class="race-card-sub">Cache-contiguous CSR power iteration vs. SQLite relational GROUP BY table joins</div>
+                </div>
+                <span class="race-speedup-pill">Click Run &uarr;</span>
+              </div>
+              <div class="race-lane"><span class="race-lane-name">LatticeDB</span><div class="race-bar-bg"><div class="race-bar-fg lattice" style="width:4%"></div></div><span class="race-lane-ms">&mdash;</span></div>
+              <div class="race-lane"><span class="race-lane-name">SQLite WASM</span><div class="race-bar-bg"><div class="race-bar-fg sqlite" style="width:100%"></div></div><span class="race-lane-ms">&mdash;</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div class="bezel table-card reveal">
         <div class="bezel-core">
           <h3>1. Head-to-head vs SQLite 3.51 (100K nodes, 500K edges, WAL + fsync)</h3>
@@ -2550,6 +3012,90 @@ db.query(
         </div>
       </div>
 
+    </div>
+  </section>
+
+  <!-- =========================================================
+       SECTION 5B: FIRST-CLASS DOCUMENTATION FOR HUMANS & AI AGENTS
+       ========================================================= -->
+  <section class="section" id="agent-docs">
+    <div class="shell">
+      <div class="section-header reveal">
+        <div class="eyebrow">
+          <span class="eyebrow-dot"></span>
+          <span>Human + LLM Native Documentation</span>
+        </div>
+        <h2 class="section-title">Documentation engineered for both humans and AI coding agents.</h2>
+        <p class="section-sub">
+          Whether a human engineer presses <code>&#8984;K</code> in the browser or Claude Code, Cursor, or Codex writes client code offline, LatticeDB ships zero-hallucination docs across the web, every SDK package, and the single-binary CLI.
+        </p>
+      </div>
+
+      <div class="agent-docs-grid">
+        <!-- Left Card: Dogfooded WASM Search + Human Book + Raw Markdown Twins -->
+        <article class="bezel agent-card-half reveal">
+          <div class="bezel-core">
+            <div class="pillar-kicker">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
+              </svg>
+              <span>Online &middot; Dogfooded on LatticeDB WASM</span>
+            </div>
+            <h3 class="pillar-title">Searchable in &lt; 1 ms by an embedded LatticeDB graph—plus raw Markdown twins &amp; scoped <code>llms.txt</code> bundles.</h3>
+            <p class="pillar-copy">
+              Our own documentation search compiles every chapter, section, and cross-link into a 560-node <code>docs.ltdb</code> knowledge graph queried client-side via <code>lattice.wasm</code> (hybrid BM25 <code>@@</code> + 64-d HNSW <code>&lt;=&gt;</code>). Every HTML page on <code>docs.latticedb.org</code> also serves a clean raw <code>.md</code> twin (e.g. <code>/api/python.md</code>) and language-scoped single-file LLM context bundles:
+            </p>
+
+            <div class="agent-bundle-list">
+              <a class="agent-bundle-pill" href="https://docs.latticedb.org/llms.txt">/llms.txt</a>
+              <a class="agent-bundle-pill" href="https://docs.latticedb.org/llms-cypher.txt">/llms-cypher.txt</a>
+              <a class="agent-bundle-pill" href="https://docs.latticedb.org/llms-swift.txt">/llms-swift.txt</a>
+              <a class="agent-bundle-pill" href="https://docs.latticedb.org/llms-java.txt">/llms-java.txt</a>
+              <a class="agent-bundle-pill" href="https://docs.latticedb.org/llms-dotnet.txt">/llms-dotnet.txt</a>
+              <a class="agent-bundle-pill" href="https://docs.latticedb.org/llms-typescript.txt">/llms-typescript.txt</a>
+              <a class="agent-bundle-pill" href="https://docs.latticedb.org/llms-python.txt">/llms-python.txt</a>
+              <a class="agent-bundle-pill" href="https://docs.latticedb.org/llms-go.txt">/llms-go.txt</a>
+              <a class="agent-bundle-pill" href="https://docs.latticedb.org/llms-full.txt">/llms-full.txt</a>
+            </div>
+
+            <div style="margin-top:18px;display:flex;gap:10px;flex-wrap:wrap;">
+              <button type="button" class="btn-island" data-lattice-doc-search data-search-query="XChaCha20-Poly1305 encryption">
+                <span>Try WASM Doc Search (&#8984;K)</span>
+                <span class="btn-cap">&rarr;</span>
+              </button>
+              <a href="./playground.html?dataset=docs" class="btn-secondary">
+                <span>Explore docs.ltdb Graph</span>
+              </a>
+            </div>
+          </div>
+        </article>
+
+        <!-- Right Card: Built-in CLI Docs, Agent Skills & Turnkey MCP -->
+        <article class="bezel agent-card-half reveal">
+          <div class="bezel-core">
+            <div class="pillar-kicker">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>
+              </svg>
+              <span>Offline CLI &middot; Agent Skills &middot; MCP Server</span>
+            </div>
+            <h3 class="pillar-title">Compiled directly into the <code>lattice</code> CLI, bundled inside SDKs, and installable as an agent skill.</h3>
+            <p class="pillar-copy">
+              Agents never guess Neo4j-only syntax when writing LatticeDB code: offline reference manuals, Cypher guardrails, and error-code diagnostics ship compiled inside the CLI binary, inside <code>pip</code>/<code>npm</code> packages as <code>LLM_REFERENCE.md</code>, and as an installable skill for Claude Code, Cursor, and Codex.
+            </p>
+
+            <pre class="agent-cli-box"><span class="cm"># 1. Install the verified LatticeDB skill for Claude Code, Cursor, or Codex:</span>
+$ lattice docs install-skill .claude/skills/latticedb
+
+<span class="cm"># 2. Query offline docs &amp; Cypher dialect guardrails from any terminal or agent:</span>
+$ lattice docs search "temporal AS OF"
+$ lattice docs cypher
+
+<span class="cm"># 3. Launch a live repo-watching MCP memory server in one command:</span>
+$ lattice mcp --memory --watch .</pre>
+          </div>
+        </article>
+      </div>
     </div>
   </section>
 
@@ -2873,6 +3419,24 @@ const HERO_SNIPPETS = {
     );
 }`
   },
+  dotnet: {
+    file: 'Program.cs → vault.ltdb',
+    html: `<span class="kw">using</span> LatticeDB;
+
+<span class="cm">// 1. Self-contained NuGet package across Windows, macOS &amp; Linux</span>
+<span class="kw">using var</span> db = Database.Open(<span class="str">"vault.ltdb"</span>, <span class="kw">new</span> OpenOptions {
+    Create = <span class="kw">true</span>,
+    EncryptionKey = vaultKey,
+});
+
+<span class="cm">// 2. On-device GGUF embed() + HNSW vector (&lt;=&gt;) + BM25 (@@) + 2-hop Cypher</span>
+<span class="kw">using var</span> hits = db.Query(
+    <span class="str">@"MATCH (n:Note)-[:PART_OF]-&gt;(s:Service)-[:OWNED_BY]-&gt;(t:Team)
+      WHERE n.vec &lt;=&gt; embed($q, 'bge-small') &lt; 0.35 AND n.body @@ 'retry storm'
+      RETURN n.title, s.name, t.name ORDER BY n.vec &lt;=&gt; embed($q, 'bge-small') LIMIT 2"</span>,
+    <span class="kw">new</span> Dictionary&lt;<span class="kw">string</span>, Value&gt; { [<span class="str">"q"</span>] = <span class="str">"what caused checkout connection timeouts?"</span> }
+);`
+  },
   npm: {
     file: 'agent-memory.ts → vault.ltdb',
     html: `<span class="kw">import</span> { Database } <span class="kw">from</span> <span class="str">"@hajewski/latticedb"</span>;
@@ -3005,6 +3569,92 @@ const observer = new IntersectionObserver((entries) => {
 }, { threshold: 0.1 });
 
 document.querySelectorAll('.reveal').forEach(el => observer.observe(el));
+</script>
+
+<script type="module" src="./assets/doc-search.js"></script>
+<script type="module">
+const raceBtn = document.getElementById('btn-run-sqlite-race');
+const raceBtnLabel = document.getElementById('race-btn-label');
+const raceScale = document.getElementById('race-scale-select');
+const raceStatus = document.getElementById('race-status-text');
+const raceProg = document.getElementById('race-prog-fill');
+const raceGrid = document.getElementById('race-results-grid');
+
+function escHtml(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+if (raceBtn) {
+  raceBtn.addEventListener('click', async () => {
+    raceBtn.disabled = true;
+    raceBtnLabel.textContent = 'Running in WASM…';
+    try {
+      const { runHeadToHeadSuite } = await import('./assets/sqlite-race.js');
+      const nodeCount = Number(raceScale.value) || 5000;
+      const report = await runHeadToHeadSuite({
+        nodeCount,
+        edgesPerNode: 5,
+        dims: 384,
+        onProgress(msg, frac) {
+          raceStatus.textContent = msg;
+          raceProg.style.width = `${Math.round((frac || 0) * 100)}%`;
+        },
+      });
+
+      raceGrid.innerHTML = report.results
+        .map((r, idx) => {
+          const maxMs = Math.max(r.latticeMs, r.sqliteMs, 0.01);
+          const lPct = Math.max(3, Math.min(100, (r.latticeMs / maxMs) * 100));
+          const sPct = Math.max(3, Math.min(100, (r.sqliteMs / maxMs) * 100));
+          const ratio = r.sqliteMs / Math.max(0.02, r.latticeMs);
+          const badge = ratio >= 1.05 ? `${ratio.toFixed(1)}× faster` : `${(1 / ratio).toFixed(1)}×`;
+          return `<div class="race-card">
+            <div class="race-card-head">
+              <div>
+                <div class="race-card-title">${escHtml(r.title)}</div>
+                <div class="race-card-sub">${escHtml(r.detail)}</div>
+              </div>
+              <span class="race-speedup-pill">${escHtml(badge)}</span>
+            </div>
+            <div class="race-lane">
+              <span class="race-lane-name">LatticeDB</span>
+              <div class="race-bar-bg"><div class="race-bar-fg lattice" style="width:${lPct.toFixed(1)}%"></div></div>
+              <span class="race-lane-ms">${r.latticeMs.toFixed(2)} ms</span>
+            </div>
+            <div class="race-lane">
+              <span class="race-lane-name">SQLite WASM</span>
+              <div class="race-bar-bg"><div class="race-bar-fg sqlite" style="width:${sPct.toFixed(1)}%"></div></div>
+              <span class="race-lane-ms">${r.sqliteMs.toFixed(2)} ms</span>
+            </div>
+            <div class="race-card-foot">
+              <span>Verified: ${escHtml(r.verified)}</span>
+              <button type="button" class="race-sql-toggle" data-toggle-code="race-code-${idx}">Inspect Cypher vs. SQL</button>
+            </div>
+            <div class="race-code-compare" id="race-code-${idx}">
+              <pre><strong>// LatticeDB</strong>\n${escHtml(r.cypher)}</pre>
+              <pre><strong>-- SQLite WASM</strong>\n${escHtml(r.sql)}</pre>
+            </div>
+          </div>`;
+        })
+        .join('');
+
+      raceGrid.querySelectorAll('[data-toggle-code]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const box = document.getElementById(btn.dataset.toggleCode);
+          if (box) box.classList.toggle('open');
+        });
+      });
+
+      raceStatus.textContent = `Completed on ${report.nodeCount.toLocaleString()} nodes & ${report.edgeCount.toLocaleString()} edges (${report.dims}-d vectors) · 100% client-side WASM`;
+      raceBtnLabel.textContent = 'Re-Run Live Race';
+    } catch (err) {
+      raceStatus.textContent = `Benchmark error: ${err.message}`;
+      raceBtnLabel.textContent = 'Run Live Browser Race';
+    } finally {
+      raceBtn.disabled = false;
+    }
+  });
+}
 </script>
 
 </body>

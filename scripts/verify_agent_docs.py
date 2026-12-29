@@ -40,7 +40,7 @@ SKILL_DIR = REPO_ROOT / "skills" / "latticedb"
 PY_LLM_REF = REPO_ROOT / "bindings" / "python" / "src" / "latticedb" / "LLM_REFERENCE.md"
 TS_LLM_REF = REPO_ROOT / "bindings" / "typescript" / "LLM_REFERENCE.md"
 
-REF_SLUGS = ("cypher", "python", "typescript", "java", "go", "swift")
+REF_SLUGS = ("cypher", "python", "typescript", "java", "go", "swift", "dotnet")
 
 FRONTMATTER_RE = re.compile(r"\A---\n.*?\n---\n+", re.S)
 FENCE_RE = re.compile(r"```([a-zA-Z0-9_+-]*)\n(.*?)```", re.S)
@@ -190,6 +190,7 @@ def smoke_test_mdbook_seo(errors: list[str]) -> None:
             "llms-java.txt",
             "llms-go.txt",
             "llms-swift.txt",
+            "llms-dotnet.txt",
         ]
         for rel_name in expected_artifacts:
             target = build_dir / rel_name
@@ -292,7 +293,7 @@ def main() -> int:
                 errors.append(f"context7.json missing non-empty '{key}'")
 
     website_llms = (REPO_ROOT / "website" / "llms.txt").read_text(encoding="utf-8")
-    for bundle in ("llms-python.txt", "llms-typescript.txt", "llms-java.txt", "llms-full.txt"):
+    for bundle in ("llms-python.txt", "llms-typescript.txt", "llms-java.txt", "llms-dotnet.txt", "llms-full.txt"):
         if bundle not in website_llms:
             errors.append(f"website/llms.txt missing link to {bundle}")
 

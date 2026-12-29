@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <LangVersion>latest</LangVersion>
+
+    <PackageId>LatticeDB</PackageId>
+    <Version>0.24.0</Version>
+    <Authors>Jeff Hajewski</Authors>
+    <Description>Embedded single-file knowledge graph, HNSW vector, and BM25 full-text database with XChaCha20-Poly1305 encryption, temporal Cypher, and on-device GGUF embeddings.</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://latticedb.org</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/jeffhajewski/latticedb</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>graph-database;vector-database;cypher;hnsw;bm25;graphrag;embedded;encrypted</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);1591</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+    <None Include="runtimes\**\native\*" Pack="true" PackagePath="runtimes" CopyToOutputDirectory="PreserveNewest" Condition="Exists('runtimes')" />
+  </ItemGroup>
+
+</Project>

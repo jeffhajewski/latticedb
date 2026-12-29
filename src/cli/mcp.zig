@@ -3420,7 +3420,7 @@ fn handlePromptsGet(
             allocator,
             id_val,
             -32602,
-            "Unknown language; expected python, typescript, java, go, swift, cypher, or overview",
+            "Unknown language; expected python, typescript, java, go, swift, dotnet, cypher, or overview",
         );
         if (topic == .overview) break :blk topic.markdown();
         dynamic_text = try std.fmt.allocPrint(

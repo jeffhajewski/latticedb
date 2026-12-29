@@ -6,7 +6,7 @@
 > think SQLite, but for connected data you want to query by relationship, semantics, and text.
 
 LatticeDB is written in Zig, its core has no runtime dependencies, and it embeds in-process with
-C, Python, TypeScript/Node.js, Go, Java, and Swift bindings (the Python package needs NumPy, and the
+C, Python, TypeScript/Node.js, Browser/Edge WASM, Go, Java, .NET (C# / F#), Swift, and Rust bindings (the Python package needs NumPy, and the
 TypeScript package uses koffi). It is MIT licensed and developed at
 https://github.com/jeffhajewski/latticedb.
 
@@ -19,11 +19,12 @@ sync — a database is one file on disk.
 - [Python Agent Bundle](https://docs.latticedb.org/llms-python.txt): single-file Neo4j diff guardrails, Cypher reference, and Python SDK (`latticedb`)
 - [TypeScript Agent Bundle](https://docs.latticedb.org/llms-typescript.txt): single-file Neo4j diff guardrails, Cypher reference, and TypeScript/Node.js SDK (`@hajewski/latticedb`)
 - [Java Agent Bundle](https://docs.latticedb.org/llms-java.txt): single-file Neo4j diff guardrails, Cypher reference, and Java 17+ SDK (`org.latticedb:latticedb`, package `io.latticedb`)
+- [.NET / C# Agent Bundle](https://docs.latticedb.org/llms-dotnet.txt): single-file Neo4j diff guardrails, Cypher reference, and .NET 8+ / C# SDK (`LatticeDB`)
 - [Go Agent Bundle](https://docs.latticedb.org/llms-go.txt): single-file Neo4j diff guardrails, Cypher reference, and Go cgo SDK (`bindings/go`)
 - [Swift Agent Bundle](https://docs.latticedb.org/llms-swift.txt): single-file Neo4j diff guardrails, Cypher reference, and Swift 6 SDK (`latticedb-swift`)
 - [Cypher Query Bundle](https://docs.latticedb.org/llms-cypher.txt): single-file complete LatticeDB Cypher query language reference
 - [Full Documentation Bundle](https://docs.latticedb.org/llms-full.txt): entire LatticeDB book concatenated in clean Markdown
-- [Agent Skill (`skills/latticedb`)](https://github.com/jeffhajewski/latticedb/tree/main/skills/latticedb): install via `npx skills add jeffhajewski/latticedb` or `lattice docs install-skill` (offline CLI docs: `lattice docs [overview|cypher|python|typescript|java|go|swift]`)
+- [Agent Skill (`skills/latticedb`)](https://github.com/jeffhajewski/latticedb/tree/main/skills/latticedb): install via `npx skills add jeffhajewski/latticedb` or `lattice docs install-skill` (offline CLI docs: `lattice docs [overview|cypher|python|typescript|java|go|swift|dotnet]`)
 
 ## Getting started
 
@@ -77,6 +78,7 @@ sync — a database is one file on disk.
 - [TypeScript / Node.js](https://docs.latticedb.org/api/typescript): the `@hajewski/latticedb` package on npm
 - [Go](https://docs.latticedb.org/api/go): the cgo binding in `bindings/go`
 - [Java](https://docs.latticedb.org/api/java): the `org.latticedb:latticedb` package on Maven Central (Java 17+)
+- [.NET / C#](https://docs.latticedb.org/api/dotnet): the `LatticeDB` package for .NET 8+ across Windows, macOS, and Linux
 - [Swift](https://github.com/jeffhajewski/latticedb-swift): the Swift 6 client for macOS and iOS
 
 ## Architecture

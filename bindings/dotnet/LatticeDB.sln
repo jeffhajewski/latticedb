@@ -1,0 +1,24 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "LatticeDB", "src\LatticeDB\LatticeDB.csproj", "{8B4E3F61-72D1-4D84-A3A5-11C8E6A42B10}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "LatticeDB.Tests", "tests\LatticeDB.Tests\LatticeDB.Tests.csproj", "{2C9A4E18-53B2-4F91-9D1C-84A7B3E51C20}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{8B4E3F61-72D1-4D84-A3A5-11C8E6A42B10}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{8B4E3F61-72D1-4D84-A3A5-11C8E6A42B10}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{8B4E3F61-72D1-4D84-A3A5-11C8E6A42B10}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{8B4E3F61-72D1-4D84-A3A5-11C8E6A42B10}.Release|Any CPU.Build.0 = Release|Any CPU
+		{2C9A4E18-53B2-4F91-9D1C-84A7B3E51C20}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{2C9A4E18-53B2-4F91-9D1C-84A7B3E51C20}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{2C9A4E18-53B2-4F91-9D1C-84A7B3E51C20}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{2C9A4E18-53B2-4F91-9D1C-84A7B3E51C20}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+EndGlobal

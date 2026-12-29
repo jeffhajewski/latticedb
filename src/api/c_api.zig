@@ -9508,3 +9508,71 @@ test "c_api: refresh_hierarchy, set_community_summary, and incremental snapshot 
     try std.testing.expectEqual(v2_expected_len, patched_len);
     try std.testing.expectEqualSlices(u8, v2_expected.?[0..v2_expected_len], patched_ptr.?[0..patched_len]);
 }
+
+test "c_api: encrypted vault fork + snapshot_manifest unwraps SharedCowFile" {
+    const path = "/tmp/lattice_capi_enc_fork_snapshot.ltdb";
+    inline for (.{ "", "-wal", "-journal" }) |suffix| {
+        compat.fs.cwd().deleteFile(path ++ suffix) catch {};
+    }
+    defer inline for (.{ "", "-wal", "-journal" }) |suffix| {
+        compat.fs.cwd().deleteFile(path ++ suffix) catch {};
+    };
+
+    var opts = lattice_open_options_v5{
+        .struct_size = @sizeOf(lattice_open_options_v5),
+        .create = true,
+        .read_only = false,
+        .cache_size_mb = 8,
+        .page_size = 4096,
+        .enable_vector = false,
+        .vector_dimensions = 128,
+        .enable_wal = true,
+        .enable_adjacency_cache = false,
+        .lock = true,
+        .sync_mode = 0,
+        .full_fsync = 0,
+        .vector_metric = 0,
+        .vector_m = 0,
+        .vector_ef_construction = 0,
+        .changefeed_retention = 0,
+        .changefeed_retention_value = 0,
+    };
+    const key = "unit-test-lenc-cow-snapshot-key";
+    var db: ?*lattice_database = null;
+    try std.testing.expectEqual(
+        lattice_error.ok,
+        lattice_open_encrypted(path, key.ptr, key.len, &opts, &db),
+    );
+    defer _ = lattice_close(db);
+
+    {
+        var txn: ?*lattice_txn = null;
+        try std.testing.expectEqual(lattice_error.ok, lattice_begin(db, .read_write, &txn));
+        var n1: lattice_node_id = 0;
+        try std.testing.expectEqual(lattice_error.ok, lattice_node_create(txn, "Secret", &n1));
+        try std.testing.expectEqual(lattice_error.ok, lattice_commit(txn));
+    }
+
+    var fork_db: ?*lattice_database = null;
+    try std.testing.expectEqual(lattice_error.ok, lattice_database_fork(db, &fork_db));
+    {
+        var ftxn: ?*lattice_txn = null;
+        try std.testing.expectEqual(lattice_error.ok, lattice_begin(fork_db, .read_write, &ftxn));
+        var fn1: lattice_node_id = 0;
+        try std.testing.expectEqual(lattice_error.ok, lattice_node_create(ftxn, "Branched", &fn1));
+        try std.testing.expectEqual(lattice_error.ok, lattice_commit(ftxn));
+    }
+    var mstats = lattice_merge_stats{};
+    try std.testing.expectEqual(lattice_error.ok, lattice_database_merge_fork(db, fork_db, &mstats));
+    try std.testing.expectEqual(@as(u64, 1), mstats.nodes_added);
+    try std.testing.expectEqual(lattice_error.ok, lattice_close(fork_db));
+
+    var manifest_ptr: ?[*]u8 = null;
+    var manifest_len: usize = 0;
+    try std.testing.expectEqual(
+        lattice_error.ok,
+        lattice_database_snapshot_manifest(db, &manifest_ptr, &manifest_len),
+    );
+    defer lattice_free_bytes(manifest_ptr, manifest_len);
+    try std.testing.expect(manifest_len >= 48);
+}

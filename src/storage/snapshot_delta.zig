@@ -22,6 +22,7 @@ const types = lattice.core.types;
 const page_mod = lattice.storage.page;
 const crc32c = page_mod.crc32c;
 const encrypted_vfs = lattice.storage.encrypted_vfs;
+const memory_vfs = lattice.storage.memory_vfs;
 const vfs_mod = lattice.storage.vfs;
 const Database = lattice.storage.database.Database;
 const DatabaseError = lattice.storage.database.DatabaseError;
@@ -1365,7 +1366,21 @@ fn captureConsistentDatabaseBytes(allocator: Allocator, db: *Database) SnapshotE
         _ = db.prepareBackupForCopy("__lattice_snapshot_quiesce__") catch |err| {
             return mapDatabaseError(err);
         };
-        const enc_file: *encrypted_vfs.EncryptedFile = @ptrCast(@alignCast(db.page_manager.file.ptr));
+
+        var underlying_file = db.page_manager.file;
+        const cow_opt = memory_vfs.SharedCowFile.isWrapped(underlying_file);
+        if (cow_opt) |cow| {
+            cow.mutex.lock();
+            underlying_file = cow.underlying orelse {
+                cow.mutex.unlock();
+                return SnapshotError.IoError;
+            };
+        }
+        defer if (cow_opt) |cow| cow.mutex.unlock();
+
+        const enc_file = encrypted_vfs.EncryptedFile.fromFile(underlying_file) orelse {
+            return db.serialize(allocator) catch |err| mapDatabaseError(err);
+        };
         enc_file.rwlock.lockShared();
         defer enc_file.rwlock.unlockShared();
 

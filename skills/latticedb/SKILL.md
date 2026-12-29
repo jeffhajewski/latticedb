@@ -1,6 +1,6 @@
 ---
 name: latticedb
-description: "Write accurate client code, Cypher queries, GraphRAG retrieval pipelines, and local embedding workflows with LatticeDB (Python, TypeScript/Node.js, Browser/WASM, Java/Kotlin, Go, Swift, Rust, and CLI/MCP). Activate whenever a project imports latticedb, @hajewski/latticedb, @hajewski/latticedb-wasm, io.latticedb, LatticeDB Swift, .ltdb/.lattice files, or asks for an embedded graph + vector + BM25 database."
+description: "Write accurate client code, Cypher queries, GraphRAG retrieval pipelines, and local embedding workflows with LatticeDB (Python, TypeScript/Node.js, Browser/WASM, Java/Kotlin, .NET/C#, Go, Swift, Rust, and CLI/MCP). Activate whenever a project imports latticedb, @hajewski/latticedb, @hajewski/latticedb-wasm, io.latticedb, LatticeDB (.NET or Swift), .ltdb/.lattice files, or asks for an embedded graph + vector + BM25 database."
 ---
 
 # LatticeDB — Agent Quick Reference & Guardrails
@@ -31,10 +31,11 @@ Do **not** guess Neo4j server DDL, APOC/GDS procedures, or DIY RAG loops. Use La
 - **TypeScript / Node (`18+`):** `npm install @hajewski/latticedb` (`npx @hajewski/latticedb docs typescript`)
 - **Browser / Edge WASM:** `npm install @hajewski/latticedb-wasm` (2.1 MB `wasm32-wasi` + SIMD128 with Memory, IndexedDB & OPFS persistence)
 - **Java / Kotlin (`JDK 17+`):** Maven/Gradle `org.latticedb:latticedb:0.24.0` (bundles Linux/macOS/Windows x64+arm64 JNI)
+- **.NET (`net8.0+`, C# & F#):** `dotnet add package LatticeDB` (bundles Linux/macOS/Windows x64+arm64 native RID libraries)
 - **Swift (`Swift 6`, macOS 13+ / iOS 16+):** `.package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.24.0")`
 - **Go (`cgo`):** `go get github.com/jeffhajewski/latticedb/bindings/go@v0.24.0`
 - **Rust (`edition 2021`, zero external deps):** `latticedb = "0.24.0"` (`bindings/rust`, links `liblattice` for CLI/Tauri/desktop apps)
-- **CLI / MCP / Studio / Snapshots:** `lattice docs [cypher|python|typescript|java|go|swift]`, `lattice mcp --memory --watch . --embed-model=bge-small --studio`, `lattice mcp --memory --watch . --print-config claude`, `lattice snapshot manifest|diff|apply|inspect`, `lattice query app.ltdb --read-only`
+- **CLI / MCP / Studio / Snapshots:** `lattice docs [cypher|python|typescript|java|go|swift|dotnet]`, `lattice mcp --memory --watch . --embed-model=bge-small --studio`, `lattice mcp --memory --watch . --print-config claude`, `lattice snapshot manifest|diff|apply|inspect`, `lattice query app.ltdb --read-only`
 
 ## Reference Files in This Skill
 
@@ -46,3 +47,4 @@ Load the specific reference matching the user's language or task:
 - [references/java.md](references/java.md) — Java 17+ SDK (`org.latticedb:latticedb`) signatures and complete recipes
 - [references/go.md](references/go.md) — Go SDK (`github.com/jeffhajewski/latticedb/bindings/go`) signatures and complete recipes
 - [references/swift.md](references/swift.md) — Swift 6 SDK (`latticedb-swift`) signatures and complete recipes
+- [references/dotnet.md](references/dotnet.md) — .NET 8+ / C# SDK (`LatticeDB`) signatures and complete recipes

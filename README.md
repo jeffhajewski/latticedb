@@ -66,6 +66,14 @@ implementation("org.latticedb:latticedb:0.24.0")
 
 Requires JDK 17+. The published JAR on Maven Central bundles prebuilt native binaries for Linux (`x86_64`, `aarch64`), macOS (`x86_64`, `aarch64`), and Windows (`x86_64`, `aarch64`) — plus the embedded CLI (`LatticeCLI.run(...)`) — and auto-extracts the matching binary on first load with zero native setup. See [bindings/java/README.md](bindings/java/README.md).
 
+**.NET (C# & F#)**
+
+```bash
+dotnet add package LatticeDB --version 0.24.0
+```
+
+Targets `.NET 8.0+` across Windows (`win-x64`, `win-arm64`), macOS (`osx-arm64`, `osx-x64`), and Linux (`linux-x64`, `linux-arm64`) with zero third-party managed dependencies and packed `LPR1` P/Invoke query decoding. See [bindings/dotnet/README.md](bindings/dotnet/README.md).
+
 **Go**
 
 ```bash
@@ -103,7 +111,7 @@ Version 0.5 moved embedding helpers into dedicated modules and subpackages. See 
 
 ## Start Here
 
-- **[Full Documentation (`docs.latticedb.org`)](https://docs.latticedb.org)** — Complete guides, Cypher reference, storage architecture, and API docs for Python, TypeScript, Browser/WASM, Java, Go, Swift, Rust, and C.
+- **[Full Documentation (`docs.latticedb.org`)](https://docs.latticedb.org)** — Complete guides, Cypher reference, storage architecture, and API docs for Python, TypeScript, Browser/WASM, Java, .NET / C#, Go, Swift, Rust, and C.
 - **[Live Browser Playground (`latticedb.org/playground.html`)](https://latticedb.org/playground.html)** — Run Cypher, HNSW vector search, BM25, Personalized PageRank, and `EXPLAIN`/`PROFILE` client-side in your browser (`wasm32-wasi` + `simd128`, zero server).
 - **[For AI Coding Agents & LLMs](#for-ai-coding-agents-skills-cli-docs-mcp--llmstxt)** — Equip Claude Code, Cursor, Codex, Windsurf, or Antigravity in one command (`npx skills add jeffhajewski/latticedb` or `lattice docs install-skill`), query offline CLI/MCP docs (`lattice docs`), or point agents at [`docs.latticedb.org/llms.txt`](https://docs.latticedb.org/llms.txt) (every docs URL also serves a raw `.md` twin).
 - **[On-Disk AEAD Encryption](#on-disk-encryption-xchacha20-poly1305-vaults)** — Encrypt `.ltdb` and `-wal` files at rest with `--encryption-key` / `LATTICE_ENCRYPTION_KEY` / `encryption_key`.
@@ -321,6 +329,49 @@ try (Database db = Database.open("knowledge.db",
 
 See [bindings/java/README.md](bindings/java/README.md) for the full Java API guide (local GGUF embeddings, GraphRAG `retrieveContext`, `batchInsertNodes`, `resolveEntity`, `indexDirectory`, `LatticeChatMemory`, and `fork`/`mergeFork`).
 
+### .NET (C#)
+
+```csharp
+using LatticeDB;
+
+using var db = Database.Open("knowledge.ltdb", new OpenOptions
+{
+    Create = true,
+    EnableVector = true,
+    VectorDimensions = 128,
+});
+
+db.CreateNodeFtsIndex("Chunk", "text");
+
+db.Write(tx =>
+{
+    ulong alice = tx.CreateNode("Person", new Dictionary<string, Value> { ["name"] = "Alice", ["field"] = "ML" });
+    ulong doc = tx.CreateNode("Document", new Dictionary<string, Value> { ["title"] = "Attention Is All You Need" });
+    const string text = "The transformer architecture uses self-attention...";
+    ulong chunk = tx.CreateNode("Chunk", new Dictionary<string, Value> { ["text"] = text });
+
+    tx.SetVector(chunk, Embedding.HashEmbed(text, 128));
+    tx.CreateEdge(chunk, doc, "PART_OF");
+    tx.CreateEdge(doc, alice, "AUTHORED_BY");
+});
+
+var results = db.Query("""
+    MATCH (chunk:Chunk)-[:PART_OF]->(doc:Document)-[:AUTHORED_BY]->(author:Person)
+    WHERE chunk.embedding <=> $query < 0.5
+      AND chunk.text @@ "self-attention"
+    RETURN doc.title AS title, author.name AS author
+    ORDER BY chunk.embedding <=> $query LIMIT 5
+    """,
+    new Dictionary<string, Value> { ["query"] = Embedding.HashEmbed("attention mechanism", 128) });
+
+foreach (var row in results.Rows)
+{
+    Console.WriteLine($"{row["title"].AsString()} by {row["author"].AsString()}");
+}
+```
+
+See [bindings/dotnet/README.md](bindings/dotnet/README.md) for the full .NET / C# API guide (`EncryptionKey` vaults, temporal `AS OF`, `Fork`/`MergeFork`, `RefreshHierarchy`, `RetrieveContext`, and `SnapshotDiff`).
+
 ## On-Disk Encryption (`XChaCha20-Poly1305` Vaults)
 
 LatticeDB builds **authenticated, page-level on-disk encryption (`EncryptedVfs`)** directly into `liblattice` with **zero external cryptographic dependencies** — no OpenSSL, no `libsodium`, and no separate SQLCipher build:
@@ -514,7 +565,7 @@ zig build -Doptimize=ReleaseFast   # optimized build
 LatticeDB ships version-matched, token-dense agent skills and machine-readable references so Claude Code, Cursor, Codex, Windsurf, Antigravity, and MCP-connected agents write accurate Cypher and SDK code on the first try:
 
 ```bash
-# 1. Install the official agent skill (SKILL.md + Cypher/Python/TS/Java/Go/Swift references)
+# 1. Install the official agent skill (SKILL.md + Cypher/Python/TS/Java/Go/Swift/.NET references)
 npx skills add jeffhajewski/latticedb
 # Or offline from any installed CLI / Python wheel / npm package:
 lattice docs install-skill                    # writes .agents/skills/latticedb/SKILL.md
@@ -522,7 +573,7 @@ uvx latticedb docs install-skill .claude/skills/latticedb
 
 # 2. Query offline, version-matched SDK & Cypher contracts straight from the binary
 lattice docs overview                         # Neo4j/SQL DO vs DON'T guardrails
-lattice docs python                           # or: cypher | typescript | java | go | swift | all
+lattice docs python                           # or: cypher | typescript | java | go | swift | dotnet | all
 
 # 3. Connect an MCP agent with live graph memory + lattice://docs/* reference resources
 lattice mcp memory.ltdb --embed-model=bge-small --studio
@@ -531,7 +582,7 @@ lattice mcp memory.ltdb --embed-model=bge-small --studio
 - **In-repo skill & bundled package references:** [`skills/latticedb/SKILL.md`](skills/latticedb/SKILL.md) (plus `LLM_REFERENCE.md` bundled inside the `latticedb` Python wheel and `@hajewski/latticedb` npm package, and [`context7.json`](context7.json) for Context7 MCP).
 - **Raw Markdown twins & single-file LLM bundles on `docs.latticedb.org`:** Append `.md` to any documentation URL (for example, `https://docs.latticedb.org/api/python.md` or `https://docs.latticedb.org/cypher/overview.md`), or fetch a single-file bundle:
   - Index & full book: [`llms.txt`](https://docs.latticedb.org/llms.txt) · [`llms-full.txt`](https://docs.latticedb.org/llms-full.txt)
-  - Language-scoped bundles: [`llms-cypher.txt`](https://docs.latticedb.org/llms-cypher.txt) · [`llms-python.txt`](https://docs.latticedb.org/llms-python.txt) · [`llms-typescript.txt`](https://docs.latticedb.org/llms-typescript.txt) · [`llms-java.txt`](https://docs.latticedb.org/llms-java.txt) · [`llms-go.txt`](https://docs.latticedb.org/llms-go.txt) · [`llms-swift.txt`](https://docs.latticedb.org/llms-swift.txt)
+  - Language-scoped bundles: [`llms-cypher.txt`](https://docs.latticedb.org/llms-cypher.txt) · [`llms-python.txt`](https://docs.latticedb.org/llms-python.txt) · [`llms-typescript.txt`](https://docs.latticedb.org/llms-typescript.txt) · [`llms-java.txt`](https://docs.latticedb.org/llms-java.txt) · [`llms-dotnet.txt`](https://docs.latticedb.org/llms-dotnet.txt) · [`llms-go.txt`](https://docs.latticedb.org/llms-go.txt) · [`llms-swift.txt`](https://docs.latticedb.org/llms-swift.txt)
 
 ## Documentation
 
@@ -582,6 +633,7 @@ The links below are the in-repo copies and design notes.
 - [WebAssembly API Reference](bindings/wasm/README.md)
 - [Go API Reference](bindings/go/README.md)
 - [Java API Reference](bindings/java/README.md)
+- [.NET / C# API Reference](bindings/dotnet/README.md)
 - [Rust API Reference](bindings/rust/README.md)
 - [C API Header](include/lattice.h)
 

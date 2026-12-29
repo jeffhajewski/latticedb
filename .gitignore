@@ -42,6 +42,13 @@ bindings/typescript/coverage/
 bindings/java/target/
 bindings/java/src/main/resources/META-INF/native/
 
+# .NET / C#
+bindings/dotnet/**/bin/
+bindings/dotnet/**/obj/
+bindings/dotnet/src/LatticeDB/runtimes/
+*.nupkg
+*.snupkg
+
 # Native addons
 build/
 *.node

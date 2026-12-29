@@ -5,6 +5,8 @@ on:
     branches: [main]
     paths:
       - 'website/**'
+      - 'book/src/**'
+      - 'skills/latticedb/**'
       - 'src/**'
       - 'include/**'
       - 'build.zig'
@@ -29,7 +31,9 @@ jobs:
           version: 0.16.0
 
       - name: Build LatticeDB WebAssembly Playground Module
-        run: zig build wasm
+        run: |
+          zig build wasm
+          node scripts/build_docs_ltdb.mjs
 
       - name: Deploy to Cloudflare Pages
         run: npx wrangler@3 pages deploy website --project-name=latticedb-site

@@ -239,7 +239,21 @@ def _update_website(text: str, version: str, path: Path) -> str:
         rf"\g<1>{version}",
         text,
     )
+    text = re.sub(
+        r"(dotnet add package LatticeDB --version )[0-9]+\.[0-9]+\.[0-9]+",
+        rf"\g<1>{version}",
+        text,
+    )
     return text
+
+
+def _update_dotnet_csproj(text: str, version: str, path: Path) -> str:
+    return _replace_exactly_one(
+        text,
+        r"(<PackageId>LatticeDB</PackageId>\s*\n\s*<Version>)[0-9]+\.[0-9]+\.[0-9]+(</Version>)",
+        rf"\g<1>{version}\g<2>",
+        path,
+    )
 
 
 def _update_java_pom(text: str, version: str, path: Path) -> str:
@@ -755,6 +769,18 @@ def _collect_version_observations(
         VersionObservation("WASM package version", wasm_package_json_path, wasm_version)
     )
 
+    dotnet_csproj_path = root / "bindings/dotnet/src/LatticeDB/LatticeDB.csproj"
+    dotnet_csproj = _load(dotnet_csproj_path)
+    dotnet_version = _extract_exactly_one(
+        dotnet_csproj,
+        r"<PackageId>LatticeDB</PackageId>\s*\n\s*<Version>([0-9]+\.[0-9]+\.[0-9]+)</Version>",
+        dotnet_csproj_path,
+        ".NET NuGet package version",
+    )
+    observations.append(
+        VersionObservation(".NET package version", dotnet_csproj_path, dotnet_version)
+    )
+
     website_path = root / "website/index.html"
     website = _load(website_path)
     website_version = _extract_exactly_one(
@@ -907,6 +933,9 @@ def _compute_changes(root: Path, version: str) -> Tuple[FileChange, ...]:
         ),
         root / "bindings/wasm/package.json": lambda t: _update_package_json(
             t, version, root / "bindings/wasm/package.json"
+        ),
+        root / "bindings/dotnet/src/LatticeDB/LatticeDB.csproj": lambda t: _update_dotnet_csproj(
+            t, version, root / "bindings/dotnet/src/LatticeDB/LatticeDB.csproj"
         ),
     }
 

@@ -1300,6 +1300,7 @@ button, select, input, textarea {
         <option value="code_repo">LatticeDB Engine CodeGraph — src/ (66 nodes)</option>
         <option value="oceanic_815">LOST — Oceanic 815 &amp; Dharma Island (54 nodes)</option>
         <option value="agent_rag">AI Agent Temporal Memory &amp; CoW Sandbox (24 nodes)</option>
+        <option value="docs">LatticeDB Documentation Graph — docs.ltdb</option>
       </select>
     </div>
     <button class="btn" id="btn-reset-preset" title="Rebuild fresh in-memory preset">Reset</button>
@@ -1318,6 +1319,7 @@ button, select, input, textarea {
     <button class="btn" id="btn-export" title="Download portable .ltdb database file">Export .ltdb</button>
     <label class="btn" for="file-import" title="Open any unencrypted .ltdb file from disk" style="cursor:pointer;">Import .ltdb</label>
     <input type="file" id="file-import" accept=".ltdb,application/octet-stream" style="display:none;">
+    <button class="btn" type="button" data-lattice-doc-search title="Search LatticeDB docs with LatticeDB WASM (Cmd/Ctrl + K)">Search Docs ⌘K</button>
     <a class="btn" href="https://docs.latticedb.org">Docs</a>
   </div>
 </header>
@@ -2565,6 +2567,102 @@ RETURN ag, m, e`,
       },
     ],
   },
+
+  docs: {
+    title: 'LatticeDB Documentation Knowledge Graph (docs.ltdb)',
+    desc: 'Every chapter, section & agent bundle from docs.latticedb.org — the exact embedded graph powering Cmd+K site search.',
+    ragDefault: 'XChaCha20-Poly1305 page encryption and zero-knowledge snapshot deltas',
+    async setup(db) {
+      const resp = await fetch('./assets/docs-graph.json');
+      if (!resp.ok) throw new Error(`HTTP ${resp.status} loading docs-graph.json`);
+      const bundle = await resp.json();
+      const nodes = [];
+      const edges = [];
+      bundle.pages.forEach((p, idx) => {
+        nodes.push({
+          key: `p_${idx}`,
+          label: 'DocPage',
+          props: {
+            name: p.title,
+            path: p.path,
+            url: p.url,
+            category: p.category,
+            summary: p.summary,
+            group: p.category,
+          },
+        });
+      });
+      // Include up to 2 top sections per page so the interactive canvas stays legible (~210 nodes)
+      const secCountByPage = new Map();
+      bundle.sections.forEach((s, idx) => {
+        const c = secCountByPage.get(s.pageIdx) || 0;
+        if (c >= 2) return;
+        secCountByPage.set(s.pageIdx, c + 1);
+        const page = bundle.pages[s.pageIdx];
+        nodes.push({
+          key: `s_${idx}`,
+          label: 'Section',
+          props: {
+            name: s.title,
+            page_title: page.title,
+            category: page.category,
+            url: s.url,
+            text: s.text,
+            group: page.category,
+          },
+        });
+        edges.push([`p_${s.pageIdx}`, 'HAS_SECTION', `s_${idx}`, { ordinal: s.ordinal }]);
+      });
+      for (const [a, b] of bundle.links) {
+        edges.push([`p_${a}`, 'LINKS_TO', `p_${b}`]);
+      }
+      seedDeclarativeGraph(db, {
+        indexes: [
+          { kind: 'fts', label: 'Section', prop: 'text' },
+          { kind: 'fts', label: 'DocPage', prop: 'summary' },
+          { kind: 'vec', label: 'Section', prop: 'vec', dims: 64 },
+          { kind: 'prop', label: 'DocPage', prop: 'path' },
+        ],
+        vectorSpecs: [{ label: 'Section', sourceProp: 'text', vecProp: 'vec', dims: 64 }],
+        nodes,
+        edges,
+      });
+    },
+    queries: [
+      {
+        label: 'Most Referenced Doc Hubs (PageRank)',
+        cypher: `CALL algo.pageRank({damping: 0.85, max_iterations: 40})
+YIELD node, score, rank
+RETURN rank, node, score AS authority
+ORDER BY rank ASC
+LIMIT 15`,
+      },
+      {
+        label: 'Hybrid Doc Search (<=> + @@)',
+        cypher: `MATCH (p:DocPage)-[:HAS_SECTION]->(s:Section)
+WHERE s.text @@ 'encryption OR HNSW OR AS OF OR Metal'
+RETURN p AS page,
+       s AS section,
+       s.vec <=> hashEmbed('encrypted on-device vector graph search', 64) AS vec_dist
+ORDER BY vec_dist ASC
+LIMIT 12`,
+      },
+      {
+        label: 'Cross-Chapter Link Clusters (Leiden)',
+        cypher: `CALL algo.leiden({resolution: 1.0})
+YIELD node, communityId, communitySize, modularity
+RETURN communityId AS topic_cluster, communitySize AS size, node
+ORDER BY communitySize DESC, communityId ASC
+LIMIT 20`,
+      },
+      {
+        label: 'Cross-Linked Chapters (:LINKS_TO)',
+        cypher: `MATCH (a:DocPage)-[r:LINKS_TO]->(b:DocPage)
+RETURN a AS from_chapter, r, b AS linked_chapter
+LIMIT 25`,
+      },
+    ],
+  },
 };
 
 // ============================================================================
@@ -2773,32 +2871,53 @@ function refreshGraph(resetPositions = false) {
     degMap.set(e.target, (degMap.get(e.target) || 0) + 1);
   }
 
-  // Group anchors so related houses/subsystems/factions form cohesive constellations
+  // Group anchors so related houses/subsystems/factions form cohesive, airy constellations
   const groupNames = [];
   const groupIndex = new Map();
+  const groupCounts = new Map();
   for (const n of snap.nodes) {
     const g = (n.properties && (n.properties.group || n.properties.house || n.properties.domain)) || n.labels[0] || 'default';
     if (!groupIndex.has(g)) {
       groupIndex.set(g, groupNames.length);
       groupNames.push(g);
     }
+    groupCounts.set(g, (groupCounts.get(g) || 0) + 1);
   }
   const gCount = Math.max(1, groupNames.length);
-  const clusterOrbit = Math.min(340, 62 * Math.sqrt(snap.nodes.length || 1));
+  const totalN = Math.max(1, snap.nodes.length);
+  // Generous world radius scaled by sqrt(N) so 100-450 node graphs have plenty of breathing room
+  const clusterOrbit = Math.max(380, 118 * Math.sqrt(totalN));
+  const groupSeen = new Map();
 
-  graphNodes = snap.nodes.map((n, idx) => {
+  graphNodes = snap.nodes.map((n) => {
     const prev = !resetPositions ? prevById.get(n.id) : null;
     const primaryLabel = n.labels[0] || 'Node';
     const props = n.properties || {};
     const caption = props.name || props.title || props.heading || props.path || `${primaryLabel} #${n.id}`;
     const gKey = props.group || props.house || props.domain || primaryLabel;
     const gIdx = groupIndex.get(gKey) || 0;
-    const gAngle = (2 * Math.PI * gIdx) / gCount;
-    const cx = gCount > 1 ? Math.cos(gAngle) * clusterOrbit * 0.62 : 0;
-    const cy = gCount > 1 ? Math.sin(gAngle) * clusterOrbit * 0.62 : 0;
-    // Deterministic golden-angle offset within cluster
-    const localAngle = idx * 2.39996323;
-    const localR = 26 + (idx % 9) * 14;
+
+    // Vogel golden-angle disc for >7 clusters (prevents perimeter crowding), clean ring for <=7
+    let cx = 0;
+    let cy = 0;
+    if (gCount > 1) {
+      if (gCount <= 7) {
+        const gAngle = (2 * Math.PI * gIdx) / gCount;
+        cx = Math.cos(gAngle) * clusterOrbit * 0.68;
+        cy = Math.sin(gAngle) * clusterOrbit * 0.68;
+      } else {
+        const gAngle = gIdx * 2.39996323;
+        const gRad = clusterOrbit * 0.82 * Math.sqrt((gIdx + 0.65) / gCount);
+        cx = Math.cos(gAngle) * gRad;
+        cy = Math.sin(gAngle) * gRad;
+      }
+    }
+
+    // Phyllotaxis spiral offset within each cluster proportional to member rank
+    const memberRank = groupSeen.get(gKey) || 0;
+    groupSeen.set(gKey, memberRank + 1);
+    const localAngle = memberRank * 2.39996323 + gIdx * 0.7;
+    const localR = 32 + Math.sqrt(memberRank + 1) * 52;
 
     return {
       id: n.id,
@@ -2851,11 +2970,11 @@ function refreshGraph(resetPositions = false) {
 
   if (resetPositions) {
     simAlpha = 1.0;
-    // Synchronous warm-start settle (~3 ms) so initial render is already well-spaced
-    for (let tick = 0; tick < 95; tick++) {
-      stepPhysics();
+    // Synchronous 220-tick warm-start (~6 ms) with slower cooling so initial layout is airy & overlap-free
+    for (let tick = 0; tick < 220; tick++) {
+      stepPhysics(0.986);
     }
-    simAlpha = 0.42;
+    simAlpha = 0.18;
     fitCameraToNodes(null, false);
   } else {
     simAlpha = Math.max(simAlpha, 0.25);
@@ -3469,7 +3588,7 @@ function renderPresetChips(presetKey) {
   });
 }
 
-function loadPreset(presetKey, { quietBoot = false } = {}) {
+async function loadPreset(presetKey, { quietBoot = false } = {}) {
   if (!engine) return;
   if (branchDb) {
     branchDb.close();
@@ -3490,7 +3609,7 @@ function loadPreset(presetKey, { quietBoot = false } = {}) {
   mainDb = engine.openMemory({ enableVectors: false });
   const key = PRESETS[presetKey] ? presetKey : 'westeros';
   elPresetSelect.value = key;
-  PRESETS[key].setup(mainDb);
+  await PRESETS[key].setup(mainDb);
   const seedMs = (performance.now() - t0).toFixed(0);
 
   renderPresetChips(key);
@@ -3571,13 +3690,79 @@ function visibleNodeSet() {
   return vis;
 }
 
-function stepPhysics() {
+function resolveNodeCollisions() {
+  const n = graphNodes.length;
+  if (n < 2) return;
+  const isCards = nodeStyle === 'cards';
+  const passes = 2;
+
+  for (let pass = 0; pass < passes; pass++) {
+    for (let i = 0; i < n; i++) {
+      const a = graphNodes[i];
+      const rA = isCards ? 0 : orbRadius(a);
+      for (let j = i + 1; j < n; j++) {
+        const b = graphNodes[j];
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        if (Math.abs(dx) < 0.01 && Math.abs(dy) < 0.01) {
+          dx = ((i * 19 + j * 37) % 9) - 4 || 1.5;
+          dy = ((i * 31 + j * 17) % 9) - 4 || -1.5;
+        }
+
+        if (isCards) {
+          const minX = CARD_W + 30;
+          const minY = CARD_H + 24;
+          const penX = minX - Math.abs(dx);
+          const penY = minY - Math.abs(dy);
+          if (penX > 0 && penY > 0) {
+            if (penX < penY) {
+              const push = penX * 0.52 * (dx >= 0 ? 1 : -1);
+              if (a !== draggingNode) a.x -= push;
+              if (b !== draggingNode) b.x += push;
+            } else {
+              const push = penY * 0.52 * (dy >= 0 ? 1 : -1);
+              const nudgeX = (dx >= 0 ? 1 : -1) * Math.min(4, penY * 0.12);
+              if (a !== draggingNode) { a.y -= push; a.x -= nudgeX; }
+              if (b !== draggingNode) { b.y += push; b.x += nudgeX; }
+            }
+          }
+        } else {
+          // Anisotropic pill-aware envelope so nodes keep horizontal room for captions
+          const rB = orbRadius(b);
+          const minRx = rA + rB + 58;
+          const minRy = rA + rB + 34;
+          if (Math.abs(dx) >= minRx || Math.abs(dy) >= minRy) continue;
+          const nx = dx / minRx;
+          const ny = dy / minRy;
+          const ndSq = nx * nx + ny * ny;
+          if (ndSq < 1.0) {
+            const nd = Math.sqrt(ndSq) || 0.001;
+            const overlap = (1.0 - nd) * 0.48;
+            const px = (nx / nd) * minRx * overlap;
+            const py = (ny / nd) * minRy * overlap;
+            if (a !== draggingNode) {
+              a.x -= px;
+              a.y -= py;
+            }
+            if (b !== draggingNode) {
+              b.x += px;
+              b.y += py;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+function stepPhysics(decay = 0.968) {
   if (simAlpha < 0.004 || graphNodes.length === 0) return;
 
   const n = graphNodes.length;
-  const repulsion = nodeStyle === 'cards' ? 14500 : 6200;
-  const idealLen = nodeStyle === 'cards' ? 195 : 118;
-  const springK = 0.042;
+  const isCards = nodeStyle === 'cards';
+  const repulsion = isCards ? 38000 : 16500;
+  const idealLen = isCards ? 255 : 162;
+  const springK = 0.036;
 
   for (let i = 0; i < n; i++) {
     const a = graphNodes[i];
@@ -3586,14 +3771,15 @@ function stepPhysics() {
       let dx = b.x - a.x;
       let dy = b.y - a.y;
       let distSq = dx * dx + dy * dy;
-      if (distSq < 9) {
+      if (distSq < 16) {
         dx = ((i * 17 + j * 31) % 7) - 3.5 || 1;
         dy = ((i * 29 + j * 13) % 7) - 3.5 || 1;
         distSq = dx * dx + dy * dy;
       }
-      if (distSq > 420000) continue; // distance cutoff keeps 120+ nodes silky fast
+      if (distSq > 1100000) continue;
       const dist = Math.sqrt(distSq);
-      const force = (repulsion / distSq) * simAlpha;
+      const degBoost = 1 + Math.min(1.1, (a.degree + b.degree) * 0.035);
+      const force = ((repulsion * degBoost) / distSq) * simAlpha;
       const fx = (dx / dist) * force;
       const fy = (dy / dist) * force;
       a.vx -= fx;
@@ -3608,7 +3794,8 @@ function stepPhysics() {
     const dy = e.target.y - e.source.y;
     const dist = Math.hypot(dx, dy) || 1;
     const sameGroup = e.source.groupKey === e.target.groupKey;
-    const targetLen = sameGroup ? idealLen * 0.84 : idealLen * 1.22;
+    const hubPad = Math.min(60, ((e.source.degree || 1) + (e.target.degree || 1)) * 2.4);
+    const targetLen = (sameGroup ? idealLen * 0.90 : idealLen * 1.44) + hubPad;
     const disp = (dist - targetLen) * springK * simAlpha;
     const fx = (dx / dist) * disp;
     const fy = (dy / dist) * disp;
@@ -3624,16 +3811,17 @@ function stepPhysics() {
       node.vy = 0;
       continue;
     }
-    // Gentle pull toward semantic cluster anchor + origin prevents stray drift
-    node.vx += (node.anchorX - node.x) * 0.0085 * simAlpha - node.x * 0.0025 * simAlpha;
-    node.vy += (node.anchorY - node.y) * 0.0085 * simAlpha - node.y * 0.0025 * simAlpha;
-    node.vx *= 0.74;
-    node.vy *= 0.74;
+    // Gentle pull toward semantic cluster anchor + origin keeps clusters cohesive without crushing
+    node.vx += (node.anchorX - node.x) * 0.0052 * simAlpha - node.x * 0.0014 * simAlpha;
+    node.vy += (node.anchorY - node.y) * 0.0052 * simAlpha - node.y * 0.0014 * simAlpha;
+    node.vx *= 0.72;
+    node.vy *= 0.72;
     node.x += node.vx;
     node.y += node.vy;
   }
 
-  simAlpha *= 0.968;
+  resolveNodeCollisions();
+  simAlpha *= decay;
 }
 
 function getBoundsForNodes(idList = null) {
@@ -3660,10 +3848,10 @@ function fitCameraToNodes(idList = null, animate = true) {
   const b = getBoundsForNodes(idList);
   const cx = (b.minX + b.maxX) / 2;
   const cy = (b.minY + b.maxY) / 2;
-  const spanX = Math.max(220, b.maxX - b.minX + 110);
-  const spanY = Math.max(200, b.maxY - b.minY + 110);
-  const maxZ = idList && idList.length <= 4 ? 1.25 : 1.12;
-  const z = Math.max(0.24, Math.min(maxZ, Math.min(w / spanX, h / spanY)));
+  const spanX = Math.max(240, b.maxX - b.minX + 150);
+  const spanY = Math.max(220, b.maxY - b.minY + 150);
+  const maxZ = idList && idList.length <= 4 ? 1.22 : 1.08;
+  const z = Math.max(0.18, Math.min(maxZ, Math.min(w / spanX, h / spanY)));
 
   targetCamX = cx;
   targetCamY = cy;
@@ -3704,7 +3892,7 @@ function clipToNodePerimeter(node, fromX, fromY, extraPad = 2) {
   const dx = fromX - node.x;
   const dy = fromY - node.y;
   const dist = Math.hypot(dx, dy) || 1;
-  if (nodeStyle === 'cards' && camZoom >= 0.34) {
+  if (nodeStyle === 'cards' && camZoom >= 0.55) {
     const hw = CARD_W / 2 + extraPad;
     const hh = CARD_H / 2 + extraPad;
     const sx = Math.abs(dx) > 0.0001 ? hw / Math.abs(dx) : Infinity;
@@ -3886,14 +4074,21 @@ function drawGraph(nowMs) {
     pairCounts.set(k, (pairCounts.get(k) || 0) + 1);
   }
 
-  const colEdgeBase = darkStage ? 'rgba(138, 162, 198, 0.30)' : 'rgba(100, 116, 139, 0.38)';
-  const colEdgeDim = darkStage ? 'rgba(100, 116, 139, 0.08)' : 'rgba(148, 163, 184, 0.14)';
+  const colEdgeBase = darkStage ? 'rgba(138, 162, 198, 0.25)' : 'rgba(100, 116, 139, 0.32)';
+  const colEdgeDim = darkStage ? 'rgba(100, 116, 139, 0.065)' : 'rgba(148, 163, 184, 0.11)';
   const colEdgeActive = darkStage ? '#58a6ff' : '#1d6ef2';
-  const placedBoxes = [];
 
-  // ── 1. Draw Curved Quadratic Bezier Edges & Constant-Speed Signal Dots ──
-  const PULSE_SPEED = 88;    // Constant world-space px/sec across all edges!
+  const toScreen = (wx, wy) => ({
+    x: cw / 2 + (wx - camX) * camZoom,
+    y: ch / 2 + (wy - camY) * camZoom,
+  });
+
+  // ── 1. Layer 1 (World Space): Curved Quadratic Bezier Edges & Signal Pulses ──
+  // Sort so dimmed/ambient edges render underneath glowing active edges
+  const PULSE_SPEED = 88;    // Constant world-space px/sec across all edges
   const PULSE_SPACING = 190;
+  const preparedEdges = [];
+  const edgeLabelCandidates = [];
 
   for (const e of graphEdges) {
     const s = e.source;
@@ -3905,7 +4100,7 @@ function drawGraph(nowMs) {
     const totalP = pairCounts.get(k) || 1;
     const pIdx = pairSeen.get(k) || 0;
     pairSeen.set(k, pIdx + 1);
-    const spread = totalP > 1 ? (pIdx - (totalP - 1) / 2) * 28 : 13;
+    const spread = totalP > 1 ? (pIdx - (totalP - 1) / 2) * 32 : 15;
 
     const dx = t.x - s.x;
     const dy = t.y - s.y;
@@ -3914,9 +4109,6 @@ function drawGraph(nowMs) {
     const ny = dx / dist;
     const ctrlX = (s.x + t.x) / 2 + nx * spread;
     const ctrlY = (s.y + t.y) / 2 + ny * spread;
-
-    const p0 = clipToNodePerimeter(s, ctrlX, ctrlY, 1.5);
-    const p3 = clipToNodePerimeter(t, ctrlX, ctrlY, 3);
 
     const touchesHover = hoveredNodeId !== null && (s.id === hoveredNodeId || t.id === hoveredNodeId);
     const touchesSelected = selectedEntity && selectedEntity.kind === 'node' && (s.id === selectedEntity.data.id || t.id === selectedEntity.data.id);
@@ -3934,16 +4126,29 @@ function drawGraph(nowMs) {
       !(communityByNode.get(s.id) === focusedCommunityId && communityByNode.get(t.id) === focusedCommunityId);
     const isDimmed = dimmedByQuery || dimmedByHover || dimmedByFilter || dimmedByComm;
 
+    preparedEdges.push({
+      e, s, t, dist, nx, ny, ctrlX, ctrlY,
+      touchesHover, touchesSelected, inQueryEdge, activeEdge, isDimmed,
+    });
+  }
+
+  preparedEdges.sort((a, b) => Number(a.activeEdge) - Number(b.activeEdge) || Number(b.isDimmed) - Number(a.isDimmed));
+
+  for (const pe of preparedEdges) {
+    const { e, s, t, dist, nx, ny, ctrlX, ctrlY, touchesHover, touchesSelected, activeEdge, isDimmed } = pe;
+    const p0 = clipToNodePerimeter(s, ctrlX, ctrlY, 1.5);
+    const p3 = clipToNodePerimeter(t, ctrlX, ctrlY, 3);
+
     ctx.beginPath();
     ctx.moveTo(p0.x, p0.y);
     ctx.quadraticCurveTo(ctrlX, ctrlY, p3.x, p3.y);
     ctx.strokeStyle = activeEdge ? colEdgeActive : isDimmed ? colEdgeDim : colEdgeBase;
-    ctx.lineWidth = activeEdge ? 2.15 : 1.15;
+    ctx.lineWidth = (activeEdge ? 2.1 : 1.05) / Math.max(0.55, Math.min(1.15, camZoom));
     ctx.stroke();
 
     // Tapered arrowhead
     const angle = Math.atan2(p3.y - ctrlY, p3.x - ctrlX);
-    const al = activeEdge ? 8.2 : 6.4;
+    const al = (activeEdge ? 8.2 : 6.2) / Math.max(0.6, Math.min(1.15, camZoom));
     ctx.fillStyle = ctx.strokeStyle;
     ctx.beginPath();
     ctx.moveTo(p3.x, p3.y);
@@ -3977,6 +4182,7 @@ function drawGraph(nowMs) {
         const startD = ((nowMs * 0.001 * PULSE_SPEED) + phase) % PULSE_SPACING;
         let curSeg = 0;
         ctx.fillStyle = darkStage ? '#7cc4ff' : '#1d6ef2';
+        const dotScale = 1 / Math.max(0.58, Math.min(1.2, camZoom));
         for (let d = startD; d < totalArc; d += PULSE_SPACING) {
           while (curSeg < STEPS - 1 && cum[curSeg + 1] < d) curSeg++;
           const segLen = Math.max(0.001, cum[curSeg + 1] - cum[curSeg]);
@@ -3987,11 +4193,11 @@ function drawGraph(nowMs) {
           if (fade > 0.05) {
             ctx.globalAlpha = 0.25 * fade;
             ctx.beginPath();
-            ctx.arc(px, py, 4.8, 0, Math.PI * 2);
+            ctx.arc(px, py, 4.6 * dotScale, 0, Math.PI * 2);
             ctx.fill();
             ctx.globalAlpha = 0.96 * fade;
             ctx.beginPath();
-            ctx.arc(px, py, 2.3, 0, Math.PI * 2);
+            ctx.arc(px, py, 2.2 * dotScale, 0, Math.PI * 2);
             ctx.fill();
           }
         }
@@ -3999,74 +4205,92 @@ function drawGraph(nowMs) {
       }
     }
 
-    // Smart collision-decluttered relationship pill on active or zoomed edges
+    // Queue candidate relationship pill for Layer 4 (after all node orbs & node captions!)
     const screenDist = dist * camZoom;
-    if (activeEdge || (!isDimmed && camZoom >= 0.92 && screenDist >= 115)) {
-      const midX = 0.25 * p0.x + 0.5 * ctrlX + 0.25 * p3.x;
-      const midY = 0.25 * p0.y + 0.5 * ctrlY + 0.25 * p3.y;
-      ctx.font = '600 9px "JetBrains Mono", ui-monospace, monospace';
-      const tw = ctx.measureText(e.type).width;
-      const bw = tw + 10;
-      const bh = 14;
-      const bx = midX - bw / 2;
-      const by = midY - bh / 2;
-      let collides = false;
-      if (!activeEdge) {
-        for (const pb of placedBoxes) {
-          if (bx < pb.x + pb.w + 3 && bx + bw + 3 > pb.x && by < pb.y + pb.h + 3 && by + bh + 3 > pb.y) {
-            collides = true;
-            break;
-          }
-        }
-      }
-      if (!collides) {
-        placedBoxes.push({ x: bx, y: by, w: bw, h: bh });
-        roundRectPath(ctx, bx, by, bw, bh, 7);
-        ctx.fillStyle = darkStage ? 'rgba(13, 21, 38, 0.92)' : 'rgba(255, 255, 255, 0.94)';
-        ctx.fill();
-        ctx.lineWidth = 1;
-        ctx.strokeStyle = activeEdge ? colEdgeActive : (darkStage ? 'rgba(148, 163, 184, 0.25)' : 'rgba(15, 25, 48, 0.16)');
-        ctx.stroke();
-        ctx.fillStyle = activeEdge ? (darkStage ? '#93c5fd' : '#1354c4') : (darkStage ? '#94a3b8' : '#475569');
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(e.type, midX, midY + 0.5);
-      }
+    const minEdgeScreenDist = (touchesHover || touchesSelected) ? 64 : activeEdge ? 88 : 135;
+    if ((activeEdge || (!isDimmed && camZoom >= 0.95)) && screenDist >= minEdgeScreenDist) {
+      const midW = {
+        x: 0.25 * p0.x + 0.5 * ctrlX + 0.25 * p3.x,
+        y: 0.25 * p0.y + 0.5 * ctrlY + 0.25 * p3.y,
+      };
+      const midS = toScreen(midW.x, midW.y);
+      edgeLabelCandidates.push({
+        type: e.type,
+        sx: midS.x,
+        sy: midS.y,
+        nx,
+        ny,
+        activeEdge,
+        priority: (touchesHover || touchesSelected) ? 3 : activeEdge ? 2 : 1,
+      });
     }
   }
 
-  // ── 2. Draw Nodes (Constellation Orbs or Studio Architectural Cards) ──
+  // ── 2. Layer 2 (World Space): Draw Node Orbs or Studio Cards in Z-Priority Order ──
   const pulseElapsed = nowMs - pulseStartMs;
   const showPulseWave = pulseElapsed >= 0 && pulseElapsed < 1350 && highlightedNodeIds.size > 0;
+  const useCards = nodeStyle === 'cards' && camZoom >= 0.55;
+  const preparedNodes = [];
 
   for (const node of graphNodes) {
     if (visSet && !visSet.has(node.id)) continue;
 
-    const isSelected = selectedEntity && selectedEntity.kind === 'node' && selectedEntity.data.id === node.id;
+    const isSelected = Boolean(selectedEntity && selectedEntity.kind === 'node' && selectedEntity.data.id === node.id);
     const isHovered = hoveredNodeId === node.id;
     const isAnchor = shiftAnchorNodeId === node.id;
     const inQuery = highlightedNodeIds.has(node.id);
+    const inHoverRing = Boolean(hoverNeighbors && hoverNeighbors.has(node.id));
     const prRank = activeLens === 'pagerank' ? pagerankRankByNode.get(node.id) : null;
     const isTopAuthority = prRank !== null && prRank !== undefined && prRank <= 5;
 
-    const dimmedByQuery = hasQueryHighlight && !inQuery && (!hoverNeighbors || !hoverNeighbors.has(node.id));
-    const dimmedByHover = hoverNeighbors && !hoverNeighbors.has(node.id);
-    const dimmedByFilter = filterMatches && !filterMatches.has(node.id);
+    const dimmedByQuery = hasQueryHighlight && !inQuery && !inHoverRing;
+    const dimmedByHover = Boolean(hoverNeighbors && !inHoverRing);
+    const dimmedByFilter = Boolean(filterMatches && !filterMatches.has(node.id));
     const dimmedByComm =
       activeLens === 'leiden' &&
       focusedCommunityId !== null &&
       communityByNode.get(node.id) !== focusedCommunityId;
     const isDimmed = dimmedByQuery || dimmedByHover || dimmedByFilter || dimmedByComm;
 
-    const col = activeColorForNode(node);
+    let priority = (node.degree || 1) * 1.5 + (pagerankByNode.get(node.id) || 0) * 120;
+    if (isDimmed) priority -= 5000;
+    if (isTopAuthority) priority += 400;
+    if (filterMatches && filterMatches.has(node.id)) priority += 600;
+    if (hasQueryHighlight && inQuery) priority += 900;
+    if (inHoverRing) priority += 1400;
+    if (isAnchor) priority += 1800;
+    if (isSelected) priority += 2400;
+    if (isHovered) priority += 3000;
+
+    preparedNodes.push({
+      node,
+      col: activeColorForNode(node),
+      r: orbRadius(node),
+      isSelected,
+      isHovered,
+      isAnchor,
+      inQuery,
+      inHoverRing,
+      prRank,
+      isTopAuthority,
+      isDimmed,
+      priority,
+    });
+  }
+
+  // Draw dimmed background nodes first, active/hovered/selected nodes on top
+  preparedNodes.sort((a, b) => a.priority - b.priority);
+
+  for (const pn of preparedNodes) {
+    const { node, col, r, isSelected, isHovered, isAnchor, inQuery, prRank, isTopAuthority, isDimmed } = pn;
 
     ctx.save();
-    ctx.globalAlpha = isDimmed ? 0.17 : 1.0;
+    ctx.globalAlpha = isDimmed ? 0.16 : 1.0;
 
-    // Expanding execution radar ring when a Cypher query matches this node!
+    // Expanding execution radar ring when a Cypher query matches this node
     if (showPulseWave && inQuery) {
-      const t = (pulseElapsed / 1350);
-      const waveR = (nodeStyle === 'cards' ? 42 : orbRadius(node)) + t * 34;
+      const t = pulseElapsed / 1350;
+      const waveR = (useCards ? 44 : r) + t * 36;
       ctx.save();
       ctx.globalAlpha = (1 - t) * 0.72;
       ctx.strokeStyle = '#38bdf8';
@@ -4077,7 +4301,7 @@ function drawGraph(nowMs) {
       ctx.restore();
     }
 
-    if (nodeStyle === 'cards' && camZoom >= 0.34) {
+    if (useCards) {
       const x = node.x - CARD_W / 2;
       const y = node.y - CARD_H / 2;
 
@@ -4094,7 +4318,7 @@ function drawGraph(nowMs) {
       ctx.fillStyle = darkStage ? '#111b30' : '#ffffff';
       ctx.fill();
       ctx.lineWidth = isSelected || isHovered ? 1.8 : 1.1;
-      ctx.strokeStyle = isSelected || isHovered ? col : (darkStage ? 'rgba(148, 163, 184, 0.25)' : 'rgba(15, 25, 48, 0.16)');
+      ctx.strokeStyle = isSelected || isHovered ? col : (darkStage ? 'rgba(148, 163, 184, 0.28)' : 'rgba(15, 25, 48, 0.18)');
       ctx.stroke();
 
       // Left accent bar
@@ -4130,9 +4354,7 @@ function drawGraph(nowMs) {
       const subCap = node.subtitle.length > 23 ? node.subtitle.slice(0, 21) + '…' : node.subtitle;
       ctx.fillText(subCap, x + 11, y + 43);
     } else {
-      // Constellation Orb Mode
-      const r = orbRadius(node);
-
+      // Constellation Orb
       if ((hasQueryHighlight && inQuery) || isSelected || isHovered || isAnchor || isTopAuthority) {
         ctx.beginPath();
         ctx.arc(node.x, node.y, r + 5.5, 0, Math.PI * 2);
@@ -4141,7 +4363,7 @@ function drawGraph(nowMs) {
           : 'rgba(56, 189, 248, 0.22)';
         ctx.fill();
         ctx.strokeStyle = isAnchor ? '#f43f5e' : isTopAuthority && !isSelected ? '#f59e0b' : '#38bdf8';
-        ctx.lineWidth = 1.7;
+        ctx.lineWidth = 1.7 / Math.max(0.65, Math.min(1.15, camZoom));
         ctx.stroke();
       }
 
@@ -4149,89 +4371,251 @@ function drawGraph(nowMs) {
       ctx.arc(node.x, node.y, r, 0, Math.PI * 2);
       ctx.fillStyle = col;
       ctx.fill();
-      ctx.lineWidth = isSelected ? 2.6 : 1.7;
+      ctx.lineWidth = (isSelected ? 2.6 : 1.7) / Math.max(0.65, Math.min(1.15, camZoom));
       ctx.strokeStyle = darkStage ? '#0b1220' : '#ffffff';
       ctx.stroke();
 
-      // Crisp monogram inside orb
-      const initials = node.caption
-        .replace(/[^A-Za-z0-9 ]/g, '')
-        .split(/\s+/)
-        .filter(Boolean)
-        .slice(0, 2)
-        .map((w) => w[0])
-        .join('')
-        .toUpperCase() || 'N';
-      ctx.fillStyle = '#ffffff';
-      ctx.font = `700 ${Math.max(8.5, Math.min(11, r * 0.62)).toFixed(1)}px "Plus Jakarta Sans", sans-serif`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(initials, node.x, node.y + 0.5);
-
-      if (isTopAuthority) {
-        const starTxt = `★${prRank}`;
-        ctx.font = '800 8.5px "JetBrains Mono", monospace';
-        const sw = ctx.measureText(starTxt).width + 7;
-        const bx = node.x + r * 0.72 - sw / 2;
-        const by = node.y - r * 0.9 - 6;
-        roundRectPath(ctx, bx, by, sw, 13, 6.5);
-        ctx.fillStyle = '#3b280c';
-        ctx.fill();
-        ctx.strokeStyle = '#f59e0b';
-        ctx.lineWidth = 1;
-        ctx.stroke();
-        ctx.fillStyle = '#fde68a';
-        ctx.fillText(starTxt, bx + sw / 2, by + 6.8);
-      }
-
-      // Smart collision-aware LOD caption pills:
-      // Priority nodes (matched, selected, hovered, top hubs, top PageRank) always attempt label;
-      // dense background nodes reveal labels smoothly as you zoom in!
-      const isPriority =
-        isSelected ||
-        isHovered ||
-        isTopAuthority ||
-        (hasQueryHighlight && inQuery) ||
-        (hoverNeighbors && hoverNeighbors.has(node.id)) ||
-        node.degree >= 6;
-
-      if (!isDimmed && (isPriority || camZoom >= 0.62)) {
-        const label = node.caption.length > 24 ? node.caption.slice(0, 22) + '…' : node.caption;
-        ctx.font = '600 10.5px "Plus Jakarta Sans", sans-serif';
-        const tw = ctx.measureText(label).width;
-        const bw = tw + 11;
-        const bh = 16.5;
-        const bx = node.x - bw / 2;
-        const by = node.y + r + 4;
-
-        let collides = false;
-        if (!isSelected && !isHovered && !(hasQueryHighlight && inQuery)) {
-          for (const pb of placedBoxes) {
-            if (bx < pb.x + pb.w + 2 && bx + bw + 2 > pb.x && by < pb.y + pb.h + 2 && by + bh + 2 > pb.y) {
-              collides = true;
-              break;
-            }
-          }
-        }
-        if (!collides) {
-          placedBoxes.push({ x: bx, y: by, w: bw, h: bh });
-          roundRectPath(ctx, bx, by, bw, bh, 5.5);
-          ctx.fillStyle = darkStage ? 'rgba(13, 21, 38, 0.88)' : 'rgba(255, 255, 255, 0.93)';
-          ctx.fill();
-          ctx.lineWidth = 1;
-          ctx.strokeStyle = (hasQueryHighlight && inQuery)
-            ? '#38bdf8'
-            : (darkStage ? 'rgba(148, 163, 184, 0.22)' : 'rgba(15, 25, 48, 0.14)');
-          ctx.stroke();
-          ctx.fillStyle = darkStage ? '#e6eefc' : '#0f172a';
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(label, node.x, by + bh / 2 + 0.3);
-        }
+      // Only draw monogram initials when screen radius is >= 8.5 CSS px so zoomed-out orbs stay crisp
+      const screenR = r * camZoom;
+      if (screenR >= 8.5) {
+        const initials = node.caption
+          .replace(/[^A-Za-z0-9 ]/g, '')
+          .split(/\s+/)
+          .filter(Boolean)
+          .slice(0, 2)
+          .map((w) => w[0])
+          .join('')
+          .toUpperCase() || 'N';
+        ctx.fillStyle = '#ffffff';
+        ctx.font = `700 ${Math.max(8.5, Math.min(11, r * 0.60)).toFixed(1)}px "Plus Jakarta Sans", sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(initials, node.x, node.y + 0.5);
       }
     }
 
     ctx.restore();
+  }
+
+  // ── 3. Layer 3 & 4 (Screen Space!): Crisp Always-Readable Typography & 4-Slot Obstacle Avoidance ──
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  const occupiedRects = [];
+  const collidesScreen = (x, y, w, h, pad = 5, selfOrbId = null) => {
+    for (let i = 0; i < occupiedRects.length; i++) {
+      const b = occupiedRects[i];
+      if (selfOrbId !== null && b.orbOwnerId === selfOrbId) continue;
+      if (x < b.x + b.w + pad && x + w + pad > b.x && y < b.y + b.h + pad && y + h + pad > b.y) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  if (!useCards) {
+    // Pre-register every visible non-dimmed orb's screen-space footprint so NO label ever paints over another orb!
+    for (const pn of preparedNodes) {
+      const sp = toScreen(pn.node.x, pn.node.y);
+      pn.sx = sp.x;
+      pn.sy = sp.y;
+      pn.sr = Math.max(4.5, pn.r * camZoom);
+      if (sp.x < -60 || sp.x > cw + 60 || sp.y < -60 || sp.y > ch + 60) {
+        pn.offscreen = true;
+        continue;
+      }
+      if (!pn.isDimmed || pn.sr >= 9) {
+        const orbPad = pn.isDimmed ? 1 : 3;
+        occupiedRects.push({
+          x: sp.x - pn.sr - orbPad,
+          y: sp.y - pn.sr - orbPad,
+          w: (pn.sr + orbPad) * 2,
+          h: (pn.sr + orbPad) * 2,
+          orbOwnerId: pn.node.id,
+        });
+      }
+    }
+
+    // PageRank star badges in crisp screen space
+    for (const pn of preparedNodes) {
+      if (pn.offscreen || pn.isDimmed || !pn.isTopAuthority) continue;
+      const starTxt = `★${pn.prRank}`;
+      ctx.font = '800 9.5px "JetBrains Mono", monospace';
+      const sw = ctx.measureText(starTxt).width + 8;
+      const bx = pn.sx + pn.sr * 0.72 - sw / 2;
+      const by = pn.sy - pn.sr * 0.88 - 8;
+      roundRectPath(ctx, bx, by, sw, 14, 7);
+      ctx.fillStyle = '#3b280c';
+      ctx.fill();
+      ctx.strokeStyle = '#f59e0b';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.fillStyle = '#fde68a';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(starTxt, bx + sw / 2, by + 7.4);
+      occupiedRects.push({ x: bx, y: by, w: sw, h: 14 });
+    }
+
+    // Sort label candidates from highest priority (hovered/selected/matched/hubs) to lowest
+    const labelCandidates = preparedNodes
+      .filter((pn) => !pn.isDimmed && !pn.offscreen)
+      .sort((a, b) => b.priority - a.priority);
+
+    const hudTopSafe = 54;
+    const hudBottomSafe = ch - 42;
+
+    for (const pn of labelCandidates) {
+      const { node, col, sx, sy, sr, isSelected, isHovered, isAnchor, inQuery, inHoverRing, isTopAuthority } = pn;
+      const isSpotlight = isSelected || isHovered || isAnchor || (hasQueryHighlight && inQuery) || inHoverRing || isTopAuthority;
+
+      // At wide overview zoom (< 0.42), avoid trying low-degree leaf nodes unless spotlighted
+      if (!isSpotlight && camZoom < 0.42 && (node.degree || 1) < 3 && graphNodes.length > 45) {
+        continue;
+      }
+
+      const maxChars = isSelected || isHovered ? 34 : 24;
+      const label = node.caption.length > maxChars ? node.caption.slice(0, maxChars - 1) + '…' : node.caption;
+      const fontPx = isSelected || isHovered ? 12 : isSpotlight ? 11.5 : 11;
+      const fontWeight = isSelected || isHovered || (hasQueryHighlight && inQuery) ? 700 : 600;
+      ctx.font = `${fontWeight} ${fontPx}px "Plus Jakarta Sans", -apple-system, sans-serif`;
+
+      const tw = ctx.measureText(label).width;
+      const bw = Math.ceil(tw + 14);
+      const bh = isSelected || isHovered ? 21 : 19;
+      const gap = 6;
+
+      // Try 4 candidate positions around the orb: Below -> Above -> Right -> Left
+      const slots = [
+        { pos: 'bottom', x: sx - bw / 2, y: sy + sr + gap },
+        { pos: 'top', x: sx - bw / 2, y: sy - sr - bh - gap },
+        { pos: 'right', x: sx + sr + gap + 2, y: sy - bh / 2 },
+        { pos: 'left', x: sx - sr - bw - gap - 2, y: sy - bh / 2 },
+      ];
+
+      let chosen = null;
+      for (const slot of slots) {
+        const inViewport =
+          slot.x >= 6 &&
+          slot.x + bw <= cw - 6 &&
+          slot.y >= hudTopSafe &&
+          slot.y + bh <= hudBottomSafe;
+        if (!inViewport && !(isSelected || isHovered)) continue;
+        if (!collidesScreen(slot.x, slot.y, bw, bh, 5, node.id)) {
+          chosen = slot;
+          break;
+        }
+      }
+
+      // Only the single actively hovered or selected node overrides tight packing so cursor target always reads
+      if (!chosen && (isHovered || isSelected)) {
+        chosen = sy + sr + gap + bh <= hudBottomSafe ? slots[0] : slots[1];
+      }
+      if (!chosen) continue;
+
+      occupiedRects.push({ x: chosen.x, y: chosen.y, w: bw, h: bh });
+
+      // Subtle leader tick connecting side/top pills to their orb so ownership is unmistakable
+      ctx.save();
+      ctx.strokeStyle = (hasQueryHighlight && inQuery) || isSelected || isHovered
+        ? '#38bdf8'
+        : (darkStage ? 'rgba(148, 163, 184, 0.42)' : 'rgba(71, 85, 105, 0.38)');
+      ctx.lineWidth = 1.15;
+      ctx.beginPath();
+      if (chosen.pos === 'bottom') {
+        ctx.moveTo(sx, sy + sr + 1.5);
+        ctx.lineTo(sx, chosen.y);
+      } else if (chosen.pos === 'top') {
+        ctx.moveTo(sx, sy - sr - 1.5);
+        ctx.lineTo(sx, chosen.y + bh);
+      } else if (chosen.pos === 'right') {
+        ctx.moveTo(sx + sr + 1.5, sy);
+        ctx.lineTo(chosen.x, sy);
+      } else {
+        ctx.moveTo(sx - sr - 1.5, sy);
+        ctx.lineTo(chosen.x + bw, sy);
+      }
+      ctx.stroke();
+
+      // High-contrast opaque caption pill
+      if (isHovered || isSelected || (hasQueryHighlight && inQuery)) {
+        ctx.shadowColor = darkStage ? 'rgba(0, 0, 0, 0.55)' : 'rgba(15, 23, 42, 0.16)';
+        ctx.shadowBlur = 10;
+        ctx.shadowOffsetY = 2;
+      }
+      roundRectPath(ctx, chosen.x, chosen.y, bw, bh, 6);
+      ctx.fillStyle = isHovered || isSelected
+        ? (darkStage ? 'rgba(15, 25, 46, 0.98)' : 'rgba(255, 255, 255, 0.99)')
+        : (darkStage ? 'rgba(10, 17, 32, 0.93)' : 'rgba(255, 255, 255, 0.95)');
+      ctx.fill();
+
+      ctx.shadowColor = 'transparent';
+      ctx.shadowBlur = 0;
+      ctx.shadowOffsetY = 0;
+      ctx.lineWidth = isHovered || isSelected || (hasQueryHighlight && inQuery) ? 1.35 : 1;
+      ctx.strokeStyle = isSelected || isHovered
+        ? col
+        : (hasQueryHighlight && inQuery)
+          ? '#38bdf8'
+          : (darkStage ? 'rgba(148, 163, 184, 0.28)' : 'rgba(15, 25, 48, 0.18)');
+      ctx.stroke();
+
+      ctx.fillStyle = darkStage ? '#f1f5f9' : '#0c1220';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, chosen.x + bw / 2, chosen.y + bh / 2 + 0.4);
+      ctx.restore();
+    }
+  } else {
+    // Register visible card rectangles so edge relationship pills never overlap cards
+    const cardWpx = CARD_W * camZoom;
+    const cardHpx = CARD_H * camZoom;
+    for (const pn of preparedNodes) {
+      if (pn.isDimmed) continue;
+      const sp = toScreen(pn.node.x, pn.node.y);
+      occupiedRects.push({
+        x: sp.x - cardWpx / 2 - 2,
+        y: sp.y - cardHpx / 2 - 2,
+        w: cardWpx + 4,
+        h: cardHpx + 4,
+      });
+    }
+  }
+
+  // ── 4. Layer 4 (Screen Space): Decluttered Relationship Type Pills ──
+  edgeLabelCandidates.sort((a, b) => b.priority - a.priority);
+  ctx.font = '600 9.5px "JetBrains Mono", ui-monospace, monospace';
+  for (const ec of edgeLabelCandidates) {
+    if (ec.sx < 20 || ec.sx > cw - 20 || ec.sy < 56 || ec.sy > ch - 44) continue;
+    const tw = ctx.measureText(ec.type).width;
+    const bw = Math.ceil(tw + 12);
+    const bh = 16;
+
+    // Try exact curve midpoint, then perpendicular normal offsets (+14px / -14px)
+    const offsets = [0, 14, -14];
+    let placed = null;
+    for (const off of offsets) {
+      const cxMid = ec.sx + ec.nx * off;
+      const cyMid = ec.sy + ec.ny * off;
+      const bx = cxMid - bw / 2;
+      const by = cyMid - bh / 2;
+      if (!collidesScreen(bx, by, bw, bh, 4)) {
+        placed = { bx, by, cxMid, cyMid };
+        break;
+      }
+    }
+    if (!placed) continue;
+
+    occupiedRects.push({ x: placed.bx, y: placed.by, w: bw, h: bh });
+    roundRectPath(ctx, placed.bx, placed.by, bw, bh, 8);
+    ctx.fillStyle = darkStage ? 'rgba(11, 19, 35, 0.94)' : 'rgba(255, 255, 255, 0.96)';
+    ctx.fill();
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = ec.activeEdge ? colEdgeActive : (darkStage ? 'rgba(148, 163, 184, 0.26)' : 'rgba(15, 25, 48, 0.16)');
+    ctx.stroke();
+    ctx.fillStyle = ec.activeEdge ? (darkStage ? '#93c5fd' : '#1354c4') : (darkStage ? '#94a3b8' : '#475569');
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(ec.type, placed.cxMid, placed.cyMid + 0.4);
   }
 
   ctx.restore();
@@ -4312,7 +4696,7 @@ function pickNodeAt(sx, sy) {
   for (let i = graphNodes.length - 1; i >= 0; i--) {
     const n = graphNodes[i];
     if (visSet && !visSet.has(n.id)) continue;
-    if (nodeStyle === 'cards' && camZoom >= 0.34) {
+    if (nodeStyle === 'cards' && camZoom >= 0.55) {
       if (Math.abs(world.x - n.x) <= CARD_W / 2 && Math.abs(world.y - n.y) <= CARD_H / 2) {
         return n;
       }
@@ -4441,7 +4825,7 @@ elCanvas.addEventListener(
     const sy = ev.clientY - rect.top;
     const before = screenToWorld(sx, sy);
     const factor = ev.deltaY < 0 ? 1.11 : 0.90;
-    camZoom = Math.min(2.8, Math.max(0.22, camZoom * factor));
+    camZoom = Math.min(2.8, Math.max(0.16, camZoom * factor));
     const after = screenToWorld(sx, sy);
     camX += before.x - after.x;
     camY += before.y - after.y;
@@ -4520,7 +4904,13 @@ document.querySelectorAll('#style-group .seg-btn').forEach((btn) => {
     document.querySelectorAll('#style-group .seg-btn').forEach((b) => {
       b.classList.toggle('active', b.dataset.style === nodeStyle);
     });
-    simAlpha = Math.max(simAlpha, 0.55);
+    simAlpha = 0.85;
+    for (let tick = 0; tick < 80; tick++) {
+      stepPhysics(0.982);
+    }
+    simAlpha = 0.24;
+    const vis = visibleNodeSet();
+    fitCameraToNodes(vis ? [...vis] : null, true);
   });
 });
 
@@ -4745,7 +5135,9 @@ document.getElementById('file-import').addEventListener('change', async (ev) => 
     elStatusDot.classList.add('ready');
     elStatusText.textContent = `WASM + SIMD128 · v${engine.version()} · ${bootMs} ms boot`;
 
-    loadPreset('westeros', { quietBoot: true });
+    const requestedDataset = new URLSearchParams(window.location.search).get('dataset');
+    const initialPreset = requestedDataset && PRESETS[requestedDataset] ? requestedDataset : 'westeros';
+    await loadPreset(initialPreset, { quietBoot: true });
 
     // Surface "Restore Saved" non-destructively if user previously saved a browser snapshot
     loadSnapshotFromBrowser('playground_v2_snapshot')
@@ -4765,5 +5157,6 @@ document.getElementById('file-import').addEventListener('change', async (ev) => 
   }
 })();
 </script>
+<script type="module" src="./assets/doc-search.js"></script>
 </body>
 </html>

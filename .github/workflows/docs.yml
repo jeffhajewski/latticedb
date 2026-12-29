@@ -26,6 +26,14 @@ jobs:
           # last-modified date per page for the sitemap.
           fetch-depth: 0
 
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+
+      - name: Build LatticeDB WebAssembly Search Engine
+        run: zig build wasm
+
       - name: Install mdBook
         run: |
           MDBOOK_VERSION="0.4.40"
@@ -35,6 +43,9 @@ jobs:
       - name: Build book
         working-directory: book
         run: mdbook build
+
+      - name: Compile LatticeDB WASM documentation search graph
+        run: node scripts/build_docs_ltdb.mjs
 
       - name: Post-process for search engines
         run: |

@@ -294,6 +294,13 @@ pub const EncryptedFile = struct {
         };
     }
 
+    pub fn fromFile(f: File) ?*Self {
+        if (f.vtable == &file_vtable) {
+            return @ptrCast(@alignCast(f.ptr));
+        }
+        return null;
+    }
+
     const file_vtable = File.VTable{
         .read = fileRead,
         .write = fileWrite,

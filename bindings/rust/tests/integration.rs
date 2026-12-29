@@ -2,14 +2,15 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use latticedb::{
     embedding, params, run_cli, version, ContextOptions, Database, EdgeSpec, EntityMatchKind,
-    ErrorCode, IndexOptions, LatticeError, NodeSpec, OpenOptions, QueryStage, ResolveOptions,
-    Value, VectorMetric,
+    ErrorCode, ForgetClosureOptions, ForgetMode, FtsHit, IndexOptions, LatticeError, NodeSpec,
+    OpenOptions, QueryStage, ResolveOptions, TemporalEdgeOptions, Value, VectorHit, VectorMetric,
 };
 
 fn unique_temp_dir(prefix: &str) -> PathBuf {
@@ -501,4 +502,656 @@ fn direct_search_temporal_as_of_backup_and_local_embed_probe() {
     drop(backup_db);
     drop(db);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn encrypted_vaults_env_and_backup() {
+    // Subprocess entry point verifying transparent `LATTICE_ENCRYPTION_KEY` env fallback
+    // without mutating process-wide environment variables in the parallel test runner.
+    if let Ok(env_vault_path) = std::env::var("LATTICE_RUST_TEST_ENV_VAULT_PATH") {
+        // `:memory:` databases must ignore `LATTICE_ENCRYPTION_KEY` when no explicit key is set.
+        let mem = Database::in_memory().unwrap();
+        mem.write(|tx| {
+            tx.create_node(Some("Transient"))?;
+            Ok(())
+        })
+        .unwrap();
+
+        let db = Database::open(&env_vault_path, OpenOptions::create()).unwrap();
+        db.write(|tx| {
+            let id = tx.create_node(Some("EnvVaultItem"))?;
+            tx.set_property(id, "secret", "ENV_KEY_CONFIDENTIAL_PAYLOAD_9912")?;
+            Ok(())
+        })
+        .unwrap();
+        db.close().unwrap();
+
+        let reopened = Database::open(&env_vault_path, OpenOptions::default()).unwrap();
+        let rows = reopened
+            .query("MATCH (n:EnvVaultItem) RETURN n.secret AS secret", ())
+            .unwrap();
+        assert_eq!(rows.rows.len(), 1);
+        assert_eq!(
+            rows.rows[0]["secret"].as_str(),
+            Some("ENV_KEY_CONFIDENTIAL_PAYLOAD_9912")
+        );
+        reopened.close().unwrap();
+        return;
+    }
+
+    let dir = unique_temp_dir("encrypted_vault");
+    let vault_path = dir.join("vault.ltdb");
+    let backup_path = dir.join("vault_backup.ltdb");
+    let env_vault_path = dir.join("env_vault.ltdb");
+    let key = b"xchacha20-poly1305-rust-vault-secret-0.24";
+    let secret_payload = "TOP_SECRET_RUST_VAULT_PAYLOAD_7741";
+
+    let vec = embedding::hash_embed("encrypted vector search payload", 32).unwrap();
+
+    {
+        let db = Database::open(
+            &vault_path,
+            OpenOptions::create()
+                .enable_vectors(32)
+                .encryption_key(key.as_slice()),
+        )
+        .unwrap();
+        db.create_node_fts_index("SecretNote", "body").unwrap();
+
+        db.write(|tx| {
+            let id = tx.create_node(Some("SecretNote"))?;
+            tx.set_property(id, "body", secret_payload)?;
+            tx.set_vector(id, "embedding", &vec)?;
+            Ok(())
+        })
+        .unwrap();
+
+        let bstats = db.backup(&backup_path).unwrap();
+        assert!(bstats.bytes_copied >= 4096);
+        db.close().unwrap();
+    }
+
+    // Both primary vault and online backup must bear the `LENC` header and contain zero plaintext.
+    for path in [&vault_path, &backup_path] {
+        let raw = fs::read(path).unwrap();
+        assert_eq!(&raw[0..4], b"LENC");
+        assert!(
+            !raw.windows(secret_payload.len())
+                .any(|w| w == secret_payload.as_bytes()),
+            "plaintext leaked in {:?}",
+            path
+        );
+    }
+
+    // Opening without key, with wrong key, or with empty key must fail cleanly.
+    let no_key_err = Database::open(&vault_path, OpenOptions::default())
+        .err()
+        .unwrap();
+    assert_eq!(no_key_err.code, ErrorCode::Corruption);
+
+    let wrong_key_err = Database::open(
+        &vault_path,
+        OpenOptions::default().encryption_key("wrong-passphrase"),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(wrong_key_err.code, ErrorCode::Corruption);
+
+    let empty_key_err = Database::open(
+        &vault_path,
+        OpenOptions::default().encryption_key(Vec::<u8>::new()),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(empty_key_err.code, ErrorCode::InvalidArg);
+
+    let wrong_backup_err = Database::open(
+        &backup_path,
+        OpenOptions::default()
+            .read_only(true)
+            .encryption_key("wrong-passphrase"),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(wrong_backup_err.code, ErrorCode::Corruption);
+
+    // Reopening both primary vault and encrypted backup with the right key restores graph, FTS & HNSW.
+    for path in [&vault_path, &backup_path] {
+        let reopened = Database::open(
+            path,
+            OpenOptions::default()
+                .read_only(true)
+                .encryption_key(key.as_slice()),
+        )
+        .unwrap();
+        let res = reopened
+            .query("MATCH (n:SecretNote) RETURN n.body AS body", ())
+            .unwrap();
+        assert_eq!(res.rows.len(), 1);
+        assert_eq!(res.rows[0]["body"].as_str(), Some(secret_payload));
+
+        let fts_hits = reopened
+            .fts_search("SecretNote", "body", secret_payload, 5)
+            .unwrap();
+        assert_eq!(fts_hits.len(), 1);
+
+        let vec_hits = reopened.vector_search(&vec, 5, 64).unwrap();
+        assert_eq!(vec_hits.len(), 1);
+        reopened.close().unwrap();
+    }
+
+    // Verify `LATTICE_ENCRYPTION_KEY` environment fallback in an isolated child process.
+    let child_out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "encrypted_vaults_env_and_backup", "--nocapture"])
+        .env("LATTICE_RUST_TEST_ENV_VAULT_PATH", &env_vault_path)
+        .env("LATTICE_ENCRYPTION_KEY", "env-fallback-passphrase-2026")
+        .output()
+        .unwrap();
+    assert!(
+        child_out.status.success(),
+        "env fallback child failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&child_out.stdout),
+        String::from_utf8_lossy(&child_out.stderr)
+    );
+
+    let env_raw = fs::read(&env_vault_path).unwrap();
+    assert_eq!(&env_raw[0..4], b"LENC");
+    assert_eq!(
+        Database::open(&env_vault_path, OpenOptions::default())
+            .err()
+            .unwrap()
+            .code,
+        ErrorCode::Corruption
+    );
+    let env_reopened = Database::open(
+        &env_vault_path,
+        OpenOptions::default().encryption_key("env-fallback-passphrase-2026"),
+    )
+    .unwrap();
+    let env_rows = env_reopened
+        .query("MATCH (n:EnvVaultItem) RETURN n.secret AS secret", ())
+        .unwrap();
+    assert_eq!(
+        env_rows.rows[0]["secret"].as_str(),
+        Some("ENV_KEY_CONFIDENTIAL_PAYLOAD_9912")
+    );
+    env_reopened.close().unwrap();
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn upsert_by_key_has_vector_temporal_edges_and_forget_closure() {
+    let db = Database::in_memory_with(OpenOptions::create().enable_vectors(32)).unwrap();
+    db.create_node_fts_index("Chunk", "body").unwrap();
+    db.create_node_fts_index("Claim", "body").unwrap();
+    db.create_node_vector_index("Account", "profile_vec", 16, VectorMetric::Cosine, 0, 0)
+        .unwrap();
+
+    // 1. `upsert_node_by_key` refuses to degrade to O(N) scan without a declared PropertyIndex.
+    let missing_idx_err = db
+        .write(|tx| {
+            tx.upsert_node_by_key(
+                "Account",
+                "ext_id",
+                "acct-1",
+                &[("name", Value::from("Acme"))],
+            )
+        })
+        .unwrap_err();
+    assert_eq!(missing_idx_err.code, ErrorCode::Unsupported);
+
+    db.create_node_property_index("Account", "ext_id").unwrap();
+
+    let v32 = embedding::hash_embed("acme enterprise account embedding", 32).unwrap();
+    let v16 = embedding::hash_embed("acme scoped profile vector", 16).unwrap();
+
+    let acct_id = db
+        .write(|tx| {
+            let first = tx.upsert_node_by_key(
+                "Account",
+                "ext_id",
+                "acct-1",
+                &[
+                    ("name", Value::from("Acme Corp")),
+                    ("tier", Value::from(1i64)),
+                ],
+            )?;
+            assert!(first.created);
+
+            let second = tx.upsert_node_by_key(
+                "Account",
+                "ext_id",
+                "acct-1",
+                &[
+                    ("name", Value::from("Acme Global")),
+                    ("tier", Value::from(2i64)),
+                ],
+            )?;
+            assert!(!second.created);
+            assert_eq!(second.node_id, first.node_id);
+            assert_eq!(
+                tx.get_property(first.node_id, "name")?.unwrap().as_str(),
+                Some("Acme Global")
+            );
+            assert_eq!(
+                tx.get_property(first.node_id, "tier")?.unwrap().as_int(),
+                Some(2)
+            );
+
+            // 2. O(1) `has_vector` existence probes (global default + scoped index).
+            assert!(!tx.has_vector(first.node_id, None)?);
+            assert!(!tx.has_vector(first.node_id, Some("profile_vec"))?);
+
+            tx.set_vector(first.node_id, "embedding", &v32)?;
+            assert!(tx.has_vector(first.node_id, None)?);
+            assert!(tx.has_vector(first.node_id, Some("embedding"))?);
+            assert!(!tx.has_vector(first.node_id, Some("profile_vec"))?);
+
+            tx.set_vector(first.node_id, "profile_vec", &v16)?;
+            assert!(tx.has_vector(first.node_id, Some("profile_vec"))?);
+            Ok(first.node_id)
+        })
+        .unwrap();
+
+    db.read(|tx| {
+        assert!(tx.has_vector(acct_id, None)?);
+        assert!(tx.has_vector(acct_id, Some("profile_vec"))?);
+        assert_eq!(
+            tx.has_vector(999_999, None).unwrap_err().code,
+            ErrorCode::NotFound
+        );
+        Ok(())
+    })
+    .unwrap();
+
+    // 3. `assert_temporal_edge` + Cypher `AS OF` time-travel queries.
+    db.write(|tx| {
+        let nodes = tx.batch_insert_nodes(&[
+            NodeSpec::with_label("Engineer").prop("name", "Maya"),
+            NodeSpec::with_label("Team").prop("name", "Storage"),
+            NodeSpec::with_label("Team").prop("name", "Query"),
+        ])?;
+        let (maya, storage, query_team) = (nodes[0], nodes[1], nodes[2]);
+
+        let e1 = tx.assert_temporal_edge(
+            &TemporalEdgeOptions::new(maya, storage, "ASSIGNED_TO", 1_000).prop("role", "IC"),
+        )?;
+        assert_eq!(e1.superseded_count, 0);
+
+        // Coalesce active edge to the same target in place.
+        let e1_coalesced = tx.assert_temporal_edge(
+            &TemporalEdgeOptions::new(maya, storage, "ASSIGNED_TO", 1_200)
+                .prop("role", "Staff Lead"),
+        )?;
+        assert_eq!(e1_coalesced.edge_id, e1.edge_id);
+        assert_eq!(e1_coalesced.superseded_count, 0);
+
+        // Supersede active edge when switching to a new target at t = 2_000.
+        let e2 = tx.assert_temporal_edge(
+            &TemporalEdgeOptions::new(maya, query_team, "ASSIGNED_TO", 2_000)
+                .prop("role", "Principal"),
+        )?;
+        assert_ne!(e2.edge_id, e1.edge_id);
+        assert_eq!(e2.superseded_count, 1);
+        assert_eq!(
+            tx.get_edge_property(e1.edge_id, "valid_to")?
+                .unwrap()
+                .as_int(),
+            Some(2_000)
+        );
+        Ok(())
+    })
+    .unwrap();
+
+    let as_of_1500 = db
+        .query(
+            "MATCH (:Engineer {name: 'Maya'})-[r:ASSIGNED_TO]->(t:Team) AS OF 1500
+             RETURN t.name AS team, r.role AS role",
+            (),
+        )
+        .unwrap();
+    assert_eq!(as_of_1500.rows.len(), 1);
+    assert_eq!(as_of_1500.rows[0]["team"].as_str(), Some("Storage"));
+    assert_eq!(as_of_1500.rows[0]["role"].as_str(), Some("Staff Lead"));
+
+    let as_of_2500 = db
+        .query(
+            "MATCH (:Engineer {name: 'Maya'})-[r:ASSIGNED_TO]->(t:Team) AS OF 2500
+             RETURN t.name AS team, r.role AS role",
+            (),
+        )
+        .unwrap();
+    assert_eq!(as_of_2500.rows.len(), 1);
+    assert_eq!(as_of_2500.rows[0]["team"].as_str(), Some("Query"));
+    assert_eq!(as_of_2500.rows[0]["role"].as_str(), Some("Principal"));
+
+    // 4. `forget_closure`: `ForgetMode::Tombstone` (default) & `ForgetMode::HardDelete`.
+    let (doc1, chunk1, claim1, summary1, keeper) = db
+        .write(|tx| {
+            let ids = tx.batch_insert_nodes(&[
+                NodeSpec::with_label("Document")
+                    .label("Active")
+                    .prop("external_id", "doc-gdpr-1")
+                    .prop("title", "Customer Record"),
+                NodeSpec::with_label("Chunk")
+                    .label("Active")
+                    .prop("external_id", "chunk-gdpr-1")
+                    .prop("body", "erasable biometric passport phrase"),
+                NodeSpec::with_label("Claim")
+                    .label("Active")
+                    .prop("external_id", "claim-gdpr-1")
+                    .prop("body", "derived passport verification claim"),
+                NodeSpec::with_label("Summary")
+                    .label("Active")
+                    .prop("external_id", "sum-gdpr-1")
+                    .prop("text", "compiled customer summary"),
+                NodeSpec::with_label("Chunk")
+                    .label("Active")
+                    .prop("external_id", "chunk-keep")
+                    .prop("body", "retained public architecture overview"),
+            ])?;
+            tx.set_vector(ids[1], "embedding", &v32)?;
+            tx.set_vector(ids[4], "embedding", &v32)?;
+            tx.batch_insert_edges(&[
+                EdgeSpec::new(ids[0], ids[1], "HAS_CHUNK"),
+                EdgeSpec::new(ids[2], ids[1], "EVIDENCED_BY"),
+                EdgeSpec::new(ids[3], ids[2], "DERIVED_FROM"),
+            ])?;
+
+            let stats = tx.forget_closure(
+                &[ids[0]],
+                &ForgetClosureOptions::default()
+                    .preserve_property("external_id")
+                    .remove_labels(["Active"])
+                    .timestamp_ms(9_500),
+            )?;
+            assert_eq!(stats.roots_processed, 1);
+            assert_eq!(stats.derived_affected, 3);
+            Ok((ids[0], ids[1], ids[2], ids[3], ids[4]))
+        })
+        .unwrap();
+
+    // Tombstone preserves topology + `external_id`, sets `deleted` / `deleted_at`, and scrubs vectors & FTS.
+    db.read(|tx| {
+        for nid in [doc1, chunk1, claim1, summary1] {
+            assert!(tx.node_exists(nid)?);
+            assert_eq!(
+                tx.get_property(nid, "deleted")?.unwrap().as_bool(),
+                Some(true)
+            );
+            assert_eq!(
+                tx.get_property(nid, "deleted_at")?.unwrap().as_int(),
+                Some(9_500)
+            );
+            assert!(tx.get_property(nid, "external_id")?.is_some());
+            assert!(tx.get_property(nid, "body")?.is_none());
+            assert!(!tx.get_labels(nid)?.contains(&"Active".to_owned()));
+            assert!(!tx.has_vector(nid, None)?);
+        }
+        assert!(tx.has_vector(keeper, None)?);
+        Ok(())
+    })
+    .unwrap();
+    assert!(db
+        .fts_search("Chunk", "body", "passport", 5)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        db.fts_search("Chunk", "body", "architecture", 5)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // `ForgetMode::HardDelete` detach-deletes the entire transitive provenance closure.
+    db.write(|tx| {
+        let ids = tx.batch_insert_nodes(&[
+            NodeSpec::with_label("Document").prop("title", "Ephemeral Session"),
+            NodeSpec::with_label("Chunk").prop("body", "ephemeral transcript chunk"),
+            NodeSpec::with_label("Claim").prop("body", "ephemeral extracted claim"),
+        ])?;
+        tx.batch_insert_edges(&[
+            EdgeSpec::new(ids[0], ids[1], "HAS_CHUNK"),
+            EdgeSpec::new(ids[2], ids[1], "COMPILED_FROM"),
+        ])?;
+
+        let stats = tx.forget_closure(
+            &[ids[0]],
+            &ForgetClosureOptions::new().mode(ForgetMode::HardDelete),
+        )?;
+        assert_eq!(stats.roots_processed, 1);
+        assert_eq!(stats.derived_affected, 2);
+        for nid in ids {
+            assert!(!tx.node_exists(nid)?);
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn prefiltered_search_context_v4_and_csr_graph_analytics() {
+    let db = Database::in_memory_with(OpenOptions::create().enable_vectors(32)).unwrap();
+    db.create_node_property_index("Doc", "tenant").unwrap();
+    db.create_node_fts_index("Doc", "body").unwrap();
+    db.create_node_vector_index("Doc", "title_vec", 16, VectorMetric::Cosine, 0, 0)
+        .unwrap();
+
+    let target_vec = embedding::hash_embed("consensus raft replication quorum", 32).unwrap();
+    let scoped_vec = embedding::hash_embed("scoped title consensus vector", 16).unwrap();
+
+    let (acme_old, acme_window, acme_hop) = db
+        .write(|tx| {
+            // Flood index with 24 high-scoring distractor documents from `tenant_noisy`
+            // that would completely starve an unfiltered top-2 search.
+            let noisy_specs: Vec<NodeSpec> = (0..24)
+                .map(|i| {
+                    NodeSpec::with_label("Doc")
+                        .prop("tenant", "tenant_noisy")
+                        .prop(
+                            "body",
+                            format!("consensus raft replication quorum noisy doc {i}"),
+                        )
+                        .prop("valid_from", 3_000i64)
+                        .prop("valid_to", 4_000i64)
+                })
+                .collect();
+            let noisy_ids = tx.batch_insert_nodes(&noisy_specs)?;
+            for nid in noisy_ids {
+                tx.set_vector(nid, "embedding", &target_vec)?;
+                tx.set_vector(nid, "title_vec", &scoped_vec)?;
+            }
+
+            // Insert 3 `tenant_acme` nodes across two distinct temporal windows.
+            let acme_ids = tx.batch_insert_nodes(&[
+                NodeSpec::with_label("Doc")
+                    .prop("tenant", "tenant_acme")
+                    .prop("title", "Acme Q1 Legacy Consensus")
+                    .prop("body", "consensus raft replication quorum legacy window")
+                    .prop("valid_from", 1_000i64)
+                    .prop("valid_to", 2_000i64),
+                NodeSpec::with_label("Doc")
+                    .prop("tenant", "tenant_acme")
+                    .prop("title", "Acme Q3 Raft Upgrade")
+                    .prop("body", "consensus raft replication quorum active window")
+                    .prop("valid_from", 3_000i64)
+                    .prop("valid_to", 4_000i64),
+                NodeSpec::with_label("Doc")
+                    .prop("tenant", "tenant_acme")
+                    .prop("title", "Acme Quorum Runbook")
+                    .prop("body", "quorum failover runbook owned by storage SRE")
+                    .prop("valid_from", 3_200i64)
+                    .prop("valid_to", 3_900i64),
+            ])?;
+            tx.set_vector(acme_ids[0], "embedding", &target_vec)?;
+            tx.set_vector(acme_ids[1], "embedding", &target_vec)?;
+            tx.set_vector(acme_ids[1], "title_vec", &scoped_vec)?;
+            tx.create_edge(acme_ids[1], acme_ids[2], "REFERENCES")?;
+            Ok((acme_ids[0], acme_ids[1], acme_ids[2]))
+        })
+        .unwrap();
+
+    // 1. Pre-filtered HNSW vector search (Database & Transaction; global, label-global & scoped).
+    let global_hits: Vec<VectorHit> = db
+        .vector_search_filtered(None, None, &target_vec, 2, 64, "tenant", "tenant_acme")
+        .unwrap();
+    assert_eq!(global_hits.len(), 2);
+    for hit in &global_hits {
+        assert!(hit.node_id == acme_old || hit.node_id == acme_window);
+    }
+
+    let label_hits = db
+        .vector_search_filtered(
+            Some("Doc"),
+            None,
+            &target_vec,
+            2,
+            64,
+            "tenant",
+            "tenant_acme",
+        )
+        .unwrap();
+    assert_eq!(label_hits.len(), 2);
+
+    let scoped_hits = db
+        .vector_search_filtered(
+            Some("Doc"),
+            Some("title_vec"),
+            &scoped_vec,
+            2,
+            64,
+            "tenant",
+            "tenant_acme",
+        )
+        .unwrap();
+    assert_eq!(scoped_hits.len(), 1);
+    assert_eq!(scoped_hits[0].node_id, acme_window);
+
+    // 2. Pre-filtered BM25 FTS search (Database & Transaction).
+    let fts_hits: Vec<FtsHit> = db
+        .fts_search_filtered("Doc", "body", "consensus raft", 2, "tenant", "tenant_acme")
+        .unwrap();
+    assert_eq!(fts_hits.len(), 2);
+    for hit in &fts_hits {
+        assert!(hit.node_id == acme_old || hit.node_id == acme_window);
+    }
+
+    // 3. `ContextOptions` v4 with `.window_start_ms`, `.window_end_ms`, `.window_strict(true)`, `.filter(...)`.
+    let ctx_opts = ContextOptions::new("consensus raft")
+        .fts_index("Doc", "body")
+        .query_vector(target_vec.clone())
+        .window_start_ms(2_900)
+        .window_end_ms(4_100)
+        .window_strict(true)
+        .filter("tenant", "tenant_acme")
+        .max_hops(2)
+        .max_tokens(800);
+
+    let ctx = db.retrieve_context(&ctx_opts).unwrap();
+    let ctx_ids: Vec<u64> = ctx.nodes.iter().map(|n| n.node_id).collect();
+    assert!(ctx_ids.contains(&acme_window));
+    assert!(ctx_ids.contains(&acme_hop));
+    assert!(
+        !ctx_ids.contains(&acme_old),
+        "strict window [2900, 4100] must exclude [1000, 2000)"
+    );
+    assert_eq!(ctx_ids.len(), 2, "must exclude all tenant_noisy nodes");
+
+    db.read(|tx| {
+        let tx_vhits = tx.vector_search_filtered(
+            Some("Doc"),
+            Some("title_vec"),
+            &scoped_vec,
+            2,
+            64,
+            "tenant",
+            "tenant_acme",
+        )?;
+        assert_eq!(tx_vhits.len(), 1);
+        assert_eq!(tx_vhits[0].node_id, acme_window);
+
+        let tx_fhits =
+            tx.fts_search_filtered("Doc", "body", "consensus raft", 2, "tenant", "tenant_acme")?;
+        assert_eq!(tx_fhits.len(), 2);
+
+        let tx_ctx = tx.retrieve_context(&ctx_opts)?;
+        assert_eq!(tx_ctx.nodes.len(), 2);
+        Ok(())
+    })
+    .unwrap();
+
+    // 4. Native CSR Graph Analytics (`CALL algo.pageRank()` & `CALL algo.leiden()`).
+    let algo_db = Database::in_memory().unwrap();
+    algo_db
+        .write(|tx| {
+            // Community A clique {A0, A1, A2, A3} where A0 is also the citation star hub,
+            // bridged by a single weak edge to Community B clique {B0, B1, B2, B3}.
+            let ids = tx.batch_insert_nodes(&[
+                NodeSpec::with_label("Paper").prop("name", "A0"),
+                NodeSpec::with_label("Paper").prop("name", "A1"),
+                NodeSpec::with_label("Paper").prop("name", "A2"),
+                NodeSpec::with_label("Paper").prop("name", "A3"),
+                NodeSpec::with_label("Paper").prop("name", "B0"),
+                NodeSpec::with_label("Paper").prop("name", "B1"),
+                NodeSpec::with_label("Paper").prop("name", "B2"),
+                NodeSpec::with_label("Paper").prop("name", "B3"),
+            ])?;
+            let mut edges = Vec::new();
+            for i in 0..4 {
+                for j in (i + 1)..4 {
+                    edges.push(EdgeSpec::new(ids[j], ids[i], "CITES"));
+                    edges.push(EdgeSpec::new(ids[i], ids[j], "CITES"));
+                }
+            }
+            for i in 4..8 {
+                for j in (i + 1)..8 {
+                    edges.push(EdgeSpec::new(ids[j], ids[i], "CITES"));
+                    edges.push(EdgeSpec::new(ids[i], ids[j], "CITES"));
+                }
+            }
+            // Extra cross-clique citation pointing into A0 makes A0 the unique global PageRank leader,
+            // while preserving strong barbell modularity between {A0..A3} and {B0..B3}.
+            edges.push(EdgeSpec::new(ids[4], ids[0], "CITES"));
+            tx.batch_insert_edges(&edges)?;
+            Ok(())
+        })
+        .unwrap();
+
+    let pr = algo_db
+        .query(
+            "CALL algo.pageRank() YIELD node, score, rank
+             RETURN node.name AS name, score, rank ORDER BY rank ASC",
+            (),
+        )
+        .unwrap();
+    assert_eq!(pr.rows.len(), 8);
+    assert_eq!(pr.rows[0]["name"].as_str(), Some("A0"));
+    assert_eq!(pr.rows[0]["rank"].as_int(), Some(1));
+    let total_pr: f64 = pr.rows.iter().map(|r| r["score"].as_float().unwrap()).sum();
+    assert!((total_pr - 1.0).abs() < 1e-5, "PageRank sum was {total_pr}");
+
+    let leiden = algo_db
+        .query(
+            "CALL algo.leiden() YIELD node, communityId, communitySize, modularity
+             RETURN node.name AS name, communityId, communitySize, modularity",
+            (),
+        )
+        .unwrap();
+    assert_eq!(leiden.rows.len(), 8);
+    let mut comm_by_name = BTreeMap::new();
+    for row in &leiden.rows {
+        let name = row["name"].as_str().unwrap().to_owned();
+        let cid = row["communityId"].as_int().unwrap();
+        let q = row["modularity"].as_float().unwrap();
+        assert!(q > 0.3, "expected barbell modularity > 0.3, got {q}");
+        comm_by_name.insert(name, cid);
+    }
+    assert_eq!(comm_by_name["A0"], comm_by_name["A1"]);
+    assert_eq!(comm_by_name["A0"], comm_by_name["A2"]);
+    assert_eq!(comm_by_name["A0"], comm_by_name["A3"]);
+    assert_eq!(comm_by_name["B0"], comm_by_name["B1"]);
+    assert_eq!(comm_by_name["B0"], comm_by_name["B2"]);
+    assert_eq!(comm_by_name["B0"], comm_by_name["B3"]);
+    assert_ne!(comm_by_name["A0"], comm_by_name["B0"]);
 }

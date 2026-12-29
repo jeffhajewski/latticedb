@@ -6,8 +6,9 @@ use std::marker::PhantomData;
 use std::slice;
 
 use crate::db::{
-    build_context_result, with_context_options_v3, ContextOptions, ContextResult, IntoParams,
-    QueryResult,
+    build_context_result, collect_fts_results, collect_vector_results, to_cstring,
+    with_context_options_v4, ContextOptions, ContextResult, FtsHit, IntoParams, QueryResult,
+    VectorHit,
 };
 use crate::error::{check, ErrorCode, LatticeError, Result};
 use crate::ffi;
@@ -182,6 +183,189 @@ pub struct EntityResolution {
     pub node_id: NodeId,
     pub match_kind: EntityMatchKind,
     pub confidence: f64,
+}
+
+/// Outcome of [`Transaction::upsert_node_by_key`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpsertResult {
+    pub node_id: NodeId,
+    pub created: bool,
+}
+
+/// Options for SQL:2011-style functional temporal relationship assertion via
+/// [`Transaction::assert_temporal_edge`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TemporalEdgeOptions {
+    pub source_id: NodeId,
+    pub target_id: NodeId,
+    pub edge_type: String,
+    pub valid_from_ms: i64,
+    pub properties: BTreeMap<String, Value>,
+    pub supersede_active: bool,
+    pub coalesce_same_target: bool,
+    pub valid_from_key: Option<String>,
+    pub valid_to_key: Option<String>,
+}
+
+impl TemporalEdgeOptions {
+    pub fn new(
+        source_id: NodeId,
+        target_id: NodeId,
+        edge_type: impl Into<String>,
+        valid_from_ms: i64,
+    ) -> Self {
+        Self {
+            source_id,
+            target_id,
+            edge_type: edge_type.into(),
+            valid_from_ms,
+            properties: BTreeMap::new(),
+            supersede_active: true,
+            coalesce_same_target: true,
+            valid_from_key: None,
+            valid_to_key: None,
+        }
+    }
+
+    pub fn prop(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
+        self.properties.insert(key.into(), value.into());
+        self
+    }
+
+    pub fn supersede_active(mut self, enabled: bool) -> Self {
+        self.supersede_active = enabled;
+        self
+    }
+
+    pub fn coalesce_same_target(mut self, enabled: bool) -> Self {
+        self.coalesce_same_target = enabled;
+        self
+    }
+
+    pub fn valid_from_key(mut self, key: impl Into<String>) -> Self {
+        self.valid_from_key = Some(key.into());
+        self
+    }
+
+    pub fn valid_to_key(mut self, key: impl Into<String>) -> Self {
+        self.valid_to_key = Some(key.into());
+        self
+    }
+}
+
+/// Outcome of [`Transaction::assert_temporal_edge`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TemporalEdgeResult {
+    pub edge_id: EdgeId,
+    pub superseded_count: u32,
+}
+
+/// Invalidation mode for [`Transaction::forget_closure`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ForgetMode {
+    /// Detach-delete every node in the transitive closure.
+    HardDelete,
+    /// Scrub vectors and properties (preserving graph topology with `deleted = true`).
+    #[default]
+    Tombstone,
+}
+
+impl ForgetMode {
+    pub(crate) fn to_raw(self) -> ffi::lattice_forget_mode {
+        match self {
+            Self::HardDelete => ffi::LATTICE_FORGET_HARD_DELETE,
+            Self::Tombstone => ffi::LATTICE_FORGET_TOMBSTONE,
+        }
+    }
+}
+
+/// Options for transitive provenance cascade invalidation via [`Transaction::forget_closure`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgetClosureOptions {
+    pub mode: ForgetMode,
+    pub child_edge_types: Option<Vec<String>>,
+    pub provenance_edge_types: Option<Vec<String>>,
+    pub preserve_property: Option<String>,
+    pub remove_labels: Vec<String>,
+    pub timestamp_ms: Option<i64>,
+}
+
+impl Default for ForgetClosureOptions {
+    fn default() -> Self {
+        Self {
+            mode: ForgetMode::Tombstone,
+            child_edge_types: None,
+            provenance_edge_types: None,
+            preserve_property: None,
+            remove_labels: Vec::new(),
+            timestamp_ms: None,
+        }
+    }
+}
+
+impl ForgetClosureOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn mode(mut self, mode: ForgetMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    pub fn child_edge_types<I, S>(mut self, edge_types: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.child_edge_types = Some(
+            edge_types
+                .into_iter()
+                .map(|s| s.as_ref().to_owned())
+                .collect(),
+        );
+        self
+    }
+
+    pub fn provenance_edge_types<I, S>(mut self, edge_types: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.provenance_edge_types = Some(
+            edge_types
+                .into_iter()
+                .map(|s| s.as_ref().to_owned())
+                .collect(),
+        );
+        self
+    }
+
+    pub fn preserve_property(mut self, property: impl Into<String>) -> Self {
+        self.preserve_property = Some(property.into());
+        self
+    }
+
+    pub fn remove_labels<I, S>(mut self, labels: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.remove_labels = labels.into_iter().map(|s| s.as_ref().to_owned()).collect();
+        self
+    }
+
+    pub fn timestamp_ms(mut self, ts_ms: i64) -> Self {
+        self.timestamp_ms = Some(ts_ms);
+        self
+    }
+}
+
+/// Summary counts returned by [`Transaction::forget_closure`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ForgetClosureStats {
+    pub roots_processed: u32,
+    pub derived_affected: u32,
 }
 
 /// An active ACID transaction guard on a [`crate::Database`].
@@ -464,6 +648,19 @@ impl<'db> Transaction<'db> {
         Ok(Some(out))
     }
 
+    /// O(1) zero-float-copy existence check probing whether `node_id` holds a vector
+    /// under `key` (defaults to `"embedding"` when `None`).
+    pub fn has_vector(&self, node_id: NodeId, key: Option<&str>) -> Result<bool> {
+        self.ensure_active()?;
+        let key_c = to_cstring(key.unwrap_or("embedding"), "vector key")?;
+        let mut has_vec = false;
+        let rc = unsafe {
+            ffi::lattice_node_has_vector(self.raw, node_id, key_c.as_ptr(), &mut has_vec)
+        };
+        check(rc)?;
+        Ok(has_vec)
+    }
+
     /// Create a directed relationship `source -[:edge_type]-> target`.
     pub fn create_edge(
         &mut self,
@@ -688,6 +885,249 @@ impl<'db> Transaction<'db> {
         Ok(ids_out)
     }
 
+    /// O(1) idempotent node create-or-update backed by a required declared `(label, key_property)`
+    /// property index (`ErrorCode::Unsupported` if no index is declared).
+    pub fn upsert_node_by_key(
+        &self,
+        label: &str,
+        key_property: &str,
+        key_value: impl Into<Value>,
+        properties: &[(&str, Value)],
+    ) -> Result<UpsertResult> {
+        self.ensure_writable()?;
+        if properties.len() > u32::MAX as usize {
+            return Err(LatticeError::invalid_arg("property count exceeds u32::MAX"));
+        }
+
+        let label_c = to_cstring(label, "label")?;
+        let key_prop_c = to_cstring(key_property, "key_property")?;
+        let owned_key_val = key_value.into();
+
+        let mut arena = ValueArena::new();
+        let c_key_val = arena.encode(&owned_key_val);
+
+        let mut prop_keys_c: Vec<CString> = Vec::with_capacity(properties.len());
+        for (k, _) in properties {
+            prop_keys_c.push(to_cstring(k, "property key")?);
+        }
+
+        let mut entries: Vec<ffi::lattice_property_entry> = Vec::with_capacity(properties.len());
+        for (kc, (_, v)) in prop_keys_c.iter().zip(properties.iter()) {
+            entries.push(ffi::lattice_property_entry {
+                key: kc.as_ptr(),
+                value: arena.encode(v),
+            });
+        }
+        let props_ptr = if entries.is_empty() {
+            core::ptr::null()
+        } else {
+            entries.as_ptr()
+        };
+
+        let mut node_id: NodeId = 0;
+        let mut created = false;
+        let rc = unsafe {
+            ffi::lattice_node_upsert_by_key(
+                self.raw,
+                label_c.as_ptr(),
+                key_prop_c.as_ptr(),
+                &c_key_val,
+                props_ptr,
+                entries.len() as u32,
+                &mut node_id,
+                &mut created,
+            )
+        };
+        drop(entries);
+        drop(prop_keys_c);
+        drop(arena);
+        drop(owned_key_val);
+        check(rc)?;
+
+        Ok(UpsertResult { node_id, created })
+    }
+
+    /// Assert a SQL:2011-style functional temporal relationship, optionally coalescing
+    /// an active edge to the same target and superseding prior active edges of `edge_type`.
+    pub fn assert_temporal_edge(&self, opts: &TemporalEdgeOptions) -> Result<TemporalEdgeResult> {
+        self.ensure_writable()?;
+        if opts.properties.len() > u32::MAX as usize {
+            return Err(LatticeError::invalid_arg("property count exceeds u32::MAX"));
+        }
+
+        let edge_type_c = to_cstring(&opts.edge_type, "edge_type")?;
+        let vf_key_c = match &opts.valid_from_key {
+            Some(s) => Some(to_cstring(s, "valid_from_key")?),
+            None => None,
+        };
+        let vt_key_c = match &opts.valid_to_key {
+            Some(s) => Some(to_cstring(s, "valid_to_key")?),
+            None => None,
+        };
+
+        let mut arena = ValueArena::new();
+        let mut prop_keys_c: Vec<CString> = Vec::with_capacity(opts.properties.len());
+        for k in opts.properties.keys() {
+            prop_keys_c.push(to_cstring(k, "property key")?);
+        }
+        let mut entries: Vec<ffi::lattice_property_entry> =
+            Vec::with_capacity(opts.properties.len());
+        for (kc, (_, v)) in prop_keys_c.iter().zip(opts.properties.iter()) {
+            entries.push(ffi::lattice_property_entry {
+                key: kc.as_ptr(),
+                value: arena.encode(v),
+            });
+        }
+        let props_ptr = if entries.is_empty() {
+            core::ptr::null()
+        } else {
+            entries.as_ptr()
+        };
+
+        let c_opts = ffi::lattice_temporal_edge_options {
+            struct_size: core::mem::size_of::<ffi::lattice_temporal_edge_options>(),
+            source_id: opts.source_id,
+            target_id: opts.target_id,
+            edge_type: edge_type_c.as_ptr(),
+            valid_from_ms: opts.valid_from_ms,
+            properties: props_ptr,
+            property_count: entries.len() as u32,
+            disable_supersede_active: !opts.supersede_active,
+            disable_coalesce_same_target: !opts.coalesce_same_target,
+            valid_from_key: vf_key_c.as_ref().map_or(core::ptr::null(), |c| c.as_ptr()),
+            valid_to_key: vt_key_c.as_ref().map_or(core::ptr::null(), |c| c.as_ptr()),
+        };
+
+        let mut edge_id: EdgeId = 0;
+        let mut superseded_count: u32 = 0;
+        let rc = unsafe {
+            ffi::lattice_edge_assert_temporal(
+                self.raw,
+                &c_opts,
+                &mut edge_id,
+                &mut superseded_count,
+            )
+        };
+        drop(entries);
+        drop(prop_keys_c);
+        drop(arena);
+        check(rc)?;
+
+        Ok(TemporalEdgeResult {
+            edge_id,
+            superseded_count,
+        })
+    }
+
+    /// Cascade-invalidate `root_node_ids`, their owned child chunks, and transitive
+    /// dependent provenance claims/summaries in [`ForgetMode::Tombstone`] or
+    /// [`ForgetMode::HardDelete`] mode.
+    pub fn forget_closure(
+        &self,
+        root_node_ids: &[NodeId],
+        opts: &ForgetClosureOptions,
+    ) -> Result<ForgetClosureStats> {
+        self.ensure_writable()?;
+
+        let mut child_cstrings: Vec<CString> = Vec::new();
+        let mut child_ptrs: Vec<*const c_char> = Vec::new();
+        let use_custom_child = if let Some(ref list) = opts.child_edge_types {
+            child_cstrings.reserve(list.len());
+            for s in list {
+                child_cstrings.push(to_cstring(s, "child_edge_type")?);
+            }
+            child_ptrs = child_cstrings.iter().map(|c| c.as_ptr()).collect();
+            true
+        } else {
+            false
+        };
+
+        let mut prov_cstrings: Vec<CString> = Vec::new();
+        let mut prov_ptrs: Vec<*const c_char> = Vec::new();
+        let use_custom_prov = if let Some(ref list) = opts.provenance_edge_types {
+            prov_cstrings.reserve(list.len());
+            for s in list {
+                prov_cstrings.push(to_cstring(s, "provenance_edge_type")?);
+            }
+            prov_ptrs = prov_cstrings.iter().map(|c| c.as_ptr()).collect();
+            true
+        } else {
+            false
+        };
+
+        let preserve_c = match &opts.preserve_property {
+            Some(s) => Some(to_cstring(s, "preserve_property")?),
+            None => None,
+        };
+
+        let mut rm_label_cstrings: Vec<CString> = Vec::with_capacity(opts.remove_labels.len());
+        for s in &opts.remove_labels {
+            rm_label_cstrings.push(to_cstring(s, "remove_label")?);
+        }
+        let rm_label_ptrs: Vec<*const c_char> =
+            rm_label_cstrings.iter().map(|c| c.as_ptr()).collect();
+
+        let c_opts = ffi::lattice_forget_closure_options {
+            struct_size: core::mem::size_of::<ffi::lattice_forget_closure_options>(),
+            mode: opts.mode.to_raw(),
+            child_edge_types: if child_ptrs.is_empty() {
+                core::ptr::null()
+            } else {
+                child_ptrs.as_ptr()
+            },
+            child_edge_type_count: child_ptrs.len(),
+            use_custom_child_edge_types: use_custom_child,
+            provenance_edge_types: if prov_ptrs.is_empty() {
+                core::ptr::null()
+            } else {
+                prov_ptrs.as_ptr()
+            },
+            provenance_edge_type_count: prov_ptrs.len(),
+            use_custom_provenance_edge_types: use_custom_prov,
+            preserve_property: preserve_c
+                .as_ref()
+                .map_or(core::ptr::null(), |c| c.as_ptr()),
+            remove_labels: if rm_label_ptrs.is_empty() {
+                core::ptr::null()
+            } else {
+                rm_label_ptrs.as_ptr()
+            },
+            remove_label_count: rm_label_ptrs.len(),
+            has_timestamp_ms: opts.timestamp_ms.is_some(),
+            timestamp_ms: opts.timestamp_ms.unwrap_or(0),
+        };
+
+        let roots_ptr = if root_node_ids.is_empty() {
+            core::ptr::null()
+        } else {
+            root_node_ids.as_ptr()
+        };
+        let mut roots_processed: u32 = 0;
+        let mut derived_affected: u32 = 0;
+        let rc = unsafe {
+            ffi::lattice_forget_closure(
+                self.raw,
+                roots_ptr,
+                root_node_ids.len(),
+                &c_opts,
+                &mut roots_processed,
+                &mut derived_affected,
+            )
+        };
+        drop(rm_label_ptrs);
+        drop(rm_label_cstrings);
+        drop(prov_ptrs);
+        drop(prov_cstrings);
+        drop(child_ptrs);
+        drop(child_cstrings);
+        check(rc)?;
+
+        Ok(ForgetClosureStats {
+            roots_processed,
+            derived_affected,
+        })
+    }
+
     /// Resolve a surface entity mention against existing nodes (exact, alias, fuzzy, or semantic),
     /// optionally creating the entity or recording the new alias atomically.
     pub fn resolve_entity(
@@ -881,13 +1321,101 @@ impl<'db> Transaction<'db> {
         Ok(QueryResult { columns, rows })
     }
 
+    /// Pre-filtered HNSW vector similarity search inside this transaction snapshot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn vector_search_filtered(
+        &self,
+        label: Option<&str>,
+        vector_property: Option<&str>,
+        query_vector: &[f32],
+        k: u32,
+        ef_search: u16,
+        filter_property: &str,
+        filter_value: impl Into<Value>,
+    ) -> Result<Vec<VectorHit>> {
+        self.ensure_active()?;
+        if query_vector.is_empty() {
+            return Err(LatticeError::invalid_arg("query vector must not be empty"));
+        }
+        let label_c = match label {
+            Some(s) => Some(to_cstring(s, "label")?),
+            None => None,
+        };
+        let vprop_c = match vector_property {
+            Some(s) => Some(to_cstring(s, "vector_property")?),
+            None => None,
+        };
+        let fprop_c = to_cstring(filter_property, "filter_property")?;
+        let owned_val = filter_value.into();
+        let mut arena = ValueArena::new();
+        let c_val = arena.encode(&owned_val);
+
+        let mut res_ptr: *mut ffi::lattice_vector_result = core::ptr::null_mut();
+        let rc = unsafe {
+            ffi::lattice_vector_search_filtered_txn(
+                self.raw,
+                label_c.as_ref().map_or(core::ptr::null(), |c| c.as_ptr()),
+                vprop_c.as_ref().map_or(core::ptr::null(), |c| c.as_ptr()),
+                query_vector.as_ptr(),
+                query_vector.len() as u32,
+                k,
+                ef_search,
+                fprop_c.as_ptr(),
+                &c_val,
+                &mut res_ptr,
+            )
+        };
+        drop(arena);
+        drop(owned_val);
+        check(rc)?;
+        collect_vector_results(res_ptr)
+    }
+
+    /// Pre-filtered BM25 full-text search inside this transaction snapshot.
+    pub fn fts_search_filtered(
+        &self,
+        label: &str,
+        property: &str,
+        query: &str,
+        limit: u32,
+        filter_property: &str,
+        filter_value: impl Into<Value>,
+    ) -> Result<Vec<FtsHit>> {
+        self.ensure_active()?;
+        let lc = to_cstring(label, "label")?;
+        let pc = to_cstring(property, "property")?;
+        let qc = to_cstring(query, "query")?;
+        let fprop_c = to_cstring(filter_property, "filter_property")?;
+        let owned_val = filter_value.into();
+        let mut arena = ValueArena::new();
+        let c_val = arena.encode(&owned_val);
+
+        let mut res_ptr: *mut ffi::lattice_fts_result = core::ptr::null_mut();
+        let rc = unsafe {
+            ffi::lattice_fts_search_filtered_txn(
+                self.raw,
+                lc.as_ptr(),
+                pc.as_ptr(),
+                qc.as_ptr(),
+                limit,
+                fprop_c.as_ptr(),
+                &c_val,
+                &mut res_ptr,
+            )
+        };
+        drop(arena);
+        drop(owned_val);
+        check(rc)?;
+        collect_fts_results(res_ptr)
+    }
+
     /// Run token-budgeted GraphRAG context retrieval inside this transaction snapshot.
     pub fn retrieve_context(&self, options: &ContextOptions) -> Result<ContextResult> {
         self.ensure_active()?;
         let mut raw_res: *mut ffi::lattice_context_result = core::ptr::null_mut();
-        with_context_options_v3(options, |c_opts| {
+        with_context_options_v4(options, |c_opts| {
             let rc =
-                unsafe { ffi::lattice_retrieve_context_txn_v3(self.raw, c_opts, &mut raw_res) };
+                unsafe { ffi::lattice_retrieve_context_txn_v4(self.raw, c_opts, &mut raw_res) };
             check(rc)
         })?;
         build_context_result(raw_res)

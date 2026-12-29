@@ -130,6 +130,7 @@ pub struct OpenOptions {
     pub vector_m: u16,
     pub vector_ef_construction: u16,
     pub changefeed_retention: ChangefeedRetention,
+    pub encryption_key: Option<Vec<u8>>,
 }
 
 impl Default for OpenOptions {
@@ -149,6 +150,7 @@ impl Default for OpenOptions {
             vector_m: 0,
             vector_ef_construction: 0,
             changefeed_retention: ChangefeedRetention::Default,
+            encryption_key: None,
         }
     }
 }
@@ -214,6 +216,12 @@ impl OpenOptions {
 
     pub fn changefeed_retention(mut self, retention: ChangefeedRetention) -> Self {
         self.changefeed_retention = retention;
+        self
+    }
+
+    /// Encrypt the database vault at rest using XChaCha20-Poly1305 AEAD.
+    pub fn encryption_key(mut self, key: impl Into<Vec<u8>>) -> Self {
+        self.encryption_key = Some(key.into());
         self
     }
 
@@ -358,12 +366,18 @@ pub struct VectorMatch {
     pub distance: f32,
 }
 
+/// Type alias for [`VectorMatch`].
+pub type VectorHit = VectorMatch;
+
 /// BM25 full-text search match (`node_id` and relevance score, highest first).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FtsMatch {
     pub node_id: NodeId,
     pub score: f32,
 }
+
+/// Type alias for [`FtsMatch`].
+pub type FtsHit = FtsMatch;
 
 /// Options for one-call hybrid BM25 + HNSW + RRF + Personalized PageRank GraphRAG retrieval.
 #[derive(Debug, Clone)]
@@ -394,6 +408,11 @@ pub struct ContextOptions {
     pub use_local_rerank: bool,
     pub rerank_model: Option<String>,
     pub rerank_property: Option<String>,
+    pub window_start_ms: Option<i64>,
+    pub window_end_ms: Option<i64>,
+    pub window_strict: bool,
+    pub filter_property: Option<String>,
+    pub filter_value: Option<Value>,
 }
 
 impl Default for ContextOptions {
@@ -425,6 +444,11 @@ impl Default for ContextOptions {
             use_local_rerank: false,
             rerank_model: None,
             rerank_property: None,
+            window_start_ms: None,
+            window_end_ms: None,
+            window_strict: false,
+            filter_property: None,
+            filter_value: None,
         }
     }
 }
@@ -499,6 +523,27 @@ impl ContextOptions {
         self.use_local_rerank = true;
         self.rerank_model = model;
         self.rerank_property = property;
+        self
+    }
+
+    pub fn window_start_ms(mut self, ts_ms: i64) -> Self {
+        self.window_start_ms = Some(ts_ms);
+        self
+    }
+
+    pub fn window_end_ms(mut self, ts_ms: i64) -> Self {
+        self.window_end_ms = Some(ts_ms);
+        self
+    }
+
+    pub fn window_strict(mut self, strict: bool) -> Self {
+        self.window_strict = strict;
+        self
+    }
+
+    pub fn filter(mut self, property: impl Into<String>, value: impl Into<Value>) -> Self {
+        self.filter_property = Some(property.into());
+        self.filter_value = Some(value.into());
         self
     }
 }
@@ -632,6 +677,11 @@ unsafe impl Sync for Database {}
 
 impl Database {
     /// Open or create a file-backed LatticeDB database (or `":memory:"`).
+    ///
+    /// If `options.encryption_key` is `Some(key)` — or `None` while the
+    /// `LATTICE_ENCRYPTION_KEY` environment variable is set to a non-empty value
+    /// and `path != ":memory:"` — opens or creates an XChaCha20-Poly1305
+    /// encrypted-at-rest vault via `lattice_open_encrypted`.
     pub fn open(path: impl AsRef<Path>, options: OpenOptions) -> Result<Self> {
         let path_str = path
             .as_ref()
@@ -640,8 +690,34 @@ impl Database {
         let path_c = CString::new(path_str)
             .map_err(|_| LatticeError::invalid_arg("database path contains interior NUL byte"))?;
         let c_opts = options.to_ffi();
+        let resolved_key: Option<Vec<u8>> = match options.encryption_key {
+            Some(key) => Some(key),
+            None if path_str != ":memory:" => std::env::var("LATTICE_ENCRYPTION_KEY")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(String::into_bytes),
+            None => None,
+        };
+
         let mut db_ptr: *mut ffi::lattice_database = core::ptr::null_mut();
-        let rc = unsafe { ffi::lattice_open_v5(path_c.as_ptr(), &c_opts, &mut db_ptr) };
+        let rc = if let Some(ref key) = resolved_key {
+            let key_ptr = if key.is_empty() {
+                core::ptr::null()
+            } else {
+                key.as_ptr()
+            };
+            unsafe {
+                ffi::lattice_open_encrypted(
+                    path_c.as_ptr(),
+                    key_ptr,
+                    key.len(),
+                    &c_opts,
+                    &mut db_ptr,
+                )
+            }
+        } else {
+            unsafe { ffi::lattice_open_v5(path_c.as_ptr(), &c_opts, &mut db_ptr) }
+        };
         check(rc)?;
         Ok(Self { raw: db_ptr })
     }
@@ -854,6 +930,57 @@ impl Database {
         collect_vector_results(res_ptr)
     }
 
+    /// Pre-filtered HNSW vector similarity search pushing `filter_property == filter_value`
+    /// directly into the index search (`label: None, vector_property: None` searches the global
+    /// vector index).
+    #[allow(clippy::too_many_arguments)]
+    pub fn vector_search_filtered(
+        &self,
+        label: Option<&str>,
+        vector_property: Option<&str>,
+        query_vector: &[f32],
+        k: u32,
+        ef_search: u16,
+        filter_property: &str,
+        filter_value: impl Into<Value>,
+    ) -> Result<Vec<VectorHit>> {
+        if query_vector.is_empty() {
+            return Err(LatticeError::invalid_arg("query vector must not be empty"));
+        }
+        let label_c = match label {
+            Some(s) => Some(to_cstring(s, "label")?),
+            None => None,
+        };
+        let vprop_c = match vector_property {
+            Some(s) => Some(to_cstring(s, "vector_property")?),
+            None => None,
+        };
+        let fprop_c = to_cstring(filter_property, "filter_property")?;
+        let owned_val = filter_value.into();
+        let mut arena = ValueArena::new();
+        let c_val = arena.encode(&owned_val);
+
+        let mut res_ptr: *mut ffi::lattice_vector_result = core::ptr::null_mut();
+        let rc = unsafe {
+            ffi::lattice_vector_search_filtered(
+                self.raw,
+                label_c.as_ref().map_or(core::ptr::null(), |c| c.as_ptr()),
+                vprop_c.as_ref().map_or(core::ptr::null(), |c| c.as_ptr()),
+                query_vector.as_ptr(),
+                query_vector.len() as u32,
+                k,
+                ef_search,
+                fprop_c.as_ptr(),
+                &c_val,
+                &mut res_ptr,
+            )
+        };
+        drop(arena);
+        drop(owned_val);
+        check(rc)?;
+        collect_vector_results(res_ptr)
+    }
+
     /// Run a BM25 full-text search against a declared `(label, property)` index.
     pub fn fts_search(
         &self,
@@ -882,25 +1009,45 @@ impl Database {
             )
         };
         check(rc)?;
-        struct Guard(*mut ffi::lattice_fts_result);
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                if !self.0.is_null() {
-                    unsafe { ffi::lattice_fts_result_free(self.0) };
-                }
-            }
-        }
-        let guard = Guard(res_ptr);
-        let count = unsafe { ffi::lattice_fts_result_count(guard.0) };
-        let mut out = Vec::with_capacity(count as usize);
-        for i in 0..count {
-            let mut node_id: NodeId = 0;
-            let mut score: f32 = 0.0;
-            let grc = unsafe { ffi::lattice_fts_result_get(guard.0, i, &mut node_id, &mut score) };
-            check(grc)?;
-            out.push(FtsMatch { node_id, score });
-        }
-        Ok(out)
+        collect_fts_results(res_ptr)
+    }
+
+    /// Pre-filtered BM25 full-text search pushing `filter_property == filter_value`
+    /// directly into posting-list Top-K evaluation.
+    pub fn fts_search_filtered(
+        &self,
+        label: &str,
+        property: &str,
+        query: &str,
+        limit: u32,
+        filter_property: &str,
+        filter_value: impl Into<Value>,
+    ) -> Result<Vec<FtsHit>> {
+        let lc = to_cstring(label, "label")?;
+        let pc = to_cstring(property, "property")?;
+        let qc = to_cstring(query, "query")?;
+        let fprop_c = to_cstring(filter_property, "filter_property")?;
+        let owned_val = filter_value.into();
+        let mut arena = ValueArena::new();
+        let c_val = arena.encode(&owned_val);
+
+        let mut res_ptr: *mut ffi::lattice_fts_result = core::ptr::null_mut();
+        let rc = unsafe {
+            ffi::lattice_fts_search_filtered(
+                self.raw,
+                lc.as_ptr(),
+                pc.as_ptr(),
+                qc.as_ptr(),
+                limit,
+                fprop_c.as_ptr(),
+                &c_val,
+                &mut res_ptr,
+            )
+        };
+        drop(arena);
+        drop(owned_val);
+        check(rc)?;
+        collect_fts_results(res_ptr)
     }
 
     /// Execute a Cypher query against the database.
@@ -982,8 +1129,8 @@ impl Database {
     /// One-call hybrid BM25 + HNSW Vector + RRF + Personalized PageRank budgeted GraphRAG retrieval.
     pub fn retrieve_context(&self, options: &ContextOptions) -> Result<ContextResult> {
         let mut raw_res: *mut ffi::lattice_context_result = core::ptr::null_mut();
-        with_context_options_v3(options, |c_opts| {
-            let rc = unsafe { ffi::lattice_retrieve_context_v3(self.raw, c_opts, &mut raw_res) };
+        with_context_options_v4(options, |c_opts| {
+            let rc = unsafe { ffi::lattice_retrieve_context_v4(self.raw, c_opts, &mut raw_res) };
             check(rc)
         })?;
         build_context_result(raw_res)
@@ -1159,7 +1306,7 @@ impl Drop for Database {
     }
 }
 
-fn to_cstring(s: &str, field: &str) -> Result<CString> {
+pub(crate) fn to_cstring(s: &str, field: &str) -> Result<CString> {
     CString::new(s)
         .map_err(|_| LatticeError::invalid_arg(format!("{field} contains interior NUL byte")))
 }
@@ -1182,7 +1329,9 @@ fn take_owned_string(ptr: *mut c_char, len: usize) -> Result<String> {
     Ok(out)
 }
 
-fn collect_vector_results(res_ptr: *mut ffi::lattice_vector_result) -> Result<Vec<VectorMatch>> {
+pub(crate) fn collect_vector_results(
+    res_ptr: *mut ffi::lattice_vector_result,
+) -> Result<Vec<VectorMatch>> {
     struct Guard(*mut ffi::lattice_vector_result);
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -1204,9 +1353,31 @@ fn collect_vector_results(res_ptr: *mut ffi::lattice_vector_result) -> Result<Ve
     Ok(out)
 }
 
-pub(crate) fn with_context_options_v3<R>(
+pub(crate) fn collect_fts_results(res_ptr: *mut ffi::lattice_fts_result) -> Result<Vec<FtsMatch>> {
+    struct Guard(*mut ffi::lattice_fts_result);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { ffi::lattice_fts_result_free(self.0) };
+            }
+        }
+    }
+    let guard = Guard(res_ptr);
+    let count = unsafe { ffi::lattice_fts_result_count(guard.0) };
+    let mut out = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let mut node_id: NodeId = 0;
+        let mut score: f32 = 0.0;
+        let rc = unsafe { ffi::lattice_fts_result_get(guard.0, i, &mut node_id, &mut score) };
+        check(rc)?;
+        out.push(FtsMatch { node_id, score });
+    }
+    Ok(out)
+}
+
+pub(crate) fn with_context_options_v4<R>(
     options: &ContextOptions,
-    f: impl FnOnce(&ffi::lattice_context_options_v3) -> Result<R>,
+    f: impl FnOnce(&ffi::lattice_context_options_v4) -> Result<R>,
 ) -> Result<R> {
     let fts_label_c = match &options.fts_label {
         Some(s) => Some(to_cstring(s, "fts_label")?),
@@ -1244,6 +1415,16 @@ pub(crate) fn with_context_options_v3<R>(
         Some(s) => Some(to_cstring(s, "rerank_property")?),
         None => None,
     };
+    let filter_prop_c = match &options.filter_property {
+        Some(s) => Some(to_cstring(s, "filter_property")?),
+        None => None,
+    };
+
+    let mut arena = ValueArena::new();
+    let filter_c_val = match &options.filter_value {
+        Some(v) => arena.encode(v),
+        None => arena.encode(&Value::Null),
+    };
 
     let (qtext_ptr, qtext_len) = match &options.query {
         Some(q) if !q.is_empty() => (q.as_ptr() as *const c_char, q.len()),
@@ -1262,8 +1443,8 @@ pub(crate) fn with_context_options_v3<R>(
         (options.seeds.as_ptr(), options.seeds.len())
     };
 
-    let c_opts = ffi::lattice_context_options_v3 {
-        struct_size: core::mem::size_of::<ffi::lattice_context_options_v3>(),
+    let c_opts = ffi::lattice_context_options_v4 {
+        struct_size: core::mem::size_of::<ffi::lattice_context_options_v4>(),
         query_text: qtext_ptr,
         query_text_len: qtext_len,
         fts_label: fts_label_c
@@ -1313,9 +1494,20 @@ pub(crate) fn with_context_options_v3<R>(
         rerank_property: rerank_prop_c
             .as_ref()
             .map_or(core::ptr::null(), |c| c.as_ptr()),
+        has_window_start: options.window_start_ms.is_some(),
+        window_start_ms: options.window_start_ms.unwrap_or(0),
+        has_window_end: options.window_end_ms.is_some(),
+        window_end_ms: options.window_end_ms.unwrap_or(0),
+        window_strict: options.window_strict,
+        filter_property: filter_prop_c
+            .as_ref()
+            .map_or(core::ptr::null(), |c| c.as_ptr()),
+        filter_value: filter_c_val,
     };
 
-    f(&c_opts)
+    let out = f(&c_opts);
+    drop(arena);
+    out
 }
 
 pub(crate) fn build_context_result(

@@ -8,6 +8,7 @@
 //! high-level temporal agent memory tools (`lattice_remember`, `lattice_recall`,
 //! `lattice_link`, `lattice_forget`).
 
+const builtin = @import("builtin");
 const std = @import("std");
 const compat = @import("compat");
 const lattice = @import("lattice");
@@ -22,11 +23,698 @@ const EdgeId = lattice.core.types.EdgeId;
 const QueryResult = lattice.storage.database.QueryResult;
 const ResultValue = lattice.storage.database.ResultValue;
 const Transaction = lattice.Transaction;
+const indexer_mod = lattice.graph.indexer;
+const temporal_memory = lattice.graph.temporal_memory;
+const diff_mod = lattice.graph.diff;
+const context_mod = lattice.graph.context;
+
+const is_wasi = builtin.os.tag == .wasi;
+const has_io_fs = @hasDecl(std.Io, "Dir");
 
 pub const ServeOptions = struct {
     read_only: bool = false,
     rwlock: ?*compat.RwLock = null,
     embed_model: ?[]const u8 = null,
+    watch_dir: ?[]const u8 = null,
+    watch_index_options: ?indexer_mod.IndexOptions = null,
+    watcher: ?*LiveDirWatcher = null,
+};
+
+pub const ConfigEditor = enum {
+    claude,
+    cursor,
+    codex,
+    zed,
+
+    pub fn fromString(raw: []const u8) ?ConfigEditor {
+        const s = std.mem.trim(u8, raw, " \t\r\n");
+        if (std.ascii.eqlIgnoreCase(s, "claude") or
+            std.ascii.eqlIgnoreCase(s, "claude-code") or
+            std.ascii.eqlIgnoreCase(s, "claude_code") or
+            std.ascii.eqlIgnoreCase(s, "claude-desktop"))
+        {
+            return .claude;
+        }
+        if (std.ascii.eqlIgnoreCase(s, "cursor")) return .cursor;
+        if (std.ascii.eqlIgnoreCase(s, "codex")) return .codex;
+        if (std.ascii.eqlIgnoreCase(s, "zed")) return .zed;
+        return null;
+    }
+};
+
+pub const McpPathOptions = struct {
+    explicit_path: ?[]const u8 = null,
+    memory: bool = false,
+    watch: bool = false,
+    watch_dir: ?[]const u8 = null,
+    allow_default: bool = false,
+};
+
+pub const ResolvedMcpPaths = struct {
+    db_path: []u8,
+    watch_dir: ?[]u8,
+
+    pub fn deinit(self: *ResolvedMcpPaths, allocator: Allocator) void {
+        allocator.free(self.db_path);
+        if (self.watch_dir) |wd| allocator.free(wd);
+    }
+};
+
+/// Resolve `<path>` and optional `<watch_dir>` for `lattice mcp`.
+/// When `<path>` is omitted and `--memory` or `--watch` is active, defaults to
+/// `<watch_dir>/.lattice/memory.ltdb` when watching a directory, else `.lattice/memory.ltdb`.
+pub fn resolveMcpPaths(allocator: Allocator, opts: McpPathOptions) !?ResolvedMcpPaths {
+    const trimmed_watch: ?[]const u8 = if (opts.watch_dir) |wd| blk: {
+        const t = std.mem.trim(u8, wd, " \t\r\n");
+        break :blk if (t.len > 0) t else if (opts.watch) "." else null;
+    } else if (opts.watch)
+        "."
+    else
+        null;
+
+    if (opts.explicit_path == null and !opts.memory and trimmed_watch == null and !opts.allow_default) {
+        return null;
+    }
+
+    const db_path = if (opts.explicit_path) |ep|
+        try allocator.dupe(u8, ep)
+    else if (trimmed_watch) |wd|
+        (if (std.mem.eql(u8, wd, "."))
+            try allocator.dupe(u8, ".lattice/memory.ltdb")
+        else
+            try std.fs.path.join(allocator, &.{ wd, ".lattice", "memory.ltdb" }))
+    else
+        try allocator.dupe(u8, ".lattice/memory.ltdb");
+    errdefer allocator.free(db_path);
+
+    const watch_copy: ?[]u8 = if (trimmed_watch) |wd|
+        try allocator.dupe(u8, wd)
+    else
+        null;
+
+    return .{
+        .db_path = db_path,
+        .watch_dir = watch_copy,
+    };
+}
+
+pub const EditorConfigOptions = struct {
+    exe_path: []const u8 = "lattice",
+    db_path: []const u8,
+    memory: bool = false,
+    watch_dir: ?[]const u8 = null,
+    watch_interval_ms: ?u64 = null,
+    embed_model: ?[]const u8 = null,
+    read_only: bool = false,
+    studio_enabled: bool = false,
+    studio_port: ?u16 = null,
+};
+
+/// Generate ready-to-paste JSON or TOML MCP server config for `claude`, `cursor`, `codex`, or `zed`.
+pub fn formatEditorConfig(
+    allocator: Allocator,
+    editor: ConfigEditor,
+    opts: EditorConfigOptions,
+) ![]u8 {
+    var cli_args: std.ArrayList([]const u8) = .empty;
+    defer cli_args.deinit(allocator);
+
+    var owned_flags: std.ArrayList([]u8) = .empty;
+    defer {
+        for (owned_flags.items) |s| allocator.free(s);
+        owned_flags.deinit(allocator);
+    }
+
+    try cli_args.append(allocator, "mcp");
+    try cli_args.append(allocator, opts.db_path);
+    if (opts.memory) {
+        try cli_args.append(allocator, "--memory");
+    }
+    if (opts.watch_dir) |wd| {
+        if (wd.len > 0) {
+            try cli_args.append(allocator, "--watch");
+            try cli_args.append(allocator, wd);
+        }
+    }
+    if (opts.watch_interval_ms) |ms| {
+        const flag = try std.fmt.allocPrint(allocator, "--watch-interval-ms={d}", .{ms});
+        try owned_flags.append(allocator, flag);
+        try cli_args.append(allocator, flag);
+    }
+    if (opts.embed_model) |em| {
+        if (em.len > 0) {
+            const flag = try std.fmt.allocPrint(allocator, "--embed-model={s}", .{em});
+            try owned_flags.append(allocator, flag);
+            try cli_args.append(allocator, flag);
+        }
+    }
+    if (opts.read_only) {
+        try cli_args.append(allocator, "--read-only");
+    }
+    if (opts.studio_enabled) {
+        if (opts.studio_port) |sp| {
+            const flag = try std.fmt.allocPrint(allocator, "--studio-port={d}", .{sp});
+            try owned_flags.append(allocator, flag);
+            try cli_args.append(allocator, flag);
+        } else {
+            try cli_args.append(allocator, "--studio");
+        }
+    }
+
+    var out = JsonBuf.init(allocator);
+    errdefer out.deinit();
+    const w = &out;
+
+    switch (editor) {
+        .claude, .cursor => {
+            try w.writeAll("{\n  \"mcpServers\": {\n    \"latticedb\": {\n      \"command\": ");
+            try writeJsonString(w, opts.exe_path);
+            try w.writeAll(",\n      \"args\": [\n");
+            for (cli_args.items, 0..) |arg, idx| {
+                if (idx > 0) try w.writeAll(",\n");
+                try w.writeAll("        ");
+                try writeJsonString(w, arg);
+            }
+            try w.writeAll("\n      ]\n    }\n  }\n}\n");
+        },
+        .zed => {
+            try w.writeAll("{\n  \"context_servers\": {\n    \"latticedb\": {\n      \"command\": {\n        \"path\": ");
+            try writeJsonString(w, opts.exe_path);
+            try w.writeAll(",\n        \"args\": [\n");
+            for (cli_args.items, 0..) |arg, idx| {
+                if (idx > 0) try w.writeAll(",\n");
+                try w.writeAll("          ");
+                try writeJsonString(w, arg);
+            }
+            try w.writeAll("\n        ]\n      }\n    }\n  }\n}\n");
+        },
+        .codex => {
+            try w.writeAll("[mcp_servers.latticedb]\ncommand = ");
+            try writeJsonString(w, opts.exe_path);
+            try w.writeAll("\nargs = [");
+            for (cli_args.items, 0..) |arg, idx| {
+                if (idx > 0) try w.writeAll(", ");
+                try writeJsonString(w, arg);
+            }
+            try w.writeAll("]\n");
+        },
+    }
+
+    return try out.toOwnedSlice();
+}
+
+/// Ensure turnkey agent memory indexes exist:
+/// `(Memory, key)` property index, `(Memory, text)` FTS index, `(Entity, name)` property + FTS index.
+pub fn ensureMemorySchema(db: *Database) DatabaseError!void {
+    if (db.isReadOnly()) return;
+
+    const prop_specs = [_]struct { label: []const u8, prop: []const u8 }{
+        .{ .label = "Memory", .prop = "key" },
+        .{ .label = "Entity", .prop = "name" },
+    };
+    for (prop_specs) |sp| {
+        if (!(db.hasNodePropertyIndex(sp.label, sp.prop) catch false)) {
+            db.createNodePropertyIndex(sp.label, sp.prop) catch |err| switch (err) {
+                DatabaseError.AlreadyExists => {},
+                else => return err,
+            };
+        }
+    }
+
+    if (db.fts_index != null) {
+        const fts_specs = [_]struct { label: []const u8, prop: []const u8 }{
+            .{ .label = "Memory", .prop = "text" },
+            .{ .label = "Entity", .prop = "name" },
+        };
+        for (fts_specs) |sp| {
+            if (!(db.hasNodeFtsIndex(sp.label, sp.prop) catch false)) {
+                db.createNodeFtsIndex(sp.label, sp.prop) catch |err| switch (err) {
+                    DatabaseError.AlreadyExists => {},
+                    else => return err,
+                };
+            }
+        }
+    }
+}
+
+/// Build `IndexOptions` for `--watch <dir>`: uses local GGUF embeddings when `--embed-model` or
+/// `$LATTICE_EMBED_MODEL` is configured, else deterministic 128-d `hashEmbed`.
+pub fn resolveWatchIndexOptions(
+    db: *Database,
+    embed_model_opt: ?[]const u8,
+    force_local_embed: bool,
+    force_hash_embed: bool,
+    prune_deleted: bool,
+) indexer_mod.IndexOptions {
+    var configured_model: ?[]const u8 = null;
+    if (embed_model_opt) |m| {
+        const s = std.mem.trim(u8, m, " \t\r\n");
+        if (s.len > 0 and !std.ascii.eqlIgnoreCase(s, "none") and !std.ascii.eqlIgnoreCase(s, "off")) {
+            configured_model = s;
+        }
+    }
+    if (configured_model == null and !is_wasi) {
+        if (std.c.getenv("LATTICE_EMBED_MODEL")) |env_ptr| {
+            const env_s = std.mem.trim(u8, std.mem.span(env_ptr), " \t\r\n");
+            if (env_s.len > 0 and !std.ascii.eqlIgnoreCase(env_s, "none") and !std.ascii.eqlIgnoreCase(env_s, "off")) {
+                configured_model = env_s;
+            }
+        }
+    }
+
+    const want_local = force_local_embed or (configured_model != null and !force_hash_embed);
+    const existing_dims: u16 = if (db.findScopedVectorIndex("Section", "embedding")) |inst|
+        inst.definition.dimensions
+    else if (db.vectorConfig()) |vc|
+        vc.dimensions
+    else
+        128;
+
+    return .{
+        .prune_deleted = prune_deleted,
+        .use_local_embed = want_local,
+        .embed_model = if (want_local) configured_model else null,
+        .use_hash_embed = !want_local,
+        .hash_embed_dims = existing_dims,
+    };
+}
+
+/// Run an incremental directory index pass, falling back cleanly to FTS+graph indexing
+/// if vector support is unavailable on the target database.
+pub fn runWatchIndexPass(
+    allocator: Allocator,
+    db: *Database,
+    dir_path: []const u8,
+    options: indexer_mod.IndexOptions,
+) DatabaseError!indexer_mod.IndexStats {
+    return indexer_mod.indexDirectory(allocator, db, dir_path, options) catch |err| {
+        if (options.use_hash_embed and !options.use_local_embed) {
+            switch (err) {
+                DatabaseError.NotFound,
+                DatabaseError.PermissionDenied,
+                DatabaseError.InvalidArgument,
+                DatabaseError.OutOfMemory,
+                => return err,
+                else => {
+                    var fallback = options;
+                    fallback.use_hash_embed = false;
+                    fallback.use_local_embed = false;
+                    fallback.embed_model = null;
+                    return indexer_mod.indexDirectory(allocator, db, dir_path, fallback);
+                },
+            }
+        }
+        return err;
+    };
+}
+
+/// Lightweight lock-free directory tree fingerprint so `--watch` polling never blocks
+/// concurrent MCP read tools when no indexable files on disk have changed.
+pub const DirFingerprint = struct {
+    file_count: u64 = 0,
+    max_mtime_ns: i128 = 0,
+    sum_size_bytes: u64 = 0,
+    tree_hash: u64 = 0,
+
+    pub fn eql(self: DirFingerprint, other: DirFingerprint) bool {
+        return self.file_count == other.file_count and
+            self.max_mtime_ns == other.max_mtime_ns and
+            self.sum_size_bytes == other.sum_size_bytes and
+            self.tree_hash == other.tree_hash;
+    }
+};
+
+const WatchDirHandle = if (has_io_fs) std.Io.Dir else std.fs.Dir;
+
+fn openWatchIterDir(path: []const u8) !WatchDirHandle {
+    if (has_io_fs) {
+        return std.Io.Dir.cwd().openDir(compat.io, path, .{ .iterate = true });
+    }
+    return std.fs.cwd().openDir(path, .{ .iterate = true });
+}
+
+fn closeWatchIterDir(dir: *WatchDirHandle) void {
+    if (has_io_fs) {
+        dir.close(compat.io);
+    } else {
+        dir.close();
+    }
+}
+
+const WatchGitignoreRule = struct {
+    pattern: []const u8,
+    dir_only: bool,
+    anchored: bool,
+};
+
+fn isWatchIgnoredDirName(name: []const u8) bool {
+    if (name.len == 0) return true;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return true;
+    if (name[0] == '.' and !std.mem.eql(u8, name, ".github")) return true;
+
+    const ignored = [_][]const u8{
+        "node_modules",
+        "__pycache__",
+        "zig-out",
+        "target",
+        "dist",
+        "build",
+        "out",
+        "venv",
+        "coverage",
+        "vendor",
+    };
+    for (ignored) |ig| {
+        if (std.mem.eql(u8, name, ig)) return true;
+    }
+    return false;
+}
+
+fn isWatchCandidateFileName(name: []const u8) bool {
+    if (name.len == 0 or name[0] == '.') return false;
+    const dot_idx = std.mem.lastIndexOfScalar(u8, name, '.');
+    if (dot_idx == null) {
+        return std.mem.eql(u8, name, "Makefile") or
+            std.mem.eql(u8, name, "Dockerfile") or
+            std.ascii.eqlIgnoreCase(name, "README") or
+            std.ascii.eqlIgnoreCase(name, "LICENSE");
+    }
+    const ext = name[dot_idx.?..];
+    const allowed_exts = [_][]const u8{
+        ".md",   ".mdx", ".markdown", ".txt",  ".rst",  ".adoc",
+        ".zig",  ".py",  ".ts",       ".mts",  ".cts",  ".tsx",
+        ".js",   ".mjs", ".cjs",      ".jsx",  ".go",   ".rs",
+        ".java", ".kt",  ".swift",    ".c",    ".h",    ".cc",
+        ".cpp",  ".cxx", ".hpp",      ".rb",   ".sh",   ".bash",
+        ".zsh",  ".sql", ".cypher",   ".toml", ".yaml", ".yml",
+        ".json",
+    };
+    if (std.mem.eql(u8, name, "package-lock.json") or
+        std.mem.eql(u8, name, "pnpm-lock.yaml") or
+        std.mem.eql(u8, name, "Cargo.lock"))
+    {
+        return false;
+    }
+    for (allowed_exts) |allowed| {
+        if (std.ascii.eqlIgnoreCase(ext, allowed)) return true;
+    }
+    return false;
+}
+
+fn matchesWatchWildcard(pattern: []const u8, text: []const u8) bool {
+    if (std.mem.eql(u8, pattern, "*")) return true;
+    if (std.mem.indexOfScalar(u8, pattern, '*')) |star| {
+        const prefix = pattern[0..star];
+        const suffix = pattern[star + 1 ..];
+        if (std.mem.indexOfScalar(u8, suffix, '*') == null) {
+            return text.len >= prefix.len + suffix.len and
+                std.mem.startsWith(u8, text, prefix) and
+                std.mem.endsWith(u8, text, suffix);
+        }
+    }
+    return std.mem.eql(u8, pattern, text);
+}
+
+fn isWatchGitignored(rel_path: []const u8, basename: []const u8, is_dir: bool, rules: []const WatchGitignoreRule) bool {
+    for (rules) |rule| {
+        if (rule.dir_only and !is_dir) continue;
+        if (rule.anchored or std.mem.indexOfScalar(u8, rule.pattern, '/') != null) {
+            if (matchesWatchWildcard(rule.pattern, rel_path)) return true;
+            if (std.mem.startsWith(u8, rel_path, rule.pattern) and
+                rel_path.len > rule.pattern.len and
+                rel_path[rule.pattern.len] == '/')
+            {
+                return true;
+            }
+        } else {
+            if (matchesWatchWildcard(rule.pattern, basename)) return true;
+        }
+    }
+    return false;
+}
+
+fn loadWatchGitignore(
+    allocator: Allocator,
+    root_dir: []const u8,
+    rules: *std.ArrayList(WatchGitignoreRule),
+) !void {
+    const path = try std.fs.path.join(allocator, &.{ root_dir, ".gitignore" });
+    const file = compat.fs.cwd().openFile(path, .{}) catch return;
+    defer file.close();
+    const raw = file.readToEndAlloc(allocator, 256 * 1024) catch return;
+
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |raw_line| {
+        var line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0 or line[0] == '#' or line[0] == '!') continue;
+
+        var anchored = false;
+        if (line[0] == '/') {
+            anchored = true;
+            line = line[1..];
+        }
+        var dir_only = false;
+        if (line.len > 0 and line[line.len - 1] == '/') {
+            dir_only = true;
+            line = line[0 .. line.len - 1];
+        }
+        if (line.len == 0) continue;
+        try rules.append(allocator, .{
+            .pattern = line,
+            .dir_only = dir_only,
+            .anchored = anchored,
+        });
+    }
+}
+
+fn walkFingerprintRecursive(
+    allocator: Allocator,
+    root_dir: []const u8,
+    rel_prefix: []const u8,
+    rules: []const WatchGitignoreRule,
+    fp: *DirFingerprint,
+) !void {
+    const dir_fs_path = if (rel_prefix.len == 0)
+        root_dir
+    else
+        try std.fs.path.join(allocator, &.{ root_dir, rel_prefix });
+
+    var dir = openWatchIterDir(dir_fs_path) catch return;
+    defer closeWatchIterDir(&dir);
+
+    var subdirs: std.ArrayList([]const u8) = .empty;
+    var iter = dir.iterate();
+    while ((if (has_io_fs) iter.next(compat.io) else iter.next()) catch null) |entry| {
+        const name = entry.name;
+        if (name.len == 0) continue;
+
+        switch (entry.kind) {
+            .directory => {
+                if (isWatchIgnoredDirName(name)) continue;
+                const rel_path = if (rel_prefix.len == 0)
+                    try allocator.dupe(u8, name)
+                else
+                    try std.fmt.allocPrint(allocator, "{s}/{s}", .{ rel_prefix, name });
+                if (isWatchGitignored(rel_path, name, true, rules)) continue;
+                try subdirs.append(allocator, rel_path);
+            },
+            .file => {
+                if (!isWatchCandidateFileName(name)) continue;
+                const rel_path = if (rel_prefix.len == 0)
+                    try allocator.dupe(u8, name)
+                else
+                    try std.fmt.allocPrint(allocator, "{s}/{s}", .{ rel_prefix, name });
+                if (isWatchGitignored(rel_path, name, false, rules)) continue;
+
+                const full_path = try std.fs.path.join(allocator, &.{ root_dir, rel_path });
+                const st = compat.fs.cwd().statFile(full_path) catch continue;
+                const sz: u64 = @intCast(st.size);
+                const mtime_ns: i128 = if (has_io_fs)
+                    @intCast(st.mtime.toNanoseconds())
+                else
+                    st.mtime;
+
+                fp.file_count += 1;
+                fp.sum_size_bytes +%= sz;
+                if (fp.file_count == 1 or mtime_ns > fp.max_mtime_ns) {
+                    fp.max_mtime_ns = mtime_ns;
+                }
+
+                var hasher = std.hash.Wyhash.init(0x9e3779b97f4a7c15);
+                hasher.update(rel_path);
+                hasher.update(&[_]u8{0});
+                hasher.update(std.mem.asBytes(&sz));
+                hasher.update(std.mem.asBytes(&mtime_ns));
+                fp.tree_hash ^= hasher.final();
+            },
+            else => {},
+        }
+    }
+
+    for (subdirs.items) |sub_rel| {
+        try walkFingerprintRecursive(allocator, root_dir, sub_rel, rules, fp);
+    }
+}
+
+/// Compute `(file_count, max_mtime_ns, sum_size_bytes, tree_hash)` over indexable files
+/// in `root_dir` without reading file contents or locking the database.
+pub fn computeDirFingerprint(
+    allocator: Allocator,
+    root_dir: []const u8,
+    respect_gitignore: bool,
+) !DirFingerprint {
+    if (is_wasi) return .{};
+    const trimmed = std.mem.trim(u8, root_dir, " \t\r\n");
+    if (trimmed.len == 0) return error.InvalidArgument;
+
+    var root_handle = try openWatchIterDir(trimmed);
+    closeWatchIterDir(&root_handle);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var rules: std.ArrayList(WatchGitignoreRule) = .empty;
+    if (respect_gitignore) {
+        loadWatchGitignore(a, trimmed, &rules) catch {};
+    }
+
+    var fp = DirFingerprint{};
+    try walkFingerprintRecursive(a, trimmed, "", rules.items, &fp);
+    return fp;
+}
+
+/// Live background directory watcher thread with lock-free fingerprint polling.
+/// Only acquires `rwlock.lock()` when the filesystem fingerprint actually changed.
+pub const LiveDirWatcher = struct {
+    allocator: Allocator,
+    db: *Database,
+    dir_path: []u8,
+    options: indexer_mod.IndexOptions,
+    interval_ms: u64,
+    rwlock: *compat.RwLock,
+    stop_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    polls_completed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    reindexed_passes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    fp_mutex: compat.Mutex = .{},
+    last_fingerprint: DirFingerprint,
+    thread: ?std.Thread = null,
+
+    pub fn initUnstarted(
+        allocator: Allocator,
+        db: *Database,
+        dir_path: []const u8,
+        options: indexer_mod.IndexOptions,
+        interval_ms: u64,
+        rwlock: *compat.RwLock,
+    ) !*LiveDirWatcher {
+        const self = try allocator.create(LiveDirWatcher);
+        errdefer allocator.destroy(self);
+        const dir_copy = try allocator.dupe(u8, dir_path);
+        errdefer allocator.free(dir_copy);
+
+        const initial_fp = computeDirFingerprint(allocator, dir_copy, options.respect_gitignore) catch DirFingerprint{};
+        self.* = .{
+            .allocator = allocator,
+            .db = db,
+            .dir_path = dir_copy,
+            .options = options,
+            .interval_ms = if (interval_ms > 0) interval_ms else 2000,
+            .rwlock = rwlock,
+            .last_fingerprint = initial_fp,
+        };
+        return self;
+    }
+
+    pub fn start(
+        allocator: Allocator,
+        db: *Database,
+        dir_path: []const u8,
+        options: indexer_mod.IndexOptions,
+        interval_ms: u64,
+        rwlock: *compat.RwLock,
+    ) !*LiveDirWatcher {
+        const self = try initUnstarted(allocator, db, dir_path, options, interval_ms, rwlock);
+        errdefer {
+            allocator.free(self.dir_path);
+            allocator.destroy(self);
+        }
+        self.thread = try std.Thread.spawn(.{}, workerLoop, .{self});
+        return self;
+    }
+
+    pub fn stop(self: *LiveDirWatcher) void {
+        self.stop_flag.store(true, .release);
+        if (self.thread) |t| t.join();
+        self.allocator.free(self.dir_path);
+        self.allocator.destroy(self);
+    }
+
+    pub fn refreshFingerprint(self: *LiveDirWatcher) void {
+        const fp = computeDirFingerprint(self.allocator, self.dir_path, self.options.respect_gitignore) catch return;
+        self.fp_mutex.lock();
+        self.last_fingerprint = fp;
+        self.fp_mutex.unlock();
+    }
+
+    /// Perform a single fingerprint check without locking `rwlock`, acquiring `rwlock.lock()`
+    /// and running `runWatchIndexPass` ONLY if the directory fingerprint changed.
+    pub fn pollOnce(self: *LiveDirWatcher) !bool {
+        const current_fp = try computeDirFingerprint(self.allocator, self.dir_path, self.options.respect_gitignore);
+        self.fp_mutex.lock();
+        const unchanged = current_fp.eql(self.last_fingerprint);
+        self.fp_mutex.unlock();
+
+        if (unchanged) {
+            _ = self.polls_completed.fetchAdd(1, .monotonic);
+            return false;
+        }
+
+        self.rwlock.lock();
+        defer self.rwlock.unlock();
+
+        _ = try runWatchIndexPass(self.allocator, self.db, self.dir_path, self.options);
+        const post_fp = computeDirFingerprint(self.allocator, self.dir_path, self.options.respect_gitignore) catch current_fp;
+        self.fp_mutex.lock();
+        self.last_fingerprint = post_fp;
+        self.fp_mutex.unlock();
+
+        _ = self.reindexed_passes.fetchAdd(1, .monotonic);
+        _ = self.polls_completed.fetchAdd(1, .monotonic);
+        return true;
+    }
+
+    fn workerLoop(self: *LiveDirWatcher) void {
+        const chunk_ms: u64 = @min(self.interval_ms, 50);
+        while (!self.stop_flag.load(.acquire)) {
+            var slept_ms: u64 = 0;
+            while (slept_ms < self.interval_ms and !self.stop_flag.load(.acquire)) {
+                const step_ms = @min(chunk_ms, self.interval_ms - slept_ms);
+                compat.sleep(step_ms * std.time.ns_per_ms);
+                slept_ms += step_ms;
+            }
+            if (self.stop_flag.load(.acquire)) break;
+            _ = self.pollOnce() catch {};
+        }
+    }
+};
+
+const SessionContext = struct {
+    allocator: Allocator,
+    sandboxes: std.StringHashMapUnmanaged(*Database) = .empty,
+
+    fn init(allocator: Allocator) SessionContext {
+        return .{ .allocator = allocator };
+    }
+
+    fn deinit(self: *SessionContext) void {
+        var it = self.sandboxes.iterator();
+        while (it.next()) |entry| {
+            entry.value_ptr.*.close();
+            self.allocator.free(entry.key_ptr.*);
+        }
+        self.sandboxes.deinit(self.allocator);
+    }
 };
 
 fn effectiveEmbedModel(args_opt: ?std.json.ObjectMap, options: ServeOptions) ?[]const u8 {
@@ -710,6 +1398,9 @@ pub fn serve(
     options: ServeOptions,
 ) !void {
     _ = stderr;
+    var session = SessionContext.init(allocator);
+    defer session.deinit();
+
     while (try readNextMessage(allocator, input)) |msg| {
         defer allocator.free(msg.payload);
 
@@ -717,7 +1408,7 @@ pub fn serve(
         defer arena.deinit();
         const a = arena.allocator();
 
-        const response_opt = handleRawMessage(a, db, msg.payload, options) catch |err| blk: {
+        const response_opt = handleRawMessage(a, db, &session, msg.payload, options) catch |err| blk: {
             var err_buf = JsonBuf.init(a);
             const ew = &err_buf;
             try ew.writeAll("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":");
@@ -735,6 +1426,7 @@ pub fn serve(
 fn handleRawMessage(
     allocator: Allocator,
     db: *Database,
+    session: *SessionContext,
     raw_json: []const u8,
     options: ServeOptions,
 ) !?[]u8 {
@@ -770,7 +1462,7 @@ fn handleRawMessage(
     } else if (std.mem.eql(u8, method, "tools/list")) {
         return try handleToolsList(allocator, id_opt.?, options);
     } else if (std.mem.eql(u8, method, "tools/call")) {
-        return try handleToolsCall(allocator, db, id_opt.?, params_opt, options);
+        return try handleToolsCall(allocator, db, session, id_opt.?, params_opt, options);
     } else if (std.mem.eql(u8, method, "resources/list")) {
         return try handleResourcesList(allocator, id_opt.?);
     } else if (std.mem.eql(u8, method, "resources/read")) {
@@ -892,7 +1584,7 @@ fn handleToolsList(
 
     // 4. lattice_recall
     try w.writeAll(
-        \\,{"name":"lattice_recall","description":"Retrieve relevant agent memories and connected graph neighborhood within a token budget. Supports BM25 + fuzzy text search, exact topic key lookup, temporal filtering (active_only or point-in-time as_of_ms), Ebbinghaus recency time-decay, importance property boosting, optional native GGUF cross-encoder reranking, and degree-penalized multi-hop neighborhood expansion.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Natural-language or keyword search query"},"key":{"type":"string","description":"Optional canonical memory topic key"},"label":{"type":"string","description":"Optional label filter (e.g. Memory)"},"active_only":{"type":"boolean","description":"Exclude memories superseded by newer facts (default true)"},"as_of_ms":{"type":"integer","description":"Optional Unix timestamp in ms for point-in-time temporal recall"},"recency_half_life_ms":{"type":"integer","description":"Optional Ebbinghaus recency half-life in ms (e.g. 604800000 for 7 days)"},"reference_time_ms":{"type":"integer","description":"Optional reference timestamp in ms for recency decay (default now)"},"importance_property":{"type":"string","description":"Optional numeric node property for importance boosting (default 'importance' when importance_weight != 0)"},"importance_weight":{"type":"number","description":"Optional importance boost weight (multiplier 1 + weight * importance)"},"rerank":{"type":"boolean","description":"Apply second-stage native GGUF cross-encoder reranking over top candidates"},"rerank_model":{"type":"string","description":"Optional GGUF reranker model alias or path"},"hops":{"type":"integer","description":"Neighborhood expansion hops 0..2 (default 1)"},"limit":{"type":"integer","description":"Max seed/ranked nodes (default 10)"},"max_tokens":{"type":"integer","description":"Approximate token budget for returned context (default 2000)"}}}}
+        \\,{"name":"lattice_recall","description":"Retrieve relevant agent memories and connected graph neighborhood within a token budget. Supports BM25 + fuzzy text search, exact topic key lookup, temporal filtering (active_only, point-in-time as_of_ms, or numeric window [window_start_ms, window_end_ms]), property pre-filtering (filter_property + filter_value), Ebbinghaus recency time-decay, importance property boosting, optional native GGUF cross-encoder reranking, and Forward-Push Local PPR neighborhood expansion.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Natural-language or keyword search query"},"key":{"type":"string","description":"Optional canonical memory topic key"},"label":{"type":"string","description":"Optional label filter (e.g. Memory)"},"active_only":{"type":"boolean","description":"Exclude memories superseded by newer facts (default true)"},"as_of_ms":{"type":"integer","description":"Optional Unix timestamp in ms for point-in-time temporal recall"},"window_start_ms":{"type":"integer","description":"Optional temporal interval start in Unix ms"},"window_end_ms":{"type":"integer","description":"Optional temporal interval end in Unix ms"},"window_strict":{"type":"boolean","description":"Strictly restrict candidate seeds and graph expansion to nodes overlapping [window_start_ms, window_end_ms] (default false)"},"filter_property":{"type":"string","description":"Optional node property name for pre-filtered multi-tenant or scoped recall"},"filter_value":{"description":"Required property value when filter_property is provided (string, integer, float, or boolean)"},"recency_half_life_ms":{"type":"integer","description":"Optional Ebbinghaus recency half-life in ms (e.g. 604800000 for 7 days)"},"reference_time_ms":{"type":"integer","description":"Optional reference timestamp in ms for recency decay (default now)"},"importance_property":{"type":"string","description":"Optional numeric node property for importance boosting (default 'importance' when importance_weight != 0)"},"importance_weight":{"type":"number","description":"Optional importance boost weight (multiplier 1 + weight * importance)"},"rerank":{"type":"boolean","description":"Apply second-stage native GGUF cross-encoder reranking over top candidates"},"rerank_model":{"type":"string","description":"Optional GGUF reranker model alias or path"},"hops":{"type":"integer","description":"Neighborhood expansion hops 0..4 (default 1)"},"limit":{"type":"integer","description":"Max seed/ranked nodes (default 10)"},"max_tokens":{"type":"integer","description":"Approximate token budget for returned context (default 2000)"}}}}
     );
 
     // 5. lattice_rerank
@@ -900,30 +1592,59 @@ fn handleToolsList(
         \\,{"name":"lattice_rerank","description":"Score and rank candidate documents against a query in [0.0, 1.0] using LatticeDB's native GGUF cross-encoder sequence-classification engine (Apple Accelerate AMX, Metal GPU, or SIMD).","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Search query"},"documents":{"type":"array","items":{"type":"string"},"description":"Candidate text passages to score and rank"},"model":{"type":"string","description":"Optional GGUF reranker model alias or file path"}},"required":["query","documents"]}}
     );
 
-    // 5. lattice_resolve_entity
+    // 6. lattice_resolve_entity
     try w.writeAll(
         \\,{"name":"lattice_resolve_entity","description":"Resolve an entity name against existing graph nodes using exact/case/punctuation-folded match, alias list match, typo-tolerant Levenshtein edit distance, and optional HNSW semantic vector similarity. When writable and create_if_missing is true, atomically creates the canonical entity or records new aliases to eliminate duplicate entities.","inputSchema":{"type":"object","properties":{"label":{"type":"string","description":"Target entity label (default Entity)"},"name":{"type":"string","description":"Candidate entity name or surface form"},"name_property":{"type":"string","description":"Canonical name property (default name)"},"aliases_property":{"type":"string","description":"Aliases list property (default aliases, empty string disables)"},"vector_property":{"type":"string","description":"Optional scoped vector property name"},"vector":{"type":"array","items":{"type":"number"},"description":"Optional query embedding vector"},"max_edit_distance":{"type":"integer","description":"Maximum Levenshtein edit distance (default 2, 0 disables fuzzy)"},"max_vector_distance":{"type":"number","description":"Maximum vector distance threshold (default 0.15)"},"use_hash_embed":{"type":"boolean","description":"Use built-in hashEmbed for semantic fallback when vector is omitted"},"create_if_missing":{"type":"boolean","description":"Create canonical node when no match passes threshold (default true when writable, false when read-only)"},"record_alias":{"type":"boolean","description":"Append new surface form to aliases_property when matched via folded/fuzzy/semantic (default true)"}},"required":["name"]}}
     );
 
+    // 7. Speculative Copy-on-Write Agent Sandboxes (fork / query / diff / discard work even on read-only DBs!)
+    try w.writeAll(
+        \\,{"name":"lattice_sandbox_fork","description":"Create an O(1) Copy-on-Write in-memory speculative sandbox fork of the database under a session name (e.g. 'plan-a'). Mutations in the sandbox are completely isolated from the main database until merged.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Unique sandbox branch name (e.g. 'plan-a')"},"replace":{"type":"boolean","description":"Replace an existing sandbox with the same name if true (default false)"}},"required":["name"]}}
+    );
+    try w.writeAll(
+        \\,{"name":"lattice_sandbox_query","description":"Execute a read or mutating Cypher query against an isolated Copy-on-Write sandbox without touching the main database.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Sandbox name created by lattice_sandbox_fork"},"query":{"type":"string","description":"Cypher query string to run inside the sandbox"},"params":{"type":"object","description":"Optional bound query parameters"},"include_vectors":{"type":"boolean","description":"Include raw float vector arrays in hydrated nodes (default false)"}},"required":["name","query"]}}
+    );
+    try w.writeAll(
+        \\,{"name":"lattice_sandbox_diff","description":"Compute the structured graph delta (added/modified/deleted nodes and edges) of a speculative sandbox relative to the main database.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Sandbox name to compare against the main database"}},"required":["name"]}}
+    );
+    try w.writeAll(
+        \\,{"name":"lattice_sandbox_discard","description":"Close and discard a speculative Copy-on-Write sandbox without modifying the main database.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Sandbox name to close and remove"}},"required":["name"]}}
+    );
+
     if (!options.read_only) {
-        // 5. lattice_remember
+        // 11. lattice_sandbox_merge
+        try w.writeAll(
+            \\,{"name":"lattice_sandbox_merge","description":"Atomically merge all committed node/edge additions, updates, and deletions from a speculative sandbox into the main database in a single ACID transaction.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Sandbox name to merge into the main database"},"close_after":{"type":"boolean","description":"Close and remove the sandbox after merging (default true)"}},"required":["name"]}}
+        );
+
+        // 12. lattice_remember
         try w.writeAll(
             \\,{"name":"lattice_remember","description":"Store an agent memory, fact, decision, or observation with temporal validity (valid_from / valid_to). Automatically creates full-text and key indexes on first use, supersedes active prior memory with the same (label, key) via a [:SUPERSEDES] relationship, and optionally links related nodes.","inputSchema":{"type":"object","properties":{"text":{"type":"string","description":"Fact, note, or observation to remember"},"key":{"type":"string","description":"Optional canonical topic/entity key (e.g. user.timezone or auth.strategy) for automatic temporal supersession"},"label":{"type":"string","description":"Node label (default Memory)"},"kind":{"type":"string","description":"Optional memory kind (fact, preference, decision, episode)"},"tags":{"type":"array","items":{"type":"string"},"description":"Optional string tags"},"properties":{"type":"object","description":"Optional extra properties to attach"},"supersede":{"type":"boolean","description":"If true (default), mark prior active nodes sharing (label, key) with valid_to and link [:SUPERSEDES]"},"valid_from":{"type":"integer","description":"Optional Unix ms timestamp when fact became valid (default now)"},"links":{"type":"array","items":{"type":"object","properties":{"target_id":{"type":"integer"},"type":{"type":"string"}},"required":["target_id","type"]},"description":"Optional outgoing relationships to existing nodes"}},"required":["text"]}}
         );
 
-        // 6. lattice_link
+        // 13. lattice_assert_temporal_fact
+        try w.writeAll(
+            \\,{"name":"lattice_assert_temporal_fact","description":"Assert a structured temporal relationship fact with SQL:2011 [valid_from, valid_to) supersession of prior active facts of the same predicate/edge_type. Accepts either keyed/resolved entities (subject_label + subject_name, object_label + object_name) or explicit node IDs (source_id, target_id). Query historical states with Cypher MATCH ... AS OF <timestamp_ms>.","inputSchema":{"type":"object","properties":{"subject_label":{"type":"string","description":"Subject entity label when subject_name is provided (default Entity)"},"subject_name":{"type":"string","description":"Subject canonical name or key value"},"subject_key_property":{"type":"string","description":"Subject key property name (default name)"},"subject_properties":{"type":"object","description":"Optional properties to upsert onto the subject node"},"object_label":{"type":"string","description":"Object entity label when object_name is provided (default Entity)"},"object_name":{"type":"string","description":"Object canonical name or key value"},"object_key_property":{"type":"string","description":"Object key property name (default name)"},"object_properties":{"type":"object","description":"Optional properties to upsert onto the object node"},"source_id":{"type":"integer","description":"Explicit source node ID (alternative to subject_name)"},"target_id":{"type":"integer","description":"Explicit target node ID (alternative to object_name)"},"predicate":{"type":"string","description":"Relationship type / predicate (e.g. WORKS_AT, DEPLOYED_TO)"},"edge_type":{"type":"string","description":"Alias for predicate"},"valid_from_ms":{"type":"integer","description":"Unix timestamp in ms when fact became valid (default now)"},"properties":{"type":"object","description":"Optional relationship properties"},"supersede_active":{"type":"boolean","description":"Close valid_to on active prior outgoing facts of the same predicate (default true)"},"coalesce_same_target":{"type":"boolean","description":"Update existing active edge in-place when target is unchanged (default true)"},"resolve_entities":{"type":"boolean","description":"Use fuzzy/alias entity resolution instead of exact keyed upsert (default false)"}}}}
+        );
+
+        // 14. lattice_link
         try w.writeAll(
             \\,{"name":"lattice_link","description":"Create a typed relationship between two nodes with optional properties and temporal valid_from metadata.","inputSchema":{"type":"object","properties":{"source_id":{"type":"integer","description":"Source node ID"},"target_id":{"type":"integer","description":"Target node ID"},"type":{"type":"string","description":"Relationship type (e.g. RELATES_TO, DEPENDS_ON)"},"properties":{"type":"object","description":"Optional edge properties"},"valid_from":{"type":"integer","description":"Optional Unix ms validity start timestamp"}},"required":["source_id","target_id","type"]}}
         );
 
-        // 7. lattice_forget
+        // 15. lattice_forget
         try w.writeAll(
             \\,{"name":"lattice_forget","description":"Invalidate a memory node temporally (sets valid_to so history remains auditable) or permanently detach-delete it when hard_delete is true.","inputSchema":{"type":"object","properties":{"node_id":{"type":"integer","description":"Target node ID"},"hard_delete":{"type":"boolean","description":"Permanently detach-delete node and its edges instead of setting valid_to (default false)"},"valid_to":{"type":"integer","description":"Optional Unix ms invalidation timestamp (default now)"}},"required":["node_id"]}}
         );
 
-        // 8. lattice_index_directory
+        // 16. lattice_forget_closure
         try w.writeAll(
-            \\,{"name":"lattice_index_directory","description":"Incrementally index a local directory, codebase, or Markdown/Obsidian vault into LatticeDB (:Document, :Section, :Symbol with :HAS_SECTION, :NEXT_SECTION, :DEFINES, :DEFINED_IN, :LINKS_TO, :IMPORTS, and :MENTIONS edges, plus automatic BM25 and optional HNSW vector indexes). Unchanged files are skipped in O(1) via SHA-256 digests.","inputSchema":{"type":"object","properties":{"dir":{"type":"string","description":"Directory path on disk to index"},"use_local_embed":{"type":"boolean","description":"Compute native local GGUF embeddings on Section(embedding)"},"embed_model":{"type":"string","description":"Optional GGUF embedding model alias or file path"},"use_hash_embed":{"type":"boolean","description":"Compute zero-model deterministic hash embeddings on Section(embedding)"},"prune_deleted":{"type":"boolean","description":"Remove stale Document/Section/Symbol nodes deleted on disk (default true)"}},"required":["dir"]}}
+            \\,{"name":"lattice_forget_closure","description":"Transitively invalidate or purge root nodes together with their owned child chunks (HAS_CHUNK) and dependent derived claims/summaries (incoming EVIDENCED_BY, DERIVED_FROM, COMPILED_FROM). In tombstone mode, purges text, vectors, and FTS postings while preserving topology and optional preserve_property.","inputSchema":{"type":"object","properties":{"root_node_ids":{"type":"array","items":{"type":"integer"},"description":"Root node IDs to invalidate transitively"},"mode":{"type":"string","enum":["tombstone","hard_delete"],"description":"Invalidation mode: 'tombstone' (default) or 'hard_delete'"},"preserve_property":{"type":"string","description":"Optional non-vector property key to keep on tombstoned nodes (e.g. 'key' or 'id')"},"timestamp_ms":{"type":"integer","description":"Optional Unix ms deletion timestamp recorded as deleted_at in tombstone mode"},"child_edge_types":{"type":"array","items":{"type":"string"},"description":"Optional owned child relationship types (default ['HAS_CHUNK'])"},"provenance_edge_types":{"type":"array","items":{"type":"string"},"description":"Optional incoming provenance relationship types (default ['EVIDENCED_BY','DERIVED_FROM','COMPILED_FROM'])"},"remove_labels":{"type":"array","items":{"type":"string"},"description":"Optional labels to strip from tombstoned nodes"}},"required":["root_node_ids"]}}
+        );
+
+        // 17. lattice_index_directory
+        try w.writeAll(
+            \\,{"name":"lattice_index_directory","description":"Incrementally index a local directory, codebase, or Markdown/Obsidian vault into LatticeDB (:Document, :Section, :Symbol with :HAS_SECTION, :NEXT_SECTION, :DEFINES, :DEFINED_IN, :LINKS_TO, :IMPORTS, and :MENTIONS edges, plus automatic BM25 and optional HNSW vector indexes). Defaults to the configured --watch directory when dir is omitted. Unchanged files are skipped in O(1) via SHA-256 digests.","inputSchema":{"type":"object","properties":{"dir":{"type":"string","description":"Directory path on disk to index (defaults to configured --watch directory if omitted)"},"use_local_embed":{"type":"boolean","description":"Compute native local GGUF embeddings on Section(embedding)"},"embed_model":{"type":"string","description":"Optional GGUF embedding model alias or file path"},"use_hash_embed":{"type":"boolean","description":"Compute zero-model deterministic hash embeddings on Section(embedding)"},"prune_deleted":{"type":"boolean","description":"Remove stale Document/Section/Symbol nodes deleted on disk (default true)"}}}}
         );
     }
 
@@ -934,6 +1655,7 @@ fn handleToolsList(
 fn handleToolsCall(
     allocator: Allocator,
     db: *Database,
+    session: *SessionContext,
     id_val: std.json.Value,
     params_opt: ?std.json.Value,
     options: ServeOptions,
@@ -972,11 +1694,27 @@ fn handleToolsCall(
         return try toolRerank(allocator, id_val, args_val, options);
     } else if (std.mem.eql(u8, tool_name, "lattice_resolve_entity")) {
         return try toolResolveEntity(allocator, db, id_val, args_val, options);
+    } else if (std.mem.eql(u8, tool_name, "lattice_sandbox_fork")) {
+        return try toolSandboxFork(allocator, db, session, id_val, args_val, options);
+    } else if (std.mem.eql(u8, tool_name, "lattice_sandbox_query")) {
+        return try toolSandboxQuery(allocator, session, id_val, args_val);
+    } else if (std.mem.eql(u8, tool_name, "lattice_sandbox_diff")) {
+        return try toolSandboxDiff(allocator, db, session, id_val, args_val, options);
+    } else if (std.mem.eql(u8, tool_name, "lattice_sandbox_merge")) {
+        if (options.read_only) return try buildToolTextResult(allocator, id_val, "Database is opened read-only", true);
+        return try toolSandboxMerge(allocator, db, session, id_val, args_val, options);
+    } else if (std.mem.eql(u8, tool_name, "lattice_sandbox_discard")) {
+        return try toolSandboxDiscard(allocator, session, id_val, args_val);
     } else if (std.mem.eql(u8, tool_name, "lattice_remember")) {
         if (options.read_only) return try buildToolTextResult(allocator, id_val, "Database is opened read-only", true);
         lockExclusive(options.rwlock);
         defer unlockExclusive(options.rwlock);
         return try toolRemember(allocator, db, id_val, args_val, options);
+    } else if (std.mem.eql(u8, tool_name, "lattice_assert_temporal_fact")) {
+        if (options.read_only) return try buildToolTextResult(allocator, id_val, "Database is opened read-only", true);
+        lockExclusive(options.rwlock);
+        defer unlockExclusive(options.rwlock);
+        return try toolAssertTemporalFact(allocator, db, id_val, args_val, options);
     } else if (std.mem.eql(u8, tool_name, "lattice_link")) {
         if (options.read_only) return try buildToolTextResult(allocator, id_val, "Database is opened read-only", true);
         lockExclusive(options.rwlock);
@@ -987,6 +1725,11 @@ fn handleToolsCall(
         lockExclusive(options.rwlock);
         defer unlockExclusive(options.rwlock);
         return try toolForget(allocator, db, id_val, args_val);
+    } else if (std.mem.eql(u8, tool_name, "lattice_forget_closure")) {
+        if (options.read_only) return try buildToolTextResult(allocator, id_val, "Database is opened read-only", true);
+        lockExclusive(options.rwlock);
+        defer unlockExclusive(options.rwlock);
+        return try toolForgetClosure(allocator, db, id_val, args_val);
     } else if (std.mem.eql(u8, tool_name, "lattice_index_directory")) {
         if (options.read_only) return try buildToolTextResult(allocator, id_val, "Database is opened read-only", true);
         lockExclusive(options.rwlock);
@@ -1411,6 +2154,28 @@ fn toolRecall(
     const key_opt: ?[]const u8 = if (args_opt) |a| (if (a.get("key")) |v| (if (v == .string and v.string.len > 0) v.string else null) else null) else null;
     const label_opt: ?[]const u8 = if (args_opt) |a| (if (a.get("label")) |v| (if (v == .string and v.string.len > 0) v.string else null) else null) else null;
     const as_of_opt: ?i64 = if (args_opt) |a| (if (a.get("as_of_ms")) |v| jsonNumberToI64(v) else null) else null;
+    const window_start_opt: ?i64 = if (args_opt) |a| (if (a.get("window_start_ms")) |v| jsonNumberToI64(v) else null) else null;
+    const window_end_opt: ?i64 = if (args_opt) |a| (if (a.get("window_end_ms")) |v| jsonNumberToI64(v) else null) else null;
+    const window_strict: bool = if (args_opt) |a| (if (a.get("window_strict")) |v| (v == .bool and v.bool) else false) else false;
+
+    if (window_start_opt != null and window_end_opt != null and window_start_opt.? > window_end_opt.?) {
+        return try buildToolTextResult(allocator, id_val, "window_start_ms must be <= window_end_ms", true);
+    }
+
+    const filter_prop_opt: ?[]const u8 = if (args_opt) |a|
+        (if (a.get("filter_property")) |v| (if (v == .string and v.string.len > 0) v.string else null) else null)
+    else
+        null;
+    const filter_val_opt: ?PropertyValue = if (filter_prop_opt != null and args_opt != null) blk: {
+        if (args_opt.?.get("filter_value")) |fv| {
+            if (fv == .null) break :blk null;
+            break :blk jsonToPropertyValue(allocator, fv) catch |err| {
+                return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+            };
+        }
+        break :blk null;
+    } else null;
+
     const active_only: bool = if (as_of_opt != null)
         false
     else if (args_opt) |a|
@@ -1419,19 +2184,38 @@ fn toolRecall(
         true;
 
     const hops_i64 = if (args_opt) |a| (if (a.get("hops")) |v| (jsonNumberToI64(v) orelse 1) else 1) else 1;
-    const max_hops: u8 = @intCast(@max(@as(i64, 0), @min(hops_i64, 2)));
+    const requested_hops: u16 = @intCast(@max(@as(i64, 0), @min(hops_i64, 4)));
     const limit_i64 = if (args_opt) |a| (if (a.get("limit")) |v| (jsonNumberToI64(v) orelse 10) else 10) else 10;
-    const limit: usize = @intCast(@max(@as(i64, 1), @min(limit_i64, 100)));
+    const limit: u32 = @intCast(@max(@as(i64, 1), @min(limit_i64, 100)));
     const max_tokens_i64 = if (args_opt) |a| (if (a.get("max_tokens")) |v| (jsonNumberToI64(v) orelse 2000) else 2000) else 2000;
-    const max_chars: usize = @intCast(@max(@as(i64, 256), @min(max_tokens_i64, 64000)) * 4);
+    const max_tokens: u32 = @intCast(@max(@as(i64, 64), @min(max_tokens_i64, 64000)));
 
-    const ScoredNode = struct {
-        node_id: NodeId,
-        score: f64,
-        hop: u8,
-    };
+    const recency_half_life_i64 = if (args_opt) |a| (if (a.get("recency_half_life_ms")) |v| (jsonNumberToI64(v) orelse 0) else 0) else 0;
+    const recency_half_life_ms: u64 = if (recency_half_life_i64 > 0) @intCast(recency_half_life_i64) else 0;
+    const ref_time_opt: ?i64 = if (args_opt) |a| (if (a.get("reference_time_ms")) |v| jsonNumberToI64(v) else null) else null;
+    const imp_weight: f64 = if (args_opt) |a|
+        (if (a.get("importance_weight")) |v| (if (jsonNumberToF32(v)) |f| @as(f64, f) else 0.0) else 0.0)
+    else
+        0.0;
+    const imp_prop_opt: ?[]const u8 = if (args_opt) |a| blk: {
+        if (a.get("importance_property")) |v| {
+            if (v == .string and v.string.len > 0) break :blk v.string;
+        }
+        break :blk if (imp_weight != 0.0) "importance" else null;
+    } else null;
 
-    var scores = std.AutoHashMap(NodeId, ScoredNode).init(allocator);
+    const want_rerank: bool = if (args_opt) |a| blk: {
+        if (a.get("rerank")) |rv| if (rv == .bool) break :blk rv.bool;
+        if (a.get("rerank_model")) |rm| if (rm == .string and rm.string.len > 0) break :blk true;
+        break :blk false;
+    } else false;
+    const rerank_model: ?[]const u8 = if (args_opt) |a| blk: {
+        if (a.get("rerank_model")) |rm| if (rm == .string and rm.string.len > 0) break :blk rm.string;
+        break :blk if (want_rerank) options.embed_model else null;
+    } else null;
+
+    var seed_ids: std.ArrayList(NodeId) = .empty;
+    var seed_seen = std.AutoHashMap(NodeId, void).init(allocator);
 
     // 1. Key lookup seeds
     if (key_opt) |target_key| {
@@ -1450,7 +2234,10 @@ fn toolRecall(
                     defer db.allocator.free(ids);
                     for (ids) |nid| {
                         if (!nodePassesTemporalFilter(db, nid, active_only, as_of_opt)) continue;
-                        try scores.put(nid, .{ .node_id = nid, .score = 2.0, .hop = 0 });
+                        if (!seed_seen.contains(nid)) {
+                            try seed_seen.put(nid, {});
+                            try seed_ids.append(allocator, nid);
+                        }
                     }
                 } else |_| {}
             } else {
@@ -1465,303 +2252,112 @@ fn toolRecall(
                     if (kv_opt) |kv| {
                         if (kv == .string_val and std.mem.eql(u8, kv.string_val, target_key)) {
                             if (!nodePassesTemporalFilter(db, nid, active_only, as_of_opt)) continue;
-                            try scores.put(nid, .{ .node_id = nid, .score = 2.0, .hop = 0 });
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 2. BM25 + Fuzzy FTS search across declared node FTS indexes
-    if (query_opt) |q_text| {
-        var idx_res = try db.query("CALL db.indexes()");
-        defer idx_res.deinit();
-
-        for (idx_res.rows) |row| {
-            if (row.values.len < 4) continue;
-            if (row.values[0] != .string_val or !std.mem.eql(u8, row.values[0].string_val, "fulltext")) continue;
-            if (row.values[1] != .string_val or !std.mem.eql(u8, row.values[1].string_val, "NODE")) continue;
-            const scope = row.values[2].string_val;
-            const prop = row.values[3].string_val;
-            if (label_opt) |wanted_lbl| {
-                if (!std.mem.eql(u8, scope, wanted_lbl)) continue;
-            }
-
-            if (db.ftsSearchIndex(.node, scope, prop, q_text, @intCast(limit * 3))) |hits| {
-                defer db.freeFtsSearchResults(hits);
-                for (hits, 0..) |hit, rank| {
-                    if (!nodePassesTemporalFilter(db, hit.doc_id, active_only, as_of_opt)) continue;
-                    const rrf_bonus = 1.0 / @as(f64, @floatFromInt(60 + rank + 1));
-                    const add_score = @as(f64, hit.score) + rrf_bonus;
-                    const gop = try scores.getOrPut(hit.doc_id);
-                    if (gop.found_existing) {
-                        gop.value_ptr.score += add_score;
-                        gop.value_ptr.hop = 0;
-                    } else {
-                        gop.value_ptr.* = .{ .node_id = hit.doc_id, .score = add_score, .hop = 0 };
-                    }
-                }
-            } else |_| {}
-
-            if (scores.count() < limit) {
-                if (db.ftsSearchIndexFuzzy(null, .node, scope, prop, q_text, @intCast(limit * 2), 0, 0)) |fhits| {
-                    defer db.freeFtsSearchResults(fhits);
-                    for (fhits) |hit| {
-                        if (!nodePassesTemporalFilter(db, hit.doc_id, active_only, as_of_opt)) continue;
-                        const gop = try scores.getOrPut(hit.doc_id);
-                        if (!gop.found_existing) {
-                            gop.value_ptr.* = .{ .node_id = hit.doc_id, .score = @as(f64, hit.score) * 0.6, .hop = 0 };
-                        }
-                    }
-                } else |_| {}
-            }
-        }
-
-        // 2b. Native GGUF Semantic Vector Fusion across matching scoped/global HNSW indexes
-        if (effectiveEmbedModel(args_opt, options)) |model_spec| {
-            if (lattice.vector.model_registry.embedTextGlobal(allocator, q_text, model_spec) catch null) |q_vec| {
-                if (db.listNodeVectorIndexes(allocator)) |scoped_vecs| {
-                    defer Database.freeNodeVectorIndexInfos(allocator, scoped_vecs);
-                    for (scoped_vecs) |sv| {
-                        if (label_opt) |wanted_lbl| {
-                            if (!std.mem.eql(u8, sv.label, wanted_lbl)) continue;
-                        }
-                        if (sv.dimensions != q_vec.len) continue;
-                        if (db.scopedVectorSearchInTxn(null, sv.label, sv.property, q_vec, @intCast(limit * 3), null)) |vhits| {
-                            defer db.freeVectorSearchResults(vhits);
-                            for (vhits, 0..) |vhit, rank| {
-                                if (!nodePassesTemporalFilter(db, vhit.node_id, active_only, as_of_opt)) continue;
-                                const sim = @max(@as(f64, 0.0), 1.0 - @as(f64, vhit.distance));
-                                const rrf_bonus = 1.0 / @as(f64, @floatFromInt(60 + rank + 1));
-                                const add_score = sim + rrf_bonus;
-                                const gop = try scores.getOrPut(vhit.node_id);
-                                if (gop.found_existing) {
-                                    gop.value_ptr.score += add_score;
-                                    gop.value_ptr.hop = 0;
-                                } else {
-                                    gop.value_ptr.* = .{ .node_id = vhit.node_id, .score = add_score, .hop = 0 };
-                                }
+                            if (!seed_seen.contains(nid)) {
+                                try seed_seen.put(nid, {});
+                                try seed_ids.append(allocator, nid);
                             }
-                        } else |_| {}
+                        }
                     }
-                } else |_| {}
+                }
             }
         }
     }
 
-    // 3. Fallback when neither query nor key was provided: surface recent active nodes.
-    if (query_opt == null and key_opt == null) {
+    // 2. Fallback when no query, key, or window was provided: surface recent active nodes.
+    if (query_opt == null and key_opt == null and window_start_opt == null and window_end_opt == null) {
         const target_label = label_opt orelse "Memory";
         if (db.getNodesByLabel(target_label)) |ids| {
             defer db.allocator.free(ids);
             var idx: usize = ids.len;
             var added: usize = 0;
-            while (idx > 0 and added < limit * 2) {
+            while (idx > 0 and added < @as(usize, limit) * 2) {
                 idx -= 1;
                 const nid = ids[idx];
                 if (!nodePassesTemporalFilter(db, nid, active_only, as_of_opt)) continue;
-                try scores.put(nid, .{ .node_id = nid, .score = 1.0 - (@as(f64, @floatFromInt(added)) * 0.01), .hop = 0 });
-                added += 1;
+                if (!seed_seen.contains(nid)) {
+                    try seed_seen.put(nid, {});
+                    try seed_ids.append(allocator, nid);
+                    added += 1;
+                }
             }
         } else |_| {}
     }
 
-    // 4. Degree-penalized Spreading Activation / Neighborhood Expansion (1..2 hops)
-    if (max_hops > 0 and scores.count() > 0) {
-        var hop: u8 = 1;
-        while (hop <= max_hops) : (hop += 1) {
-            var frontier: std.ArrayList(ScoredNode) = .empty;
-            var sit = scores.valueIterator();
-            while (sit.next()) |sn| {
-                if (sn.hop == hop - 1) try frontier.append(allocator, sn.*);
-            }
-
-            for (frontier.items) |src_sn| {
-                const out_edges = db.getOutgoingEdgesInTxn(null, src_sn.node_id, 64) catch continue;
-                defer db.freeEdgeInfos(out_edges);
-                const in_edges = db.getIncomingEdgesInTxn(null, src_sn.node_id, 64) catch continue;
-                defer db.freeEdgeInfos(in_edges);
-
-                const deg = @max(@as(usize, 1), out_edges.len + in_edges.len);
-                const hub_penalty = @sqrt(@as(f64, @floatFromInt(deg)));
-
-                for (out_edges) |e| {
-                    if (std.mem.eql(u8, e.edge_type, "SUPERSEDES") and (active_only or as_of_opt != null)) continue;
-                    if (!nodePassesTemporalFilter(db, e.target, active_only, as_of_opt)) continue;
-                    const propagated = (src_sn.score * 0.45) / hub_penalty;
-                    const gop = try scores.getOrPut(e.target);
-                    if (gop.found_existing) {
-                        gop.value_ptr.score += propagated * 0.5;
-                    } else {
-                        gop.value_ptr.* = .{ .node_id = e.target, .score = propagated, .hop = hop };
-                    }
-                }
-                for (in_edges) |e| {
-                    if (std.mem.eql(u8, e.edge_type, "SUPERSEDES") and (active_only or as_of_opt != null)) continue;
-                    if (!nodePassesTemporalFilter(db, e.source, active_only, as_of_opt)) continue;
-                    const propagated = (src_sn.score * 0.35) / hub_penalty;
-                    const gop = try scores.getOrPut(e.source);
-                    if (gop.found_existing) {
-                        gop.value_ptr.score += propagated * 0.5;
-                    } else {
-                        gop.value_ptr.* = .{ .node_id = e.source, .score = propagated, .hop = hop };
-                    }
-                }
-            }
-        }
-    }
-
-    // Apply optional Ebbinghaus recency decay and importance property weighting before sorting
-    const recency_half_life_i64 = if (args_opt) |a| (if (a.get("recency_half_life_ms")) |v| (jsonNumberToI64(v) orelse 0) else 0) else 0;
-    const recency_half_life_ms: u64 = if (recency_half_life_i64 > 0) @intCast(recency_half_life_i64) else 0;
-    const ref_time_ms: i64 = if (args_opt) |a|
-        (if (a.get("reference_time_ms")) |v| (jsonNumberToI64(v) orelse (as_of_opt orelse compat.milliTimestamp())) else (as_of_opt orelse compat.milliTimestamp()))
+    const embed_spec_opt = effectiveEmbedModel(args_opt, options);
+    const use_hash_vec = if (args_opt) |a|
+        (if (a.get("use_hash_embed")) |v| (v == .bool and v.bool) else (embed_spec_opt == null and options.watch_index_options != null and options.watch_index_options.?.use_hash_embed))
     else
-        (as_of_opt orelse compat.milliTimestamp());
-    const imp_weight: f64 = if (args_opt) |a|
-        (if (a.get("importance_weight")) |v| (if (jsonNumberToF32(v)) |f| @as(f64, f) else 0.0) else 0.0)
-    else
-        0.0;
-    const imp_prop_opt: ?[]const u8 = if (args_opt) |a| blk: {
-        if (a.get("importance_property")) |v| {
-            if (v == .string and v.string.len > 0) break :blk v.string;
-        }
-        break :blk if (imp_weight != 0.0) "importance" else null;
-    } else null;
+        (embed_spec_opt == null and options.watch_index_options != null and options.watch_index_options.?.use_hash_embed);
 
-    // Sort candidates descending by score
-    var ranked: std.ArrayList(ScoredNode) = .empty;
-    {
-        var sit = scores.valueIterator();
-        while (sit.next()) |sn| {
-            var item = sn.*;
-            if (recency_half_life_ms > 0) {
-                if (lattice.graph.context.readNodeTimestampMsInTxn(db, null, item.node_id, null)) |ts_ms| {
-                    const age_ms = @max(@as(f64, 0.0), @as(f64, @floatFromInt(ref_time_ms)) - ts_ms);
-                    item.score *= std.math.exp2(-age_ms / @as(f64, @floatFromInt(recency_half_life_ms)));
-                }
-            }
-            if (imp_prop_opt) |imp_prop| {
-                if (imp_weight != 0.0 and std.math.isFinite(imp_weight)) {
-                    if (lattice.graph.context.readNodeNumericPropertyInTxn(db, null, item.node_id, imp_prop)) |imp_val| {
-                        item.score *= @max(@as(f64, 0.0), 1.0 + imp_weight * @max(@as(f64, 0.0), imp_val));
-                    }
-                }
-            }
-            try ranked.append(allocator, item);
-        }
-    }
-    std.mem.sort(ScoredNode, ranked.items, {}, struct {
-        fn desc(_: void, a: ScoredNode, b: ScoredNode) bool {
-            if (a.score != b.score) return a.score > b.score;
-            if (a.hop != b.hop) return a.hop < b.hop;
-            return a.node_id < b.node_id;
-        }
-    }.desc);
+    const ctx_opts = context_mod.ContextOptions{
+        .query_text = query_opt,
+        .fts_label = label_opt,
+        .vector_label = label_opt,
+        .use_hash_embed = use_hash_vec,
+        .use_local_embed = embed_spec_opt != null,
+        .embed_model = embed_spec_opt,
+        .use_local_rerank = want_rerank,
+        .rerank_model = rerank_model,
+        .seed_node_ids = seed_ids.items,
+        .damping = if (requested_hops == 0) 0.01 else 0.85,
+        .max_hops = if (requested_hops == 0) 1 else requested_hops,
+        .max_nodes = limit,
+        .max_tokens = max_tokens,
+        .penalize_hubs = true,
+        .active_only = active_only,
+        .as_of_ms = as_of_opt,
+        .recency_half_life_ms = recency_half_life_ms,
+        .reference_time_ms = ref_time_opt,
+        .importance_property = imp_prop_opt,
+        .importance_weight = imp_weight,
+        .window_start_ms = window_start_opt,
+        .window_end_ms = window_end_opt,
+        .window_strict = window_strict,
+        .filter_property = filter_prop_opt,
+        .filter_value = filter_val_opt,
+    };
 
-    // Optional second-stage native GGUF cross-encoder reranking
-    const want_rerank: bool = if (args_opt) |a| blk: {
-        if (a.get("rerank")) |rv| if (rv == .bool) break :blk rv.bool;
-        if (a.get("rerank_model")) |rm| if (rm == .string and rm.string.len > 0) break :blk true;
-        break :blk false;
-    } else false;
-    if (want_rerank and query_opt != null and ranked.items.len > 1) {
-        const rerank_model: ?[]const u8 = if (args_opt) |a| blk: {
-            if (a.get("rerank_model")) |rm| if (rm == .string and rm.string.len > 0) break :blk rm.string;
-            break :blk options.embed_model;
-        } else options.embed_model;
-        const cap = @min(ranked.items.len, @max(limit * 2, 16));
-        const doc_texts = try allocator.alloc([]const u8, cap);
-        const has_doc = try allocator.alloc(bool, cap);
-        var any_doc = false;
-        for (0..cap) |idx| {
-            if (lattice.graph.context.extractNodeRerankTextInTxn(allocator, db, null, ranked.items[idx].node_id, null)) |txt| {
-                doc_texts[idx] = txt;
-                has_doc[idx] = true;
-                any_doc = true;
-            } else {
-                doc_texts[idx] = "";
-                has_doc[idx] = false;
-            }
-        }
-        if (any_doc) {
-            const ce_scores = try allocator.alloc(f32, cap);
-            if (lattice.vector.model_registry.rerankBatchGlobal(allocator, query_opt.?, doc_texts, ce_scores, rerank_model)) |_| {
-                for (0..cap) |idx| {
-                    if (has_doc[idx]) {
-                        ranked.items[idx].score *= (0.15 + 1.85 * @as(f64, ce_scores[idx]));
-                    }
-                }
-                std.mem.sort(ScoredNode, ranked.items[0..cap], {}, struct {
-                    fn desc(_: void, a: ScoredNode, b: ScoredNode) bool {
-                        if (a.score != b.score) return a.score > b.score;
-                        if (a.hop != b.hop) return a.hop < b.hop;
-                        return a.node_id < b.node_id;
-                    }
-                }.desc);
-            } else |_| {}
-        }
-    }
+    var ctx_res = db.retrieveContext(allocator, ctx_opts) catch |err| {
+        return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+    };
+    defer ctx_res.deinit();
 
-    // Select nodes within limit and token budget
     var selected_set = std.AutoHashMap(NodeId, void).init(allocator);
     var nodes_json = JsonBuf.init(allocator);
     const nw = &nodes_json;
     var included_count: usize = 0;
-    var truncated = false;
 
-    for (ranked.items) |cand| {
-        if (included_count >= limit) {
-            truncated = true;
-            break;
-        }
-        var one_node = JsonBuf.init(allocator);
-        const ow = &one_node;
-        try ow.print("{{\"score\":{d:.4},\"hop\":{d},\"node\":", .{ cand.score, cand.hop });
-        try writeHydratedNodeJson(ow, db, null, cand.node_id, false);
-        try ow.writeByte('}');
-
-        if (included_count > 0 and nodes_json.list.items.len + one_node.list.items.len > max_chars) {
-            truncated = true;
-            break;
-        }
+    for (ctx_res.nodes) |cand| {
+        if (requested_hops == 0 and cand.hop > 0) continue;
         if (included_count > 0) try nw.writeByte(',');
-        try nw.writeAll(one_node.list.items);
+        try nw.print("{{\"score\":{d:.4},\"hop\":{d},\"is_seed\":{},\"node\":", .{ cand.score, cand.hop, cand.is_seed });
+        try writeHydratedNodeJson(nw, db, null, cand.node_id, false);
+        try nw.writeByte('}');
         try selected_set.put(cand.node_id, {});
         included_count += 1;
     }
 
-    // Collect induced connecting edges among selected nodes
     var edges_json = JsonBuf.init(allocator);
     const ew = &edges_json;
     var edge_count: usize = 0;
-    var seen_edges = std.AutoHashMap(EdgeId, void).init(allocator);
-
-    var sel_it = selected_set.keyIterator();
-    while (sel_it.next()) |nid_ptr| {
-        const out_edges = db.getOutgoingEdgesInTxn(null, nid_ptr.*, 128) catch continue;
-        defer db.freeEdgeInfos(out_edges);
-        for (out_edges) |e| {
-            if (!selected_set.contains(e.target)) continue;
-            if (seen_edges.contains(e.id)) continue;
-            try seen_edges.put(e.id, {});
-            if (edge_count > 0) try ew.writeByte(',');
-            try writeHydratedEdgeJson(ew, db, null, e.id, false);
-            edge_count += 1;
-        }
+    for (ctx_res.edges) |e| {
+        if (!selected_set.contains(e.source) or !selected_set.contains(e.target)) continue;
+        if (edge_count > 0) try ew.writeByte(',');
+        try writeHydratedEdgeJson(ew, db, null, e.id, false);
+        edge_count += 1;
     }
 
-    const approx_tokens = (nodes_json.list.items.len + edges_json.list.items.len + 3) / 4;
     var out = JsonBuf.init(allocator);
     const w = &out;
     try w.writeAll("{\"memories\":[");
     try w.writeAll(nodes_json.list.items);
     try w.writeAll("],\"relationships\":[");
     try w.writeAll(edges_json.list.items);
+    try w.writeAll("],\"text\":");
+    try writeJsonString(w, ctx_res.rendered_text);
     try w.print(
-        "],\"node_count\":{d},\"relationship_count\":{d},\"estimated_tokens\":{d},\"truncated\":{}}}",
-        .{ included_count, edge_count, approx_tokens, truncated },
+        ",\"node_count\":{d},\"relationship_count\":{d},\"estimated_tokens\":{d},\"truncated\":{}}}",
+        .{ included_count, edge_count, ctx_res.estimated_tokens, ctx_res.truncated },
     );
     return try buildToolTextResult(allocator, id_val, out.list.items, false);
 }
@@ -1840,33 +2436,58 @@ fn toolIndexDirectory(
     args_opt: ?std.json.ObjectMap,
     options: ServeOptions,
 ) ![]u8 {
-    const args = args_opt orelse return try buildToolTextResult(allocator, id_val, "Missing arguments: dir is required", true);
-    const dir_val = args.get("dir") orelse return try buildToolTextResult(allocator, id_val, "Missing required argument 'dir'", true);
-    if (dir_val != .string or dir_val.string.len == 0) {
-        return try buildToolTextResult(allocator, id_val, "'dir' must be a non-empty string", true);
-    }
+    const dir_str: []const u8 = blk: {
+        if (args_opt) |args| {
+            if (args.get("dir")) |dv| {
+                if (dv == .string) {
+                    const trimmed = std.mem.trim(u8, dv.string, " \t\r\n");
+                    if (trimmed.len > 0) break :blk trimmed;
+                } else if (dv != .null) {
+                    return try buildToolTextResult(allocator, id_val, "'dir' must be a non-empty string", true);
+                }
+            }
+        }
+        if (options.watch_dir) |wd| {
+            if (wd.len > 0) break :blk wd;
+        }
+        return try buildToolTextResult(allocator, id_val, "Missing 'dir' argument and no --watch directory is configured", true);
+    };
 
-    const use_local = if (args.get("use_local_embed")) |v| (if (v == .bool) v.bool else false) else false;
-    const use_hash = if (args.get("use_hash_embed")) |v| (if (v == .bool) v.bool else false) else false;
-    const prune = if (args.get("prune_deleted")) |v| (if (v == .bool) v.bool else true) else true;
-    const model_opt: ?[]const u8 = if (args.get("embed_model")) |mv|
-        (if (mv == .string and mv.string.len > 0) mv.string else options.embed_model)
+    const explicit_local = if (args_opt) |a| a.get("use_local_embed") != null or a.get("embed_model") != null else false;
+    const explicit_hash = if (args_opt) |a| a.get("use_hash_embed") != null else false;
+    const use_local = if (args_opt) |a| (if (a.get("use_local_embed")) |v| (if (v == .bool) v.bool else false) else false) else false;
+    const use_hash = if (args_opt) |a| (if (a.get("use_hash_embed")) |v| (if (v == .bool) v.bool else false) else false) else false;
+    const prune = if (args_opt) |a| (if (a.get("prune_deleted")) |v| (if (v == .bool) v.bool else true) else true) else true;
+    const model_opt: ?[]const u8 = if (args_opt) |a|
+        (if (a.get("embed_model")) |mv| (if (mv == .string and mv.string.len > 0) mv.string else options.embed_model) else options.embed_model)
     else
         options.embed_model;
 
-    const stats = db.indexDirectory(allocator, dir_val.string, .{
+    const idx_opts: indexer_mod.IndexOptions = if (!explicit_local and !explicit_hash and options.watch_index_options != null) blk: {
+        var base = options.watch_index_options.?;
+        base.prune_deleted = prune;
+        break :blk base;
+    } else .{
         .prune_deleted = prune,
         .use_hash_embed = use_hash,
-        .use_local_embed = use_local or (args.get("embed_model") != null),
-        .embed_model = if (use_local or args.get("embed_model") != null) model_opt else null,
-    }) catch |err| {
+        .use_local_embed = use_local or (if (args_opt) |a| a.get("embed_model") != null else false),
+        .embed_model = if (use_local or (if (args_opt) |a| a.get("embed_model") != null else false)) model_opt else null,
+    };
+
+    const stats = runWatchIndexPass(allocator, db, dir_str, idx_opts) catch |err| {
         return try buildToolTextResult(allocator, id_val, @errorName(err), true);
     };
+
+    if (options.watcher) |watcher| {
+        if (std.mem.eql(u8, watcher.dir_path, dir_str)) {
+            watcher.refreshFingerprint();
+        }
+    }
 
     var out = JsonBuf.init(allocator);
     const w = &out;
     try w.writeAll("{\"dir\":");
-    try writeJsonString(w, dir_val.string);
+    try writeJsonString(w, dir_str);
     try w.print(
         ",\"files_scanned\":{d},\"files_added\":{d},\"files_updated\":{d},\"files_unchanged\":{d},\"files_deleted\":{d},\"files_skipped\":{d},\"sections_created\":{d},\"symbols_created\":{d},\"links_created\":{d},\"embeddings_computed\":{d},\"duration_ms\":{d:.2}}}",
         .{
@@ -1883,6 +2504,589 @@ fn toolIndexDirectory(
             @as(f64, @floatFromInt(stats.duration_ns)) / 1_000_000.0,
         },
     );
+    return try buildToolTextResult(allocator, id_val, out.list.items, false);
+}
+
+fn jsonObjectToKeyValues(
+    allocator: Allocator,
+    obj_opt: ?std.json.Value,
+) ![]temporal_memory.KeyValue {
+    const obj_val = obj_opt orelse return &.{};
+    if (obj_val != .object or obj_val.object.count() == 0) return &.{};
+
+    var list: std.ArrayList(temporal_memory.KeyValue) = .empty;
+    var it = obj_val.object.iterator();
+    while (it.next()) |kv| {
+        if (kv.key_ptr.*.len == 0) continue;
+        const pv = try jsonToPropertyValue(allocator, kv.value_ptr.*);
+        try list.append(allocator, .{
+            .key = kv.key_ptr.*,
+            .value = pv,
+        });
+    }
+    return try list.toOwnedSlice(allocator);
+}
+
+fn ensureEntityLookupIndexes(db: *Database, label: []const u8, key_prop: []const u8) void {
+    if (!(db.hasNodePropertyIndex(label, key_prop) catch false)) {
+        db.createNodePropertyIndex(label, key_prop) catch {};
+    }
+    if (db.fts_index != null) {
+        if (!(db.hasNodeFtsIndex(label, key_prop) catch false)) {
+            db.createNodeFtsIndex(label, key_prop) catch {};
+        }
+    }
+}
+
+fn toolAssertTemporalFact(
+    allocator: Allocator,
+    db: *Database,
+    id_val: std.json.Value,
+    args_opt: ?std.json.ObjectMap,
+    options: ServeOptions,
+) ![]u8 {
+    const args = args_opt orelse return try buildToolTextResult(allocator, id_val, "Missing arguments", true);
+
+    const pred_opt: ?[]const u8 = if (args.get("predicate")) |v|
+        (if (v == .string and std.mem.trim(u8, v.string, " \t\r\n").len > 0) std.mem.trim(u8, v.string, " \t\r\n") else null)
+    else if (args.get("edge_type")) |v|
+        (if (v == .string and std.mem.trim(u8, v.string, " \t\r\n").len > 0) std.mem.trim(u8, v.string, " \t\r\n") else null)
+    else
+        null;
+    const edge_type = pred_opt orelse return try buildToolTextResult(
+        allocator,
+        id_val,
+        "Missing required 'predicate' (or 'edge_type')",
+        true,
+    );
+
+    const explicit_src: ?NodeId = if (args.get("source_id")) |sv| blk: {
+        if (sv == .null) break :blk null;
+        const n = jsonNumberToI64(sv) orelse return try buildToolTextResult(allocator, id_val, "source_id must be a positive integer", true);
+        if (n <= 0) return try buildToolTextResult(allocator, id_val, "source_id must be a positive integer", true);
+        break :blk @intCast(n);
+    } else null;
+
+    const explicit_dst: ?NodeId = if (args.get("target_id")) |tv| blk: {
+        if (tv == .null) break :blk null;
+        const n = jsonNumberToI64(tv) orelse return try buildToolTextResult(allocator, id_val, "target_id must be a positive integer", true);
+        if (n <= 0) return try buildToolTextResult(allocator, id_val, "target_id must be a positive integer", true);
+        break :blk @intCast(n);
+    } else null;
+
+    const subject_name: ?[]const u8 = if (args.get("subject_name")) |v|
+        (if (v == .string and std.mem.trim(u8, v.string, " \t\r\n").len > 0) std.mem.trim(u8, v.string, " \t\r\n") else null)
+    else
+        null;
+    const object_name: ?[]const u8 = if (args.get("object_name")) |v|
+        (if (v == .string and std.mem.trim(u8, v.string, " \t\r\n").len > 0) std.mem.trim(u8, v.string, " \t\r\n") else null)
+    else
+        null;
+
+    if (explicit_src == null and subject_name == null) {
+        return try buildToolTextResult(allocator, id_val, "Provide either 'source_id' or 'subject_name'", true);
+    }
+    if (explicit_dst == null and object_name == null) {
+        return try buildToolTextResult(allocator, id_val, "Provide either 'target_id' or 'object_name'", true);
+    }
+
+    const subject_label = if (args.get("subject_label")) |v| (if (v == .string and v.string.len > 0) v.string else "Entity") else "Entity";
+    const subject_key_prop = if (args.get("subject_key_property")) |v| (if (v == .string and v.string.len > 0) v.string else "name") else "name";
+    const object_label = if (args.get("object_label")) |v| (if (v == .string and v.string.len > 0) v.string else "Entity") else "Entity";
+    const object_key_prop = if (args.get("object_key_property")) |v| (if (v == .string and v.string.len > 0) v.string else "name") else "name";
+
+    const now_ms: i64 = compat.milliTimestamp();
+    const valid_from_ms: i64 = if (args.get("valid_from_ms")) |v|
+        (jsonNumberToI64(v) orelse now_ms)
+    else if (args.get("valid_from")) |v|
+        (jsonNumberToI64(v) orelse now_ms)
+    else
+        now_ms;
+
+    const supersede_active = if (args.get("supersede_active")) |v| (if (v == .bool) v.bool else true) else true;
+    const coalesce_same_target = if (args.get("coalesce_same_target")) |v| (if (v == .bool) v.bool else true) else true;
+    const use_entity_resolution = if (args.get("resolve_entities")) |v| (v == .bool and v.bool) else false;
+
+    const subj_props = jsonObjectToKeyValues(allocator, args.get("subject_properties")) catch |err| {
+        return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+    };
+    const obj_props = jsonObjectToKeyValues(allocator, args.get("object_properties")) catch |err| {
+        return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+    };
+    const edge_props = jsonObjectToKeyValues(allocator, args.get("properties")) catch |err| {
+        return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+    };
+
+    // Declare required O(1) property/FTS indexes before opening the read_write transaction.
+    if (explicit_src == null) ensureEntityLookupIndexes(db, subject_label, subject_key_prop);
+    if (explicit_dst == null) ensureEntityLookupIndexes(db, object_label, object_key_prop);
+
+    const model_spec_opt = effectiveEmbedModel(args, options);
+
+    var txn = db.beginTransaction(.read_write) catch |err| {
+        return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+    };
+    var committed = false;
+    defer if (!committed) {
+        db.abortTransaction(&txn) catch {};
+    };
+
+    var source_created = false;
+    const src_id: NodeId = if (explicit_src) |sid|
+        sid
+    else if (use_entity_resolution) blk: {
+        const res = db.resolveEntityInTxn(allocator, &txn, .{
+            .label = subject_label,
+            .name = subject_name.?,
+            .name_property = subject_key_prop,
+            .use_local_embed = model_spec_opt != null,
+            .embed_model = model_spec_opt,
+            .create_if_missing = true,
+            .record_alias = true,
+        }) catch |err| {
+            return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+        };
+        source_created = res.created;
+        for (subj_props) |kv| {
+            db.setNodeProperty(&txn, res.node_id, kv.key, kv.value) catch |err| {
+                return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+            };
+        }
+        break :blk res.node_id;
+    } else blk: {
+        const up = temporal_memory.upsertNodeByKey(
+            db,
+            &txn,
+            subject_label,
+            subject_key_prop,
+            .{ .string_val = subject_name.? },
+            subj_props,
+        ) catch |err| {
+            return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+        };
+        source_created = up.created;
+        break :blk up.node_id;
+    };
+
+    var target_created = false;
+    const dst_id: NodeId = if (explicit_dst) |tid|
+        tid
+    else if (use_entity_resolution) blk: {
+        const res = db.resolveEntityInTxn(allocator, &txn, .{
+            .label = object_label,
+            .name = object_name.?,
+            .name_property = object_key_prop,
+            .use_local_embed = model_spec_opt != null,
+            .embed_model = model_spec_opt,
+            .create_if_missing = true,
+            .record_alias = true,
+        }) catch |err| {
+            return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+        };
+        target_created = res.created;
+        for (obj_props) |kv| {
+            db.setNodeProperty(&txn, res.node_id, kv.key, kv.value) catch |err| {
+                return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+            };
+        }
+        break :blk res.node_id;
+    } else blk: {
+        const up = temporal_memory.upsertNodeByKey(
+            db,
+            &txn,
+            object_label,
+            object_key_prop,
+            .{ .string_val = object_name.? },
+            obj_props,
+        ) catch |err| {
+            return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+        };
+        target_created = up.created;
+        break :blk up.node_id;
+    };
+
+    const assert_res = temporal_memory.assertTemporalEdge(db, &txn, .{
+        .source_id = src_id,
+        .target_id = dst_id,
+        .edge_type = edge_type,
+        .valid_from_ms = valid_from_ms,
+        .properties = edge_props,
+        .supersede_active = supersede_active,
+        .coalesce_same_target = coalesce_same_target,
+    }) catch |err| {
+        return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+    };
+
+    db.commitTransaction(&txn) catch |err| {
+        return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+    };
+    committed = true;
+
+    var out = JsonBuf.init(allocator);
+    const w = &out;
+    try w.print(
+        "{{\"edge_id\":{d},\"source_id\":{d},\"target_id\":{d},\"edge_type\":",
+        .{ assert_res.edge_id, src_id, dst_id },
+    );
+    try writeJsonString(w, edge_type);
+    try w.print(
+        ",\"valid_from_ms\":{d},\"superseded_count\":{d},\"source_created\":{},\"target_created\":{},\"edge\":",
+        .{ valid_from_ms, assert_res.superseded_count, source_created, target_created },
+    );
+    try writeHydratedEdgeJson(w, db, null, assert_res.edge_id, false);
+    try w.writeByte('}');
+    return try buildToolTextResult(allocator, id_val, out.list.items, false);
+}
+
+fn parseJsonStringArray(allocator: Allocator, val_opt: ?std.json.Value) !?[]const []const u8 {
+    const val = val_opt orelse return null;
+    if (val == .null) return null;
+    if (val != .array) return error.InvalidArgument;
+    var list: std.ArrayList([]const u8) = .empty;
+    for (val.array.items) |elem| {
+        if (elem != .string) return error.InvalidArgument;
+        try list.append(allocator, elem.string);
+    }
+    return try list.toOwnedSlice(allocator);
+}
+
+fn toolForgetClosure(
+    allocator: Allocator,
+    db: *Database,
+    id_val: std.json.Value,
+    args_opt: ?std.json.ObjectMap,
+) ![]u8 {
+    const args = args_opt orelse return try buildToolTextResult(allocator, id_val, "Missing arguments: root_node_ids is required", true);
+    const roots_val = args.get("root_node_ids") orelse return try buildToolTextResult(allocator, id_val, "Missing required argument: root_node_ids", true);
+    if (roots_val != .array) return try buildToolTextResult(allocator, id_val, "root_node_ids must be an array of node IDs", true);
+
+    var root_ids: std.ArrayList(NodeId) = .empty;
+    for (roots_val.array.items) |elem| {
+        const n = jsonNumberToI64(elem) orelse return try buildToolTextResult(allocator, id_val, "root_node_ids elements must be positive integers", true);
+        if (n <= 0) return try buildToolTextResult(allocator, id_val, "root_node_ids elements must be positive integers", true);
+        try root_ids.append(allocator, @intCast(n));
+    }
+
+    const mode: temporal_memory.ForgetMode = if (args.get("mode")) |mv| blk: {
+        if (mv == .null) break :blk .tombstone;
+        if (mv != .string) return try buildToolTextResult(allocator, id_val, "mode must be 'tombstone' or 'hard_delete'", true);
+        if (std.mem.eql(u8, mv.string, "tombstone")) break :blk .tombstone;
+        if (std.mem.eql(u8, mv.string, "hard_delete")) break :blk .hard_delete;
+        return try buildToolTextResult(allocator, id_val, "Unsupported mode: expected 'tombstone' or 'hard_delete'", true);
+    } else .tombstone;
+
+    const preserve_prop: ?[]const u8 = if (args.get("preserve_property")) |pv|
+        (if (pv == .string and pv.string.len > 0) pv.string else null)
+    else
+        null;
+    const timestamp_ms: ?i64 = if (args.get("timestamp_ms")) |tv|
+        (if (tv == .null) null else jsonNumberToI64(tv))
+    else
+        null;
+
+    const child_types = (parseJsonStringArray(allocator, args.get("child_edge_types")) catch {
+        return try buildToolTextResult(allocator, id_val, "child_edge_types must be an array of strings", true);
+    }) orelse &temporal_memory.default_child_edge_types;
+
+    const prov_types = (parseJsonStringArray(allocator, args.get("provenance_edge_types")) catch {
+        return try buildToolTextResult(allocator, id_val, "provenance_edge_types must be an array of strings", true);
+    }) orelse &temporal_memory.default_provenance_edge_types;
+
+    const remove_labels = (parseJsonStringArray(allocator, args.get("remove_labels")) catch {
+        return try buildToolTextResult(allocator, id_val, "remove_labels must be an array of strings", true);
+    }) orelse &[_][]const u8{};
+
+    var txn = db.beginTransaction(.read_write) catch |err| {
+        return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+    };
+    var committed = false;
+    defer if (!committed) {
+        db.abortTransaction(&txn) catch {};
+    };
+
+    const stats = temporal_memory.forgetClosure(db, &txn, root_ids.items, .{
+        .mode = mode,
+        .child_edge_types = child_types,
+        .provenance_edge_types = prov_types,
+        .preserve_property = preserve_prop,
+        .remove_labels = remove_labels,
+        .timestamp_ms = timestamp_ms,
+    }) catch |err| {
+        return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+    };
+
+    db.commitTransaction(&txn) catch |err| {
+        return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+    };
+    committed = true;
+
+    var out = JsonBuf.init(allocator);
+    const w = &out;
+    try w.print(
+        "{{\"mode\":\"{s}\",\"roots_processed\":{d},\"derived_affected\":{d},\"total_affected\":{d}}}",
+        .{
+            @tagName(mode),
+            stats.roots_processed,
+            stats.derived_affected,
+            stats.roots_processed + stats.derived_affected,
+        },
+    );
+    return try buildToolTextResult(allocator, id_val, out.list.items, false);
+}
+
+fn parseSandboxName(args_opt: ?std.json.ObjectMap) ?[]const u8 {
+    const args = args_opt orelse return null;
+    const nv = args.get("name") orelse return null;
+    if (nv != .string) return null;
+    const trimmed = std.mem.trim(u8, nv.string, " \t\r\n");
+    return if (trimmed.len > 0) trimmed else null;
+}
+
+fn toolSandboxFork(
+    allocator: Allocator,
+    db: *Database,
+    session: *SessionContext,
+    id_val: std.json.Value,
+    args_opt: ?std.json.ObjectMap,
+    options: ServeOptions,
+) ![]u8 {
+    const name = parseSandboxName(args_opt) orelse {
+        return try buildToolTextResult(allocator, id_val, "Missing required non-empty 'name'", true);
+    };
+    const replace = if (args_opt) |a| (if (a.get("replace")) |rv| (rv == .bool and rv.bool) else false) else false;
+
+    if (!replace and session.sandboxes.contains(name)) {
+        return try buildToolTextResult(allocator, id_val, "Sandbox already exists; discard it first or pass replace=true", true);
+    }
+
+    const forked = blk: {
+        lockShared(options.rwlock);
+        defer unlockShared(options.rwlock);
+        break :blk db.fork(session.allocator) catch |err| {
+            return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+        };
+    };
+    var handed_over = false;
+    errdefer if (!handed_over) forked.close();
+
+    if (session.sandboxes.fetchRemove(name)) |old_kv| {
+        old_kv.value.close();
+        session.allocator.free(old_kv.key);
+    }
+
+    const owned_name = try session.allocator.dupe(u8, name);
+    errdefer session.allocator.free(owned_name);
+    try session.sandboxes.put(session.allocator, owned_name, forked);
+    handed_over = true;
+
+    var out = JsonBuf.init(allocator);
+    const w = &out;
+    try w.writeAll("{\"sandbox\":");
+    try writeJsonString(w, name);
+    try w.print(
+        ",\"status\":\"forked\",\"node_count\":{d},\"edge_count\":{d}}}",
+        .{ forked.nodeCount(), forked.edgeCount() },
+    );
+    return try buildToolTextResult(allocator, id_val, out.list.items, false);
+}
+
+fn toolSandboxQuery(
+    allocator: Allocator,
+    session: *SessionContext,
+    id_val: std.json.Value,
+    args_opt: ?std.json.ObjectMap,
+) ![]u8 {
+    const args = args_opt orelse return try buildToolTextResult(allocator, id_val, "Missing arguments", true);
+    const name = parseSandboxName(args_opt) orelse {
+        return try buildToolTextResult(allocator, id_val, "Missing required non-empty 'name'", true);
+    };
+    const sandbox_db = session.sandboxes.get(name) orelse {
+        return try buildToolTextResult(allocator, id_val, "SandboxNotFound", true);
+    };
+
+    const query_val = args.get("query") orelse args.get("cypher") orelse {
+        return try buildToolTextResult(allocator, id_val, "Missing required argument: 'query'", true);
+    };
+    if (query_val != .string) return try buildToolTextResult(allocator, id_val, "'query' must be a string", true);
+    const cypher = query_val.string;
+    const include_vectors = if (args.get("include_vectors")) |iv| (iv == .bool and iv.bool) else false;
+
+    var param_map = std.StringHashMap(PropertyValue).init(allocator);
+    defer {
+        var it = param_map.iterator();
+        while (it.next()) |kv| {
+            var v = kv.value_ptr.*;
+            v.deinit(allocator);
+        }
+        param_map.deinit();
+    }
+
+    if (args.get("params")) |p_val| {
+        if (p_val == .object) {
+            var pit = p_val.object.iterator();
+            while (pit.next()) |entry| {
+                const pv = jsonToPropertyValue(allocator, entry.value_ptr.*) catch |err| {
+                    return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+                };
+                try param_map.put(entry.key_ptr.*, pv);
+            }
+        }
+    }
+
+    var detailed = (if (param_map.count() > 0)
+        sandbox_db.queryWithParamsDetailed(cypher, &param_map)
+    else
+        sandbox_db.queryDetailed(cypher)) catch |err| {
+        return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+    };
+    defer detailed.deinit();
+
+    switch (detailed) {
+        .failure => |failure| {
+            var err_out = JsonBuf.init(allocator);
+            const ew = &err_out;
+            try ew.writeAll("{\"sandbox\":");
+            try writeJsonString(ew, name);
+            try ew.writeAll(",\"error\":");
+            try writeJsonString(ew, failure.message);
+            try ew.print(",\"stage\":\"{s}\"}}", .{@tagName(failure.stage)});
+            return try buildToolTextResult(allocator, id_val, err_out.list.items, true);
+        },
+        .success => |result| {
+            var out = JsonBuf.init(allocator);
+            const w = &out;
+            try w.writeAll("{\"sandbox\":");
+            try writeJsonString(w, name);
+            try w.writeAll(",\"columns\":[");
+            for (result.columns, 0..) |col, i| {
+                if (i > 0) try w.writeByte(',');
+                try writeJsonString(w, col);
+            }
+            try w.writeAll("],\"rows\":[");
+            for (result.rows, 0..) |row, r_idx| {
+                if (r_idx > 0) try w.writeByte(',');
+                try w.writeByte('{');
+                for (result.columns, 0..) |col, c_idx| {
+                    if (c_idx > 0) try w.writeByte(',');
+                    try writeJsonString(w, col);
+                    try w.writeByte(':');
+                    if (c_idx < row.values.len) {
+                        try writeResultValueJson(w, sandbox_db, null, row.values[c_idx], include_vectors);
+                    } else {
+                        try w.writeAll("null");
+                    }
+                }
+                try w.writeByte('}');
+            }
+            try w.print("],\"row_count\":{d}}}", .{result.rows.len});
+            return try buildToolTextResult(allocator, id_val, out.list.items, false);
+        },
+    }
+}
+
+fn toolSandboxDiff(
+    allocator: Allocator,
+    db: *Database,
+    session: *SessionContext,
+    id_val: std.json.Value,
+    args_opt: ?std.json.ObjectMap,
+    options: ServeOptions,
+) ![]u8 {
+    const name = parseSandboxName(args_opt) orelse {
+        return try buildToolTextResult(allocator, id_val, "Missing required non-empty 'name'", true);
+    };
+    const sandbox_db = session.sandboxes.get(name) orelse {
+        return try buildToolTextResult(allocator, id_val, "SandboxNotFound", true);
+    };
+
+    lockShared(options.rwlock);
+    defer unlockShared(options.rwlock);
+
+    var diff = diff_mod.diffFrom(allocator, sandbox_db, db) catch |err| {
+        return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+    };
+    defer diff.deinit();
+
+    const diff_json = diff_mod.formatDiffJson(allocator, &diff) catch |err| {
+        return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+    };
+    return try buildToolTextResult(allocator, id_val, diff_json, false);
+}
+
+fn toolSandboxMerge(
+    allocator: Allocator,
+    db: *Database,
+    session: *SessionContext,
+    id_val: std.json.Value,
+    args_opt: ?std.json.ObjectMap,
+    options: ServeOptions,
+) ![]u8 {
+    const name = parseSandboxName(args_opt) orelse {
+        return try buildToolTextResult(allocator, id_val, "Missing required non-empty 'name'", true);
+    };
+    const close_after = if (args_opt) |a|
+        (if (a.get("close_after")) |cv| (if (cv == .bool) cv.bool else true) else true)
+    else
+        true;
+
+    const sandbox_db = session.sandboxes.get(name) orelse {
+        return try buildToolTextResult(allocator, id_val, "SandboxNotFound", true);
+    };
+
+    const stats = blk: {
+        lockExclusive(options.rwlock);
+        defer unlockExclusive(options.rwlock);
+        break :blk diff_mod.mergeFork(allocator, db, sandbox_db) catch |err| {
+            return try buildToolTextResult(allocator, id_val, @errorName(err), true);
+        };
+    };
+
+    if (close_after) {
+        if (session.sandboxes.fetchRemove(name)) |kv| {
+            kv.value.close();
+            session.allocator.free(kv.key);
+        }
+    }
+
+    var out = JsonBuf.init(allocator);
+    const w = &out;
+    try w.writeAll("{\"sandbox\":");
+    try writeJsonString(w, name);
+    try w.print(
+        ",\"merged\":true,\"closed\":{},\"nodes_added\":{d},\"nodes_modified\":{d},\"nodes_deleted\":{d},\"edges_added\":{d},\"edges_modified\":{d},\"edges_deleted\":{d}}}",
+        .{
+            close_after,
+            stats.nodes_added,
+            stats.nodes_modified,
+            stats.nodes_deleted,
+            stats.edges_added,
+            stats.edges_modified,
+            stats.edges_deleted,
+        },
+    );
+    return try buildToolTextResult(allocator, id_val, out.list.items, false);
+}
+
+fn toolSandboxDiscard(
+    allocator: Allocator,
+    session: *SessionContext,
+    id_val: std.json.Value,
+    args_opt: ?std.json.ObjectMap,
+) ![]u8 {
+    const name = parseSandboxName(args_opt) orelse {
+        return try buildToolTextResult(allocator, id_val, "Missing required non-empty 'name'", true);
+    };
+    const kv = session.sandboxes.fetchRemove(name) orelse {
+        return try buildToolTextResult(allocator, id_val, "SandboxNotFound", true);
+    };
+    kv.value.close();
+    session.allocator.free(kv.key);
+
+    var out = JsonBuf.init(allocator);
+    const w = &out;
+    try w.writeAll("{\"sandbox\":");
+    try writeJsonString(w, name);
+    try w.writeAll(",\"discarded\":true}");
     return try buildToolTextResult(allocator, id_val, out.list.items, false);
 }
 
@@ -2304,4 +3508,475 @@ test "mcp: exposes lattice://docs/* resources and client-sdk-guide prompt" {
     try std.testing.expect(std.mem.indexOf(u8, out, "lattice://docs/cypher") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "org.latticedb:latticedb") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "latticedb-swift") != null);
+}
+
+fn extractMcpToolPayloadAlloc(allocator: Allocator, rpc_line: []const u8) ![]u8 {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, rpc_line, .{});
+    defer parsed.deinit();
+    const res = parsed.value.object.get("result") orelse return error.MissingResult;
+    const is_err = res.object.get("isError") orelse return error.MissingIsError;
+    if (is_err == .bool and is_err.bool) return error.ToolReturnedError;
+    const content = res.object.get("content") orelse return error.MissingContent;
+    const first = content.array.items[0];
+    const text = first.object.get("text").?.string;
+    return try allocator.dupe(u8, text);
+}
+
+fn runMcpScriptLinesAlloc(
+    allocator: Allocator,
+    db: *Database,
+    script: []const u8,
+    options: ServeOptions,
+) !struct { raw: []u8, lines: [][]const u8 } {
+    var slice_ctx = SliceCtx{ .data = script };
+    var input = InputStream.fromSlice(&slice_ctx);
+    var stdout_buf = JsonBuf.init(allocator);
+    errdefer stdout_buf.deinit();
+    var stderr_buf = JsonBuf.init(allocator);
+    defer stderr_buf.deinit();
+
+    try serve(allocator, db, &input, &stdout_buf, &stderr_buf, options);
+
+    const raw = try stdout_buf.toOwnedSlice();
+    errdefer allocator.free(raw);
+
+    var lines_list: std.ArrayList([]const u8) = .empty;
+    errdefer lines_list.deinit(allocator);
+    var it = std.mem.splitScalar(u8, std.mem.trim(u8, raw, "\r\n"), '\n');
+    while (it.next()) |ln| {
+        if (ln.len > 0) try lines_list.append(allocator, ln);
+    }
+    return .{
+        .raw = raw,
+        .lines = try lines_list.toOwnedSlice(allocator),
+    };
+}
+
+test "mcp: lattice_assert_temporal_fact SQL:2011 supersession and Cypher AS OF verification" {
+    const allocator = std.testing.allocator;
+    const db = try Database.open(allocator, ":memory:", .{ .create = true });
+    defer db.close();
+
+    const script =
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"lattice_assert_temporal_fact\",\"arguments\":{\"subject_label\":\"Person\",\"subject_name\":\"Alice\",\"predicate\":\"WORKS_AT\",\"object_label\":\"Company\",\"object_name\":\"Acme\",\"valid_from_ms\":1000,\"properties\":{\"role\":\"Engineer\"}}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"lattice_assert_temporal_fact\",\"arguments\":{\"subject_label\":\"Person\",\"subject_name\":\"Alice\",\"predicate\":\"WORKS_AT\",\"object_label\":\"Company\",\"object_name\":\"Globex\",\"valid_from_ms\":2000,\"properties\":{\"role\":\"Principal\"}}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"lattice_query\",\"arguments\":{\"cypher\":\"MATCH (p:Person {name: 'Alice'})-[r:WORKS_AT]->(c:Company) AS OF 1500 RETURN c.name AS company, r.role AS role\"}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"lattice_query\",\"arguments\":{\"cypher\":\"MATCH (p:Person {name: 'Alice'})-[r:WORKS_AT]->(c:Company) AS OF 2500 RETURN c.name AS company, r.role AS role\"}}}\n";
+
+    const run = try runMcpScriptLinesAlloc(allocator, db, script, .{ .read_only = false });
+    defer allocator.free(run.raw);
+    defer allocator.free(run.lines);
+
+    try std.testing.expectEqual(@as(usize, 4), run.lines.len);
+
+    const p1 = try extractMcpToolPayloadAlloc(allocator, run.lines[0]);
+    defer allocator.free(p1);
+    try std.testing.expect(std.mem.indexOf(u8, p1, "\"superseded_count\":0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, p1, "\"source_created\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, p1, "\"target_created\":true") != null);
+
+    const p2 = try extractMcpToolPayloadAlloc(allocator, run.lines[1]);
+    defer allocator.free(p2);
+    try std.testing.expect(std.mem.indexOf(u8, p2, "\"superseded_count\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, p2, "\"source_created\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, p2, "\"target_created\":true") != null);
+
+    // Also test explicit (source_id, target_id, edge_type) form by extracting IDs from p2
+    var p2_parsed = try std.json.parseFromSlice(std.json.Value, allocator, p2, .{});
+    defer p2_parsed.deinit();
+    const alice_id = p2_parsed.value.object.get("source_id").?.integer;
+    const globex_id = p2_parsed.value.object.get("target_id").?.integer;
+
+    // AS OF 1500 sees Acme ("Engineer"), NOT Globex
+    const as_of_1500 = try extractMcpToolPayloadAlloc(allocator, run.lines[2]);
+    defer allocator.free(as_of_1500);
+    try std.testing.expect(std.mem.indexOf(u8, as_of_1500, "\"Acme\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, as_of_1500, "\"Engineer\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, as_of_1500, "\"Globex\"") == null);
+
+    // AS OF 2500 sees Globex ("Principal"), NOT Acme
+    const as_of_2500 = try extractMcpToolPayloadAlloc(allocator, run.lines[3]);
+    defer allocator.free(as_of_2500);
+    try std.testing.expect(std.mem.indexOf(u8, as_of_2500, "\"Globex\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, as_of_2500, "\"Principal\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, as_of_2500, "\"Acme\"") == null);
+
+    // Coalesce same target via explicit node IDs
+    const id_script = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{{\"name\":\"lattice_assert_temporal_fact\",\"arguments\":{{\"source_id\":{d},\"target_id\":{d},\"edge_type\":\"WORKS_AT\",\"valid_from_ms\":3000,\"properties\":{{\"role\":\"Fellow\"}}}}}}}}\n",
+        .{ alice_id, globex_id },
+    );
+    defer allocator.free(id_script);
+
+    const run2 = try runMcpScriptLinesAlloc(allocator, db, id_script, .{ .read_only = false });
+    defer allocator.free(run2.raw);
+    defer allocator.free(run2.lines);
+    const p5 = try extractMcpToolPayloadAlloc(allocator, run2.lines[0]);
+    defer allocator.free(p5);
+    try std.testing.expect(std.mem.indexOf(u8, p5, "\"superseded_count\":0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, p5, "\"Fellow\"") != null);
+}
+
+test "mcp: lattice_forget_closure transitive provenance tombstone and hard_delete invalidation" {
+    const allocator = std.testing.allocator;
+    const db = try Database.open(allocator, ":memory:", .{ .create = true });
+    defer db.close();
+
+    try db.createNodeFtsIndex("Memory", "text");
+
+    var doc_id: NodeId = 0;
+    var chunk_id: NodeId = 0;
+    var claim_id: NodeId = 0;
+    var summary_id: NodeId = 0;
+    var control_id: NodeId = 0;
+    var hard_root_id: NodeId = 0;
+    var hard_child_id: NodeId = 0;
+
+    {
+        var txn = try db.beginTransaction(.read_write);
+        doc_id = try db.createNode(&txn, &.{"Memory"});
+        try db.setNodeProperty(&txn, doc_id, "key", .{ .string_val = "doc.secret" });
+        try db.setNodeProperty(&txn, doc_id, "text", .{ .string_val = "classified project nightfall root document" });
+
+        chunk_id = try db.createNode(&txn, &.{"Memory"});
+        try db.setNodeProperty(&txn, chunk_id, "key", .{ .string_val = "chunk.secret" });
+        try db.setNodeProperty(&txn, chunk_id, "text", .{ .string_val = "nightfall chunk payload" });
+        _ = try db.createEdgeAndGetId(&txn, doc_id, chunk_id, "HAS_CHUNK");
+
+        claim_id = try db.createNode(&txn, &.{"Memory"});
+        try db.setNodeProperty(&txn, claim_id, "key", .{ .string_val = "claim.secret" });
+        try db.setNodeProperty(&txn, claim_id, "text", .{ .string_val = "nightfall derived claim" });
+        _ = try db.createEdgeAndGetId(&txn, claim_id, chunk_id, "EVIDENCED_BY");
+
+        summary_id = try db.createNode(&txn, &.{"Memory"});
+        try db.setNodeProperty(&txn, summary_id, "key", .{ .string_val = "summary.secret" });
+        try db.setNodeProperty(&txn, summary_id, "text", .{ .string_val = "nightfall executive summary" });
+        _ = try db.createEdgeAndGetId(&txn, summary_id, claim_id, "DERIVED_FROM");
+
+        control_id = try db.createNode(&txn, &.{"Memory"});
+        try db.setNodeProperty(&txn, control_id, "key", .{ .string_val = "control.public" });
+        try db.setNodeProperty(&txn, control_id, "text", .{ .string_val = "nightfall public press release" });
+
+        hard_root_id = try db.createNode(&txn, &.{"TempDoc"});
+        hard_child_id = try db.createNode(&txn, &.{"TempClaim"});
+        _ = try db.createEdgeAndGetId(&txn, hard_child_id, hard_root_id, "COMPILED_FROM");
+
+        try db.commitTransaction(&txn);
+    }
+
+    const script = try std.fmt.allocPrint(
+        allocator,
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"lattice_forget_closure\",\"arguments\":{{\"root_node_ids\":[{d}],\"mode\":\"tombstone\",\"preserve_property\":\"key\",\"timestamp_ms\":9999}}}}}}\n" ++
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"lattice_recall\",\"arguments\":{{\"query\":\"nightfall\"}}}}}}\n" ++
+            "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"lattice_forget_closure\",\"arguments\":{{\"root_node_ids\":[{d}],\"mode\":\"hard_delete\"}}}}}}\n",
+        .{ doc_id, hard_root_id },
+    );
+    defer allocator.free(script);
+
+    const run = try runMcpScriptLinesAlloc(allocator, db, script, .{ .read_only = false });
+    defer allocator.free(run.raw);
+    defer allocator.free(run.lines);
+    try std.testing.expectEqual(@as(usize, 3), run.lines.len);
+
+    const forget_json = try extractMcpToolPayloadAlloc(allocator, run.lines[0]);
+    defer allocator.free(forget_json);
+    try std.testing.expect(std.mem.indexOf(u8, forget_json, "\"roots_processed\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, forget_json, "\"derived_affected\":3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, forget_json, "\"total_affected\":4") != null);
+
+    // Tombstoned nodes keep preserved 'key', have deleted=true & deleted_at=9999, and text is purged.
+    for ([_]NodeId{ doc_id, chunk_id, claim_id, summary_id }) |nid| {
+        const del_val = (try db.getNodeProperty(nid, "deleted")).?;
+        try std.testing.expectEqual(true, del_val.bool_val);
+        const ts_val = (try db.getNodeProperty(nid, "deleted_at")).?;
+        try std.testing.expectEqual(@as(i64, 9999), ts_val.int_val);
+        try std.testing.expect((try db.getNodeProperty(nid, "text")) == null);
+        var key_val = (try db.getNodeProperty(nid, "key")).?;
+        defer key_val.deinit(db.allocator);
+        try std.testing.expect(key_val == .string_val and key_val.string_val.len > 0);
+    }
+
+    // Recall for "nightfall" ONLY surfaces the untouched control node.
+    const recall_json = try extractMcpToolPayloadAlloc(allocator, run.lines[1]);
+    defer allocator.free(recall_json);
+    try std.testing.expect(std.mem.indexOf(u8, recall_json, "control.public") != null);
+    try std.testing.expect(std.mem.indexOf(u8, recall_json, "doc.secret") == null);
+    try std.testing.expect(std.mem.indexOf(u8, recall_json, "summary.secret") == null);
+
+    // Hard-deleted provenance closure nodes no longer exist at all.
+    const hard_json = try extractMcpToolPayloadAlloc(allocator, run.lines[2]);
+    defer allocator.free(hard_json);
+    try std.testing.expect(std.mem.indexOf(u8, hard_json, "\"roots_processed\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hard_json, "\"derived_affected\":1") != null);
+    try std.testing.expect(!(try db.nodeExists(hard_root_id)));
+    try std.testing.expect(!(try db.nodeExists(hard_child_id)));
+}
+
+test "mcp: speculative CoW sandboxes fork, query, diff, discard, merge, and session cleanup" {
+    const allocator = std.testing.allocator;
+    const db = try Database.open(allocator, ":memory:", .{ .create = true });
+    defer db.close();
+
+    {
+        var init_res = try db.query("CREATE (:Service {name: 'api', version: 1})");
+        init_res.deinit();
+    }
+
+    const script =
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"lattice_sandbox_fork\",\"arguments\":{\"name\":\"plan-a\"}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"lattice_sandbox_fork\",\"arguments\":{\"name\":\"plan-b\"}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"lattice_sandbox_fork\",\"arguments\":{\"name\":\"unclosed-on-exit\"}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"lattice_sandbox_query\",\"arguments\":{\"name\":\"plan-a\",\"query\":\"MATCH (s:Service {name: 'api'}) SET s.version = $ver CREATE (s)-[:USES]->(:Cache {engine: 'redis'}) RETURN s.version AS ver\",\"params\":{\"ver\":2}}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"lattice_sandbox_query\",\"arguments\":{\"name\":\"plan-b\",\"query\":\"MATCH (s:Service) DETACH DELETE s\"}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"lattice_query\",\"arguments\":{\"cypher\":\"MATCH (s:Service {name: 'api'}) RETURN s.version AS ver\"}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"lattice_sandbox_diff\",\"arguments\":{\"name\":\"plan-a\"}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"lattice_sandbox_discard\",\"arguments\":{\"name\":\"plan-b\"}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"lattice_sandbox_merge\",\"arguments\":{\"name\":\"plan-a\",\"close_after\":true}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"lattice_query\",\"arguments\":{\"cypher\":\"MATCH (s:Service {name: 'api'})-[:USES]->(c:Cache) RETURN s.version AS ver, c.engine AS cache\"}}}\n";
+
+    const run = try runMcpScriptLinesAlloc(allocator, db, script, .{ .read_only = false });
+    defer allocator.free(run.raw);
+    defer allocator.free(run.lines);
+    try std.testing.expectEqual(@as(usize, 10), run.lines.len);
+
+    // Step 6: before merge, main db is completely untouched (version == 1, nodeCount == 1)
+    const before_merge = try extractMcpToolPayloadAlloc(allocator, run.lines[5]);
+    defer allocator.free(before_merge);
+    try std.testing.expect(std.mem.indexOf(u8, before_merge, "\"ver\":1") != null);
+
+    // Step 7: diff of plan-a reports 1 added node, 1 modified node, 1 added edge
+    const diff_payload = try extractMcpToolPayloadAlloc(allocator, run.lines[6]);
+    defer allocator.free(diff_payload);
+    try std.testing.expect(std.mem.indexOf(u8, diff_payload, "\"is_empty\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diff_payload, "\"nodes_added\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diff_payload, "\"nodes_modified\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diff_payload, "\"edges_added\":1") != null);
+
+    // Step 8: plan-b discarded cleanly
+    const discard_payload = try extractMcpToolPayloadAlloc(allocator, run.lines[7]);
+    defer allocator.free(discard_payload);
+    try std.testing.expect(std.mem.indexOf(u8, discard_payload, "\"discarded\":true") != null);
+
+    // Step 9: plan-a merged atomically with expected MergeStats
+    const merge_payload = try extractMcpToolPayloadAlloc(allocator, run.lines[8]);
+    defer allocator.free(merge_payload);
+    try std.testing.expect(std.mem.indexOf(u8, merge_payload, "\"merged\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, merge_payload, "\"nodes_added\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, merge_payload, "\"nodes_modified\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, merge_payload, "\"edges_added\":1") != null);
+
+    // Step 10: main db now sees version 2 + connected Redis cache, and plan-b's deletion never touched main db!
+    const after_merge = try extractMcpToolPayloadAlloc(allocator, run.lines[9]);
+    defer allocator.free(after_merge);
+    try std.testing.expect(std.mem.indexOf(u8, after_merge, "\"ver\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, after_merge, "\"redis\"") != null);
+    try std.testing.expectEqual(@as(u64, 2), db.nodeCount());
+    try std.testing.expectEqual(@as(u64, 1), db.edgeCount());
+}
+
+test "mcp: lattice_recall supports temporal window_start_ms/window_end_ms/window_strict and filter_property/filter_value" {
+    const allocator = std.testing.allocator;
+    const db = try Database.open(allocator, ":memory:", .{ .create = true });
+    defer db.close();
+
+    try ensureMemorySchema(db);
+    try db.createNodePropertyIndex("Memory", "tenant");
+
+    const setup_and_close =
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"lattice_remember\",\"arguments\":{\"key\":\"alpha.arch\",\"text\":\"Alpha early architecture note\",\"valid_from\":1000,\"properties\":{\"tenant\":\"alpha\"}}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"lattice_remember\",\"arguments\":{\"key\":\"alpha.arch\",\"text\":\"Alpha Q3 architecture migration\",\"valid_from\":5000,\"properties\":{\"tenant\":\"alpha\"}}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"lattice_remember\",\"arguments\":{\"key\":\"beta.arch\",\"text\":\"Beta Q3 architecture migration\",\"valid_from\":5200,\"properties\":{\"tenant\":\"beta\"}}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"lattice_recall\",\"arguments\":{\"query\":\"architecture\",\"active_only\":false,\"window_start_ms\":5000,\"window_end_ms\":6000,\"window_strict\":true,\"filter_property\":\"tenant\",\"filter_value\":\"alpha\"}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"lattice_recall\",\"arguments\":{\"query\":\"architecture\",\"active_only\":false,\"window_start_ms\":900,\"window_end_ms\":2000,\"window_strict\":true,\"filter_property\":\"tenant\",\"filter_value\":\"alpha\"}}}\n";
+
+    const run = try runMcpScriptLinesAlloc(allocator, db, setup_and_close, .{ .read_only = false });
+    defer allocator.free(run.raw);
+    defer allocator.free(run.lines);
+    try std.testing.expectEqual(@as(usize, 5), run.lines.len);
+
+    // Window [5000, 6000] + tenant=alpha returns ONLY "Alpha Q3 architecture migration" ([1000, 5000) ended at 5000)
+    const q3_alpha = try extractMcpToolPayloadAlloc(allocator, run.lines[3]);
+    defer allocator.free(q3_alpha);
+    try std.testing.expect(std.mem.indexOf(u8, q3_alpha, "Alpha Q3 architecture migration") != null);
+    try std.testing.expect(std.mem.indexOf(u8, q3_alpha, "Alpha early architecture note") == null);
+    try std.testing.expect(std.mem.indexOf(u8, q3_alpha, "Beta Q3 architecture migration") == null);
+
+    // Window [900, 2000] + tenant=alpha returns ONLY "Alpha early architecture note"
+    const q1_alpha = try extractMcpToolPayloadAlloc(allocator, run.lines[4]);
+    defer allocator.free(q1_alpha);
+    try std.testing.expect(std.mem.indexOf(u8, q1_alpha, "Alpha early architecture note") != null);
+    try std.testing.expect(std.mem.indexOf(u8, q1_alpha, "Alpha Q3 architecture migration") == null);
+}
+
+test "mcp: lattice_index_directory default watch_dir and LiveDirWatcher lock-free fingerprint detection" {
+    if (is_wasi) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const tmp_root = "/tmp/lattice_mcp_watch_fingerprint_unit";
+    compat.fs.cwd().deleteTree(tmp_root) catch {};
+    try compat.fs.cwd().makePath(tmp_root ++ "/.lattice");
+    defer compat.fs.cwd().deleteTree(tmp_root) catch {};
+
+    {
+        const f1 = try compat.fs.cwd().createFile(tmp_root ++ "/README.md", .{ .truncate = true });
+        defer f1.close();
+        try f1.pwriteAll("# Repo Overview\n\nInitial repository guide.\n", 0);
+
+        const f2 = try compat.fs.cwd().createFile(tmp_root ++ "/lib.zig", .{ .truncate = true });
+        defer f2.close();
+        try f2.pwriteAll("pub fn initialSymbol() u32 { return 7; }\n", 0);
+
+        // Hidden .lattice/memory.ltdb file inside watched directory must be ignored by fingerprint!
+        const ignored_db = try compat.fs.cwd().createFile(tmp_root ++ "/.lattice/memory.ltdb", .{ .truncate = true });
+        defer ignored_db.close();
+        try ignored_db.pwriteAll("dummy", 0);
+    }
+
+    const db = try Database.open(allocator, ":memory:", .{ .create = true });
+    defer db.close();
+    try ensureMemorySchema(db);
+    try std.testing.expect(try db.hasNodePropertyIndex("Memory", "key"));
+    try std.testing.expect(try db.hasNodePropertyIndex("Entity", "name"));
+    try std.testing.expect(try db.hasNodeFtsIndex("Memory", "text"));
+    try std.testing.expect(try db.hasNodeFtsIndex("Entity", "name"));
+
+    const watch_opts = resolveWatchIndexOptions(db, "none", false, true, true);
+    var rwlock: compat.RwLock = .{};
+
+    // 1. Trigger lattice_index_directory with omitted `dir` (defaults to watch_dir)
+    const idx_script =
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"lattice_index_directory\",\"arguments\":{}}}\n";
+    const run = try runMcpScriptLinesAlloc(allocator, db, idx_script, .{
+        .read_only = false,
+        .rwlock = &rwlock,
+        .watch_dir = tmp_root,
+        .watch_index_options = watch_opts,
+    });
+    defer allocator.free(run.raw);
+    defer allocator.free(run.lines);
+
+    const idx_payload = try extractMcpToolPayloadAlloc(allocator, run.lines[0]);
+    defer allocator.free(idx_payload);
+    try std.testing.expect(std.mem.indexOf(u8, idx_payload, "\"files_added\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, idx_payload, "\"symbols_created\":1") != null);
+
+    // 2. Verify unchanged pollOnce() NEVER acquires exclusive rwlock.lock():
+    //    Hold rwlock.lockShared() on this thread while calling pollOnce() — if pollOnce()
+    //    attempted rwlock.lock(), this single-thread call would immediately deadlock!
+    const unstarted = try LiveDirWatcher.initUnstarted(allocator, db, tmp_root, watch_opts, 50, &rwlock);
+    defer unstarted.stop();
+    {
+        // Mutating .lattice/memory.ltdb inside watched dir must NOT change fingerprint!
+        const ignored_db = try compat.fs.cwd().createFile(tmp_root ++ "/.lattice/memory.ltdb", .{ .truncate = true });
+        defer ignored_db.close();
+        try ignored_db.pwriteAll("dummy-wal-growth-simulation-bytes", 0);
+
+        rwlock.lockShared();
+        defer rwlock.unlockShared();
+        const changed = try unstarted.pollOnce();
+        try std.testing.expect(!changed);
+        try std.testing.expectEqual(@as(u64, 0), unstarted.reindexed_passes.load(.acquire));
+    }
+
+    // 3. Start background thread watcher, add a new file on disk, verify live re-indexing, and stop cleanly.
+    const live_watcher = try LiveDirWatcher.start(allocator, db, tmp_root, watch_opts, 25, &rwlock);
+    var watcher_stopped = false;
+    defer if (!watcher_stopped) live_watcher.stop();
+
+    {
+        const f3 = try compat.fs.cwd().createFile(tmp_root ++ "/live_added.zig", .{ .truncate = true });
+        defer f3.close();
+        try f3.pwriteAll("pub fn liveWatchedFunction() void {}\n", 0);
+    }
+
+    var attempts: usize = 0;
+    while (attempts < 80 and live_watcher.reindexed_passes.load(.acquire) == 0) : (attempts += 1) {
+        compat.sleep(20 * std.time.ns_per_ms);
+    }
+    live_watcher.stop();
+    watcher_stopped = true;
+
+    try std.testing.expect(live_watcher.reindexed_passes.load(.acquire) >= 1);
+
+    var sym_res = try db.query("MATCH (s:Symbol {name: 'liveWatchedFunction'}) RETURN s.doc_path AS p");
+    defer sym_res.deinit();
+    try std.testing.expectEqual(@as(usize, 1), sym_res.rows.len);
+    try std.testing.expectEqualStrings("live_added.zig", sym_res.rows[0].values[0].string_val);
+}
+
+test "mcp: resolveMcpPaths and --print-config output for claude, cursor, codex, and zed" {
+    const allocator = std.testing.allocator;
+
+    // 1. Missing path without --memory or --watch returns null
+    try std.testing.expect((try resolveMcpPaths(allocator, .{})) == null);
+
+    // 2. --memory alone defaults to .lattice/memory.ltdb
+    var mem_only = (try resolveMcpPaths(allocator, .{ .memory = true })).?;
+    defer mem_only.deinit(allocator);
+    try std.testing.expectEqualStrings(".lattice/memory.ltdb", mem_only.db_path);
+    try std.testing.expect(mem_only.watch_dir == null);
+
+    // 3. --watch /workspace/app defaults to /workspace/app/.lattice/memory.ltdb
+    var watch_repo = (try resolveMcpPaths(allocator, .{
+        .memory = true,
+        .watch = true,
+        .watch_dir = "/workspace/app",
+    })).?;
+    defer watch_repo.deinit(allocator);
+    try std.testing.expectEqualStrings("/workspace/app/.lattice/memory.ltdb", watch_repo.db_path);
+    try std.testing.expectEqualStrings("/workspace/app", watch_repo.watch_dir.?);
+
+    // 4. Explicit path is preserved alongside --watch
+    var explicit = (try resolveMcpPaths(allocator, .{
+        .explicit_path = "/custom/agent.ltdb",
+        .memory = true,
+        .watch = true,
+        .watch_dir = "/workspace/app",
+    })).?;
+    defer explicit.deinit(allocator);
+    try std.testing.expectEqualStrings("/custom/agent.ltdb", explicit.db_path);
+
+    const cfg_opts = EditorConfigOptions{
+        .exe_path = "/usr/local/bin/lattice",
+        .db_path = "/workspace/app/.lattice/memory.ltdb",
+        .memory = true,
+        .watch_dir = "/workspace/app",
+    };
+
+    // Claude & Cursor emit valid JSON with mcpServers.latticedb
+    for ([_]ConfigEditor{ .claude, .cursor }) |ed| {
+        const txt = try formatEditorConfig(allocator, ed, cfg_opts);
+        defer allocator.free(txt);
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, txt, .{});
+        defer parsed.deinit();
+        const srv = parsed.value.object.get("mcpServers").?.object.get("latticedb").?.object;
+        try std.testing.expectEqualStrings("/usr/local/bin/lattice", srv.get("command").?.string);
+        const arr = srv.get("args").?.array.items;
+        try std.testing.expectEqual(@as(usize, 5), arr.len);
+        try std.testing.expectEqualStrings("mcp", arr[0].string);
+        try std.testing.expectEqualStrings("/workspace/app/.lattice/memory.ltdb", arr[1].string);
+        try std.testing.expectEqualStrings("--memory", arr[2].string);
+        try std.testing.expectEqualStrings("--watch", arr[3].string);
+        try std.testing.expectEqualStrings("/workspace/app", arr[4].string);
+    }
+
+    // Zed emits valid JSON with context_servers.latticedb.command.{path, args}
+    {
+        const zed_txt = try formatEditorConfig(allocator, .zed, cfg_opts);
+        defer allocator.free(zed_txt);
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, zed_txt, .{});
+        defer parsed.deinit();
+        const cmd = parsed.value.object.get("context_servers").?.object.get("latticedb").?.object.get("command").?.object;
+        try std.testing.expectEqualStrings("/usr/local/bin/lattice", cmd.get("path").?.string);
+        try std.testing.expectEqual(@as(usize, 5), cmd.get("args").?.array.items.len);
+    }
+
+    // Codex emits TOML [mcp_servers.latticedb]
+    {
+        const codex_txt = try formatEditorConfig(allocator, .codex, cfg_opts);
+        defer allocator.free(codex_txt);
+        try std.testing.expect(std.mem.indexOf(u8, codex_txt, "[mcp_servers.latticedb]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, codex_txt, "command = \"/usr/local/bin/lattice\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, codex_txt, "\"--memory\", \"--watch\", \"/workspace/app\"") != null);
+    }
 }

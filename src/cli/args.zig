@@ -106,9 +106,13 @@ pub const Command = enum {
 
     pub fn requiresPath(self: Command) bool {
         return switch (self) {
-            .index, .docs, .models, .embed, .rerank, .update, .version, .help => false,
+            .index, .mcp, .docs, .models, .embed, .rerank, .update, .version, .help => false,
             else => true,
         };
+    }
+
+    pub fn acceptsPath(self: Command) bool {
+        return self.requiresPath() or self == .mcp;
     }
 
     pub fn description(self: Command) []const u8 {
@@ -335,8 +339,12 @@ pub const Args = struct {
     open_browser: bool = false,
     embed_model: ?[]const u8 = null,
     dir_path: ?[]const u8 = null,
+    memory: bool = false,
     watch: bool = false,
     watch_dir: ?[]const u8 = null,
+    watch_interval_ms: u64 = 2000,
+    watch_interval_ms_set: bool = false,
+    print_config: ?[]const u8 = null,
     use_hash_embed: bool = false,
     use_local_embed: bool = false,
     no_prune: bool = false,
@@ -510,14 +518,42 @@ pub const Args = struct {
                 } else if (std.mem.eql(u8, arg, "--dir") and i + 1 < argv.len) {
                     i += 1;
                     if (argv[i].len > 0) args.dir_path = argv[i];
+                } else if (std.mem.eql(u8, arg, "--memory")) {
+                    args.memory = true;
                 } else if (std.mem.eql(u8, arg, "--watch")) {
                     args.watch = true;
+                    if (i + 1 < argv.len and argv[i + 1].len > 0 and !std.mem.startsWith(u8, argv[i + 1], "-")) {
+                        i += 1;
+                        args.watch_dir = argv[i];
+                    }
                 } else if (std.mem.startsWith(u8, arg, "--watch=")) {
                     const value = arg["--watch=".len..];
-                    if (value.len > 0) {
-                        args.watch = true;
-                        args.watch_dir = value;
+                    if (value.len == 0) return error.InvalidWatchDir;
+                    args.watch = true;
+                    args.watch_dir = value;
+                } else if (std.mem.startsWith(u8, arg, "--watch-interval-ms=")) {
+                    const value = arg["--watch-interval-ms=".len..];
+                    const ms = std.fmt.parseInt(u64, value, 10) catch return error.InvalidWatchInterval;
+                    if (ms == 0) return error.InvalidWatchInterval;
+                    args.watch_interval_ms = ms;
+                    args.watch_interval_ms_set = true;
+                } else if (std.mem.eql(u8, arg, "--watch-interval-ms")) {
+                    if (i + 1 >= argv.len) return error.InvalidWatchInterval;
+                    i += 1;
+                    const ms = std.fmt.parseInt(u64, argv[i], 10) catch return error.InvalidWatchInterval;
+                    if (ms == 0) return error.InvalidWatchInterval;
+                    args.watch_interval_ms = ms;
+                    args.watch_interval_ms_set = true;
+                } else if (std.mem.startsWith(u8, arg, "--print-config=")) {
+                    const value = arg["--print-config=".len..];
+                    if (value.len == 0) return error.InvalidPrintConfig;
+                    args.print_config = value;
+                } else if (std.mem.eql(u8, arg, "--print-config")) {
+                    if (i + 1 >= argv.len or argv[i + 1].len == 0 or std.mem.startsWith(u8, argv[i + 1], "-")) {
+                        return error.InvalidPrintConfig;
                     }
+                    i += 1;
+                    args.print_config = argv[i];
                 } else if (std.mem.eql(u8, arg, "--hash-embed")) {
                     args.use_hash_embed = true;
                 } else if (std.mem.eql(u8, arg, "--local-embed")) {
@@ -564,7 +600,7 @@ pub const Args = struct {
                         args.command = .query;
                         args.path = arg;
                     }
-                } else if (args.path == null and args.command.?.requiresPath()) {
+                } else if (args.path == null and args.command.?.acceptsPath()) {
                     args.path = arg;
                 } else {
                     try positional.append(arg);
@@ -614,6 +650,9 @@ pub const Error = error{
     InvalidPort,
     InvalidHost,
     InvalidEncryptionKey,
+    InvalidWatchDir,
+    InvalidWatchInterval,
+    InvalidPrintConfig,
     UnknownOption,
     MissingPath,
     OutOfMemory,
@@ -853,4 +892,57 @@ test "parse co-hosted studio flags for mcp" {
     defer with_space.deinit(allocator);
     try std.testing.expect(with_space.studio_enabled);
     try std.testing.expectEqual(@as(?u16, 8080), with_space.studio_port);
+}
+
+test "parse turnkey mcp --memory, --watch, --watch-interval-ms, and --print-config flags" {
+    const allocator = std.testing.allocator;
+
+    var zero_cfg = try Args.parse(allocator, &.{ "lattice", "mcp", "--memory", "--watch", "." });
+    defer zero_cfg.deinit(allocator);
+    try std.testing.expectEqual(Command.mcp, zero_cfg.command.?);
+    try std.testing.expect(!zero_cfg.command.?.requiresPath());
+    try std.testing.expect(zero_cfg.command.?.acceptsPath());
+    try std.testing.expect(zero_cfg.path == null);
+    try std.testing.expect(zero_cfg.memory);
+    try std.testing.expect(zero_cfg.watch);
+    try std.testing.expectEqualStrings(".", zero_cfg.watch_dir.?);
+    try std.testing.expectEqual(@as(u64, 2000), zero_cfg.watch_interval_ms);
+    try std.testing.expect(!zero_cfg.watch_interval_ms_set);
+
+    var explicit_path = try Args.parse(allocator, &.{
+        "lattice",
+        "mcp",
+        "custom.ltdb",
+        "--memory",
+        "--watch",
+        "./src",
+        "--watch-interval-ms",
+        "750",
+        "--print-config",
+        "claude",
+    });
+    defer explicit_path.deinit(allocator);
+    try std.testing.expectEqualStrings("custom.ltdb", explicit_path.path.?);
+    try std.testing.expect(explicit_path.memory);
+    try std.testing.expect(explicit_path.watch);
+    try std.testing.expectEqualStrings("./src", explicit_path.watch_dir.?);
+    try std.testing.expectEqual(@as(u64, 750), explicit_path.watch_interval_ms);
+    try std.testing.expect(explicit_path.watch_interval_ms_set);
+    try std.testing.expectEqualStrings("claude", explicit_path.print_config.?);
+
+    var eq_forms = try Args.parse(allocator, &.{
+        "lattice",
+        "mcp",
+        "--watch=/repo",
+        "--watch-interval-ms=1500",
+        "--print-config=codex",
+    });
+    defer eq_forms.deinit(allocator);
+    try std.testing.expect(eq_forms.path == null);
+    try std.testing.expectEqualStrings("/repo", eq_forms.watch_dir.?);
+    try std.testing.expectEqual(@as(u64, 1500), eq_forms.watch_interval_ms);
+    try std.testing.expectEqualStrings("codex", eq_forms.print_config.?);
+
+    try std.testing.expectError(error.InvalidWatchInterval, Args.parse(allocator, &.{ "lattice", "mcp", "--watch-interval-ms=0" }));
+    try std.testing.expectError(error.InvalidPrintConfig, Args.parse(allocator, &.{ "lattice", "mcp", "--print-config=" }));
 }

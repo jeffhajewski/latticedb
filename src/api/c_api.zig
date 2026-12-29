@@ -2094,6 +2094,22 @@ pub export fn lattice_open_v5(
     return openDatabase(path, zig_options, db_out);
 }
 
+/// Open or create an encrypted-at-rest database vault (XChaCha20-Poly1305 AEAD).
+pub export fn lattice_open_encrypted(
+    path: [*c]const u8,
+    encryption_key: [*c]const u8,
+    key_len: usize,
+    options: ?*const lattice_open_options_v5,
+    db_out: ?*?*lattice_database,
+) lattice_error {
+    const out = db_out orelse return .err_invalid_arg;
+    out.* = null;
+    if (encryption_key == null or key_len == 0) return .err_invalid_arg;
+    var zig_options = buildOpenOptionsV5(options) catch |err| return mapDatabaseError(err);
+    zig_options.encryption_key = encryption_key[0..key_len];
+    return openDatabase(path, zig_options, out);
+}
+
 /// Close a database
 pub export fn lattice_close(db: ?*lattice_database) lattice_error {
     const handle = acquireDb(db) orelse return .err_invalid_arg;

@@ -47,6 +47,7 @@ const PageManager = lattice.storage.page_manager.PageManager;
 const PageManagerError = lattice.storage.page_manager.PageManagerError;
 const PosixVfs = lattice.storage.vfs.PosixVfs;
 const OverlayVfs = lattice.storage.overlay_vfs.OverlayVfs;
+const EncryptedVfs = lattice.storage.encrypted_vfs.EncryptedVfs;
 const journal_mod = lattice.storage.journal;
 
 pub const VERSION = lattice.VERSION;
@@ -167,6 +168,7 @@ pub fn runArgv(io: std.Io, allocator: std.mem.Allocator, argv: []const []const u
             error.InvalidBatchSize => output.printError(stderr, "Invalid batch size. Must be a positive integer.", .{}),
             error.InvalidPort => output.printError(stderr, "Invalid --port. Must be in the range 0..65535.", .{}),
             error.InvalidHost => output.printError(stderr, "Invalid --host. Must be a non-empty bind address.", .{}),
+            error.InvalidEncryptionKey => output.printError(stderr, "Invalid --encryption-key. Must be a non-empty secret or passphrase.", .{}),
             error.InvalidInterval => output.printError(stderr, "Invalid interval. Must be a whole number of seconds, at least 1.", .{}),
             error.InvalidTimestamp => output.printError(stderr, "Invalid time. Use a UTC time such as 2026-08-25T14:30:00Z or a date such as 2026-08-25.", .{}),
             error.InvalidRdfOption => output.printError(stderr, "Invalid RDF option. See 'lattice import --help' for the values each --rdf-* option takes; --base takes an absolute IRI.", .{}),
@@ -366,6 +368,7 @@ fn cmdCreate(
         .create = true,
         .page_size = parsed_args.page_size,
         .config = config,
+        .encryption_key = parsed_args.encryption_key,
     }) catch |err| {
         return failCommand(stderr, "Failed to create database: {s}", .{@errorName(err)});
     };
@@ -1296,6 +1299,7 @@ fn openOptions(parsed_args: *const Args, mode: OpenMode) OpenOptions {
     return .{
         .read_only = mode == .read_only,
         .lock = !parsed_args.no_lock,
+        .encryption_key = parsed_args.encryption_key,
         .config = .{
             .enable_vector = parsed_args.enable_vector,
             .vector_dimensions = if (parsed_args.vector_dims_set) parsed_args.vector_dims else 0,
@@ -1716,7 +1720,7 @@ fn cmdCheck(
     parsed_args: *const Args,
 ) !void {
     const path = parsed_args.path.?;
-    const stats = checkDatabaseFile(allocator, path, !parsed_args.no_lock) catch |err| switch (err) {
+    const stats = checkDatabaseFileWithKey(allocator, path, !parsed_args.no_lock, parsed_args.encryption_key) catch |err| switch (err) {
         error.FileNotFound => return failCommand(stderr, "Database file not found: {s}", .{path}),
         error.PermissionDenied => return failCommand(stderr, "Permission denied while checking: {s}", .{path}),
         error.InvalidDatabase => return failCommand(stderr, "Invalid database file: {s}", .{path}),
@@ -1785,14 +1789,37 @@ fn cmdCheck(
 /// they are. Without it the check refused such a file, or would report
 /// damage the journal repairs.
 fn checkDatabaseFile(allocator: std.mem.Allocator, path: []const u8, lock: bool) CheckError!CheckStats {
+    return checkDatabaseFileWithKey(allocator, path, lock, null);
+}
+
+fn checkDatabaseFileWithKey(
+    allocator: std.mem.Allocator,
+    path: []const u8,
+    lock: bool,
+    encryption_key: ?[]const u8,
+) CheckError!CheckStats {
     var posix_vfs = PosixVfs.init(allocator);
-    const vfs_impl = posix_vfs.vfs();
+    const raw_vfs = posix_vfs.vfs();
+
+    const effective_key = lattice.storage.database.effectiveEncryptionKey(.{
+        .encryption_key = encryption_key,
+    });
+    var maybe_enc: ?EncryptedVfs = if (effective_key) |key|
+        (EncryptedVfs.init(allocator, raw_vfs, key) catch |err| return switch (err) {
+            error.OutOfMemory => CheckError.OutOfMemory,
+            error.InvalidKey => CheckError.InvalidDatabase,
+        })
+    else
+        null;
+    defer if (maybe_enc) |*enc| enc.deinit();
+
+    const vfs_impl = if (maybe_enc) |*enc| enc.vfs() else raw_vfs;
 
     // The lock is held from before the journal is read, so that no writer
     // can start a flush under the check. Locks belong to the open file, so
     // the handles opened below do not disturb it.
     const locked_file: ?lattice.storage.vfs.File = if (lock) blk: {
-        const file = vfs_impl.open(path, .{ .read = true }) catch |err| return switch (err) {
+        const file = raw_vfs.open(path, .{ .read = true }) catch |err| return switch (err) {
             error.FileNotFound => CheckError.FileNotFound,
             error.PermissionDenied => CheckError.PermissionDenied,
             else => CheckError.IoError,
@@ -1823,22 +1850,37 @@ fn checkDatabaseFile(allocator: std.mem.Allocator, path: []const u8, lock: bool)
 
     var journal_applied = false;
     if (journal_size > 0) {
-        const db_file = check_vfs.open(path, .{ .read = true, .write = true }) catch |err| return switch (err) {
-            error.FileNotFound => CheckError.FileNotFound,
-            error.PermissionDenied => CheckError.PermissionDenied,
-            else => CheckError.IoError,
+        const db_file = check_vfs.open(path, .{ .read = true, .write = true }) catch |err| {
+            if (maybe_enc) |*enc| {
+                if (enc.hadAuthFailure()) return CheckError.InvalidDatabase;
+            }
+            return switch (err) {
+                error.FileNotFound => CheckError.FileNotFound,
+                error.PermissionDenied => CheckError.PermissionDenied,
+                else => CheckError.IoError,
+            };
         };
         defer db_file.close();
-        journal_applied = journal_mod.recover(allocator, check_vfs, journal_path, db_file, false) catch |err| return switch (err) {
-            error.OutOfMemory => CheckError.OutOfMemory,
-            else => CheckError.IoError,
+        journal_applied = journal_mod.recover(allocator, check_vfs, journal_path, db_file, false) catch |err| {
+            if (maybe_enc) |*enc| {
+                if (enc.hadAuthFailure()) return CheckError.InvalidDatabase;
+            }
+            return switch (err) {
+                error.OutOfMemory => CheckError.OutOfMemory,
+                else => CheckError.IoError,
+            };
         };
     }
 
     var page_manager = PageManager.init(allocator, check_vfs, path, .{
         .read_only = true,
         .lock = false,
-    }) catch |err| return mapPageManagerCheckError(err);
+    }) catch |err| {
+        if (maybe_enc) |*enc| {
+            if (enc.hadAuthFailure()) return CheckError.InvalidDatabase;
+        }
+        return mapPageManagerCheckError(err);
+    };
     defer page_manager.deinit();
 
     const page_size: usize = @intCast(page_manager.getPageSize());
@@ -3493,6 +3535,8 @@ fn printUsage(writer: anytype) void {
         \\  --file=<path>         Input/output file for import/export
         \\  --query=<cypher>      Query string for exec command
         \\  --no-lock             Skip the file lock, for filesystems without one
+        \\  --encryption-key=<k>  Secret/passphrase for XChaCha20-Poly1305 encrypted-at-rest
+        \\                        vaults (or set LATTICE_ENCRYPTION_KEY)
         \\  --changefeed=<policy> How much of the changefeed to keep: all, off,
         \\                        last:<events> or age:<duration> (7d, 12h, 30m).
         \\                        Recorded in the file; a writing command sets it.
@@ -3531,6 +3575,8 @@ fn printCommandHelp(writer: anytype, command: Command) void {
             \\  --no-fts              Disable full-text search
             \\  --cache-size=<mb>     Buffer pool size in MB (default: LATTICE_BUFFER_POOL_MB, else 64)
             \\  --page-size=<bytes>   Page size in bytes (default: 4096)
+            \\  --encryption-key=<k>  Encrypt database and WAL at rest with XChaCha20-Poly1305
+            \\                        (or set LATTICE_ENCRYPTION_KEY)
             \\
             \\Examples:
             \\  lattice create mydb.lattice

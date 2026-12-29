@@ -30,6 +30,7 @@ const lcf_btree_split_test = @import("lcf_btree_split_test.zig");
 const lcf_c_api_changefeed_test = @import("lcf_c_api_changefeed_test.zig");
 const local_embed_test = @import("local_embed_test.zig");
 const indexer_test = @import("indexer_test.zig");
+const encrypted_vfs_test = @import("encrypted_vfs_test.zig");
 
 // Re-export tests from all modules
 test {
@@ -41,6 +42,7 @@ test {
     // Storage - inline tests
     _ = lattice.storage.page;
     _ = lattice.storage.btree;
+    _ = lattice.storage.encrypted_vfs;
 
     // Vector search & local GGUF embedding engine
     _ = lattice.vector.hnsw;
@@ -99,6 +101,7 @@ test {
     _ = lcf_c_api_changefeed_test;
     _ = local_embed_test;
     _ = indexer_test;
+    _ = encrypted_vfs_test;
 }
 
 test "lattice version" {

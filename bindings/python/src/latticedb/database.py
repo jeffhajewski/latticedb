@@ -198,6 +198,7 @@ class Database:
         vector_m: Optional[int] = None,
         vector_ef_construction: Optional[int] = None,
         changefeed_retention: Optional[str] = None,
+        encryption_key: Optional[str] = None,
     ) -> None:
         """
         Open a Lattice database.
@@ -257,6 +258,10 @@ class Database:
                 policy when the database is opened for writing; a read-only
                 open never changes it. Retention drops the oldest events at
                 checkpoints; :meth:`trim_changefeed` applies it at once.
+            encryption_key: Secret or passphrase for XChaCha20-Poly1305
+                encrypted-at-rest database vaults. Unset falls back to the
+                ``LATTICE_ENCRYPTION_KEY`` environment variable when set, else
+                opens unencrypted.
 
         The vector settings are fixed once the index exists: any that is set
         must match the file, or opening raises
@@ -292,6 +297,13 @@ class Database:
         self._vector_m = vector_m or 0
         self._vector_ef_construction = vector_ef_construction or 0
         self._changefeed_retention = _changefeed_retention_code(changefeed_retention)
+        if encryption_key is not None and not isinstance(encryption_key, str):
+            raise TypeError(
+                f"encryption_key must be a string, not {type(encryption_key).__name__}"
+            )
+        self._encryption_key: Optional[bytes] = (
+            encryption_key.encode("utf-8") if encryption_key is not None else None
+        )
         self._handle: Optional[Any] = None
         self._closed = False
         # Set by deserialize when it points the database at a caller's buffer
@@ -351,6 +363,45 @@ class Database:
                 "the native library is too old to support changefeed_retention",
                 LATTICE_ERROR_UNSUPPORTED,
             )
+        if self._encryption_key is not None:
+            if not getattr(lib, "_has_lattice_open_encrypted", False):
+                raise LatticeUnsupportedError(
+                    "the native library is too old to support encryption_key",
+                    LATTICE_ERROR_UNSUPPORTED,
+                )
+            opts_enc = OpenOptionsV5(
+                struct_size=ctypes.sizeof(OpenOptionsV5),
+                create=self._create,
+                read_only=self._read_only,
+                cache_size_mb=self._cache_size_mb,
+                page_size=4096,
+                enable_vector=self._enable_vectors,
+                vector_dimensions=self._vector_dimensions,
+                enable_wal=self._enable_wal,
+                enable_adjacency_cache=self._enable_adjacency_cache,
+                lock=self._lock,
+                sync_mode=self._sync_mode,
+                full_fsync=self._full_fsync,
+                vector_metric=self._vector_metric,
+                vector_m=self._vector_m,
+                vector_ef_construction=self._vector_ef_construction,
+                changefeed_retention=self._changefeed_retention[0],
+                changefeed_retention_value=self._changefeed_retention[1],
+            )
+            key_len = len(self._encryption_key)
+            key_buf = (c_ubyte * max(1, key_len))()
+            if key_len > 0:
+                ctypes.memmove(key_buf, self._encryption_key, key_len)
+            code = lib._lib.lattice_open_encrypted(
+                str(self._path).encode("utf-8"),
+                key_buf,
+                key_len,
+                byref(opts_enc),
+                byref(db_ptr),
+            )
+            check_error(code)
+            self._handle = db_ptr
+            return
         if getattr(lib, "_has_lattice_open_v5", False):
             opts_v5 = OpenOptionsV5(
                 struct_size=ctypes.sizeof(OpenOptionsV5),
@@ -1488,6 +1539,7 @@ class Database:
         forked._vector_m = self._vector_m
         forked._vector_ef_construction = self._vector_ef_construction
         forked._changefeed_retention = self._changefeed_retention
+        forked._encryption_key = None
         forked._handle = fork_ptr
         forked._closed = False
         forked._borrowed = getattr(self, "_borrowed", None)
@@ -2029,6 +2081,7 @@ def deserialize(
     db._vector_m = vector_m_value
     db._vector_ef_construction = vector_ef_construction_value
     db._changefeed_retention = (retention_mode, retention_value)
+    db._encryption_key = None
     db._handle = db_ptr
     db._closed = False
     # Borrowed bytes have to outlive the database. Holding the reference here is

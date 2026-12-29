@@ -815,6 +815,7 @@ class LatticeLib:
         self._has_lattice_open_v3 = hasattr(self._lib, "lattice_open_v3")
         self._has_lattice_open_v4 = hasattr(self._lib, "lattice_open_v4")
         self._has_lattice_open_v5 = hasattr(self._lib, "lattice_open_v5")
+        self._has_lattice_open_encrypted = hasattr(self._lib, "lattice_open_encrypted")
         self._has_node_detach_delete = hasattr(self._lib, "lattice_node_detach_delete")
         self._has_get_properties = hasattr(self._lib, "lattice_node_get_properties")
         self._has_serialize = hasattr(self._lib, "lattice_serialize")
@@ -883,6 +884,16 @@ class LatticeLib:
                 POINTER(LatticeDatabase),
             ]
             self._lib.lattice_open_v5.restype = c_int
+
+        if self._has_lattice_open_encrypted:
+            self._lib.lattice_open_encrypted.argtypes = [
+                c_char_p,
+                POINTER(c_ubyte),
+                c_size_t,
+                POINTER(OpenOptionsV5),
+                POINTER(LatticeDatabase),
+            ]
+            self._lib.lattice_open_encrypted.restype = c_int
 
         if self._has_changefeed_status:
             self._lib.lattice_changefeed_status.argtypes = [

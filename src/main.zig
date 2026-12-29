@@ -18,6 +18,7 @@ pub const storage = struct {
     pub const memory_vfs = @import("storage/memory_vfs.zig");
     pub const fault_vfs = @import("storage/fault_vfs.zig");
     pub const overlay_vfs = @import("storage/overlay_vfs.zig");
+    pub const encrypted_vfs = @import("storage/encrypted_vfs.zig");
     pub const page = @import("storage/page.zig");
     pub const journal = @import("storage/journal.zig");
     pub const page_manager = @import("storage/page_manager.zig");
@@ -137,6 +138,9 @@ comptime {
     _ = &c_api.lattice_open;
     _ = &c_api.lattice_open_v2;
     _ = &c_api.lattice_open_v3;
+    _ = &c_api.lattice_open_v4;
+    _ = &c_api.lattice_open_v5;
+    _ = &c_api.lattice_open_encrypted;
     _ = &c_api.lattice_close;
     _ = &c_api.lattice_begin;
     _ = &c_api.lattice_commit;
@@ -266,6 +270,8 @@ pub const Vfs = storage.vfs.Vfs;
 pub const VfsFile = storage.vfs.File;
 pub const OpenFlags = storage.vfs.OpenFlags;
 pub const PosixVfs = storage.vfs.PosixVfs;
+pub const encrypted_vfs = storage.encrypted_vfs;
+pub const EncryptedVfs = storage.encrypted_vfs.EncryptedVfs;
 
 pub const PageManager = storage.page_manager.PageManager;
 pub const BufferPool = storage.buffer_pool.BufferPool;
@@ -386,4 +392,5 @@ test {
     // modules it uses.
     _ = storage.fault_vfs;
     _ = storage.overlay_vfs;
+    _ = storage.encrypted_vfs;
 }

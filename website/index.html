@@ -588,219 +588,168 @@ a {
 }
 
 /* =========================================================
-   CINEMATIC PRODUCT REEL ("ENGINE THEATRE")
+   HERO CODE + EXECUTION RECEIPT SHOWCASE
    ========================================================= */
-.reel-topbar {
+.hero-showcase-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 13px 16px;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 13px 18px;
   background: rgba(255, 255, 255, 0.025);
   border-bottom: 1px solid var(--stage-line);
 }
 
-.reel-status {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  font-family: var(--mono);
-  font-size: 11px;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: #9fb0c7;
-}
-.reel-rec {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: #18b981;
-  box-shadow: 0 0 0 3px rgba(24, 185, 129, 0.2);
-  animation: pulseDot 2.2s var(--ease-spring) infinite;
-}
-@keyframes pulseDot {
-  0%, 100% { transform: scale(1); opacity: 1; }
-  50% { transform: scale(1.22); opacity: 0.72; }
-}
-
-.reel-controls {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.reel-play-btn {
+.showcase-file {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 5px 11px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.07);
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  gap: 9px;
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 600;
   color: #dce6f5;
+}
+.showcase-lock {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(15, 138, 95, 0.2);
+  border: 1px solid rgba(36, 201, 143, 0.35);
+  color: #6df0be;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+
+.hero-lang-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 10px 16px;
+  background: rgba(255, 255, 255, 0.015);
+  border-bottom: 1px solid var(--stage-line);
+}
+.hero-lang-pill {
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 999px;
+  padding: 5px 11px;
+  color: #93a4bd;
   font-family: var(--sans);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
   cursor: pointer;
   transition: all 0.22s var(--ease-spring);
 }
-.reel-play-btn:hover {
-  background: rgba(255, 255, 255, 0.13);
+.hero-lang-pill:hover {
+  color: #e6eef9;
+  border-color: rgba(255, 255, 255, 0.2);
 }
-
-/* 4 Chapter Timeline Pills with Animated Fill */
-.reel-chapters {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 6px;
-  padding: 10px 14px;
-  background: rgba(255, 255, 255, 0.015);
-  border-bottom: 1px solid var(--stage-line);
-}
-.reel-chap {
-  position: relative;
-  text-align: left;
-  background: rgba(255, 255, 255, 0.035);
-  border: 1px solid rgba(255, 255, 255, 0.07);
-  border-radius: 10px;
-  padding: 8px 10px 11px;
-  color: #8b9bb3;
-  cursor: pointer;
-  overflow: hidden;
-  transition: border-color 0.25s var(--ease-spring), color 0.25s var(--ease-spring), background-color 0.25s var(--ease-spring);
-}
-.reel-chap:hover {
-  color: #d6e2f3;
-  border-color: rgba(255, 255, 255, 0.16);
-}
-.reel-chap.active {
+.hero-lang-pill.active {
+  background: var(--accent);
+  border-color: #4d8dff;
   color: #ffffff;
-  background: rgba(56, 118, 246, 0.13);
-  border-color: rgba(82, 142, 255, 0.42);
-}
-.reel-chap-num {
-  display: block;
-  font-family: var(--mono);
-  font-size: 10px;
-  color: #6f829e;
-}
-.reel-chap.active .reel-chap-num {
-  color: #7cb0ff;
-}
-.reel-chap-label {
-  display: block;
-  font-size: 11.5px;
-  font-weight: 600;
-  margin-top: 1px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.reel-chap-bar {
-  position: absolute;
-  left: 0;
-  bottom: 0;
-  height: 2.5px;
-  width: 100%;
-  background: #4d8dff;
-  transform-origin: left center;
-  transform: scaleX(0);
 }
 
-/* Visual Canvas Stage */
-.reel-viewport {
-  position: relative;
-  height: 310px;
-  background:
-    radial-gradient(circle at 50% 42%, rgba(34, 88, 216, 0.16), transparent 68%),
-    #090d14;
-}
-#reelCanvas {
-  width: 100%;
-  height: 100%;
-  display: block;
-}
-
-.reel-hud {
-  position: absolute;
-  left: 16px;
-  right: 16px;
-  top: 14px;
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-  pointer-events: none;
-}
-.reel-caption-box {
-  background: rgba(11, 15, 23, 0.78);
-  border: 1px solid rgba(255, 255, 255, 0.11);
-  border-radius: 12px;
-  padding: 9px 13px;
-  max-width: 66%;
-}
-.reel-scene-tag {
+.hero-code-stage {
+  padding: 20px 22px;
+  background: #080c13;
   font-family: var(--mono);
-  font-size: 10.5px;
-  font-weight: 600;
-  color: #7cb0ff;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
-}
-.reel-scene-headline {
-  font-size: 13.5px;
-  font-weight: 700;
-  color: #f3f7fc;
-  margin-top: 2px;
-  line-height: 1.3;
-}
-.reel-metric-pill {
-  background: rgba(15, 138, 95, 0.18);
-  border: 1px solid rgba(36, 201, 143, 0.35);
-  color: #6df0be;
-  font-family: var(--mono);
-  font-size: 11.5px;
-  font-weight: 600;
-  padding: 6px 11px;
-  border-radius: 999px;
-  white-space: nowrap;
-}
-
-/* Synchronized Bottom Code + Telemetry Strip */
-.reel-bottom {
-  display: grid;
-  grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.85fr);
-  border-top: 1px solid var(--stage-line);
-  background: #0d121c;
-}
-.reel-code {
-  padding: 14px 16px;
-  font-family: var(--mono);
-  font-size: 11.5px;
-  line-height: 1.55;
-  color: #c8d5e8;
-  border-right: 1px solid var(--stage-line);
+  font-size: 12.25px;
+  line-height: 1.62;
+  color: #d7e2f1;
   overflow-x: auto;
+}
+.hero-code-stage pre {
+  margin: 0;
+  font-family: inherit;
   white-space: pre;
 }
-.reel-telemetry {
-  padding: 14px 16px;
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  gap: 8px;
+
+.hero-result-box {
+  border-top: 1px solid var(--stage-line);
+  background: #0d131f;
+  padding: 15px 20px;
 }
-.tele-row {
+.hero-result-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
-  font-size: 11.5px;
+  margin-bottom: 10px;
 }
-.tele-key {
+.hero-result-label {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #7cb0ff;
+}
+.hero-result-speed {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #6df0be;
+}
+.hero-result-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: #cbd7e8;
+}
+.hero-result-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 11px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+.hero-result-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hero-result-path strong {
+  color: #ffffff;
+  font-weight: 600;
+}
+.hero-result-score {
+  color: #85e89d;
+  flex-shrink: 0;
+}
+
+.hero-receipt-bar {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--stage-line);
+  border-top: 1px solid var(--stage-line);
+}
+.hero-receipt-cell {
+  background: #0a0f18;
+  padding: 11px 14px;
+}
+.hero-receipt-k {
+  display: block;
+  font-size: 11px;
   color: #7d8ea7;
 }
-.tele-val {
+.hero-receipt-v {
+  display: block;
+  margin-top: 2px;
   font-family: var(--mono);
+  font-size: 12px;
   font-weight: 600;
   color: #eef4fc;
 }
@@ -1520,17 +1469,10 @@ footer {
   }
   .hero-signals,
   .sdk-pills-grid,
-  .reel-bottom,
+  .hero-receipt-bar,
   .bp-metrics,
   .stats-strip {
     grid-template-columns: 1fr;
-  }
-  .reel-chapters {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .reel-code {
-    border-right: none;
-    border-bottom: 1px solid var(--stage-line);
   }
   .section {
     padding: 72px 0;
@@ -1705,58 +1647,69 @@ footer {
         </div>
       </div>
 
-      <!-- Right: Auto-Playing Interactive 4-Act Engine Reel ("Product Film") -->
-      <div class="bezel-dark" aria-label="Interactive LatticeDB Engine Demonstration">
+      <!-- Right: Concrete Encrypted + On-Device Embed + Hybrid Graph/Vector Query Showcase -->
+      <div class="bezel-dark" aria-label="LatticeDB code and query result example">
         <div class="bezel-dark-core">
-          <div class="reel-topbar">
-            <div class="reel-status">
-              <span class="reel-rec"></span>
-              <span class="num">ENGINE FILM &middot; 4 SCENES &middot; LIVE 60FPS</span>
+          <div class="hero-showcase-top">
+            <div class="showcase-file">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#7cb0ff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/>
+              </svg>
+              <span id="heroSnippetFile">AppVault.swift &rarr; vault.ltdb</span>
             </div>
-            <div class="reel-controls">
-              <button class="reel-play-btn" type="button" id="reelPlayToggle" onclick="toggleReelPlay()">
-                <span id="reelPlayLabel">Pause</span>
-              </button>
-            </div>
+            <span class="showcase-lock">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="11" width="18" height="10" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+              </svg>
+              XChaCha20-Poly1305 &middot; Local GGUF
+            </span>
           </div>
 
-          <div class="reel-chapters" role="tablist" aria-label="Engine film chapters">
-            <button class="reel-chap active" type="button" onclick="selectScene(0)" id="chap-0">
-              <span class="reel-chap-num">01 / VAULT</span>
-              <span class="reel-chap-label">Encrypt + Embed</span>
-              <span class="reel-chap-bar" id="bar-0"></span>
-            </button>
-            <button class="reel-chap" type="button" onclick="selectScene(1)" id="chap-1">
-              <span class="reel-chap-num">02 / SEARCH</span>
-              <span class="reel-chap-label">160&micro;s GraphRAG</span>
-              <span class="reel-chap-bar" id="bar-1"></span>
-            </button>
-            <button class="reel-chap" type="button" onclick="selectScene(2)" id="chap-2">
-              <span class="reel-chap-num">03 / BRANCH</span>
-              <span class="reel-chap-label">CoW Fork + AS OF</span>
-              <span class="reel-chap-bar" id="bar-2"></span>
-            </button>
-            <button class="reel-chap" type="button" onclick="selectScene(3)" id="chap-3">
-              <span class="reel-chap-num">04 / SHIP</span>
-              <span class="reel-chap-label">7 Native SDKs</span>
-              <span class="reel-chap-bar" id="bar-3"></span>
-            </button>
+          <div class="hero-lang-pills" role="tablist" aria-label="Preview LatticeDB in your language">
+            <button class="hero-lang-pill active" type="button" data-hero-lang="swift" onclick="selectHeroLang('swift')">Swift</button>
+            <button class="hero-lang-pill" type="button" data-hero-lang="java" onclick="selectHeroLang('java')">Java / Maven</button>
+            <button class="hero-lang-pill" type="button" data-hero-lang="npm" onclick="selectHeroLang('npm')">TypeScript</button>
+            <button class="hero-lang-pill" type="button" data-hero-lang="rust" onclick="selectHeroLang('rust')">Rust</button>
+            <button class="hero-lang-pill" type="button" data-hero-lang="python" onclick="selectHeroLang('python')">Python</button>
+            <button class="hero-lang-pill" type="button" data-hero-lang="go" onclick="selectHeroLang('go')">Go</button>
+            <button class="hero-lang-pill" type="button" data-hero-lang="wasm" onclick="selectHeroLang('wasm')">WASM</button>
+            <button class="hero-lang-pill" type="button" data-hero-lang="cli" onclick="selectHeroLang('cli')">CLI / Cypher</button>
           </div>
 
-          <div class="reel-viewport">
-            <canvas id="reelCanvas"></canvas>
-            <div class="reel-hud">
-              <div class="reel-caption-box">
-                <div class="reel-scene-tag" id="reelTag">SCENE 01 &middot; ZERO-CLOUD PRIVACY</div>
-                <div class="reel-scene-headline" id="reelHeadline">On-device Metal GGUF embedding straight into an XChaCha20-Poly1305 vault.</div>
+          <div class="hero-code-stage">
+            <pre id="heroCodePre"></pre>
+          </div>
+
+          <div class="hero-result-box">
+            <div class="hero-result-header">
+              <span class="hero-result-label">Hybrid Graph + HNSW Vector + BM25 Result</span>
+              <span class="hero-result-speed num">160 &micro;s p50 &middot; 144&times; faster than SQLite scan</span>
+            </div>
+            <div class="hero-result-rows num">
+              <div class="hero-result-row">
+                <span class="hero-result-path"><strong>Retry Storm RCA</strong> &rarr; [:PART_OF] &rarr; <strong>CheckoutSvc</strong> &rarr; [:OWNED_BY] &rarr; <strong>CoreInfra</strong></span>
+                <span class="hero-result-score">dist 0.11</span>
               </div>
-              <div class="reel-metric-pill num" id="reelBadge">0 bytes leave device</div>
+              <div class="hero-result-row">
+                <span class="hero-result-path"><strong>Pool Timeout Note</strong> &rarr; [:PART_OF] &rarr; <strong>PgPrimary</strong> &rarr; [:OWNED_BY] &rarr; <strong>CoreInfra</strong></span>
+                <span class="hero-result-score">dist 0.18</span>
+              </div>
             </div>
           </div>
 
-          <div class="reel-bottom">
-            <div class="reel-code" id="reelCode"></div>
-            <div class="reel-telemetry" id="reelTelemetry"></div>
+          <div class="hero-receipt-bar num">
+            <div class="hero-receipt-cell">
+              <span class="hero-receipt-k">On-disk bytes</span>
+              <span class="hero-receipt-v">256-bit AEAD (0 plaintext)</span>
+            </div>
+            <div class="hero-receipt-cell">
+              <span class="hero-receipt-k">Embeddings</span>
+              <span class="hero-receipt-v">On-device Metal / SIMD</span>
+            </div>
+            <div class="hero-receipt-cell">
+              <span class="hero-receipt-k">Infrastructure</span>
+              <span class="hero-receipt-v">1 .ltdb file &middot; 0 servers</span>
+            </div>
           </div>
         </div>
       </div>
@@ -2666,13 +2619,21 @@ db.query(
    ========================================================= */
 let currentInstallId = 'install-swift';
 
-function showInstall(key, btn) {
+function showInstall(key, btn, skipHeroSync) {
   document.querySelectorAll('.install-tabs button').forEach(b => b.classList.remove('active'));
   document.querySelectorAll('.install-cmd code').forEach(c => c.classList.remove('active'));
-  if (btn) btn.classList.add('active');
+  if (btn) {
+    btn.classList.add('active');
+  } else {
+    const match = document.querySelector(`.install-tabs button[onclick*="'${key}'"]`);
+    if (match) match.classList.add('active');
+  }
   currentInstallId = 'install-' + key;
   const el = document.getElementById(currentInstallId);
   if (el) el.classList.add('active');
+  if (!skipHeroSync && typeof selectHeroLang === 'function') {
+    selectHeroLang(key, true);
+  }
 }
 
 function copyActiveInstall() {
@@ -2867,439 +2828,164 @@ function selectUseCase(idx, btn) {
 selectUseCase(0, document.querySelector('.usecase-btn'));
 
 /* =========================================================
-   5. AUTO-PLAYING 4-ACT LIVE ENGINE REEL (60FPS CANVAS FILM)
+   5. SYNCED HERO CODE SHOWCASE (ENCRYPT + EMBED + HYBRID QUERY)
    ========================================================= */
-const SCENES = [
-  {
-    tag: 'SCENE 01 · ENCRYPTED VAULT + ON-DEVICE EMBED',
-    headline: 'Built-in Metal/SIMD GGUF embedding straight into an XChaCha20-Poly1305 vault.',
-    badge: '0 bytes leave device',
-    code: `let db = try Database.open(path: "vault.ltdb",
-    options: OpenOptions(create: true, encryptionKey: secret))
-// Built-in Metal / AMX neural embedder — no API key:
-try db.query("CREATE (n:Note {body: $t}) SET n.vec = embed($t, 'bge-small')")`,
-    telemetry: [
-      ['Cipher', 'XChaCha20-Poly1305'],
-      ['Embed engine', 'Metal + AMX GGUF'],
-      ['Plaintext on disk', '0 bytes (LENC)']
-    ]
+const HERO_SNIPPETS = {
+  swift: {
+    file: 'AppVault.swift → vault.ltdb',
+    html: `<span class="kw">import</span> LatticeDB
+
+<span class="cm">// 1. Open an encrypted single-file vault (zero cloud or C setup)</span>
+<span class="kw">let</span> db = <span class="kw">try</span> Database.open(
+    path: <span class="str">"vault.ltdb"</span>,
+    options: OpenOptions(create: <span class="kw">true</span>, encryptionKey: keychainKey)
+)
+
+<span class="cm">// 2. Embed on-device via Metal/AMX + traverse graph, vector (&lt;=&gt;) &amp; BM25 (@@)</span>
+<span class="kw">let</span> hits = <span class="kw">try</span> db.query(<span class="str">"""
+    MATCH (n:Note)-[:PART_OF]-&gt;(s:Service)-[:OWNED_BY]-&gt;(t:Team)
+    WHERE n.vec &lt;=&gt; embed($q, 'bge-small') &lt; 0.35 AND n.body @@ 'retry storm'
+    RETURN n.title, s.name, t.name ORDER BY n.vec &lt;=&gt; embed($q, 'bge-small') LIMIT 2
+    """</span>,
+    parameters: [<span class="str">"q"</span>: <span class="str">"what caused checkout connection timeouts?"</span>]
+)`
   },
-  {
-    tag: 'SCENE 02 · 160 µs HYBRID SEARCH & 91.7% RECALL',
-    headline: 'VSQ8 -> f32 HNSW + BM25 seeds expand via Forward-Push Personalized PageRank.',
-    badge: '144× faster · 91.7% recall',
-    code: `MATCH (c:Chunk)-[:PART_OF]->(d:Doc)-[:OWNED_BY]->(t:Team)
-WHERE c.vec <=> embed($q, 'bge-small') < 0.32 AND c.text @@ 'retry storm'
-RETURN d.title, t.name ORDER BY c.vec <=> embed($q, 'bge-small') LIMIT 5`,
-    telemetry: [
-      ['LatticeDB p50', '160 µs (HNSW + 1-hop)'],
-      ['SQLite scan p50', '23,103 µs (144× slower)'],
-      ['Multi-hop recall', '91.7% vs 8.3% flat']
-    ]
+  java: {
+    file: 'IncidentVault.java → vault.ltdb',
+    html: `<span class="kw">import</span> io.latticedb.*;
+<span class="kw">import</span> java.util.Map;
+
+<span class="cm">// 1. Self-contained Maven JAR (bundles macOS, Linux &amp; Windows JNI)</span>
+<span class="kw">try</span> (Database db = Database.open(<span class="str">"vault.ltdb"</span>,
+        OpenOptions.defaults().create(<span class="kw">true</span>).encryptionKey(vaultKey))) {
+
+    <span class="cm">// 2. On-device GGUF embed() + HNSW vector (&lt;=&gt;) + BM25 (@@) + 2-hop Cypher</span>
+    QueryResult hits = db.query(
+        <span class="str">"MATCH (n:Note)-[:PART_OF]-&gt;(s:Service)-[:OWNED_BY]-&gt;(t:Team) "</span> +
+        <span class="str">"WHERE n.vec &lt;=&gt; embed($q, 'bge-small') &lt; 0.35 AND n.body @@ 'retry storm' "</span> +
+        <span class="str">"RETURN n.title, s.name, t.name ORDER BY n.vec &lt;=&gt; embed($q, 'bge-small') LIMIT 2"</span>,
+        Map.of(<span class="str">"q"</span>, <span class="str">"what caused checkout connection timeouts?"</span>)
+    );
+}`
   },
-  {
-    tag: 'SCENE 03 · SPECULATIVE COW FORK & TEMPORAL AS OF',
-    headline: 'Agents clone writable branches in microseconds and query history AS OF any ms.',
-    badge: '< 5 µs CoW fork()',
-    code: `const branch = await db.fork(); // zero disk copy (4 KB page refcounts)
-await branch.query("MATCH (s:Service) SET s.status = 'mitigated'");
-const delta = await branch.diff(db);
-await db.mergeFork(branch); // atomic 3-way ACID merge`,
-    telemetry: [
-      ['Fork latency', '< 5 µs (zero file copy)'],
-      ['Time travel', 'MATCH ... AS OF $ts'],
-      ['Provenance', 'forget_closure()']
-    ]
+  npm: {
+    file: 'agent-memory.ts → vault.ltdb',
+    html: `<span class="kw">import</span> { Database } <span class="kw">from</span> <span class="str">"@hajewski/latticedb"</span>;
+
+<span class="cm">// 1. Open an XChaCha20-Poly1305 encrypted .ltdb vault</span>
+<span class="kw">const</span> db = <span class="kw">new</span> Database(<span class="str">"vault.ltdb"</span>, {
+  create: <span class="kw">true</span>,
+  encryptionKey: process.env.LATTICE_ENCRYPTION_KEY,
+});
+<span class="kw">await</span> db.open();
+
+<span class="cm">// 2. On-device GGUF embed() + HNSW vector (&lt;=&gt;) + BM25 (@@) + 2-hop graph</span>
+<span class="kw">const</span> { rows } = <span class="kw">await</span> db.query(
+  <span class="str">\`MATCH (n:Note)-[:PART_OF]-&gt;(s:Service)-[:OWNED_BY]-&gt;(t:Team)
+   WHERE n.vec &lt;=&gt; embed($q, 'bge-small') &lt; 0.35 AND n.body @@ 'retry storm'
+   RETURN n.title, s.name, t.name ORDER BY n.vec &lt;=&gt; embed($q, 'bge-small') LIMIT 2\`</span>,
+  { q: <span class="str">"what caused checkout connection timeouts?"</span> }
+);`
   },
-  {
-    tag: 'SCENE 04 · ONE .LTDB FILE ACROSS 7 RUNTIMES',
-    headline: 'Swift, Maven Central, TypeScript, Rust, Python, Go, and 1.9 MB Browser WASM.',
-    badge: '7 SDKs · 1 file format',
-    code: `SwiftPM   -> .package(url: ".../latticedb-swift.git", from: "0.24.0")
-Maven     -> implementation("org.latticedb:latticedb:0.24.0")
-npm/WASM  -> @hajewski/latticedb  |  @hajewski/latticedb-wasm
-Rust/Py   -> cargo add latticedb  |  pip install latticedb`,
-    telemetry: [
-      ['Apple XCFramework', 'macOS + iOS universal'],
-      ['Maven Central JAR', '6 OS/arch JNI bundled'],
-      ['Browser WASM', '1.9 MB + OPFS / SIMD']
-    ]
+  rust: {
+    file: 'src/main.rs → vault.ltdb',
+    html: `<span class="kw">use</span> latticedb::{Database, OpenOptions, Value};
+
+<span class="cm">// 1. Zero-dependency Send + Sync Rust handle over an encrypted vault</span>
+<span class="kw">let</span> db = Database::open(
+    <span class="str">"vault.ltdb"</span>,
+    OpenOptions::create().encryption_key(<span class="str">"256-bit-vault-secret"</span>),
+)?;
+
+<span class="cm">// 2. On-device GGUF embed() + HNSW vector (&lt;=&gt;) + BM25 (@@) + 2-hop graph</span>
+<span class="kw">let</span> hits = db.query_with_params(
+    <span class="str">r#"MATCH (n:Note)-[:PART_OF]-&gt;(s:Service)-[:OWNED_BY]-&gt;(t:Team)
+       WHERE n.vec &lt;=&gt; embed($q, 'bge-small') &lt; 0.35 AND n.body @@ 'retry storm'
+       RETURN n.title, s.name, t.name ORDER BY n.vec &lt;=&gt; embed($q, 'bge-small') LIMIT 2"#</span>,
+    &amp;[(<span class="str">"q"</span>, Value::from(<span class="str">"what caused checkout connection timeouts?"</span>))],
+)?;`
+  },
+  python: {
+    file: 'rag_vault.py → vault.ltdb',
+    html: `<span class="kw">from</span> latticedb <span class="kw">import</span> Database
+
+<span class="cm"># 1. Open an XChaCha20-Poly1305 encrypted single-file vault</span>
+<span class="kw">with</span> Database(<span class="str">"vault.ltdb"</span>, create=<span class="kw">True</span>, encryption_key=vault_key) <span class="kw">as</span> db:
+
+    <span class="cm"># 2. On-device GGUF embed() + HNSW vector (&lt;=&gt;) + BM25 (@@) + 2-hop graph</span>
+    hits = db.query(
+        <span class="str">"""
+        MATCH (n:Note)-[:PART_OF]-&gt;(s:Service)-[:OWNED_BY]-&gt;(t:Team)
+        WHERE n.vec &lt;=&gt; embed($q, 'bge-small') &lt; 0.35 AND n.body @@ 'retry storm'
+        RETURN n.title, s.name, t.name
+        ORDER BY n.vec &lt;=&gt; embed($q, 'bge-small') LIMIT 2
+        """</span>,
+        parameters={<span class="str">"q"</span>: <span class="str">"what caused checkout connection timeouts?"</span>},
+    )`
+  },
+  go: {
+    file: 'main.go → vault.ltdb',
+    html: `<span class="kw">import</span> latticedb <span class="str">"github.com/jeffhajewski/latticedb/bindings/go"</span>
+
+<span class="cm">// 1. Open an encrypted single-file knowledge graph</span>
+db, _ := latticedb.Open(<span class="str">"vault.ltdb"</span>, latticedb.OpenOptions{
+    Create:        <span class="kw">true</span>,
+    EncryptionKey: vaultKey,
+})
+<span class="kw">defer</span> db.Close()
+
+<span class="cm">// 2. On-device GGUF embed() + HNSW vector (&lt;=&gt;) + BM25 (@@) + 2-hop graph</span>
+hits, _ := db.Query(
+    <span class="str">\`MATCH (n:Note)-[:PART_OF]-&gt;(s:Service)-[:OWNED_BY]-&gt;(t:Team)
+     WHERE n.vec &lt;=&gt; embed($q, 'bge-small') &lt; 0.35 AND n.body @@ 'retry storm'
+     RETURN n.title, s.name, t.name ORDER BY n.vec &lt;=&gt; embed($q, 'bge-small') LIMIT 2\`</span>,
+    map[string]latticedb.Value{<span class="str">"q"</span>: <span class="str">"what caused checkout connection timeouts?"</span>},
+)`
+  },
+  wasm: {
+    file: 'worker.ts → OPFS (1.9 MB WASM)',
+    html: `<span class="kw">import</span> { LatticeDatabase, OpfsStorageAdapter, hashEmbed } <span class="kw">from</span> <span class="str">"@hajewski/latticedb-wasm"</span>;
+
+<span class="cm">// 1. Runs 100% client-side in Browser / WebWorker with OPFS persistence</span>
+<span class="kw">const</span> db = <span class="kw">await</span> LatticeDatabase.open(<span class="str">"vault.ltdb"</span>, {
+  storage: <span class="kw">new</span> OpfsStorageAdapter(),
+});
+
+<span class="cm">// 2. HNSW vector (&lt;=&gt;) + BM25 (@@) + 2-hop Cypher traversal in WASM SIMD128</span>
+<span class="kw">const</span> { rows } = db.query(
+  <span class="str">\`MATCH (n:Note)-[:PART_OF]-&gt;(s:Service)-[:OWNED_BY]-&gt;(t:Team)
+   WHERE n.vec &lt;=&gt; $q &lt; 0.35 AND n.body @@ 'retry storm'
+   RETURN n.title, s.name, t.name ORDER BY n.vec &lt;=&gt; $q LIMIT 2\`</span>,
+  { q: hashEmbed(<span class="str">"checkout connection timeouts"</span>, <span class="num-lit">128</span>) }
+);`
+  },
+  cli: {
+    file: 'terminal → lattice CLI + MCP + Studio',
+    html: `<span class="cm"># 1. Start live encrypted repo memory + visual Studio UI in one command</span>
+$ export LATTICE_ENCRYPTION_KEY=<span class="str">"$(openssl rand -hex 32)"</span>
+$ lattice mcp --memory --watch . --embed-model=bge-small --studio
+
+<span class="cm"># 2. Or query any encrypted .ltdb vault straight from the terminal</span>
+$ lattice exec vault.ltdb --read-only --query=<span class="str">"
+  MATCH (n:Note)-[:PART_OF]-&gt;(s:Service)-[:OWNED_BY]-&gt;(t:Team)
+  WHERE n.vec &lt;=&gt; embed('checkout timeouts', 'bge-small') &lt; 0.35
+    AND n.body @@ 'retry storm'
+  RETURN n.title, s.name, t.name LIMIT 2"</span>`
   }
-];
+};
 
-const SCENE_DURATION_MS = 6200;
-let activeScene = 0;
-let sceneElapsed = 0;
-let reelPlaying = true;
-let lastFrameTs = performance.now();
-
-function applySceneText(idx) {
-  const s = SCENES[idx];
-  document.getElementById('reelTag').textContent = s.tag;
-  document.getElementById('reelHeadline').textContent = s.headline;
-  document.getElementById('reelBadge').textContent = s.badge;
-  document.getElementById('reelCode').textContent = s.code;
-  document.getElementById('reelTelemetry').innerHTML = s.telemetry
-    .map(([k, v]) => `<div class="tele-row"><span class="tele-key">${k}</span><span class="tele-val num">${v}</span></div>`)
-    .join('');
-  for (let i = 0; i < 4; i++) {
-    const chap = document.getElementById('chap-' + i);
-    const bar = document.getElementById('bar-' + i);
-    chap.classList.toggle('active', i === idx);
-    bar.style.transform = i < idx ? 'scaleX(1)' : 'scaleX(0)';
+function selectHeroLang(key, skipInstallSync) {
+  const entry = HERO_SNIPPETS[key] || HERO_SNIPPETS.swift;
+  document.querySelectorAll('.hero-lang-pill').forEach(btn => {
+    btn.classList.toggle('active', btn.getAttribute('data-hero-lang') === key);
+  });
+  document.getElementById('heroSnippetFile').textContent = entry.file;
+  document.getElementById('heroCodePre').innerHTML = entry.html;
+  if (!skipInstallSync) {
+    showInstall(key, null, true);
   }
 }
-
-function selectScene(idx) {
-  activeScene = idx;
-  sceneElapsed = 0;
-  applySceneText(idx);
-}
-
-function toggleReelPlay() {
-  reelPlaying = !reelPlaying;
-  document.getElementById('reelPlayLabel').textContent = reelPlaying ? 'Pause' : 'Play';
-}
-
-applySceneText(0);
-
-const canvas = document.getElementById('reelCanvas');
-const ctx2d = canvas.getContext('2d');
-
-function resizeReelCanvas() {
-  const rect = canvas.parentElement.getBoundingClientRect();
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  canvas.width = Math.max(320, Math.floor(rect.width * dpr));
-  canvas.height = Math.max(220, Math.floor(rect.height * dpr));
-  ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
-}
-window.addEventListener('resize', resizeReelCanvas);
-resizeReelCanvas();
-
-const GRAPH_NODES = [
-  { x: 0.20, y: 0.54, r: 9, label: 'Query Seed', group: 0 },
-  { x: 0.37, y: 0.38, r: 8, label: 'Chunk #42', group: 0 },
-  { x: 0.39, y: 0.70, r: 7, label: 'BM25 Hit', group: 0 },
-  { x: 0.57, y: 0.48, r: 10, label: 'AuthService', group: 1 },
-  { x: 0.59, y: 0.77, r: 7, label: 'INC-402', group: 1 },
-  { x: 0.77, y: 0.36, r: 8, label: 'VaultKey', group: 2 },
-  { x: 0.81, y: 0.66, r: 9, label: 'CoreInfra', group: 2 }
-];
-const GRAPH_EDGES = [
-  [0, 1], [0, 2], [1, 3], [2, 3], [2, 4], [3, 5], [3, 6], [4, 6]
-];
-
-function drawRoundedRect(c, x, y, w, h, r) {
-  c.beginPath();
-  c.moveTo(x + r, y);
-  c.arcTo(x + w, y, x + w, y + h, r);
-  c.arcTo(x + w, y + h, x, y + h, r);
-  c.arcTo(x, y + h, x, y, r);
-  c.arcTo(x, y, x + w, y, r);
-  c.closePath();
-}
-
-function renderScene0(c, w, h, p) {
-  const cy = h * 0.60;
-  const boxW = Math.min(138, w * 0.25);
-  const x1 = w * 0.07;
-  const x2 = w * 0.38;
-  const x3 = w * 0.69;
-
-  // Connecting pipeline beams
-  c.strokeStyle = 'rgba(124, 176, 255, 0.24)';
-  c.lineWidth = 2;
-  c.beginPath();
-  c.moveTo(x1 + boxW, cy);
-  c.lineTo(x3, cy);
-  c.stroke();
-
-  // Animated packet moving left -> GGUF -> Encrypted Vault
-  const travel = (p * 1.35) % 1;
-  const px = (x1 + boxW * 0.5) + travel * (x3 + boxW * 0.5 - (x1 + boxW * 0.5));
-  const grad = c.createRadialGradient(px, cy, 2, px, cy, 22);
-  grad.addColorStop(0, 'rgba(109, 240, 190, 0.95)');
-  grad.addColorStop(1, 'rgba(34, 88, 216, 0)');
-  c.fillStyle = grad;
-  c.beginPath();
-  c.arc(px, cy, 22, 0, Math.PI * 2);
-  c.fill();
-
-  // Stage 1: Raw Local Text
-  drawRoundedRect(c, x1, cy - 42, boxW, 84, 12);
-  c.fillStyle = 'rgba(20, 28, 44, 0.92)';
-  c.fill();
-  c.strokeStyle = 'rgba(255,255,255,0.12)';
-  c.lineWidth = 1;
-  c.stroke();
-  c.fillStyle = '#8fa3bf';
-  c.font = '600 10px "JetBrains Mono", monospace';
-  c.fillText('LOCAL TEXT', x1 + 12, cy - 18);
-  c.fillStyle = '#eef4fc';
-  c.font = '500 11px "Plus Jakarta Sans", sans-serif';
-  c.fillText('"Board M&A notes"', x1 + 12, cy + 3);
-  c.fillStyle = '#6df0be';
-  c.font = '500 10px "JetBrains Mono", monospace';
-  c.fillText('in-process RAM', x1 + 12, cy + 23);
-
-  // Stage 2: Metal / AMX GGUF Embedder
-  drawRoundedRect(c, x2, cy - 46, boxW, 92, 12);
-  c.fillStyle = 'rgba(24, 48, 98, 0.55)';
-  c.fill();
-  c.strokeStyle = 'rgba(104, 160, 255, 0.45)';
-  c.stroke();
-  c.fillStyle = '#8ab8ff';
-  c.font = '600 10px "JetBrains Mono", monospace';
-  c.fillText('GGUF METAL / AMX', x2 + 12, cy - 22);
-  // Animated mini vector bars
-  for (let i = 0; i < 12; i++) {
-    const bh = 10 + Math.abs(Math.sin(p * 8 + i * 0.7)) * 24;
-    c.fillStyle = i % 2 === 0 ? '#5c9dff' : '#6df0be';
-    c.fillRect(x2 + 12 + i * 9, cy + 16 - bh, 6, bh);
-  }
-  c.fillStyle = '#cbd8ea';
-  c.font = '500 10px "JetBrains Mono", monospace';
-  c.fillText('384-d VSQ8 + f32', x2 + 12, cy + 32);
-
-  // Stage 3: Sealed XChaCha20-Poly1305 Vault
-  drawRoundedRect(c, x3, cy - 46, boxW, 92, 12);
-  c.fillStyle = 'rgba(12, 42, 34, 0.62)';
-  c.fill();
-  c.strokeStyle = 'rgba(72, 224, 168, 0.5)';
-  c.stroke();
-  c.fillStyle = '#6df0be';
-  c.font = '600 10px "JetBrains Mono", monospace';
-  c.fillText('LENC AEAD VAULT', x3 + 12, cy - 22);
-  const hexChars = '9F3AC418E2770B5D41D08E63';
-  const shift = Math.floor(p * 24) % 12;
-  c.fillStyle = '#d7f9ec';
-  c.font = '500 10.5px "JetBrains Mono", monospace';
-  c.fillText(hexChars.slice(shift, shift + 12), x3 + 12, cy + 2);
-  c.fillText(hexChars.slice(12 - shift, 24 - shift), x3 + 12, cy + 18);
-  c.fillStyle = '#7de2bc';
-  c.fillText('Poly1305 MAC OK', x3 + 12, cy + 34);
-}
-
-function renderScene1(c, w, h, p) {
-  // Leiden community halos
-  const commCenters = [
-    { x: w * 0.32, y: h * 0.55, r: 68, col: 'rgba(64, 132, 255, 0.11)' },
-    { x: w * 0.68, y: h * 0.56, r: 78, col: 'rgba(24, 185, 129, 0.11)' }
-  ];
-  commCenters.forEach(cc => {
-    c.fillStyle = cc.col;
-    c.beginPath();
-    c.arc(cc.x, cc.y, cc.r, 0, Math.PI * 2);
-    c.fill();
-  });
-
-  // Edges + PPR spreading wave
-  const wave = Math.min(1, p * 1.45);
-  GRAPH_EDGES.forEach(([a, b], idx) => {
-    const na = GRAPH_NODES[a];
-    const nb = GRAPH_NODES[b];
-    const active = wave > idx * 0.1;
-    c.strokeStyle = active ? 'rgba(110, 178, 255, 0.62)' : 'rgba(255,255,255,0.1)';
-    c.lineWidth = active ? 1.8 : 1;
-    c.beginPath();
-    c.moveTo(na.x * w, na.y * h);
-    c.lineTo(nb.x * w, nb.y * h);
-    c.stroke();
-
-    if (active) {
-      const t = ((p * 2.2) + idx * 0.17) % 1;
-      const dx = na.x * w + (nb.x - na.x) * w * t;
-      const dy = na.y * h + (nb.y - na.y) * h * t;
-      c.fillStyle = '#6df0be';
-      c.beginPath();
-      c.arc(dx, dy, 2.6, 0, Math.PI * 2);
-      c.fill();
-    }
-  });
-
-  GRAPH_NODES.forEach((n, idx) => {
-    const nx = n.x * w;
-    const ny = n.y * h;
-    const lit = wave >= idx * 0.11;
-    c.fillStyle = lit ? (n.group === 2 ? '#18b981' : '#3b82f6') : '#253146';
-    c.beginPath();
-    c.arc(nx, ny, n.r, 0, Math.PI * 2);
-    c.fill();
-    c.strokeStyle = lit ? '#ffffff' : 'rgba(255,255,255,0.2)';
-    c.lineWidth = 1.4;
-    c.stroke();
-
-    c.fillStyle = '#dce6f5';
-    c.font = '600 10.5px "Plus Jakarta Sans", sans-serif';
-    c.fillText(n.label, nx - 24, ny + n.r + 14);
-  });
-
-  // Bottom Latency Race Overlay: LatticeDB 160 µs vs SQLite 23,103 µs
-  const bx = 18;
-  const by = h - 48;
-  const bw = w - 36;
-  drawRoundedRect(c, bx, by, bw, 36, 9);
-  c.fillStyle = 'rgba(11, 16, 26, 0.86)';
-  c.fill();
-  c.fillStyle = '#6df0be';
-  c.font = '600 10.5px "JetBrains Mono", monospace';
-  c.fillText('LatticeDB 160 µs (DONE)', bx + 12, by + 15);
-  c.fillRect(bx + 185, by + 7, Math.min(1, p * 6) * (bw - 205), 7);
-
-  c.fillStyle = '#94a3b8';
-  c.fillText('SQLite scan 23,103 µs', bx + 12, by + 29);
-  c.fillStyle = 'rgba(248, 113, 113, 0.65)';
-  c.fillRect(bx + 185, by + 21, Math.min(1, p * 0.14) * (bw - 205), 6);
-}
-
-function renderScene2(c, w, h, p) {
-  const midY = h * 0.56;
-  const forkX = w * 0.28;
-  const mergeX = w * 0.76;
-  const branchOffset = 52;
-
-  // Main timeline trunk
-  c.strokeStyle = 'rgba(124, 176, 255, 0.55)';
-  c.lineWidth = 3;
-  c.beginPath();
-  c.moveTo(w * 0.08, midY);
-  c.lineTo(w * 0.92, midY);
-  c.stroke();
-
-  // CoW speculative branch arc
-  const branchProg = Math.min(1, Math.max(0, (p - 0.08) / 0.7));
-  c.strokeStyle = '#34d399';
-  c.lineWidth = 2.5;
-  c.beginPath();
-  c.moveTo(forkX, midY);
-  const curX = forkX + (mergeX - forkX) * branchProg;
-  c.bezierCurveTo(forkX + 45, midY - branchOffset, mergeX - 45, midY - branchOffset, curX, branchProg > 0.92 ? midY : midY - branchOffset * Math.sin(branchProg * Math.PI));
-  c.stroke();
-
-  // Commit nodes
-  const points = [
-    { x: w * 0.14, y: midY, col: '#5c9dff', lbl: 'AS OF t0' },
-    { x: forkX, y: midY, col: '#5c9dff', lbl: 'db.fork()' },
-    { x: (forkX + mergeX) * 0.5, y: midY - branchOffset * 0.76, col: '#34d399', lbl: 'Sandbox Write' },
-    { x: mergeX, y: midY, col: branchProg > 0.9 ? '#34d399' : '#475569', lbl: 'mergeFork()' }
-  ];
-  points.forEach(pt => {
-    c.fillStyle = pt.col;
-    c.beginPath();
-    c.arc(pt.x, pt.y, 7, 0, Math.PI * 2);
-    c.fill();
-    c.strokeStyle = '#fff';
-    c.lineWidth = 1.5;
-    c.stroke();
-    c.fillStyle = '#dce6f5';
-    c.font = '600 10.5px "JetBrains Mono", monospace';
-    c.fillText(pt.lbl, pt.x - 28, pt.y + 22);
-  });
-
-  // Scrubber cursor
-  const scrubX = w * 0.12 + p * (w * 0.80);
-  c.strokeStyle = 'rgba(255, 255, 255, 0.25)';
-  c.setLineDash([4, 4]);
-  c.beginPath();
-  c.moveTo(scrubX, h * 0.28);
-  c.lineTo(scrubX, h * 0.84);
-  c.stroke();
-  c.setLineDash([]);
-}
-
-function renderScene3(c, w, h, p) {
-  const cx = w * 0.5;
-  const cy = h * 0.58;
-  const targets = [
-    { lbl: 'Swift 6', sub: 'iOS / macOS' },
-    { lbl: 'Java 17+', sub: 'Maven JAR' },
-    { lbl: 'TypeScript', sub: 'Node / AI' },
-    { lbl: 'Rust', sub: 'Tauri / CLI' },
-    { lbl: 'Python', sub: 'PyPI Wheels' },
-    { lbl: 'Go', sub: 'cgo / Server' },
-    { lbl: 'WASM', sub: '1.9 MB OPFS' }
-  ];
-  const rx = Math.min(w * 0.36, 200);
-  const ry = Math.min(h * 0.31, 88);
-
-  targets.forEach((t, i) => {
-    const ang = (i / targets.length) * Math.PI * 2 - Math.PI / 2;
-    const tx = cx + Math.cos(ang) * rx;
-    const ty = cy + Math.sin(ang) * ry;
-
-    c.strokeStyle = 'rgba(104, 162, 255, 0.28)';
-    c.lineWidth = 1.4;
-    c.beginPath();
-    c.moveTo(cx, cy);
-    c.lineTo(tx, ty);
-    c.stroke();
-
-    const pulse = (p * 1.8 + i * 0.14) % 1;
-    c.fillStyle = '#6df0be';
-    c.beginPath();
-    c.arc(cx + (tx - cx) * pulse, cy + (ty - cy) * pulse, 2.5, 0, Math.PI * 2);
-    c.fill();
-
-    drawRoundedRect(c, tx - 44, ty - 18, 88, 36, 9);
-    c.fillStyle = 'rgba(19, 27, 43, 0.94)';
-    c.fill();
-    c.strokeStyle = 'rgba(124, 176, 255, 0.36)';
-    c.lineWidth = 1;
-    c.stroke();
-    c.fillStyle = '#f1f5f9';
-    c.font = '700 11px "Plus Jakarta Sans", sans-serif';
-    c.fillText(t.lbl, tx - 34, ty - 2);
-    c.fillStyle = '#7fa6e8';
-    c.font = '500 9.5px "JetBrains Mono", monospace';
-    c.fillText(t.sub, tx - 34, ty + 11);
-  });
-
-  // Center core .ltdb file
-  drawRoundedRect(c, cx - 52, cy - 24, 104, 48, 13);
-  c.fillStyle = '#1e4fd6';
-  c.fill();
-  c.strokeStyle = '#93c5fd';
-  c.lineWidth = 1.4;
-  c.stroke();
-  c.fillStyle = '#ffffff';
-  c.font = '700 12px "JetBrains Mono", monospace';
-  c.fillText('vault.ltdb', cx - 37, cy - 3);
-  c.fillStyle = '#bfdbfe';
-  c.font = '500 9.5px "JetBrains Mono", monospace';
-  c.fillText('ACID + AEAD', cx - 35, cy + 12);
-}
-
-function tickReel(now) {
-  const dt = Math.min(80, now - lastFrameTs);
-  lastFrameTs = now;
-
-  if (reelPlaying) {
-    sceneElapsed += dt;
-    if (sceneElapsed >= SCENE_DURATION_MS) {
-      activeScene = (activeScene + 1) % SCENES.length;
-      sceneElapsed = 0;
-      applySceneText(activeScene);
-    }
-    const bar = document.getElementById('bar-' + activeScene);
-    if (bar) {
-      bar.style.transform = `scaleX(${Math.min(1, sceneElapsed / SCENE_DURATION_MS)})`;
-    }
-  }
-
-  const rect = canvas.parentElement.getBoundingClientRect();
-  const w = rect.width;
-  const h = rect.height;
-  ctx2d.clearRect(0, 0, w, h);
-
-  const progress = Math.min(1, sceneElapsed / SCENE_DURATION_MS);
-  if (activeScene === 0) renderScene0(ctx2d, w, h, progress);
-  else if (activeScene === 1) renderScene1(ctx2d, w, h, progress);
-  else if (activeScene === 2) renderScene2(ctx2d, w, h, progress);
-  else renderScene3(ctx2d, w, h, progress);
-
-  requestAnimationFrame(tickReel);
-}
-requestAnimationFrame(tickReel);
+selectHeroLang('swift', true);
 
 /* =========================================================
    6. GPU-SAFE SCROLL REVEALS (INTERSECTION OBSERVER)

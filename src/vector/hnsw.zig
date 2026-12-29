@@ -1495,6 +1495,7 @@ pub const HnswIndex = struct {
         const metric = self.sq8Metric();
         var selected_len: usize = 0;
         var selected_sq8_buf: [MAX_NEIGHBORS]BorrowedSq8 = undefined;
+        var selected_stats_buf: [MAX_NEIGHBORS]simd_distance.Sq8CodeStats = undefined;
         var selected_sq8_len: usize = 0;
         defer {
             for (selected_sq8_buf[0..selected_sq8_len]) |v| v.release();
@@ -1517,23 +1518,27 @@ pub const HnswIndex = struct {
             }
             if (!self.nodes.contains(candidate.node_id)) continue;
             const cand_sq8 = try self.borrowNodeSq8(candidate.node_id);
+            const cand_stats = simd_distance.computeSq8CodeStats(metric, cand_sq8.codes);
 
             var is_diverse = true;
-            for (selected_sq8_buf[0..selected_sq8_len]) |sel_sq8| {
+            for (selected_sq8_buf[0..selected_sq8_len], selected_stats_buf[0..selected_sq8_len]) |sel_sq8, sel_stats| {
                 const same_quantized = cand_sq8.meta.offset == sel_sq8.meta.offset and
                     cand_sq8.meta.scale == sel_sq8.meta.scale and
                     cand_sq8.meta.flags == sel_sq8.meta.flags and
+                    cand_stats.sum == sel_stats.sum and
                     std.mem.eql(u8, cand_sq8.codes, sel_sq8.codes);
                 if (same_quantized) {
                     is_diverse = false;
                     break;
                 }
-                const dist_to_selected = simd_distance.sq8PairDistance(
+                const dist_to_selected = simd_distance.sq8PairDistanceWithStats(
                     metric,
                     cand_sq8.meta,
                     cand_sq8.codes,
+                    cand_stats,
                     sel_sq8.meta,
                     sel_sq8.codes,
+                    sel_stats,
                 );
                 if (dist_to_selected < candidate.distance) {
                     is_diverse = false;
@@ -1545,6 +1550,7 @@ pub const HnswIndex = struct {
                 out_buf[selected_len] = candidate.node_id;
                 selected_len += 1;
                 selected_sq8_buf[selected_sq8_len] = cand_sq8;
+                selected_stats_buf[selected_sq8_len] = cand_stats;
                 selected_sq8_len += 1;
                 used[idx] = true;
             } else {
@@ -1632,27 +1638,106 @@ pub const HnswIndex = struct {
             var candidates_buf: [MAX_NEIGHBORS + 1]SearchResult = undefined;
             var batch_count: usize = 0;
 
-            if (self.vector_storage.hasSq8()) {
+            var selected_buf: [MAX_NEIGHBORS]u64 = undefined;
+            const selected: []u64 = if (self.vector_storage.hasSq8()) blk: {
                 const metric = self.sq8Metric();
                 const node_sq8 = try self.borrowNodeSq8(node_id);
                 defer node_sq8.release();
+                const node_stats = simd_distance.computeSq8CodeStats(metric, node_sq8.codes);
 
                 var sq8_batch: [MAX_NEIGHBORS + 1]Sq8BatchEntry = undefined;
                 batch_count = try self.borrowNeighborSq8(all_ids, &sq8_batch);
                 defer releaseSq8Batch(sq8_batch[0..batch_count]);
+
+                var batch_stats: [MAX_NEIGHBORS + 1]simd_distance.Sq8CodeStats = undefined;
+                const IndexedCandidate = struct {
+                    node_id: u64,
+                    distance: f32,
+                    batch_idx: u8,
+                };
+                var idx_cands_buf: [MAX_NEIGHBORS + 1]IndexedCandidate = undefined;
                 for (sq8_batch[0..batch_count], 0..) |be, idx| {
-                    candidates_buf[idx] = .{
+                    const st = simd_distance.computeSq8CodeStats(metric, be.borrowed.codes);
+                    batch_stats[idx] = st;
+                    idx_cands_buf[idx] = .{
                         .node_id = be.neighbor_id,
-                        .distance = simd_distance.sq8PairDistance(
+                        .distance = simd_distance.sq8PairDistanceWithStats(
                             metric,
                             node_sq8.meta,
                             node_sq8.codes,
+                            node_stats,
                             be.borrowed.meta,
                             be.borrowed.codes,
+                            st,
                         ),
+                        .batch_idx = @intCast(idx),
                     };
                 }
-            } else {
+                const idx_cands = idx_cands_buf[0..batch_count];
+                std.mem.sort(IndexedCandidate, idx_cands, {}, struct {
+                    fn lessThan(_: void, a: IndexedCandidate, b: IndexedCandidate) bool {
+                        return a.distance < b.distance;
+                    }
+                }.lessThan);
+
+                const limit = @min(@as(usize, capped_max), selected_buf.len);
+                var sel_len: usize = 0;
+                var sel_batch_indices: [MAX_NEIGHBORS]u8 = undefined;
+                var used_flags: [MAX_NEIGHBORS + 1]bool = [_]bool{false} ** (MAX_NEIGHBORS + 1);
+
+                for (idx_cands, 0..) |cand, c_idx| {
+                    if (sel_len >= limit) break;
+                    if (cand.node_id == node_id) {
+                        used_flags[c_idx] = true;
+                        continue;
+                    }
+                    const cand_b = sq8_batch[cand.batch_idx].borrowed;
+                    const cand_st = batch_stats[cand.batch_idx];
+                    var is_diverse = true;
+                    for (sel_batch_indices[0..sel_len]) |sel_bi| {
+                        const sel_b = sq8_batch[sel_bi].borrowed;
+                        const sel_st = batch_stats[sel_bi];
+                        const same_quantized = cand_b.meta.offset == sel_b.meta.offset and
+                            cand_b.meta.scale == sel_b.meta.scale and
+                            cand_b.meta.flags == sel_b.meta.flags and
+                            cand_st.sum == sel_st.sum and
+                            std.mem.eql(u8, cand_b.codes, sel_b.codes);
+                        if (same_quantized) {
+                            is_diverse = false;
+                            break;
+                        }
+                        const d = simd_distance.sq8PairDistanceWithStats(
+                            metric,
+                            cand_b.meta,
+                            cand_b.codes,
+                            cand_st,
+                            sel_b.meta,
+                            sel_b.codes,
+                            sel_st,
+                        );
+                        if (d < cand.distance) {
+                            is_diverse = false;
+                            break;
+                        }
+                    }
+                    if (is_diverse) {
+                        selected_buf[sel_len] = cand.node_id;
+                        sel_batch_indices[sel_len] = cand.batch_idx;
+                        sel_len += 1;
+                        used_flags[c_idx] = true;
+                    }
+                }
+                if (sel_len < limit) {
+                    for (idx_cands, 0..) |cand, c_idx| {
+                        if (sel_len >= limit) break;
+                        if (used_flags[c_idx]) continue;
+                        if (cand.node_id == node_id) continue;
+                        selected_buf[sel_len] = cand.node_id;
+                        sel_len += 1;
+                    }
+                }
+                break :blk selected_buf[0..sel_len];
+            } else blk: {
                 const node_vec = self.vector_storage.borrowByLocation(node_entry.vector_loc) catch |err| return switch (err) {
                     error.OutOfMemory => HnswError.OutOfMemory,
                     error.BufferPoolError => HnswError.BufferPoolError,
@@ -1672,17 +1757,14 @@ pub const HnswIndex = struct {
                         .distance = dist,
                     };
                 }
-            }
-            const candidates = candidates_buf[0..batch_count];
-
-            std.mem.sort(SearchResult, candidates, {}, struct {
-                fn lessThan(_: void, a: SearchResult, b: SearchResult) bool {
-                    return a.distance < b.distance;
-                }
-            }.lessThan);
-
-            var selected_buf: [MAX_NEIGHBORS]u64 = undefined;
-            const selected = try self.selectNeighborsHeuristicInto(node_id, candidates, capped_max, &selected_buf);
+                const candidates = candidates_buf[0..batch_count];
+                std.mem.sort(SearchResult, candidates, {}, struct {
+                    fn lessThan(_: void, a: SearchResult, b: SearchResult) bool {
+                        return a.distance < b.distance;
+                    }
+                }.lessThan);
+                break :blk try self.selectNeighborsHeuristicInto(node_id, candidates, capped_max, &selected_buf);
+            };
 
             try self.writeList(loc, layer, neighbors, selected);
         }

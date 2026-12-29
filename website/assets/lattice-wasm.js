@@ -311,7 +311,70 @@ export class LatticeWasmEngine {
     return this.readCString(this.exports.lattice_version());
   }
 
-  openMemory({ enableVectors = true, vectorDimensions = 64 } = {}) {
+  openMemory({
+    enableVectors = true,
+    vectorDimensions = 64,
+    cacheSizeMb = null,
+    enableWal = true,
+    syncMode = 0,
+    fullFsync = 0,
+    vectorMetric = 0,
+    vectorM = 0,
+    vectorEfConstruction = 0,
+    changefeedRetention = 0,
+  } = {}) {
+    const usesV5 =
+      typeof this.exports.lattice_open_v5 === 'function' &&
+      (cacheSizeMb !== null ||
+        enableWal !== true ||
+        syncMode !== 0 ||
+        fullFsync !== 0 ||
+        vectorMetric !== 0 ||
+        vectorM !== 0 ||
+        vectorEfConstruction !== 0 ||
+        changefeedRetention !== 0);
+
+    if (usesV5) {
+      const optsPtr = this.exports.lattice_wasm_alloc(40) >>> 0;
+      const outDbPtr = this.exports.lattice_wasm_alloc(8) >>> 0;
+      const path = this.allocCString(':memory:');
+      if (!optsPtr || !outDbPtr) {
+        if (optsPtr) this.exports.lattice_wasm_free(optsPtr, 40);
+        if (outDbPtr) this.exports.lattice_wasm_free(outDbPtr, 8);
+        this.freeBytes(path.ptr, path.len);
+        throw new Error('Out of WASM linear memory');
+      }
+      try {
+        new Uint8Array(this.memory.buffer, optsPtr, 40).fill(0);
+        const dv = new DataView(this.memory.buffer, optsPtr, 40);
+        dv.setUint32(0, 40, true); // sizeof(lattice_open_options_v5) on wasm32
+        dv.setUint8(4, 1); // create = true
+        dv.setUint8(5, 0); // read_only = false
+        dv.setUint32(8, cacheSizeMb ?? 32, true);
+        dv.setUint32(12, 4096, true);
+        dv.setUint8(16, enableVectors ? 1 : 0);
+        dv.setUint16(18, vectorDimensions || 64, true);
+        dv.setUint8(20, enableWal ? 1 : 0);
+        dv.setUint8(21, 0); // enable_adjacency_cache
+        dv.setUint8(22, 0); // lock = false for :memory:
+        dv.setUint8(23, syncMode);
+        dv.setUint8(24, fullFsync);
+        dv.setUint8(25, vectorMetric);
+        dv.setUint16(26, vectorM, true);
+        dv.setUint16(28, vectorEfConstruction, true);
+        dv.setUint8(30, changefeedRetention);
+        const rc = this.exports.lattice_open_v5(path.ptr, optsPtr, outDbPtr);
+        this.checkError(rc);
+        const handle = new DataView(this.memory.buffer).getUint32(outDbPtr, true);
+        if (!handle) throw new Error('Failed to open in-memory LatticeDB instance');
+        return new LatticeWasmDB(this, handle, { enableVectors, vectorDimensions });
+      } finally {
+        this.freeBytes(path.ptr, path.len);
+        this.exports.lattice_wasm_free(outDbPtr, 8);
+        this.exports.lattice_wasm_free(optsPtr, 40);
+      }
+    }
+
     const handle = this.exports.lattice_wasm_open_memory(
       enableVectors ? 1 : 0,
       vectorDimensions

@@ -616,13 +616,13 @@ pub fn build(b: *std.Build) void {
     const wasm_compat_module = b.createModule(.{
         .root_source_file = b.path("src/compat.zig"),
         .target = wasm_target,
-        .optimize = .ReleaseSmall,
+        .optimize = .ReleaseFast,
         .single_threaded = true,
     });
     const wasm_lib_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = wasm_target,
-        .optimize = .ReleaseSmall,
+        .optimize = .ReleaseFast,
         .single_threaded = true,
         .strip = true,
         .unwind_tables = .none,

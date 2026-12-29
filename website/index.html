@@ -60,7 +60,7 @@
         "Positional BM25 and typo-tolerant fuzzy full-text search",
         "Cypher query language with temporal AS OF time-travel and sub-10ms CSR Leiden/PageRank analytics",
         "Copy-on-Write microsecond in-memory database fork, structural diff, and ACID merge",
-        "Swift 6 XCFramework, Maven Central Java JAR, TypeScript, Rust, Python, Go, and 1.9 MB Browser WebAssembly SDKs"
+        "Swift 6 XCFramework, Maven Central Java JAR, .NET 8+ NuGet, TypeScript, Rust, Python, Go, and ~1.1 MB gzip Browser WebAssembly SDKs"
       ],
       "author": { "@id": "https://latticedb.org/#author" },
       "sameAs": [
@@ -410,6 +410,53 @@ a {
   width: 0%;
   background: #38bdf8;
   transition: width 0.22s ease;
+}
+.race-ledger {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.race-ledger-cell {
+  padding: 11px 13px;
+  border-radius: 11px;
+  background: rgba(11, 18, 34, 0.78);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+}
+.race-ledger-k {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #7cc0ff;
+}
+.race-ledger-v {
+  margin-top: 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #f1f5f9;
+  font-variant-numeric: tabular-nums;
+}
+.race-ledger-v .muted-vs {
+  font-weight: 500;
+  color: #94a3b8;
+}
+.race-ledger-v .emerald-accent {
+  color: #6ee7b7;
+}
+.race-ledger-sub {
+  margin-top: 3px;
+  font-size: 11px;
+  color: #8298bb;
+  line-height: 1.38;
+}
+@media (max-width: 900px) {
+  .race-ledger,
+  .race-grid {
+    grid-template-columns: 1fr;
+  }
 }
 .race-grid {
   display: grid;
@@ -2244,7 +2291,7 @@ footer {
                   <span class="sdk-name">Browser &amp; Edge WASM</span>
                   <span class="sdk-coord">@hajewski/latticedb-wasm &middot; OPFS</span>
                 </div>
-                <span class="sdk-channel">2.2 MB SIMD</span>
+                <span class="sdk-channel">1.1 MB gzip</span>
               </a>
             </div>
           </div>
@@ -2703,7 +2750,7 @@ embedder = LocalEmbedder(<span class="str">"bge-small"</span>)
           <div class="wb-panel" id="wb-wasm">
             <div class="wb-meta">
               <div>
-                <h3>Browser &amp; Cloudflare Workers (1.9 MB WASM)</h3>
+                <h3>Browser &amp; Cloudflare Workers (~1.1 MB gzip WASM)</h3>
                 <p>Full Zig storage engine compiled to <code>wasm32-wasi + simd128</code> with Origin-Private File System (<code>OPFS</code>) and <code>IndexedDB</code> persistence—zero COOP/COEP headers needed.</p>
                 <div class="wb-install-box">npm install @hajewski/latticedb-wasm</div>
                 <ul class="wb-bullets">
@@ -2730,7 +2777,7 @@ db.query(
   <span class="str">`CREATE (:Chunk {text: $text, vec: $vec})-[:PART_OF]-&gt;(:Document {title: $title})`</span>,
   {
     title: <span class="str">"Local-First Knowledge Graph"</span>,
-    text: <span class="str">"Full Cypher, HNSW vectors, and BM25 running inside a 1.9 MB WASM binary"</span>,
+    text: <span class="str">"Full Cypher, HNSW vectors, and BM25 running inside a SIMD128 WASM binary"</span>,
     vec: hashEmbed(<span class="str">"cypher hnsw bm25 webassembly"</span>, <span class="num-lit">64</span>),
   }
 );
@@ -2811,8 +2858,26 @@ db.query(
           </div>
 
           <div class="race-status-strip">
-            <span id="race-status-text">Ready &middot; Both engines run 100% locally in WebAssembly inside this tab (SQLite gets full B-Tree src/dst covering indexes + FTS5).</span>
+            <span id="race-status-text">Ready &middot; Matched in-memory WAL settings (0 fsync, CDC off; SQLite gets full B-Tree covering indexes + FTS5). All setup &amp; HNSW index build times are reported below.</span>
             <div class="race-prog-track"><div class="race-prog-fill" id="race-prog-fill"></div></div>
+          </div>
+
+          <div class="race-ledger" id="race-setup-ledger" aria-label="Ingest and index build accounting">
+            <div class="race-ledger-cell">
+              <div class="race-ledger-k">1. Upfront Setup &amp; Index Build</div>
+              <div class="race-ledger-v" id="ledger-graph-val">LatticeDB &mdash; <span class="muted-vs">vs</span> SQLite &mdash;</div>
+              <div class="race-ledger-sub" id="ledger-graph-sub">Full wall-clock seed time on matched in-memory settings (0 fsync, CDC off)</div>
+            </div>
+            <div class="race-ledger-cell">
+              <div class="race-ledger-k">2. Indexes Constructed</div>
+              <div class="race-ledger-v" id="ledger-hnsw-val">Two-Tier 384-d HNSW <span class="muted-vs">vs</span> Raw BLOBs</div>
+              <div class="race-ledger-sub" id="ledger-hnsw-sub">LatticeDB builds SQ8/f32 HNSW + BM25 + adjacency; SQLite builds B-Trees + FTS5 (0 vector indexes)</div>
+            </div>
+            <div class="race-ledger-cell">
+              <div class="race-ledger-k">3. HNSW Build Break-Even</div>
+              <div class="race-ledger-v" id="ledger-breakeven-val"><span class="emerald-accent">Click Run &uarr;</span> to measure</div>
+              <div class="race-ledger-sub" id="ledger-breakeven-sub">Exact query count where upfront HNSW construction pays for itself on your CPU</div>
+            </div>
           </div>
 
           <div class="race-grid" id="race-results-grid">
@@ -2992,7 +3057,7 @@ db.query(
                 </tr>
                 <tr>
                   <td>Browser WASM + Studio + MCP</td>
-                  <td>1.9 MB WASM + built-in CLI</td>
+                  <td>~1.1 MB gzip WASM + CLI</td>
                   <td>WASM (no HNSW/graph)</td>
                   <td>Server required</td>
                   <td>WASM build</td>
@@ -3512,7 +3577,7 @@ hits, _ := db.Query(
 )`
   },
   wasm: {
-    file: 'worker.ts → OPFS (1.9 MB WASM)',
+    file: 'worker.ts → OPFS (WASM SIMD128)',
     html: `<span class="kw">import</span> { LatticeDatabase, OpfsStorageAdapter, hashEmbed } <span class="kw">from</span> <span class="str">"@hajewski/latticedb-wasm"</span>;
 
 <span class="cm">// 1. Runs 100% client-side in Browser / WebWorker with OPFS persistence</span>
@@ -3579,6 +3644,12 @@ const raceScale = document.getElementById('race-scale-select');
 const raceStatus = document.getElementById('race-status-text');
 const raceProg = document.getElementById('race-prog-fill');
 const raceGrid = document.getElementById('race-results-grid');
+const ledgerGraphVal = document.getElementById('ledger-graph-val');
+const ledgerGraphSub = document.getElementById('ledger-graph-sub');
+const ledgerHnswVal = document.getElementById('ledger-hnsw-val');
+const ledgerHnswSub = document.getElementById('ledger-hnsw-sub');
+const ledgerBreakevenVal = document.getElementById('ledger-breakeven-val');
+const ledgerBreakevenSub = document.getElementById('ledger-breakeven-sub');
 
 function escHtml(s) {
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -3600,6 +3671,19 @@ if (raceBtn) {
           raceProg.style.width = `${Math.round((frac || 0) * 100)}%`;
         },
       });
+
+      if (ledgerGraphVal) {
+        ledgerGraphVal.innerHTML = `LatticeDB ${report.latticeSeedMs.toFixed(0)} ms <span class="muted-vs">vs</span> SQLite ${report.sqliteSeedMs.toFixed(0)} ms`;
+        ledgerGraphSub.textContent = `${report.nodeCount.toLocaleString()} nodes & ${report.edgeCount.toLocaleString()} edges seeded in single ACID transaction (0 fsync, CDC off)`;
+      }
+      if (ledgerHnswVal) {
+        ledgerHnswVal.innerHTML = `SQ8/f32 ${report.dims}-d HNSW + BM25 <span class="muted-vs">vs</span> FTS5 + BLOBs`;
+        ledgerHnswSub.textContent = `LatticeDB builds navigable HNSW (M=${report.hnswM}, efC=${report.hnswEfConstruction}); SQLite stores unindexed vector BLOBs`;
+      }
+      if (ledgerBreakevenVal) {
+        ledgerBreakevenVal.innerHTML = `<span class="emerald-accent">~${report.breakEvenQueries} vector queries</span> to break even`;
+        ledgerBreakevenSub.textContent = `Saves ${report.savedPerVecQueryMs.toFixed(1)} ms/query — every search after #${report.breakEvenQueries} is pure speedup`;
+      }
 
       raceGrid.innerHTML = report.results
         .map((r, idx) => {
@@ -3645,7 +3729,7 @@ if (raceBtn) {
         });
       });
 
-      raceStatus.textContent = `Completed on ${report.nodeCount.toLocaleString()} nodes & ${report.edgeCount.toLocaleString()} edges (${report.dims}-d vectors) · 100% client-side WASM`;
+      raceStatus.textContent = `Completed ${report.nodeCount.toLocaleString()} nodes & ${report.edgeCount.toLocaleString()} edges in ${(report.latticeSeedMs + report.sqliteSeedMs).toFixed(0)} ms total setup · 100% client-side WASM`;
       raceBtnLabel.textContent = 'Re-Run Live Race';
     } catch (err) {
       raceStatus.textContent = `Benchmark error: ${err.message}`;

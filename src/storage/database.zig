@@ -1787,7 +1787,10 @@ pub const Database = struct {
         const memory_pool_size = MIN_MEMORY_POOL_FRAMES * @as(usize, self.page_manager.getPageSize());
         const effective_pool_size = switch (self.vfs) {
             .posix, .external, .overlay => configured_pool_size,
-            .memory => @min(configured_pool_size, memory_pool_size),
+            .memory => if (comptime builtin.cpu.arch.isWasm())
+                configured_pool_size
+            else
+                @min(configured_pool_size, memory_pool_size),
         };
         self.buffer_pool = BufferPool.init(allocator, &self.page_manager, effective_pool_size) catch {
             return DatabaseError.BufferPoolFull;
@@ -2252,9 +2255,20 @@ pub const Database = struct {
     /// long recovery or a run of direct writes. It only acts when no page is
     /// pinned, which is how it knows no B+Tree operation is half done, so it
     /// is safe to call from anywhere and does nothing when it cannot act.
+    fn hasDirtyBufferPressure(self: *const Self) bool {
+        const threshold_two_x: usize = switch (self.vfs) {
+            // An in-memory database starts with a 64-frame (256 KB) pool so tiny
+            // handles stay cheap, not so commits flush and re-serialize HNSW
+            // trees every 32 dirty pages; wait until at least 8 MB is dirty.
+            .memory => @max(self.buffer_pool.frame_count, 4096),
+            .posix, .external, .overlay => self.buffer_pool.frame_count,
+        };
+        return self.buffer_pool.dirtyCount() * 2 >= threshold_two_x;
+    }
+
     pub fn relieveBufferPressure(self: *Self) void {
         if (self.read_only or self.failed) return;
-        if (self.buffer_pool.dirtyCount() * 2 < self.buffer_pool.frame_count) return;
+        if (!self.hasDirtyBufferPressure()) return;
         if (self.buffer_pool.hasPinnedFrames()) return;
         const locked_here = self.acquireMainFileWriteLock(0) catch return;
         defer if (locked_here) self.page_manager.releaseCheckpointLock();
@@ -4583,7 +4597,7 @@ pub const Database = struct {
     /// commit offers then writes it whole.
     fn needsApplyPressureRelief(self: *const Self) bool {
         return self.wal != null and !self.read_only and !self.failed and
-            self.buffer_pool.dirtyCount() * 2 >= self.buffer_pool.frame_count;
+            self.hasDirtyBufferPressure();
     }
 
     fn applyCommittedNodesSorted(self: *Self, ids: []const NodeId, overlay: *const TxnOverlay) DatabaseError!void {
@@ -4685,8 +4699,8 @@ pub const Database = struct {
             }
         }
 
-        // Pass 3: Secondary node indexes (skipped entirely in O(1) when none are declared).
-        if (has_secondary) {
+        // Pass 3: Secondary node property & FTS indexes (skipped entirely in O(1) when none are declared).
+        if (has_prop_idx or self.fts_declared) {
             for (ids) |node_id| {
                 const state = overlay.node_states.get(node_id).?;
                 const current = if (state.created_in_txn) null else overlay.stored_nodes.get(node_id);
@@ -4698,8 +4712,28 @@ pub const Database = struct {
                 if (self.fts_declared) {
                     try self.ftsReplaceNode(node_id, &.{}, &.{}, state.labels, state.properties);
                 }
-                if (self.scoped_vector_indexes.items.len > 0) {
-                    try self.scopedVectorReplaceNode(node_id, &.{}, &.{}, state.labels, state.properties);
+            }
+        }
+
+        // Pass 4: Batch-insert newly created nodes into any matching scoped vector indexes.
+        if (has_secondary and self.scoped_vector_indexes.items.len > 0) {
+            var batch_items: std.ArrayListUnmanaged(hnsw_mod.HnswIndex.BatchItem) = .empty;
+            defer batch_items.deinit(self.allocator);
+
+            for (self.scoped_vector_indexes.items) |inst| {
+                const def = inst.definition;
+                batch_items.clearRetainingCapacity();
+                for (ids) |node_id| {
+                    const state = overlay.node_states.get(node_id).?;
+                    const current = if (state.created_in_txn) null else overlay.stored_nodes.get(node_id);
+                    if (!state.exists or current != null) continue;
+                    if (!containsSymbolId(state.labels, def.scope_id)) continue;
+                    const vec = extractStoredScopedVector(def.property_id, state.properties) orelse continue;
+                    if (vec.len != def.dimensions) continue;
+                    batch_items.append(self.allocator, .{ .vector_id = node_id, .vector = vec }) catch return DatabaseError.OutOfMemory;
+                }
+                if (batch_items.items.len > 0) {
+                    inst.hnsw_index.insertBatch(batch_items.items) catch |err| return mapHnswError(err);
                 }
             }
         }
@@ -10806,7 +10840,16 @@ pub const Database = struct {
     fn populateScopedVectorIndex(self: *Self, inst: *ScopedVectorIndex, skip_invalid: bool) DatabaseError!void {
         const node_ids = self.label_index.getNodesByLabel(inst.definition.scope_id) catch return DatabaseError.IoError;
         defer self.allocator.free(node_ids);
+        if (node_ids.len == 0) return;
 
+        const dims: usize = inst.definition.dimensions;
+        const chunk_cap: usize = @min(node_ids.len, 256);
+        const flat_vecs = self.allocator.alloc(f32, chunk_cap * dims) catch return DatabaseError.OutOfMemory;
+        defer self.allocator.free(flat_vecs);
+        const batch_items = self.allocator.alloc(hnsw_mod.HnswIndex.BatchItem, chunk_cap) catch return DatabaseError.OutOfMemory;
+        defer self.allocator.free(batch_items);
+
+        var buffered: usize = 0;
         for (node_ids) |node_id| {
             var state = (try self.readBaseNodeState(node_id)) orelse continue;
             defer state.deinit(self.allocator);
@@ -10822,7 +10865,20 @@ pub const Database = struct {
                 _ = editProperties(self.allocator, &state.properties, inst.definition.property_id, .{ .vector_val = parsed.slice }) catch return DatabaseError.OutOfMemory;
                 self.node_store.update(node_id, state.labels, state.properties) catch |err| return mapNodeStoreError(err);
             }
-            inst.hnsw_index.insert(node_id, parsed.slice) catch |err| return mapHnswError(err);
+
+            const dst = flat_vecs[buffered * dims .. (buffered + 1) * dims];
+            @memcpy(dst, parsed.slice);
+            batch_items[buffered] = .{ .vector_id = node_id, .vector = dst };
+            buffered += 1;
+
+            if (buffered == chunk_cap) {
+                inst.hnsw_index.insertBatch(batch_items[0..buffered]) catch |err| return mapHnswError(err);
+                buffered = 0;
+            }
+        }
+
+        if (buffered > 0) {
+            inst.hnsw_index.insertBatch(batch_items[0..buffered]) catch |err| return mapHnswError(err);
         }
     }
 

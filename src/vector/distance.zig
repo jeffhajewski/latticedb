@@ -827,6 +827,149 @@ pub fn sq8ErrorBound(pq: PreparedSq8Query, meta: Sq8Meta) f32 {
     };
 }
 
+/// Precomputed byte sums for an SQ8 code vector so repeated pairwise distance
+/// checks during HNSW diversity pruning only compute the cross term `sum(a_i * b_i)`.
+pub const Sq8CodeStats = struct {
+    sum: u32,
+    sum_sq: u32,
+};
+
+pub fn computeSq8CodeStats(metric: Sq8Metric, codes: []const u8) Sq8CodeStats {
+    const Vec8U8 = @Vector(8, u8);
+    const Vec8U16 = @Vector(8, u16);
+    const Vec8U32 = @Vector(8, u32);
+    const len = codes.len;
+
+    switch (metric) {
+        .cosine, .inner_product => {
+            var sum_vec: Vec8U32 = @splat(0);
+            var i: usize = 0;
+            while (i + 32 <= len) : (i += 32) {
+                const a0: Vec8U16 = @as(Vec8U8, codes[i..][0..8].*);
+                const a1: Vec8U16 = @as(Vec8U8, codes[i + 8 ..][0..8].*);
+                const a2: Vec8U16 = @as(Vec8U8, codes[i + 16 ..][0..8].*);
+                const a3: Vec8U16 = @as(Vec8U8, codes[i + 24 ..][0..8].*);
+                sum_vec += @as(Vec8U32, (a0 + a1) + (a2 + a3));
+            }
+            var s: u32 = @reduce(.Add, sum_vec);
+            while (i < len) : (i += 1) {
+                s += codes[i];
+            }
+            return .{ .sum = s, .sum_sq = 0 };
+        },
+        .euclidean => {
+            var sum_vec: Vec8U32 = @splat(0);
+            var sq0: Vec8U32 = @splat(0);
+            var sq1: Vec8U32 = @splat(0);
+            var i: usize = 0;
+            while (i + 32 <= len) : (i += 32) {
+                const a0: Vec8U16 = @as(Vec8U8, codes[i..][0..8].*);
+                const a1: Vec8U16 = @as(Vec8U8, codes[i + 8 ..][0..8].*);
+                const a2: Vec8U16 = @as(Vec8U8, codes[i + 16 ..][0..8].*);
+                const a3: Vec8U16 = @as(Vec8U8, codes[i + 24 ..][0..8].*);
+                sum_vec += @as(Vec8U32, (a0 + a1) + (a2 + a3));
+                sq0 += @as(Vec8U32, a0 * a0) + @as(Vec8U32, a1 * a1);
+                sq1 += @as(Vec8U32, a2 * a2) + @as(Vec8U32, a3 * a3);
+            }
+            var s: u32 = @reduce(.Add, sum_vec);
+            var sq: u32 = @reduce(.Add, sq0 + sq1);
+            while (i < len) : (i += 1) {
+                const c: u32 = codes[i];
+                s += c;
+                sq += c * c;
+            }
+            return .{ .sum = s, .sum_sq = sq };
+        },
+    }
+}
+
+fn sq8DotCrossU8(codes_a: []const u8, codes_b: []const u8) u32 {
+    const Vec8U8 = @Vector(8, u8);
+    const Vec8U16 = @Vector(8, u16);
+    const Vec8U32 = @Vector(8, u32);
+    const len = codes_a.len;
+
+    var sum_ab0: Vec8U32 = @splat(0);
+    var sum_ab1: Vec8U32 = @splat(0);
+    var i: usize = 0;
+    while (i + 32 <= len) : (i += 32) {
+        const a0: Vec8U16 = @as(Vec8U8, codes_a[i..][0..8].*);
+        const b0: Vec8U16 = @as(Vec8U8, codes_b[i..][0..8].*);
+        const a1: Vec8U16 = @as(Vec8U8, codes_a[i + 8 ..][0..8].*);
+        const b1: Vec8U16 = @as(Vec8U8, codes_b[i + 8 ..][0..8].*);
+        const a2: Vec8U16 = @as(Vec8U8, codes_a[i + 16 ..][0..8].*);
+        const b2: Vec8U16 = @as(Vec8U8, codes_b[i + 16 ..][0..8].*);
+        const a3: Vec8U16 = @as(Vec8U8, codes_a[i + 24 ..][0..8].*);
+        const b3: Vec8U16 = @as(Vec8U8, codes_b[i + 24 ..][0..8].*);
+
+        sum_ab0 += @as(Vec8U32, a0 * b0) + @as(Vec8U32, a1 * b1);
+        sum_ab1 += @as(Vec8U32, a2 * b2) + @as(Vec8U32, a3 * b3);
+    }
+    var sum_ab: u32 = @reduce(.Add, sum_ab0 + sum_ab1);
+    while (i < len) : (i += 1) {
+        sum_ab += @as(u32, codes_a[i]) * @as(u32, codes_b[i]);
+    }
+    return sum_ab;
+}
+
+pub fn sq8PairDistanceWithStats(
+    metric: Sq8Metric,
+    meta_a: Sq8Meta,
+    codes_a: []const u8,
+    stats_a: Sq8CodeStats,
+    meta_b: Sq8Meta,
+    codes_b: []const u8,
+    stats_b: Sq8CodeStats,
+) f32 {
+    std.debug.assert(codes_a.len == codes_b.len);
+    const len = codes_a.len;
+
+    switch (metric) {
+        .euclidean => {
+            const sum_ab = sq8DotCrossU8(codes_a, codes_b);
+            const oa: f64 = meta_a.offset;
+            const sa: f64 = meta_a.scale;
+            const ob: f64 = meta_b.offset;
+            const sb: f64 = meta_b.scale;
+            const delta: f64 = oa - ob;
+            const n_f64: f64 = @floatFromInt(len);
+            const sum_sq: f64 = @max(
+                0.0,
+                n_f64 * delta * delta +
+                    2.0 * delta * sa * @as(f64, @floatFromInt(stats_a.sum)) -
+                    2.0 * delta * sb * @as(f64, @floatFromInt(stats_b.sum)) +
+                    sa * sa * @as(f64, @floatFromInt(stats_a.sum_sq)) +
+                    sb * sb * @as(f64, @floatFromInt(stats_b.sum_sq)) -
+                    2.0 * sa * sb * @as(f64, @floatFromInt(sum_ab)),
+            );
+            return @floatCast(@sqrt(sum_sq));
+        },
+        .cosine, .inner_product => {
+            if ((meta_a.flags & Sq8Meta.FLAG_ZERO_VECTOR != 0) or
+                (meta_b.flags & Sq8Meta.FLAG_ZERO_VECTOR != 0))
+            {
+                return if (metric == .cosine) 1.0 else 0.0;
+            }
+            const sum_ab = sq8DotCrossU8(codes_a, codes_b);
+            const oa: f64 = meta_a.offset;
+            const sa: f64 = meta_a.scale;
+            const ob: f64 = meta_b.offset;
+            const sb: f64 = meta_b.scale;
+            const n_f64: f64 = @floatFromInt(len);
+            const dot: f32 = @floatCast(
+                n_f64 * oa * ob +
+                    oa * sb * @as(f64, @floatFromInt(stats_b.sum)) +
+                    ob * sa * @as(f64, @floatFromInt(stats_a.sum)) +
+                    sa * sb * @as(f64, @floatFromInt(sum_ab)),
+            );
+            return if (metric == .cosine)
+                1.0 - std.math.clamp(dot, -1.0, 1.0)
+            else
+                0.0 - dot;
+        },
+    }
+}
+
 /// Evaluate distance directly between two SQ8 vectors without decompressing
 /// either into an `f32` buffer (used during HNSW heuristic neighbor selection,
 /// connection pruning, and deletion repair).

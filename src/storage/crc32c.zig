@@ -96,6 +96,7 @@ fn hardwareSupport() HardwareSupport {
         .aarch64 => if (std.Target.aarch64.featureSetHas(builtin.cpu.features, .crc))
             .always
         else switch (builtin.os.tag) {
+            .macos, .ios, .tvos, .watchos, .visionos => .always,
             .linux, .windows => .runtime,
             else => .never,
         },
@@ -276,5 +277,16 @@ test "crc32c incremental update equals one-shot hash" {
     for ([_]usize{ 0, 1, 7, 8, 13, 4095, 4096 }) |split| {
         const crc = update(update(0xFFFF_FFFF, buf[0..split]), buf[split..]);
         try std.testing.expectEqual(referenceBytewise(&buf), ~crc);
+    }
+}
+
+test "crc32c enables compile-time hardware path on Apple Silicon targets" {
+    if (builtin.zig_backend == .stage2_llvm and builtin.cpu.arch == .aarch64) {
+        switch (builtin.os.tag) {
+            .macos, .ios, .tvos, .watchos, .visionos => {
+                try std.testing.expectEqual(HardwareSupport.always, hardwareSupport());
+            },
+            else => {},
+        }
     }
 }

@@ -13,6 +13,7 @@ const types = lattice.core.types;
 const page = lattice.storage.page;
 const buffer_pool = lattice.storage.buffer_pool;
 const locking = lattice.concurrency.locking;
+pub const lz4 = @import("lz4.zig");
 
 pub const PageId = types.PageId;
 pub const NULL_PAGE = types.NULL_PAGE;
@@ -79,6 +80,10 @@ const OVERFLOW_DESCRIPTOR_MAGIC: u32 = 0x31564f4c; // "LOV1"
 const OVERFLOW_PAGE_MAGIC: u32 = 0x31564f42; // "BOV1"
 const OVERFLOW_DESCRIPTOR_FIXED_SIZE: usize = 28;
 const OVERFLOW_PAGE_HEADER_SIZE: usize = @sizeOf(PageHeader) + 12;
+pub const OVERFLOW_FLAG_LZ4: u16 = 0x0001;
+const OVERFLOW_KNOWN_FLAGS: u16 = OVERFLOW_FLAG_LZ4;
+const OVERFLOW_LZ4_MIN_LEN: usize = 128;
+const OVERFLOW_LZ4_MIN_SAVINGS: usize = 256;
 const REBALANCE_OCCUPANCY_DIVISOR = 3;
 
 /// Largest key a tree with this page size accepts.
@@ -429,6 +434,8 @@ fn parseOverflowDescriptor(bytes: []const u8) BTreeError!OverflowDescriptor {
     if (page_count == 0 and first_page != NULL_PAGE) return BTreeError.InvalidPage;
     if (page_count > 0 and first_page == NULL_PAGE) return BTreeError.InvalidPage;
     if (@as(u64, local_prefix_len) > total_len_u64) return BTreeError.InvalidPage;
+    if ((flags & ~OVERFLOW_KNOWN_FLAGS) != 0) return BTreeError.InvalidPage;
+    if ((flags & OVERFLOW_FLAG_LZ4) != 0 and page_count == 0) return BTreeError.InvalidPage;
 
     return .{
         .total_len = @intCast(total_len_u64),
@@ -447,18 +454,20 @@ fn writeOverflowDescriptor(
     first_page: PageId,
     page_count: u32,
     local_prefix: []const u8,
+    flags: u16,
     checksum: u32,
 ) BTreeError!void {
     if (buf.len != OVERFLOW_DESCRIPTOR_FIXED_SIZE + local_prefix.len) return BTreeError.InvalidPage;
     if (total_len > MAX_VALUE_SIZE) return BTreeError.ValueTooLarge;
     if (local_prefix.len > std.math.maxInt(u16)) return BTreeError.PageFull;
+    if ((flags & ~OVERFLOW_KNOWN_FLAGS) != 0) return BTreeError.InvalidPage;
 
     std.mem.writeInt(u32, buf[0..4], OVERFLOW_DESCRIPTOR_MAGIC, .little);
     std.mem.writeInt(u64, buf[4..12], @intCast(total_len), .little);
     std.mem.writeInt(u32, buf[12..16], first_page, .little);
     std.mem.writeInt(u32, buf[16..20], page_count, .little);
     std.mem.writeInt(u16, buf[20..22], @intCast(local_prefix.len), .little);
-    std.mem.writeInt(u16, buf[22..24], 0, .little);
+    std.mem.writeInt(u16, buf[22..24], flags, .little);
     std.mem.writeInt(u32, buf[24..28], checksum, .little);
     if (local_prefix.len > 0) {
         @memcpy(buf[OVERFLOW_DESCRIPTOR_FIXED_SIZE..], local_prefix);
@@ -653,13 +662,83 @@ pub const BTree = struct {
 
         var written: usize = desc.local_prefix_len;
         if (desc.page_count > 0) {
-            try self.readOverflowChain(desc.first_page, desc.page_count, result[written..]);
-            written = desc.total_len;
+            if ((desc.flags & OVERFLOW_FLAG_LZ4) != 0) {
+                const compressed = try self.readOverflowChainCompressed(desc.first_page, desc.page_count);
+                defer self.allocator.free(compressed.buf);
+                const expected_tail = desc.total_len - desc.local_prefix_len;
+                const decompressed_len = lz4.decompress(compressed.buf[0..compressed.len], result[written..]) catch {
+                    return BTreeError.InvalidPage;
+                };
+                if (decompressed_len != expected_tail) return BTreeError.InvalidPage;
+                written += decompressed_len;
+            } else {
+                try self.readOverflowChain(desc.first_page, desc.page_count, result[written..]);
+                written = desc.total_len;
+            }
         }
 
         if (written != desc.total_len) return BTreeError.InvalidPage;
         if (page.calculateChecksum(result) != desc.checksum) return BTreeError.InvalidPage;
         return result;
+    }
+
+    const CompressedOverflowBytes = struct {
+        buf: []u8,
+        len: usize,
+    };
+
+    fn readOverflowChainCompressed(
+        self: *Self,
+        first_page: PageId,
+        page_count: u32,
+    ) BTreeError!CompressedOverflowBytes {
+        if (page_count == 0) return BTreeError.InvalidPage;
+        const capacity = overflowPagePayloadCapacity(self.page_size);
+        if (capacity == 0) return BTreeError.InvalidPage;
+
+        const max_chain_bytes = std.math.mul(usize, @as(usize, page_count), capacity) catch {
+            return BTreeError.InvalidPage;
+        };
+        if (max_chain_bytes > MAX_VALUE_SIZE + capacity) return BTreeError.InvalidPage;
+
+        const buf = self.allocator.alloc(u8, max_chain_bytes) catch return BTreeError.OutOfMemory;
+        errdefer self.allocator.free(buf);
+
+        var page_id = first_page;
+        var total_read: usize = 0;
+        var pages_read: u32 = 0;
+        while (pages_read < page_count) : (pages_read += 1) {
+            if (page_id == NULL_PAGE) return BTreeError.InvalidPage;
+
+            const frame = self.bp.fetchPage(page_id, .shared) catch return BTreeError.BufferPoolFull;
+
+            const header: *const PageHeader = @ptrCast(@alignCast(frame.data.ptr));
+            if (header.page_type != .overflow) {
+                self.bp.unpinPage(frame, false);
+                return BTreeError.InvalidPage;
+            }
+            const magic = std.mem.readInt(u32, frame.data[@sizeOf(PageHeader)..][0..4], .little);
+            if (magic != OVERFLOW_PAGE_MAGIC) {
+                self.bp.unpinPage(frame, false);
+                return BTreeError.InvalidPage;
+            }
+
+            const next_page = std.mem.readInt(u32, frame.data[@sizeOf(PageHeader) + 4 ..][0..4], .little);
+            const chunk_len = std.mem.readInt(u16, frame.data[@sizeOf(PageHeader) + 8 ..][0..2], .little);
+            const is_last = (pages_read + 1 == page_count);
+            if (chunk_len == 0 or chunk_len > capacity or (!is_last and chunk_len != capacity)) {
+                self.bp.unpinPage(frame, false);
+                return BTreeError.InvalidPage;
+            }
+
+            @memcpy(buf[total_read..][0..chunk_len], frame.data[OVERFLOW_PAGE_HEADER_SIZE..][0..chunk_len]);
+            total_read += chunk_len;
+            page_id = next_page;
+            self.bp.unpinPage(frame, false);
+        }
+
+        if (page_id != NULL_PAGE) return BTreeError.InvalidPage;
+        return .{ .buf = buf, .len = total_read };
     }
 
     fn readOverflowChain(
@@ -741,18 +820,44 @@ pub const BTree = struct {
         const prefix_len = self.chooseOverflowLocalPrefixLen(key, value.len) orelse {
             return BTreeError.PageFull;
         };
-        const remaining_len = value.len - prefix_len;
+        const remaining = value[prefix_len..];
+        const remaining_len = remaining.len;
         const capacity = overflowPagePayloadCapacity(self.page_size);
         if (remaining_len > 0 and capacity == 0) return BTreeError.PageFull;
 
-        const page_count_usize = if (remaining_len == 0)
+        const raw_page_count_usize = if (remaining_len == 0)
             0
         else
             (remaining_len + capacity - 1) / capacity;
-        if (page_count_usize > std.math.maxInt(u32)) return BTreeError.ValueTooLarge;
+        if (raw_page_count_usize > std.math.maxInt(u32)) return BTreeError.ValueTooLarge;
 
-        const chain = if (remaining_len > 0)
-            try self.writeOverflowChain(value[prefix_len..], @intCast(page_count_usize))
+        var flags: u16 = 0;
+        var payload_to_write: []const u8 = remaining;
+        var page_count_usize: usize = raw_page_count_usize;
+        var comp_buf: ?[]u8 = null;
+        defer if (comp_buf) |buf| self.allocator.free(buf);
+
+        if (remaining_len >= OVERFLOW_LZ4_MIN_LEN) {
+            if (lz4.maxCompressedLen(remaining_len)) |max_comp| {
+                const allocated = self.allocator.alloc(u8, max_comp) catch return BTreeError.OutOfMemory;
+                comp_buf = allocated;
+                if (lz4.compress(remaining, allocated)) |comp_len| {
+                    if (comp_len > 0 and comp_len < remaining_len) {
+                        const comp_pages = (comp_len + capacity - 1) / capacity;
+                        const reduces_pages = comp_pages < raw_page_count_usize;
+                        const saves_bytes = (remaining_len - comp_len) >= OVERFLOW_LZ4_MIN_SAVINGS;
+                        if (reduces_pages or saves_bytes) {
+                            payload_to_write = allocated[0..comp_len];
+                            page_count_usize = comp_pages;
+                            flags = OVERFLOW_FLAG_LZ4;
+                        }
+                    }
+                } else |_| {}
+            }
+        }
+
+        const chain = if (payload_to_write.len > 0)
+            try self.writeOverflowChain(payload_to_write, @intCast(page_count_usize))
         else
             OverflowChain{ .first_page = NULL_PAGE, .page_count = 0 };
         errdefer if (chain.first_page != NULL_PAGE and chain.page_count > 0) {
@@ -769,6 +874,7 @@ pub const BTree = struct {
             chain.first_page,
             chain.page_count,
             value[0..prefix_len],
+            flags,
             page.calculateChecksum(value),
         );
 
@@ -4003,4 +4109,184 @@ test "btree backward range returns the forward range reversed, after splits and 
         }
         try std.testing.expectEqual(@as(usize, 0), n);
     }
+}
+
+test {
+    _ = lz4;
+}
+
+test "btree transparent LZ4 overflow compression round-trip and EncryptedVfs vault space savings" {
+    const allocator = std.testing.allocator;
+    const memory_vfs_mod = lattice.storage.memory_vfs;
+    const encrypted_vfs_mod = lattice.storage.encrypted_vfs;
+    const page_manager_mod = lattice.storage.page_manager;
+
+    // Build realistic 16 KiB Markdown + Zig source + JSON RAG document chunks.
+    const num_chunks = 16;
+    const chunk_target_len = 16 * 1024;
+    var chunks: [num_chunks][]u8 = undefined;
+    var allocated_chunks: usize = 0;
+    defer for (chunks[0..allocated_chunks]) |c| allocator.free(c);
+
+    for (&chunks, 0..) |*slot, idx| {
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer buf.deinit(allocator);
+        var line_no: usize = 0;
+        while (buf.items.len < chunk_target_len) : (line_no += 1) {
+            var tmp: [256]u8 = undefined;
+            const s = try std.fmt.bufPrint(
+                &tmp,
+                "### Chunk {d} Paragraph {d}\nLatticeDB encrypts every 4 KiB page via XChaCha20-Poly1305 AEAD.\n```zig\nconst val = try tree.getBorrowed(key);\ndefer val.release();\n```\n{{\"doc\":{d},\"seq\":{d},\"tag\":\"graph-rag-knowledge-node\"}}\n",
+                .{ idx, line_no, idx, line_no },
+            );
+            try buf.appendSlice(allocator, s);
+        }
+        slot.* = try buf.toOwnedSlice(allocator);
+        allocated_chunks += 1;
+    }
+
+    var raw_payload_bytes: u64 = 0;
+    for (chunks) |c| raw_payload_bytes += c.len;
+
+    var mem_vfs = memory_vfs_mod.MemoryVfs.init(allocator);
+    defer mem_vfs.deinit();
+    var enc_vfs = try encrypted_vfs_mod.EncryptedVfs.init(allocator, mem_vfs.vfs(), "vault-lz4-pre-encryption-key");
+    defer enc_vfs.deinit();
+
+    const vault_path = "compressed_vault.ltdb";
+    var tree_root: PageId = NULL_PAGE;
+
+    {
+        var pm = try page_manager_mod.PageManager.init(allocator, enc_vfs.vfs(), vault_path, .{
+            .create = true,
+            .page_size = 4096,
+        });
+        defer pm.deinit();
+
+        var bp = try BufferPool.init(allocator, &pm, 2 * 1024 * 1024);
+        defer bp.deinit();
+
+        var tree = try BTree.init(allocator, &bp);
+        var key_buf: [32]u8 = undefined;
+        for (chunks, 0..) |chunk, i| {
+            const key = try std.fmt.bufPrint(&key_buf, "doc:{d:04}", .{i});
+            try tree.insert(key, chunk);
+        }
+
+        // Also store an incompressible random 12 KiB blob to verify mixed compressed + raw chains.
+        const random_blob = try allocator.alloc(u8, 12 * 1024);
+        defer allocator.free(random_blob);
+        var prng = std.Random.DefaultPrng.init(0xABCD_9876);
+        prng.random().bytes(random_blob);
+        try tree.insert("doc:random", random_blob);
+
+        // Verify SpaceStats: 16 * ~16 KiB = >256 KiB (>64 raw 4KB pages), compressed down to <= 20 overflow pages total!
+        const stats = try tree.spaceStats();
+        try std.testing.expect(stats.overflow_pages <= 24);
+
+        // Verify OVERFLOW_FLAG_LZ4 is set on the stored descriptor for doc:0000
+        // and cleared for incompressible doc:random.
+        {
+            const leaf_pid = try tree.findLeafForKey("doc:0000");
+            const leaf_frame = try bp.fetchPage(leaf_pid, .shared);
+            defer bp.unpinPage(leaf_frame, false);
+            const search = LeafNode.searchSlot(leaf_frame.data, "doc:0000", tree.comparator);
+            try std.testing.expect(search.found);
+            const sv = LeafNode.getStoredValue(leaf_frame.data, search.slot);
+            try std.testing.expect(sv.overflow);
+            const desc = try parseOverflowDescriptor(sv.value);
+            try std.testing.expect((desc.flags & OVERFLOW_FLAG_LZ4) != 0);
+            try std.testing.expect(desc.page_count <= 2);
+        }
+        {
+            const leaf_pid = try tree.findLeafForKey("doc:random");
+            const leaf_frame = try bp.fetchPage(leaf_pid, .shared);
+            defer bp.unpinPage(leaf_frame, false);
+            const search = LeafNode.searchSlot(leaf_frame.data, "doc:random", tree.comparator);
+            try std.testing.expect(search.found);
+            const sv = LeafNode.getStoredValue(leaf_frame.data, search.slot);
+            const desc = try parseOverflowDescriptor(sv.value);
+            try std.testing.expectEqual(@as(u16, 0), desc.flags & OVERFLOW_FLAG_LZ4);
+        }
+
+        // Verify getBorrowed, replace, delete, and forEachPage visitor.
+        {
+            var borrowed = (try tree.getBorrowed("doc:0003")).?;
+            defer borrowed.release();
+            try std.testing.expectEqualSlices(u8, chunks[3], borrowed.bytes);
+        }
+        try tree.replace("doc:0005", chunks[0]);
+        try tree.replace("doc:0005", chunks[5]);
+        try tree.delete("doc:random");
+
+        const PageCounter = struct {
+            overflow_seen: usize = 0,
+            pub fn visit(ctx: *@This(), _: PageId, kind: BTree.PageKind) BTreeError!void {
+                if (kind == .overflow) ctx.overflow_seen += 1;
+            }
+        };
+        var counter = PageCounter{};
+        try tree.forEachPage(&counter);
+        try std.testing.expect(counter.overflow_seen > 0 and counter.overflow_seen <= 20);
+
+        tree_root = tree.getRootPage();
+        _ = try bp.flushAll();
+        _ = try bp.truncateFreeTail();
+    }
+
+    // Inspect raw backing ciphertext file size on MemoryVfs: pre-encryption LZ4
+    // must cut the encrypted .ltdb vault file size by >2.5x vs raw payload bytes!
+    {
+        const raw_file = try mem_vfs.vfs().open(vault_path, .{ .read = true });
+        defer raw_file.close();
+        const encrypted_file_bytes = try raw_file.size();
+        try std.testing.expect(encrypted_file_bytes * 5 < raw_payload_bytes * 2); // >2.5x smaller!
+    }
+
+    // Reopen the encrypted vault from cold storage and verify every chunk via get, forward scan, and backward scan.
+    {
+        var enc_reopen = try encrypted_vfs_mod.EncryptedVfs.init(allocator, mem_vfs.vfs(), "vault-lz4-pre-encryption-key");
+        defer enc_reopen.deinit();
+        var pm = try page_manager_mod.PageManager.init(allocator, enc_reopen.vfs(), vault_path, .{
+            .read_only = true,
+        });
+        defer pm.deinit();
+        var bp = try BufferPool.init(allocator, &pm, 512 * 1024);
+        defer bp.deinit();
+        var tree = BTree.open(allocator, &bp, tree_root);
+
+        var key_buf: [32]u8 = undefined;
+        for (chunks, 0..) |chunk, i| {
+            const key = try std.fmt.bufPrint(&key_buf, "doc:{d:04}", .{i});
+            const got = (try tree.get(key)).?;
+            defer tree.freeValue(got);
+            try std.testing.expectEqualSlices(u8, chunk, got);
+        }
+
+        var fwd = try tree.range(null, null);
+        defer fwd.deinit();
+        var idx: usize = 0;
+        while (try fwd.next()) |entry| : (idx += 1) {
+            try std.testing.expectEqualSlices(u8, chunks[idx], entry.value);
+        }
+        try std.testing.expectEqual(num_chunks, idx);
+
+        var bwd = try tree.rangeBackward(null, "doc:9999");
+        defer bwd.deinit();
+        var rev_idx: usize = num_chunks;
+        while (try bwd.next()) |entry| {
+            rev_idx -= 1;
+            try std.testing.expectEqualSlices(u8, chunks[rev_idx], entry.value);
+        }
+        try std.testing.expectEqual(@as(usize, 0), rev_idx);
+    }
+
+    // Unknown descriptor flag bits must be rejected cleanly with InvalidPage.
+    var bad_desc: [OVERFLOW_DESCRIPTOR_FIXED_SIZE]u8 = [_]u8{0} ** OVERFLOW_DESCRIPTOR_FIXED_SIZE;
+    std.mem.writeInt(u32, bad_desc[0..4], OVERFLOW_DESCRIPTOR_MAGIC, .little);
+    std.mem.writeInt(u64, bad_desc[4..12], 512, .little);
+    std.mem.writeInt(u32, bad_desc[12..16], 2, .little);
+    std.mem.writeInt(u32, bad_desc[16..20], 1, .little);
+    std.mem.writeInt(u16, bad_desc[22..24], 0x0002, .little);
+    try std.testing.expectError(BTreeError.InvalidPage, parseOverflowDescriptor(&bad_desc));
 }

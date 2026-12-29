@@ -100,8 +100,11 @@ pub const BufferPool = struct {
     pm: *PageManager,
     /// Allocator for dynamic memory
     allocator: Allocator,
-    /// Mutex protecting page_table and free_list
-    mutex: @import("compat").Mutex,
+    /// Reader-writer lock protecting `page_table`, `free_list`, `overflow`, and
+    /// Clock eviction state. Named `mutex` so callers such as `CheckpointManager`
+    /// that take exclusive `.lock()` / `.unlock()` continue compiling unchanged
+    /// while `fetchPage` hits scale concurrently across cores via `lockShared()`.
+    mutex: compat.RwLock,
     /// Number of frames in the pool
     frame_count: usize,
     /// Frames beyond the pool's size, numbered from `frame_count` up.
@@ -265,21 +268,23 @@ pub const BufferPool = struct {
             return BufferPoolError.InvalidPageId;
         }
 
-        self.mutex.lock();
-
-        // 1. Check if page is already in buffer pool
+        // 1. Shared-read fast path: check if page is already in buffer pool
+        self.mutex.lockShared();
         if (self.page_table.get(page_id)) |frame_id| {
             const frame = self.frameAt(frame_id);
 
-            // Increment pin count
+            // Increment pin count while page_table cannot evict this frame
             _ = frame.pin_count.fetchAdd(1, .monotonic);
 
-            // Set usage count for Clock algorithm on hot accesses only
-            if (!cold) frame.usage_count = 1;
+            // Lazily set usage count for Clock algorithm on hot accesses only,
+            // avoiding cache-line invalidation storms on hot B+Tree root pages.
+            if (!cold and @atomicLoad(u8, &frame.usage_count, .monotonic) == 0) {
+                @atomicStore(u8, &frame.usage_count, 1, .monotonic);
+            }
 
-            self.mutex.unlock();
+            self.mutex.unlockShared();
 
-            // Acquire latch based on mode (outside mutex to avoid deadlock).
+            // Acquire latch based on mode (outside rwlock to avoid deadlock).
             // A fetch still reading the page from disk holds it exclusively,
             // so this waits for the page to be in the frame.
             self.acquireLatch(frame, mode);
@@ -291,8 +296,30 @@ pub const BufferPool = struct {
             _ = self.hits.fetchAdd(1, .monotonic);
             return frame;
         }
+        self.mutex.unlockShared();
 
-        // 2. Get a free frame (from free list or evict)
+        // 2. Miss path: upgrade to exclusive lock and double-check page_table
+        // in case another thread faulted the same page while upgrading.
+        self.mutex.lock();
+        if (self.page_table.get(page_id)) |frame_id| {
+            const frame = self.frameAt(frame_id);
+            _ = frame.pin_count.fetchAdd(1, .monotonic);
+            if (!cold and @atomicLoad(u8, &frame.usage_count, .monotonic) == 0) {
+                @atomicStore(u8, &frame.usage_count, 1, .monotonic);
+            }
+            self.mutex.unlock();
+
+            self.acquireLatch(frame, mode);
+            if (frame.page_id != page_id or mode == .none) {
+                @branchHint(.unlikely);
+                return self.settleHit(frame, page_id, mode, cold);
+            }
+
+            _ = self.hits.fetchAdd(1, .monotonic);
+            return frame;
+        }
+
+        // 3. Get a free frame (from free list or evict)
         const frame_id = self.getFreeFrame(cold) catch |err| {
             self.mutex.unlock();
             return err;
@@ -302,12 +329,15 @@ pub const BufferPool = struct {
         }
         const frame = self.frameAt(frame_id);
 
-        // 3. Update metadata before unlocking
+        // 4. Update metadata before unlocking
         frame.page_id = page_id;
         frame.dirty = false;
-        frame.usage_count = if (cold) 0 else 1;
+        @atomicStore(u8, &frame.usage_count, if (cold) 0 else 1, .monotonic);
         _ = frame.pin_count.fetchAdd(1, .monotonic);
         self.page_table.put(page_id, frame_id) catch {
+            frame.page_id = NULL_PAGE;
+            _ = frame.pin_count.fetchSub(1, .release);
+            self.returnFrame(frame_id);
             self.mutex.unlock();
             return BufferPoolError.IoError;
         };
@@ -395,13 +425,13 @@ pub const BufferPool = struct {
     /// One page cannot go to the file on its own, so this flushes everything
     /// when the page is dirty.
     pub fn flushPage(self: *Self, page_id: PageId) !void {
-        self.mutex.lock();
+        self.mutex.lockShared();
         const frame_id = self.page_table.get(page_id) orelse {
-            self.mutex.unlock();
+            self.mutex.unlockShared();
             return; // Page not in buffer pool
         };
         const dirty = self.frameAt(frame_id).dirty;
-        self.mutex.unlock();
+        self.mutex.unlockShared();
 
         if (dirty) _ = try self.flushAll();
     }
@@ -433,8 +463,8 @@ pub const BufferPool = struct {
         var dirty: std.ArrayListUnmanaged(*BufferFrame) = .empty;
         defer dirty.deinit(self.allocator);
         {
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.mutex.lockShared();
+            defer self.mutex.unlockShared();
             for (self.frames) |*frame| {
                 if (frame.page_id != NULL_PAGE and frame.dirty) {
                     dirty.append(self.allocator, frame) catch return BufferPoolError.IoError;
@@ -540,22 +570,22 @@ pub const BufferPool = struct {
     /// Forget every unwritten change. For a database handle that has decided
     /// its in-memory state must not reach the file.
     pub fn abandonDirty(self: *Self) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
         for (self.frames) |*frame| frame.dirty = false;
         for (self.overflow.items) |slot| {
             if (slot) |frame| frame.dirty = false;
         }
         self.dirty_count = 0;
         self.dirty_mutations = 0;
-        self.mutex.lock();
         self.all_frames_dirty = false;
-        self.mutex.unlock();
     }
 
     /// Whether anything holds a page. Nothing pinned means no B+Tree
     /// operation is in flight.
     pub fn hasPinnedFrames(self: *Self) bool {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockShared();
+        defer self.mutex.unlockShared();
         for (self.frames) |*frame| {
             if (frame.isPinned()) return true;
         }
@@ -578,8 +608,8 @@ pub const BufferPool = struct {
     /// disappear. Any pinned frame rejects the maintenance operation.
     pub fn truncateFreeTail(self: *Self) !page_manager.TruncateStats {
         {
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.mutex.lockShared();
+            defer self.mutex.unlockShared();
             for (self.frames) |*frame| {
                 if (frame.page_id != NULL_PAGE and frame.isPinned()) {
                     return BufferPoolError.BufferPoolFull;
@@ -601,7 +631,7 @@ pub const BufferPool = struct {
         for (self.frames, 0..) |*frame, frame_index| {
             if (frame.page_id == NULL_PAGE) continue;
             frame.page_id = NULL_PAGE;
-            frame.usage_count = 0;
+            @atomicStore(u8, &frame.usage_count, 0, .monotonic);
             self.free_list.append(self.allocator, @intCast(frame_index)) catch return BufferPoolError.IoError;
         }
         for (self.overflow.items) |*slot| {
@@ -624,8 +654,8 @@ pub const BufferPool = struct {
     /// Get a page directly without pinning (for internal use).
     /// Returns null if page is not in the buffer pool.
     pub fn getPageIfPresent(self: *Self, page_id: PageId) ?*BufferFrame {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockShared();
+        defer self.mutex.unlockShared();
 
         if (self.page_table.get(page_id)) |frame_id| {
             return self.frameAt(frame_id);
@@ -635,8 +665,8 @@ pub const BufferPool = struct {
 
     /// Get statistics about the buffer pool.
     pub fn getStats(self: *Self) BufferPoolStats {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockShared();
+        defer self.mutex.unlockShared();
 
         var stats = BufferPoolStats{
             .total_frames = self.frame_count,
@@ -715,7 +745,7 @@ pub const BufferPool = struct {
         const frame = self.frameAt(frame_id);
         frame.page_id = page_id;
         frame.dirty = false;
-        frame.usage_count = 0;
+        @atomicStore(u8, &frame.usage_count, 0, .monotonic);
         self.page_table.put(page_id, frame_id) catch {
             frame.page_id = NULL_PAGE;
             self.returnFrame(frame_id);
@@ -799,8 +829,8 @@ pub const BufferPool = struct {
     /// last rehashed or rebuilt. A lookup of a page that is not in the pool
     /// probes until it reaches one. For tests.
     pub fn pageTableFreeSlots(self: *Self) usize {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        self.mutex.lockShared();
+        defer self.mutex.unlockShared();
         const capacity = self.page_table.capacity();
         const metadata = self.page_table.unmanaged.metadata orelse return 0;
         var free: usize = 0;
@@ -867,7 +897,7 @@ pub const BufferPool = struct {
                 if (candidate.page_id != NULL_PAGE and
                     candidate.pin_count.load(.acquire) == 0 and
                     !candidate.dirty and
-                    candidate.usage_count == 0)
+                    @atomicLoad(u8, &candidate.usage_count, .monotonic) == 0)
                 {
                     const victim_id = self.last_cold_frame;
                     self.forgetPage(candidate.page_id);
@@ -883,7 +913,7 @@ pub const BufferPool = struct {
                 if (candidate.page_id != NULL_PAGE and
                     candidate.pin_count.load(.acquire) == 0 and
                     !candidate.dirty and
-                    candidate.usage_count == 0)
+                    @atomicLoad(u8, &candidate.usage_count, .monotonic) == 0)
                 {
                     self.forgetPage(candidate.page_id);
                     candidate.page_id = NULL_PAGE;
@@ -937,8 +967,9 @@ pub const BufferPool = struct {
             }
 
             // Second chance: check usage count
-            if (frame.usage_count > 0) {
-                frame.usage_count -= 1;
+            const usage = @atomicLoad(u8, &frame.usage_count, .monotonic);
+            if (usage > 0) {
+                @atomicStore(u8, &frame.usage_count, usage - 1, .monotonic);
                 self.advanceClock();
                 iterations += 1;
                 continue;
@@ -978,8 +1009,8 @@ pub const BufferPool = struct {
         var overflow_live: u64 = 0;
 
         {
-            self.mutex.lock();
-            defer self.mutex.unlock();
+            self.mutex.lockShared();
+            defer self.mutex.unlockShared();
 
             resident = self.page_table.count();
             for (self.frames) |*f| {
@@ -1448,12 +1479,12 @@ test "fetchPageCold recycles cold frames without evicting hot working set" {
 
     // Every hot page must still be resident in page_table with usage_count == 1.
     {
-        bp.mutex.lock();
-        defer bp.mutex.unlock();
+        bp.mutex.lockShared();
+        defer bp.mutex.unlockShared();
         for (hot) |pid| {
             const fid = bp.page_table.get(pid);
             try std.testing.expect(fid != null);
-            try std.testing.expectEqual(@as(u8, 1), bp.frameAt(fid.?).usage_count);
+            try std.testing.expectEqual(@as(u8, 1), @atomicLoad(u8, &bp.frameAt(fid.?).usage_count, .monotonic));
         }
     }
 
@@ -1468,14 +1499,100 @@ test "fetchPageCold recycles cold frames without evicting hot working set" {
         bp.unpinPage(f, false);
     }
     {
-        bp.mutex.lock();
-        defer bp.mutex.unlock();
+        bp.mutex.lockShared();
+        defer bp.mutex.unlockShared();
         var retained_hot: usize = 0;
         for (all_pages[0..4]) |pid| {
             if (bp.page_table.get(pid)) |fid| {
-                if (bp.frameAt(fid).usage_count == 1) retained_hot += 1;
+                if (@atomicLoad(u8, &bp.frameAt(fid).usage_count, .monotonic) == 1) retained_hot += 1;
             }
         }
         try std.testing.expectEqual(@as(usize, 3), retained_hot);
     }
+}
+
+test "buffer pool 8-thread concurrent shared-read hits and evictions" {
+    if (@import("builtin").single_threaded or @import("builtin").os.tag == .wasi) return;
+
+    const allocator = std.testing.allocator;
+    var mem_vfs = lattice.storage.memory_vfs.MemoryVfs.init(allocator);
+    defer mem_vfs.deinit();
+
+    var pm = try PageManager.init(allocator, mem_vfs.vfs(), "concurrent_bp.db", .{ .create = true });
+    defer pm.deinit();
+
+    const num_pages = 32;
+    var pages: [num_pages]PageId = undefined;
+    var init_buf: [4096]u8 align(4096) = [_]u8{0} ** 4096;
+    for (&pages, 0..) |*pid, idx| {
+        pid.* = try pm.allocatePage();
+        @memset(&init_buf, 0);
+        const hdr: *PageHeader = @ptrCast(@alignCast(&init_buf));
+        hdr.* = PageHeader.init(.btree_leaf);
+        // Stamp deterministic page payload verified under shared latch by every reader.
+        std.mem.writeInt(u32, init_buf[@sizeOf(PageHeader)..][0..4], pid.*, .little);
+        for (0..64) |k| {
+            init_buf[@sizeOf(PageHeader) + 4 + k] = @intCast((idx * 37 + k * 13) & 0xFF);
+        }
+        try pm.writePage(pid.*, &init_buf);
+    }
+
+    // 16 frames for 32 pages forces frequent concurrent shared-read hits on
+    // hot root pages alongside concurrent misses, double-checked upgrades, and Clock evictions.
+    var bp = try BufferPool.init(allocator, &pm, 16 * 4096);
+    defer bp.deinit();
+
+    const WorkerCtx = struct {
+        bp: *BufferPool,
+        pages: *const [num_pages]PageId,
+        failed: std.atomic.Value(bool) = .init(false),
+
+        fn run(ctx: *@This(), thread_idx: usize) void {
+            var prng = std.Random.DefaultPrng.init(0x9E37_79B9 ^ @as(u64, thread_idx) *% 0x517C_C1B7);
+            const r = prng.random();
+
+            for (0..2500) |iter| {
+                // 70% hot pages (0..8) exercising lockShared fast path, 20% full range causing evictions, 10% cold reads.
+                const roll = r.uintLessThan(u8, 10);
+                const page_idx: usize = if (roll < 7)
+                    r.uintLessThan(usize, 8)
+                else
+                    r.uintLessThan(usize, num_pages);
+                const pid = ctx.pages[page_idx];
+                const is_cold = (roll == 9) and (iter % 2 == 0);
+
+                const frame = (if (is_cold)
+                    ctx.bp.fetchPageCold(pid, .shared)
+                else
+                    ctx.bp.fetchPage(pid, .shared)) catch {
+                    ctx.failed.store(true, .release);
+                    return;
+                };
+
+                const stamped_pid = std.mem.readInt(u32, frame.data[@sizeOf(PageHeader)..][0..4], .little);
+                const expected_byte: u8 = @intCast((page_idx * 37 + (iter % 64) * 13) & 0xFF);
+                const actual_byte = frame.data[@sizeOf(PageHeader) + 4 + (iter % 64)];
+                ctx.bp.unpinPage(frame, false);
+
+                if (stamped_pid != pid or actual_byte != expected_byte) {
+                    ctx.failed.store(true, .release);
+                    return;
+                }
+            }
+        }
+    };
+
+    var ctx = WorkerCtx{ .bp = &bp, .pages = &pages };
+    var threads: [8]std.Thread = undefined;
+    for (&threads, 0..) |*t, t_idx| {
+        t.* = try std.Thread.spawn(.{}, WorkerCtx.run, .{ &ctx, t_idx });
+    }
+    for (threads) |t| t.join();
+
+    try std.testing.expect(!ctx.failed.load(.acquire));
+    try std.testing.expect(!bp.hasPinnedFrames());
+    const snap = bp.metricsSnapshot();
+    try std.testing.expectEqual(@as(u64, 8 * 2500), snap.hits_total + snap.misses_total);
+    try std.testing.expect(snap.hits_total > snap.misses_total);
+    try std.testing.expect(snap.evictions_total > 0);
 }

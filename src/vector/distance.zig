@@ -68,27 +68,33 @@ pub fn cosineDistance(a: []const f32, b: []const f32) f32 {
     std.debug.assert(a.len == b.len);
 
     const len = a.len;
-    const simd_len = len - (len % SIMD_WIDTH);
+    var dot_acc = [4]SimdF32{ @splat(0.0), @splat(0.0), @splat(0.0), @splat(0.0) };
+    var na_acc = [4]SimdF32{ @splat(0.0), @splat(0.0), @splat(0.0), @splat(0.0) };
+    var nb_acc = [4]SimdF32{ @splat(0.0), @splat(0.0), @splat(0.0), @splat(0.0) };
 
-    var dot_vec: SimdF32 = @splat(0.0);
-    var norm_a_vec: SimdF32 = @splat(0.0);
-    var norm_b_vec: SimdF32 = @splat(0.0);
-
-    // SIMD loop - compute dot product and norms simultaneously
+    // 4-way unrolled SIMD loop - compute dot product and norms simultaneously
     var i: usize = 0;
-    while (i < simd_len) : (i += SIMD_WIDTH) {
-        const va: SimdF32 = a[i..][0..SIMD_WIDTH].*;
-        const vb: SimdF32 = b[i..][0..SIMD_WIDTH].*;
-
-        dot_vec += va * vb;
-        norm_a_vec += va * va;
-        norm_b_vec += vb * vb;
+    while (i + UNROLL <= len) : (i += UNROLL) {
+        inline for (0..4) |j| {
+            const va = load(a, i + j * SIMD_WIDTH);
+            const vb = load(b, i + j * SIMD_WIDTH);
+            dot_acc[j] += va * vb;
+            na_acc[j] += va * va;
+            nb_acc[j] += vb * vb;
+        }
+    }
+    while (i + SIMD_WIDTH <= len) : (i += SIMD_WIDTH) {
+        const va = load(a, i);
+        const vb = load(b, i);
+        dot_acc[0] += va * vb;
+        na_acc[0] += va * va;
+        nb_acc[0] += vb * vb;
     }
 
     // Horizontal sums
-    var dot = @reduce(.Add, dot_vec);
-    var norm_a = @reduce(.Add, norm_a_vec);
-    var norm_b = @reduce(.Add, norm_b_vec);
+    var dot = @reduce(.Add, (dot_acc[0] + dot_acc[1]) + (dot_acc[2] + dot_acc[3]));
+    var norm_a = @reduce(.Add, (na_acc[0] + na_acc[1]) + (na_acc[2] + na_acc[3]));
+    var norm_b = @reduce(.Add, (nb_acc[0] + nb_acc[1]) + (nb_acc[2] + nb_acc[3]));
 
     // Scalar remainder
     while (i < len) : (i += 1) {
@@ -146,17 +152,21 @@ pub fn dotProduct(a: []const f32, b: []const f32) f32 {
 /// Returns: sqrt(sum(a[i]^2))
 pub fn norm(a: []const f32) f32 {
     const len = a.len;
-    const simd_len = len - (len % SIMD_WIDTH);
-
-    var sum_vec: SimdF32 = @splat(0.0);
+    var acc = [4]SimdF32{ @splat(0.0), @splat(0.0), @splat(0.0), @splat(0.0) };
 
     var i: usize = 0;
-    while (i < simd_len) : (i += SIMD_WIDTH) {
-        const va: SimdF32 = a[i..][0..SIMD_WIDTH].*;
-        sum_vec += va * va;
+    while (i + UNROLL <= len) : (i += UNROLL) {
+        inline for (0..4) |j| {
+            const va = load(a, i + j * SIMD_WIDTH);
+            acc[j] += va * va;
+        }
+    }
+    while (i + SIMD_WIDTH <= len) : (i += SIMD_WIDTH) {
+        const va = load(a, i);
+        acc[0] += va * va;
     }
 
-    var sum = @reduce(.Add, sum_vec);
+    var sum = @reduce(.Add, (acc[0] + acc[1]) + (acc[2] + acc[3]));
 
     while (i < len) : (i += 1) {
         sum += a[i] * a[i];
@@ -547,6 +557,34 @@ pub fn quantizeSq8(metric: Sq8Metric, vector: []const f32, out_codes: []u8) Sq8M
         .l2_err = l2_err,
         .flags = if (u_norm == 0.0) Sq8Meta.FLAG_ZERO_VECTOR else 0,
     };
+}
+
+/// Reconstruct an approximate `f32` vector from an `Sq8Meta` header and `u8`
+/// quantized codes (`out[i] = offset + scale * @as(f32, codes[i])`).
+pub fn dequantizeSq8(meta: Sq8Meta, codes: []const u8, out: []f32) void {
+    std.debug.assert(codes.len == out.len);
+    if ((meta.flags & Sq8Meta.FLAG_ZERO_VECTOR) != 0) {
+        @memset(out, 0.0);
+        return;
+    }
+
+    const len = codes.len;
+    const v_off: SimdF32 = @splat(meta.offset);
+    const v_scale: SimdF32 = @splat(meta.scale);
+
+    var i: usize = 0;
+    while (i + UNROLL <= len) : (i += UNROLL) {
+        inline for (0..4) |j| {
+            const at = i + j * SIMD_WIDTH;
+            out[at..][0..SIMD_WIDTH].* = v_off + v_scale * loadU8AsF32(codes, at);
+        }
+    }
+    while (i + SIMD_WIDTH <= len) : (i += SIMD_WIDTH) {
+        out[i..][0..SIMD_WIDTH].* = v_off + v_scale * loadU8AsF32(codes, i);
+    }
+    while (i < len) : (i += 1) {
+        out[i] = meta.offset + meta.scale * @as(f32, @floatFromInt(codes[i]));
+    }
 }
 
 /// SIMD dot product between an `f32` query slice and `u8` quantized codes:
@@ -1371,5 +1409,45 @@ test "SQ8 1536d top-30 rescore recovers exact top-10 neighbors" {
     for (0..10) |i| {
         try testing.expectEqual(exact_all[i].id, rescored[i].id);
         try testing.expectEqual(exact_all[i].dist, rescored[i].dist);
+    }
+}
+
+test "4-way unrolled cosineDistance, norm, and dequantizeSq8 accuracy across embedding dimensions" {
+    var prng = std.Random.DefaultPrng.init(0xC051_4E32);
+    const r = prng.random();
+
+    const dims_list = [_]usize{ 1, 7, 8, 31, 32, 33, 128, 384, 768, 1536 };
+    var a_buf: [1536]f32 = undefined;
+    var b_buf: [1536]f32 = undefined;
+    var codes_buf: [1536]u8 = undefined;
+    var deq_buf: [1536]f32 = undefined;
+
+    for (dims_list) |d| {
+        const a = a_buf[0..d];
+        const b = b_buf[0..d];
+        var dot64: f64 = 0.0;
+        var na64: f64 = 0.0;
+        var nb64: f64 = 0.0;
+        for (0..d) |i| {
+            a[i] = r.float(f32) * 4.0 - 2.0;
+            b[i] = r.float(f32) * 4.0 - 2.0;
+            dot64 += @as(f64, a[i]) * @as(f64, b[i]);
+            na64 += @as(f64, a[i]) * @as(f64, a[i]);
+            nb64 += @as(f64, b[i]) * @as(f64, b[i]);
+        }
+
+        const expected_norm_a: f32 = @floatCast(@sqrt(na64));
+        try testing.expectApproxEqAbs(expected_norm_a, norm(a), 1e-4 * @max(expected_norm_a, 1.0));
+
+        const denom64 = @sqrt(na64) * @sqrt(nb64);
+        const expected_cos: f32 = if (denom64 == 0.0)
+            0.0
+        else
+            @floatCast(1.0 - std.math.clamp(dot64 / denom64, -1.0, 1.0));
+        try testing.expectApproxEqAbs(expected_cos, cosineDistance(a, b), 1e-5);
+
+        const meta = quantizeSq8(.euclidean, a, codes_buf[0..d]);
+        dequantizeSq8(meta, codes_buf[0..d], deq_buf[0..d]);
+        try testing.expect(euclideanDistance(a, deq_buf[0..d]) <= meta.l2_err);
     }
 }

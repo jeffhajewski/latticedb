@@ -234,6 +234,11 @@ def _update_website(text: str, version: str, path: Path) -> str:
         rf"\g<1>{version}\g<2>",
         text,
     )
+    text = re.sub(
+        r"(github\.com/jeffhajewski/latticedb/bindings/go@v)[0-9]+\.[0-9]+\.[0-9]+",
+        rf"\g<1>{version}",
+        text,
+    )
     return text
 
 

@@ -3,27 +3,32 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>LatticeDB - Embedded Property-Graph Database</title>
-<meta name="description" content="Single-file embedded property-graph database with native vector search, BM25 full-text search, durable streams, and graph changefeeds.">
+<title>LatticeDB — Encrypted On-Device Graph, Vector &amp; Full-Text Database</title>
+<meta name="description" content="One encrypted single-file database combining property-graph Cypher, sub-millisecond HNSW vector search, BM25 full-text search, built-in Metal/SIMD neural embeddings, and native SDKs for Swift, Java/Maven, TypeScript, Rust, Python, Go, and WebAssembly.">
 <link rel="canonical" href="https://latticedb.org/">
-<meta name="theme-color" content="#4a90d9">
+<meta name="theme-color" content="#1d4ed8">
 
 <!-- Open Graph -->
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://latticedb.org/">
 <meta property="og:site_name" content="LatticeDB">
-<meta property="og:title" content="LatticeDB - Embedded Property-Graph Database">
-<meta property="og:description" content="Single-file embedded property-graph database with native vector search, BM25 full-text search, durable streams, and graph changefeeds.">
+<meta property="og:title" content="LatticeDB — Encrypted On-Device Graph, Vector &amp; Full-Text Database">
+<meta property="og:description" content="One encrypted .ltdb file. Sub-millisecond hybrid GraphRAG, built-in Metal/SIMD embeddings, XChaCha20-Poly1305 encryption, and native SDKs for Swift, Maven, TypeScript, Rust, Python, Go, and Browser WASM.">
 <meta property="og:image" content="https://latticedb.org/assets/og-card.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="LatticeDB - embedded property-graph database. One file. Vector similarity, BM25 full-text search, and graph traversal in a single Cypher query.">
+<meta property="og:image:alt" content="LatticeDB — encrypted embedded property-graph, HNSW vector, and BM25 database with built-in on-device embeddings.">
 
 <!-- Twitter -->
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="LatticeDB - Embedded Property-Graph Database">
-<meta name="twitter:description" content="Single-file embedded property-graph database with native vector search, BM25 full-text search, durable streams, and graph changefeeds.">
+<meta name="twitter:title" content="LatticeDB — Encrypted On-Device Graph, Vector &amp; Full-Text Database">
+<meta name="twitter:description" content="One encrypted .ltdb file. Sub-millisecond hybrid GraphRAG, built-in Metal/SIMD embeddings, and native SDKs for Swift, Maven, TypeScript, Rust, Python, Go, and WASM.">
 <meta name="twitter:image" content="https://latticedb.org/assets/og-card.png">
+
+<!-- Fonts: Plus Jakarta Sans + JetBrains Mono -->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 
 <script type="application/ld+json">
 {
@@ -35,9 +40,9 @@
       "name": "LatticeDB",
       "applicationCategory": "DeveloperApplication",
       "applicationSubCategory": "Database",
-      "operatingSystem": "Linux, macOS, Windows, WebAssembly",
+      "operatingSystem": "macOS, iOS, Linux, Windows, WebAssembly",
       "url": "https://latticedb.org/",
-      "description": "Single-file embedded property-graph database with native vector search, BM25 full-text search, durable streams, and graph changefeeds. Relationship traversal, vector similarity, text search, and ACID transactions in one local engine behind one Cypher query layer.",
+      "description": "Single-file encrypted property-graph database with two-tier HNSW vector search, BM25 full-text search, built-in Metal/AMX/SIMD GGUF neural embeddings, Personalized PageRank GraphRAG, and native SDKs for Swift, Java, TypeScript, Rust, Python, Go, and WebAssembly.",
       "programmingLanguage": "Zig",
       "codeRepository": "https://github.com/jeffhajewski/latticedb",
       "downloadUrl": "https://github.com/jeffhajewski/latticedb",
@@ -49,16 +54,13 @@
         "priceCurrency": "USD"
       },
       "featureList": [
-        "Embedded single-file property-graph storage (native + 1.9 MB WebAssembly)",
-        "Cypher query language with temporal AS OF point-in-time queries",
-        "Native vector similarity search (two-tier VSQ8 + exact f32 HNSW)",
-        "Built-in GGUF BERT embeddings and cross-encoder reranking (Metal / AMX / SIMD)",
-        "BM25 full-text search",
-        "Incremental codebase and Markdown graph indexer (lattice index)",
-        "Copy-on-Write in-memory database fork, diff, and ACID merge",
-        "Durable streams and graph changefeeds",
-        "ACID transactions with write-ahead logging",
-        "C, Python, TypeScript, Go, Java, Swift, and WebAssembly bindings"
+        "Zero-dependency XChaCha20-Poly1305 AEAD encrypted-at-rest single-file vaults",
+        "Built-in on-device GGUF BERT embeddings and cross-encoder reranking (Metal GPU, Apple AMX, SIMD)",
+        "Two-tier VSQ8 + exact f32 HNSW vector search with pre-filtered predicate pushdown",
+        "Positional BM25 and typo-tolerant fuzzy full-text search",
+        "Cypher query language with temporal AS OF time-travel and sub-10ms CSR Leiden/PageRank analytics",
+        "Copy-on-Write microsecond in-memory database fork, structural diff, and ACID merge",
+        "Swift 6 XCFramework, Maven Central Java JAR, TypeScript, Rust, Python, Go, and 1.9 MB Browser WebAssembly SDKs"
       ],
       "author": { "@id": "https://latticedb.org/#author" },
       "sameAs": [
@@ -81,925 +83,3237 @@
       "@id": "https://latticedb.org/#website",
       "url": "https://latticedb.org/",
       "name": "LatticeDB",
-      "description": "Embedded property-graph database with native vector and full-text indexing.",
+      "description": "Encrypted single-file property-graph, HNSW vector, and BM25 database with built-in on-device embeddings.",
       "publisher": { "@id": "https://latticedb.org/#author" }
     }
   ]
 }
 </script>
+
 <style>
-*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+:root {
+  --bg: #f6f8fb;
+  --bg-elevated: #ffffff;
+  --bg-muted: #eef2f7;
+  --stage-outer: #111622;
+  --stage-inner: #0b0f17;
+  --stage-card: #131a27;
+  --stage-line: rgba(255, 255, 255, 0.085);
+  --ink: #0d131f;
+  --ink-secondary: #3f4a5c;
+  --ink-muted: #687588;
+  --line: rgba(13, 19, 31, 0.08);
+  --line-strong: rgba(13, 19, 31, 0.14);
+  --accent: #2258d8;
+  --accent-strong: #1944b0;
+  --accent-soft: rgba(34, 88, 216, 0.085);
+  --accent-ring: rgba(34, 88, 216, 0.22);
+  --emerald: #0f8a5f;
+  --emerald-soft: rgba(15, 138, 95, 0.11);
+  --amber: #b86b11;
+  --sans: "Plus Jakarta Sans", "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --shadow-ambient: 0 24px 60px -18px rgba(13, 27, 58, 0.09), 0 4px 16px -4px rgba(13, 27, 58, 0.04);
+  --shadow-stage: 0 36px 90px -24px rgba(9, 18, 40, 0.38), 0 12px 28px -10px rgba(9, 18, 40, 0.22);
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html {
+  scroll-behavior: smooth;
+}
 
 body {
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
-  color: #1a1a1a;
-  background: #fff;
+  font-family: var(--sans);
+  background-color: var(--bg);
+  background-image:
+    radial-gradient(ellipse 80% 50% at 15% -5%, rgba(34, 88, 216, 0.075), transparent 65%),
+    radial-gradient(ellipse 60% 40% at 88% 8%, rgba(15, 138, 95, 0.05), transparent 60%);
+  color: var(--ink);
   line-height: 1.6;
   -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  overflow-x: hidden;
 }
 
-a { color: #4a90d9; text-decoration: none; }
-a:hover { text-decoration: underline; }
+/* Fixed GPU-safe subtle film grain */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  pointer-events: none;
+  opacity: 0.022;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+}
 
-.container { max-width: 960px; margin: 0 auto; padding: 0 24px; }
-
-/* Nav */
-nav {
-  border-bottom: 1px solid #e8e8e8;
-  padding: 16px 0;
-}
-nav .container {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-.logo {
-  font-size: 20px;
-  font-weight: 700;
-  color: #1a1a1a;
-  letter-spacing: -0.5px;
-}
-.logo span { color: #4a90d9; }
-nav .links { display: flex; align-items: center; gap: 20px; }
-nav .links a { color: #555; font-size: 15px; }
-nav .links a:hover { color: #4a90d9; }
-nav .links a.nav-cta {
-  background: #eef5fd;
-  color: #286bb8;
-  border: 1px solid #cfe2f8;
-  padding: 5px 13px;
-  border-radius: 999px;
-  font-size: 13.5px;
+.skip-link {
+  position: absolute;
+  top: -60px;
+  left: 16px;
+  z-index: 100;
+  background: var(--ink);
+  color: #fff;
+  padding: 10px 16px;
+  border-radius: 10px;
+  font-size: 13px;
   font-weight: 600;
+  text-decoration: none;
+  transition: transform 0.25s var(--ease-spring);
 }
-nav .links a.nav-cta:hover {
-  background: #dfeeff;
-  border-color: #4a90d9;
-  color: #1e5799;
+.skip-link:focus {
+  transform: translateY(76px);
+}
+
+a {
+  color: var(--accent);
   text-decoration: none;
 }
 
-/* Hero */
+.shell {
+  width: 100%;
+  max-width: 1340px;
+  margin: 0 auto;
+  padding: 0 28px;
+}
+
+.num {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+/* Floating Fluid Island Navigation */
+.nav-wrap {
+  position: sticky;
+  top: 16px;
+  z-index: 30;
+  padding: 0 20px;
+  pointer-events: none;
+}
+
+.nav-island {
+  pointer-events: auto;
+  max-width: 1180px;
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 9px 11px 9px 20px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.82);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid rgba(13, 19, 31, 0.085);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 12px 32px -12px rgba(13, 27, 58, 0.11);
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 17px;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  color: var(--ink);
+}
+.brand-glyph {
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+  background: var(--ink);
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.brand span {
+  color: var(--accent);
+}
+
+.nav-links {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+}
+.nav-links a {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  transition: color 0.25s var(--ease-spring);
+}
+.nav-links a:hover {
+  color: var(--ink);
+}
+
+.nav-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.nav-gh {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  padding: 7px 13px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.65);
+  transition: transform 0.25s var(--ease-spring), border-color 0.25s var(--ease-spring), color 0.25s var(--ease-spring);
+}
+.nav-gh:hover {
+  color: var(--ink);
+  border-color: var(--line-strong);
+  transform: translateY(-1px);
+}
+
+/* Button-in-Button CTA Architecture */
+.btn-island {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  background: var(--ink);
+  color: #fff !important;
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  padding: 7px 7px 7px 18px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 10px 24px -10px rgba(13, 19, 31, 0.45);
+  transition: transform 0.3s var(--ease-spring), background-color 0.3s var(--ease-spring);
+}
+.btn-island:hover {
+  background: var(--accent);
+  transform: translateY(-1px);
+}
+.btn-island:active {
+  transform: scale(0.98);
+}
+.btn-island .btn-cap {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 0.3s var(--ease-spring), background-color 0.3s var(--ease-spring);
+}
+.btn-island:hover .btn-cap {
+  transform: translate(2px, -1px) scale(1.05);
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.btn-island-lg {
+  font-size: 14.5px;
+  padding: 9px 9px 9px 22px;
+}
+.btn-island-lg .btn-cap {
+  width: 34px;
+  height: 34px;
+}
+
+.btn-secondary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--ink);
+  padding: 12px 20px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.85);
+  border: 1px solid var(--line-strong);
+  transition: transform 0.28s var(--ease-spring), border-color 0.28s var(--ease-spring), background-color 0.28s var(--ease-spring);
+  cursor: pointer;
+}
+.btn-secondary:hover {
+  background: #fff;
+  border-color: var(--accent);
+  color: var(--accent);
+  transform: translateY(-1px);
+}
+.btn-secondary:active {
+  transform: scale(0.98);
+}
+
+/* Double-Bezel (Doppelrand) Machined Surfaces */
+.bezel {
+  padding: 6px;
+  border-radius: 28px;
+  background: rgba(13, 19, 31, 0.035);
+  border: 1px solid rgba(13, 19, 31, 0.075);
+  box-shadow: var(--shadow-ambient);
+  transition: transform 0.4s var(--ease-spring), border-color 0.4s var(--ease-spring);
+}
+.bezel-core {
+  height: 100%;
+  border-radius: 22px;
+  background: var(--bg-elevated);
+  border: 1px solid rgba(13, 19, 31, 0.05);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  padding: 28px;
+  position: relative;
+  overflow: hidden;
+}
+
+.bezel-dark {
+  padding: 7px;
+  border-radius: 30px;
+  background: linear-gradient(180deg, rgba(25, 34, 52, 0.96), rgba(12, 16, 25, 0.98));
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow: var(--shadow-stage);
+}
+.bezel-dark-core {
+  border-radius: 23px;
+  background: var(--stage-inner);
+  border: 1px solid rgba(255, 255, 255, 0.075);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+  color: #e6ecf5;
+}
+
+.eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  border: 1px solid rgba(34, 88, 216, 0.18);
+  color: var(--accent-strong);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.eyebrow-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px rgba(34, 88, 216, 0.18);
+}
+
+/* =========================================================
+   HERO — ASYMMETRIC EDITORIAL SPLIT + AUTO-PLAYING REEL
+   ========================================================= */
 .hero {
-  padding: 80px 0 60px;
-  text-align: center;
+  min-height: calc(100dvh - 76px);
+  display: flex;
+  align-items: center;
+  padding: 48px 0 84px;
 }
-.hero h1 {
-  font-size: 40px;
+
+.hero-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.02fr) minmax(0, 1.08fr);
+  gap: 44px;
+  align-items: center;
+}
+
+.hero-title {
+  margin-top: 18px;
+  font-size: clamp(2.35rem, 4.1vw, 3.65rem);
+  font-weight: 800;
+  line-height: 1.06;
+  letter-spacing: -0.038em;
+  color: var(--ink);
+  text-wrap: balance;
+}
+.hero-title em {
+  font-style: normal;
+  color: var(--accent);
+}
+
+.hero-lead {
+  margin-top: 20px;
+  font-size: 17.5px;
+  line-height: 1.62;
+  color: var(--ink-secondary);
+  max-width: 58ch;
+  text-wrap: pretty;
+}
+.hero-lead strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+/* 4 Pillar Mini-Signals Above the Fold */
+.hero-signals {
+  margin-top: 24px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.signal-chip {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 11px 13px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.78);
+  border: 1px solid var(--line);
+}
+.signal-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+.signal-chip h3 {
+  font-size: 13px;
   font-weight: 700;
-  line-height: 1.2;
-  letter-spacing: -1px;
-  max-width: 640px;
-  margin: 0 auto 16px;
+  color: var(--ink);
+  letter-spacing: -0.01em;
+  line-height: 1.25;
 }
-.hero .subhead {
-  font-size: 18px;
-  color: #555;
-  max-width: 560px;
-  margin: 0 auto 8px;
+.signal-chip p {
+  font-size: 12px;
+  color: var(--ink-muted);
+  line-height: 1.35;
+  margin-top: 2px;
 }
-.hero .positioning {
-  font-size: 16px;
-  color: #888;
-  margin-bottom: 40px;
-  font-style: italic;
+
+/* Multi-SDK Install Dock */
+.install-dock {
+  margin-top: 24px;
+  padding: 5px;
+  border-radius: 20px;
+  background: rgba(13, 19, 31, 0.04);
+  border: 1px solid var(--line);
 }
 .install-tabs {
   display: flex;
-  justify-content: center;
-  gap: 8px;
-  margin-bottom: 12px;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 3px 4px 7px;
 }
 .install-tabs button {
-  background: none;
-  border: 1px solid #ddd;
-  padding: 6px 16px;
-  border-radius: 6px;
-  font-size: 14px;
+  background: transparent;
+  border: 1px solid transparent;
+  padding: 5px 11px;
+  border-radius: 999px;
+  font-family: var(--sans);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-muted);
   cursor: pointer;
-  color: #555;
-  font-family: inherit;
+  transition: all 0.22s var(--ease-spring);
+}
+.install-tabs button:hover {
+  color: var(--ink);
 }
 .install-tabs button.active {
-  background: #4a90d9;
-  color: #fff;
-  border-color: #4a90d9;
+  background: #fff;
+  color: var(--ink);
+  border-color: var(--line);
+  box-shadow: 0 2px 6px rgba(13, 19, 31, 0.06);
+}
+
+.install-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  background: var(--stage-inner);
+  color: #e6edf7;
+  padding: 12px 14px 12px 16px;
+  border-radius: 14px;
+  font-family: var(--mono);
+  font-size: 12.5px;
 }
 .install-cmd {
-  background: #f5f5f5;
-  border-radius: 8px;
-  padding: 16px 24px;
-  max-width: 600px;
-  margin: 0 auto;
-  font-family: "SF Mono", "Fira Code", "Fira Mono", Menlo, Consolas, monospace;
-  font-size: 14px;
-  text-align: left;
   overflow-x: auto;
+  white-space: nowrap;
+  scrollbar-width: none;
 }
-.install-cmd code { display: none; }
-.install-cmd code.active { display: block; }
+.install-cmd::-webkit-scrollbar { display: none; }
+.install-cmd code {
+  display: none;
+  color: #e6edf7;
+}
+.install-cmd code.active {
+  display: inline;
+}
+.copy-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: rgba(255, 255, 255, 0.09);
+  color: #cbd6e6;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 9px;
+  padding: 6px 10px;
+  font-family: var(--sans);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.22s var(--ease-spring);
+}
+.copy-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+  color: #fff;
+}
+.copy-btn:active {
+  transform: scale(0.96);
+}
 
-/* Code example */
-.code-example {
-  padding: 0 0 60px;
+.hero-ctas {
+  margin-top: 22px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
 }
-.code-example h2 {
-  text-align: center;
-  font-size: 24px;
-  margin-bottom: 8px;
-}
-.code-example .caption {
-  text-align: center;
-  color: #888;
-  font-size: 15px;
-  margin-bottom: 24px;
-}
-pre {
-  background: #1e1e1e;
-  color: #d4d4d4;
-  border-radius: 8px;
-  padding: 24px;
-  overflow-x: auto;
-  font-family: "SF Mono", "Fira Code", "Fira Mono", Menlo, Consolas, monospace;
-  font-size: 14px;
-  line-height: 1.5;
-}
-pre .kw { color: #569cd6; }
-pre .fn { color: #dcdcaa; }
-pre .str { color: #ce9178; }
-pre .op { color: #d4d4d4; }
-pre .cm { color: #6a9955; }
-pre .var { color: #9cdcfe; }
 
-/* Stats */
-.stats {
-  padding: 60px 0;
-  background: #f9f9f9;
+/* =========================================================
+   CINEMATIC PRODUCT REEL ("ENGINE THEATRE")
+   ========================================================= */
+.reel-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 16px;
+  background: rgba(255, 255, 255, 0.025);
+  border-bottom: 1px solid var(--stage-line);
 }
-.stats h2 {
-  text-align: center;
-  font-size: 24px;
-  margin-bottom: 32px;
+
+.reel-status {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #9fb0c7;
 }
-.stats-grid {
+.reel-rec {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #18b981;
+  box-shadow: 0 0 0 3px rgba(24, 185, 129, 0.2);
+  animation: pulseDot 2.2s var(--ease-spring) infinite;
+}
+@keyframes pulseDot {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50% { transform: scale(1.22); opacity: 0.72; }
+}
+
+.reel-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.reel-play-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #dce6f5;
+  font-family: var(--sans);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.22s var(--ease-spring);
+}
+.reel-play-btn:hover {
+  background: rgba(255, 255, 255, 0.13);
+}
+
+/* 4 Chapter Timeline Pills with Animated Fill */
+.reel-chapters {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 24px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  padding: 10px 14px;
+  background: rgba(255, 255, 255, 0.015);
+  border-bottom: 1px solid var(--stage-line);
 }
-.stat-card {
-  text-align: center;
-  padding: 24px 16px;
-  background: #fff;
-  border-radius: 8px;
-  border: 1px solid #e8e8e8;
+.reel-chap {
+  position: relative;
+  text-align: left;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 10px;
+  padding: 8px 10px 11px;
+  color: #8b9bb3;
+  cursor: pointer;
+  overflow: hidden;
+  transition: border-color 0.25s var(--ease-spring), color 0.25s var(--ease-spring), background-color 0.25s var(--ease-spring);
 }
-.stat-number {
-  font-size: 32px;
-  font-weight: 700;
-  color: #4a90d9;
-  line-height: 1.2;
+.reel-chap:hover {
+  color: #d6e2f3;
+  border-color: rgba(255, 255, 255, 0.16);
 }
-.stat-unit {
-  font-size: 16px;
-  font-weight: 400;
-  color: #888;
+.reel-chap.active {
+  color: #ffffff;
+  background: rgba(56, 118, 246, 0.13);
+  border-color: rgba(82, 142, 255, 0.42);
 }
-.stat-label {
-  font-size: 14px;
-  color: #555;
-  margin-top: 8px;
+.reel-chap-num {
+  display: block;
+  font-family: var(--mono);
+  font-size: 10px;
+  color: #6f829e;
 }
-.stats-note {
-  margin-top: 20px;
-  text-align: center;
-  color: #666;
-  font-size: 14px;
+.reel-chap.active .reel-chap-num {
+  color: #7cb0ff;
+}
+.reel-chap-label {
+  display: block;
+  font-size: 11.5px;
+  font-weight: 600;
+  margin-top: 1px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.reel-chap-bar {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 2.5px;
+  width: 100%;
+  background: #4d8dff;
+  transform-origin: left center;
+  transform: scaleX(0);
 }
 
-/* Comparison */
-.comparison {
-  padding: 60px 0;
+/* Visual Canvas Stage */
+.reel-viewport {
+  position: relative;
+  height: 310px;
+  background:
+    radial-gradient(circle at 50% 42%, rgba(34, 88, 216, 0.16), transparent 68%),
+    #090d14;
 }
-.comparison h2 {
-  text-align: center;
-  font-size: 24px;
-  margin-bottom: 32px;
+#reelCanvas {
+  width: 100%;
+  height: 100%;
+  display: block;
 }
-.comparison h3 {
-  font-size: 18px;
+
+.reel-hud {
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  top: 14px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  pointer-events: none;
+}
+.reel-caption-box {
+  background: rgba(11, 15, 23, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  border-radius: 12px;
+  padding: 9px 13px;
+  max-width: 66%;
+}
+.reel-scene-tag {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #7cb0ff;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+.reel-scene-headline {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #f3f7fc;
+  margin-top: 2px;
+  line-height: 1.3;
+}
+.reel-metric-pill {
+  background: rgba(15, 138, 95, 0.18);
+  border: 1px solid rgba(36, 201, 143, 0.35);
+  color: #6df0be;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 6px 11px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+/* Synchronized Bottom Code + Telemetry Strip */
+.reel-bottom {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.85fr);
+  border-top: 1px solid var(--stage-line);
+  background: #0d121c;
+}
+.reel-code {
+  padding: 14px 16px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: #c8d5e8;
+  border-right: 1px solid var(--stage-line);
+  overflow-x: auto;
+  white-space: pre;
+}
+.reel-telemetry {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+}
+.tele-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+}
+.tele-key {
+  color: #7d8ea7;
+}
+.tele-val {
+  font-family: var(--mono);
+  font-weight: 600;
+  color: #eef4fc;
+}
+
+/* =========================================================
+   SECTION HEADERS & REVEAL CHOREOGRAPHY
+   ========================================================= */
+.section {
+  padding: 108px 0;
+}
+.section-header {
+  max-width: 760px;
+  margin-bottom: 48px;
+}
+.section-title {
+  margin-top: 14px;
+  font-size: clamp(1.9rem, 3vw, 2.75rem);
+  font-weight: 800;
+  line-height: 1.12;
+  letter-spacing: -0.032em;
+  color: var(--ink);
+  text-wrap: balance;
+}
+.section-sub {
+  margin-top: 14px;
+  font-size: 16.5px;
+  color: var(--ink-secondary);
+  max-width: 62ch;
+}
+
+.reveal {
+  opacity: 0;
+  transform: translateY(22px);
+  transition: opacity 0.7s var(--ease-spring), transform 0.7s var(--ease-spring);
+}
+.reveal.is-visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+/* =========================================================
+   ASYMMETRIC BENTO 2.0 — THE 4 BIG PILLARS
+   ========================================================= */
+.bento-grid {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 22px;
+}
+.bento-7 { grid-column: span 7; }
+.bento-5 { grid-column: span 5; }
+
+.pillar-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--accent);
+}
+.pillar-title {
+  margin-top: 10px;
+  font-size: 22px;
+  font-weight: 800;
+  letter-spacing: -0.025em;
+  color: var(--ink);
+  line-height: 1.22;
+}
+.pillar-copy {
+  margin-top: 10px;
+  font-size: 14.5px;
+  color: var(--ink-secondary);
+  line-height: 1.6;
+}
+
+/* Pillar 1: Interactive Disk Byte Encryption Toggle */
+.vault-widget {
+  margin-top: 20px;
+  border-radius: 16px;
+  background: var(--stage-inner);
+  border: 1px solid rgba(13, 19, 31, 0.14);
+  padding: 16px;
+  color: #dce6f4;
+}
+.vault-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--stage-line);
+}
+.vault-switch {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+}
+.vault-switch button {
+  background: transparent;
+  border: none;
+  color: #93a4bd;
+  font-family: var(--sans);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 12px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: all 0.22s var(--ease-spring);
+}
+.vault-switch button.active {
+  background: var(--accent);
+  color: #fff;
+}
+.vault-badge {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: #6df0be;
+}
+.vault-hex {
+  margin-top: 12px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.65;
+  color: #9fb2cc;
+  overflow-x: auto;
+  white-space: pre;
+}
+.vault-hex .leak {
+  color: #fda4af;
+  background: rgba(244, 63, 94, 0.16);
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+.vault-hex .aead {
+  color: #6df0be;
+}
+.vault-facts {
+  margin-top: 14px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.micro-tag {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 4px 9px;
+  border-radius: 7px;
+  background: var(--bg-muted);
+  color: var(--ink-secondary);
+  border: 1px solid var(--line);
+}
+
+/* Pillar 2: On-Device Embedding Pipeline */
+.embed-stage {
+  margin-top: 18px;
+  border-radius: 16px;
+  background: var(--bg-muted);
+  border: 1px solid var(--line);
+  padding: 16px;
+}
+.embed-flow {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.embed-step {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  padding: 10px 13px;
+  font-size: 12.5px;
+}
+.embed-step code {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--ink);
+}
+.embed-hw {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--emerald);
+  background: var(--emerald-soft);
+  padding: 3px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+/* Pillar 3: Search Speed & Recall Bars */
+.recall-bars {
+  margin-top: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.bar-group-label {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+  margin-bottom: 5px;
+}
+.bar-track {
+  height: 10px;
+  border-radius: 999px;
+  background: var(--bg-muted);
+  overflow: hidden;
+}
+.bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+}
+.bar-fill-muted {
+  background: #9aa7b8;
+}
+
+/* Pillar 4: 7 Native SDKs Grid */
+.sdk-pills-grid {
+  margin-top: 20px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.sdk-tile {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 13px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  transition: transform 0.25s var(--ease-spring), border-color 0.25s var(--ease-spring), background-color 0.25s var(--ease-spring);
+  cursor: pointer;
+}
+.sdk-tile:hover {
+  background: #fff;
+  border-color: var(--accent);
+  transform: translateY(-2px);
+}
+.sdk-name {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.sdk-coord {
+  display: block;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-muted);
+  margin-top: 2px;
+}
+.sdk-channel {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--accent-strong);
+  background: var(--accent-soft);
+  padding: 3px 8px;
+  border-radius: 6px;
+  white-space: nowrap;
+}
+
+/* =========================================================
+   WHAT WILL YOU BUILD? — INTERACTIVE USE-CASE STUDIO
+   ========================================================= */
+.usecase-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 0.88fr) minmax(0, 1.12fr);
+  gap: 26px;
+  align-items: stretch;
+}
+.usecase-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.usecase-btn {
+  text-align: left;
+  padding: 18px 20px;
+  border-radius: 18px;
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid var(--line);
+  cursor: pointer;
+  transition: all 0.28s var(--ease-spring);
+}
+.usecase-btn:hover {
+  background: #fff;
+  border-color: var(--line-strong);
+  transform: translateX(3px);
+}
+.usecase-btn.active {
+  background: #fff;
+  border-color: var(--accent);
+  box-shadow: 0 14px 34px -16px rgba(34, 88, 216, 0.22);
+}
+.uc-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.uc-title {
+  font-size: 15.5px;
+  font-weight: 700;
+  color: var(--ink);
+  letter-spacing: -0.015em;
+}
+.uc-stack {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--accent-soft);
+  padding: 3px 8px;
+  border-radius: 999px;
+}
+.uc-desc {
+  margin-top: 6px;
+  font-size: 13.5px;
+  color: var(--ink-muted);
+  line-height: 1.48;
+}
+
+.blueprint-pane {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  height: 100%;
+}
+.bp-header {
+  padding: 24px 26px 20px;
+  border-bottom: 1px solid var(--stage-line);
+}
+.bp-replaces {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.1);
+  border: 1px solid rgba(251, 191, 36, 0.24);
+  padding: 4px 10px;
+  border-radius: 999px;
+}
+.bp-title {
+  margin-top: 12px;
+  font-size: 22px;
+  font-weight: 800;
+  color: #f8fafc;
+  letter-spacing: -0.02em;
+}
+.bp-summary {
+  margin-top: 8px;
+  font-size: 14px;
+  color: #aab8cc;
+  line-height: 1.6;
+}
+.bp-metrics {
+  margin-top: 16px;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.bp-stat {
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid var(--stage-line);
+  border-radius: 12px;
+  padding: 10px 12px;
+}
+.bp-stat-val {
+  font-family: var(--mono);
+  font-size: 15px;
+  font-weight: 700;
+  color: #7cb0ff;
+}
+.bp-stat-lbl {
+  font-size: 11.5px;
+  color: #8798b0;
+  margin-top: 2px;
+}
+.bp-code-wrap {
+  padding: 20px 26px 24px;
+  background: #080c13;
+  flex: 1;
+  overflow-x: auto;
+}
+.bp-code-wrap pre {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.62;
+  color: #d6e1f0;
+  white-space: pre;
+}
+
+/* =========================================================
+   7-LANGUAGE INTERACTIVE CODE WORKBENCH
+   ========================================================= */
+.workbench-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--stage-line);
+  background: rgba(255, 255, 255, 0.02);
+}
+.wb-tab {
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: #96a7bf;
+  padding: 7px 14px;
+  border-radius: 999px;
+  font-family: var(--sans);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.22s var(--ease-spring);
+}
+.wb-tab:hover {
+  color: #fff;
+  border-color: rgba(255, 255, 255, 0.2);
+}
+.wb-tab.active {
+  background: var(--accent);
+  border-color: #4d8dff;
+  color: #fff;
+}
+.wb-panel {
+  display: none;
+  grid-template-columns: minmax(0, 0.72fr) minmax(0, 1.28fr);
+}
+.wb-panel.active {
+  display: grid;
+}
+.wb-meta {
+  padding: 28px;
+  border-right: 1px solid var(--stage-line);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 20px;
+}
+.wb-meta h3 {
+  font-size: 20px;
+  font-weight: 800;
+  color: #f8fafc;
+  letter-spacing: -0.02em;
+}
+.wb-meta p {
+  margin-top: 8px;
+  font-size: 14px;
+  color: #9fb0c7;
+  line-height: 1.6;
+}
+.wb-install-box {
+  margin-top: 16px;
+  padding: 11px 14px;
+  border-radius: 11px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--stage-line);
+  font-family: var(--mono);
+  font-size: 12px;
+  color: #7cb0ff;
+  overflow-x: auto;
+  white-space: nowrap;
+}
+.wb-bullets {
+  list-style: none;
+  margin-top: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.wb-bullets li {
+  font-size: 13px;
+  color: #c5d2e3;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.wb-bullets li::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #4d8dff;
+  flex-shrink: 0;
+}
+.wb-code {
+  padding: 26px 28px;
+  background: #080c13;
+  overflow-x: auto;
+}
+.wb-code pre {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.62;
+  color: #d7e2f1;
+}
+
+.kw { color: #79b8ff; }
+.fn { color: #e5c07b; }
+.str { color: #85e89d; }
+.cm { color: #697a94; }
+.num-lit { color: #f8b26a; }
+
+/* =========================================================
+   BENCHMARKS & COMPETITIVE MATRIX
+   ========================================================= */
+.stats-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px;
+  margin-bottom: 36px;
+}
+.stat-box {
+  padding: 22px 24px;
+  border-radius: 20px;
+  background: #fff;
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-ambient);
+}
+.stat-val {
+  font-family: var(--mono);
+  font-size: 30px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  color: var(--ink);
+  line-height: 1.1;
+}
+.stat-val span {
+  font-size: 16px;
+  color: var(--accent);
+  font-weight: 600;
+}
+.stat-caption {
+  margin-top: 8px;
+  font-size: 13.5px;
+  color: var(--ink-secondary);
+  font-weight: 500;
+}
+
+.table-card {
+  margin-top: 24px;
+}
+.table-card h3 {
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--ink);
   margin-bottom: 16px;
-  color: #333;
+  letter-spacing: -0.015em;
 }
-.table-wrapper {
-  margin-bottom: 32px;
+.table-scroll {
   overflow-x: auto;
 }
 table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 14px;
+  font-size: 13.5px;
 }
 th {
   text-align: left;
-  padding: 10px 12px;
-  border-bottom: 2px solid #ddd;
-  font-weight: 600;
-  color: #333;
+  padding: 12px 14px;
+  border-bottom: 1.5px solid var(--line-strong);
+  font-weight: 700;
+  color: var(--ink);
+  white-space: nowrap;
 }
 td {
-  padding: 10px 12px;
-  border-bottom: 1px solid #eee;
-  color: #555;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--line);
+  color: var(--ink-secondary);
 }
 tr.highlight td {
+  background: rgba(34, 88, 216, 0.055);
+  color: var(--ink);
   font-weight: 600;
-  color: #1a1a1a;
-  background: #f0f6ff;
-}
-
-/* Features */
-.features {
-  padding: 60px 0;
-  background: #f9f9f9;
-}
-.features h2 {
-  text-align: center;
-  font-size: 24px;
-  margin-bottom: 32px;
-}
-.features-grid {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 24px;
-}
-.feature-card {
-  background: #fff;
-  border-radius: 8px;
-  border: 1px solid #e8e8e8;
-  padding: 24px;
-}
-.feature-card h3 {
-  font-size: 18px;
-  margin-bottom: 12px;
-  color: #1a1a1a;
-}
-.feature-card ul {
-  list-style: none;
-  padding: 0;
-}
-.feature-card li {
-  font-size: 14px;
-  color: #555;
-  padding: 4px 0;
-}
-.feature-card li::before {
-  content: "\2022";
-  color: #4a90d9;
-  font-weight: bold;
-  margin-right: 8px;
-}
-
-/* Release notes */
-.release-notes {
-  padding: 60px 0;
-}
-.release-notes h2 {
-  text-align: center;
-  font-size: 24px;
-  margin-bottom: 8px;
-}
-.release-notes .caption {
-  text-align: center;
-  color: #666;
-  font-size: 15px;
-  max-width: 720px;
-  margin: 0 auto 28px;
-}
-.release-grid {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 24px;
-}
-.release-card {
-  background: #fff;
-  border-radius: 8px;
-  border: 1px solid #e8e8e8;
-  padding: 24px;
-}
-.release-card h3 {
-  font-size: 18px;
-  margin-bottom: 12px;
-  color: #1a1a1a;
-}
-.release-card ul {
-  list-style: none;
-  padding: 0;
-}
-.release-card li {
-  font-size: 14px;
-  color: #555;
-  padding: 4px 0;
-}
-.release-card li::before {
-  content: "\2022";
-  color: #4a90d9;
-  font-weight: bold;
-  margin-right: 8px;
-}
-.release-meta {
-  margin-top: 20px;
-  text-align: center;
-  font-size: 14px;
-}
-
-/* Example graph */
-.example-graph {
-  padding: 60px 0;
-  background: #f9f9f9;
-}
-.example-graph h2 {
-  text-align: center;
-  font-size: 24px;
-  margin-bottom: 8px;
-}
-.example-graph .caption {
-  text-align: center;
-  color: #666;
-  font-size: 15px;
-  max-width: 760px;
-  margin: 0 auto 28px;
-}
-.example-layout {
-  display: flex;
-  flex-direction: column;
-  gap: 20px;
-}
-.example-code {
-  background: #fff;
-  border-radius: 8px;
-  border: 1px solid #e8e8e8;
-  padding: 20px;
-}
-.example-code h3 {
-  font-size: 18px;
-  margin-bottom: 10px;
-  color: #1a1a1a;
-}
-.example-code p {
-  font-size: 14px;
-  color: #555;
-  margin-bottom: 10px;
-}
-.example-code pre {
-  margin-top: 8px;
-  font-size: 13px;
-}
-.graph-showcase {
-  background: #fff;
-  border-radius: 8px;
-  border: 1px solid #e8e8e8;
-  padding: 20px;
-  margin: 0;
-}
-.graph-showcase img {
-  width: 100%;
-  height: auto;
-  display: block;
-  border-radius: 8px;
-  border: 1px solid #dce7f3;
-  background: #f4f8fd;
-}
-.graph-showcase figcaption {
-  margin-top: 10px;
-  font-size: 13px;
-  color: #5b6f84;
-  text-align: center;
-}
-
-/* Quick start */
-.quickstart {
-  padding: 60px 0;
-}
-.quickstart h2 {
-  text-align: center;
-  font-size: 24px;
-  margin-bottom: 32px;
-}
-.quickstart h3 {
-  font-size: 18px;
-  margin-bottom: 12px;
-  color: #333;
-}
-.quickstart-block {
-  margin-bottom: 32px;
-}
-.quickstart pre {
-  margin-top: 12px;
-}
-
-/* Footer */
-footer {
-  border-top: 1px solid #e8e8e8;
-  padding: 32px 0;
-  text-align: center;
-  color: #888;
-  font-size: 14px;
-}
-footer a { color: #4a90d9; }
-footer .footer-links {
-  display: flex;
-  justify-content: center;
-  gap: 24px;
-  margin-bottom: 12px;
-}
-
-.note-inline { color: #999; font-size: 13px; }
-.compare-note {
-  margin-top: 20px;
-  color: #666;
-  font-size: 15px;
-  max-width: 62ch;
 }
 .compare-links {
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
-  margin-top: 16px;
+  margin-top: 20px;
 }
 .compare-links a {
-  border: 1px solid #e8e8e8;
-  border-radius: 6px;
   padding: 8px 14px;
-  font-size: 14px;
-  color: #1a1a1a;
+  border-radius: 999px;
+  background: #fff;
+  border: 1px solid var(--line-strong);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+  transition: all 0.22s var(--ease-spring);
 }
-.compare-links a:hover { border-color: #4a90d9; color: #4a90d9; text-decoration: none; }
+.compare-links a:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  transform: translateY(-1px);
+}
 
-/* Responsive */
-@media (max-width: 768px) {
-  .hero { padding: 48px 0 40px; }
-  .hero h1 { font-size: 28px; }
-  .hero .subhead { font-size: 16px; }
-  .stats-grid { grid-template-columns: repeat(2, 1fr); }
-  .features-grid { grid-template-columns: 1fr; }
-  .release-grid { grid-template-columns: 1fr; }
-  .stat-number { font-size: 24px; }
-  pre { font-size: 13px; padding: 16px; }
+/* =========================================================
+   RELEASE NOTES & AGENT-NATIVE BANNER
+   ========================================================= */
+.release-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
+  gap: 28px;
+  align-items: start;
 }
-@media (max-width: 480px) {
-  .stats-grid { grid-template-columns: 1fr; }
-  .install-tabs { flex-wrap: wrap; }
+.release-header-block h2 {
+  margin-top: 14px;
+  font-size: clamp(1.75rem, 2.6vw, 2.35rem);
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  color: var(--ink);
+}
+.release-header-block p {
+  margin-top: 12px;
+  font-size: 15px;
+  color: var(--ink-secondary);
+  line-height: 1.62;
+}
+.release-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.release-item {
+  padding: 20px 22px;
+  border-radius: 18px;
+  background: #fff;
+  border: 1px solid var(--line);
+}
+.release-item h3 {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.release-item p {
+  margin-top: 6px;
+  font-size: 13.5px;
+  color: var(--ink-secondary);
+}
+
+footer {
+  padding: 56px 0 48px;
+  border-top: 1px solid var(--line);
+}
+.footer-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 20px;
+}
+.footer-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 22px;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.footer-links a {
+  color: var(--ink-secondary);
+}
+.footer-links a:hover {
+  color: var(--accent);
+}
+.footer-copy {
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+
+/* =========================================================
+   RESPONSIVE COLLAPSE (< 980px and < 768px)
+   ========================================================= */
+@media (max-width: 1024px) {
+  .hero-grid,
+  .usecase-layout,
+  .wb-panel.active,
+  .release-layout {
+    grid-template-columns: 1fr;
+  }
+  .bento-7, .bento-5 {
+    grid-column: span 12;
+  }
+  .wb-meta {
+    border-right: none;
+    border-bottom: 1px solid var(--stage-line);
+  }
+  .stats-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 768px) {
+  .shell {
+    padding: 0 16px;
+  }
+  .nav-links {
+    display: none;
+  }
+  .hero {
+    padding: 28px 0 56px;
+    min-height: auto;
+  }
+  .hero-signals,
+  .sdk-pills-grid,
+  .reel-bottom,
+  .bp-metrics,
+  .stats-strip {
+    grid-template-columns: 1fr;
+  }
+  .reel-chapters {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .reel-code {
+    border-right: none;
+    border-bottom: 1px solid var(--stage-line);
+  }
+  .section {
+    padding: 72px 0;
+  }
 }
 </style>
 </head>
 <body>
 
-<!-- Nav -->
-<nav>
-  <div class="container">
-    <div class="logo">Lattice<span>DB</span></div>
-    <div class="links">
-      <a href="./playground.html" class="nav-cta">Try Live in Browser (WASM)</a>
+<a class="skip-link" href="#main">Skip to content</a>
+
+<!-- Floating Fluid Island Navigation -->
+<div class="nav-wrap">
+  <nav class="nav-island" aria-label="Primary">
+    <a href="#" class="brand">
+      <span class="brand-glyph" aria-hidden="true">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/>
+          <path d="M8.2 7.2L10.8 15.8M15.8 7.2L13.2 15.8M8.5 6h7"/>
+        </svg>
+      </span>
+      Lattice<span>DB</span>
+    </a>
+
+    <div class="nav-links">
+      <a href="#pillars">Why LatticeDB</a>
+      <a href="#use-cases">Use cases</a>
+      <a href="#sdks">7 SDKs</a>
+      <a href="#benchmarks">Benchmarks</a>
       <a href="https://docs.latticedb.org">Docs</a>
-      <a href="https://github.com/jeffhajewski/latticedb">GitHub</a>
-    </div>
-  </div>
-</nav>
-
-<!-- Hero -->
-<section class="hero">
-  <div class="container">
-    <h1>Embedded property-graph database with native vector and full-text indexing.</h1>
-    <p class="subhead">One file. Relationship traversal, vector similarity, BM25 full-text search, durable streams, and ACID transactions in one local engine and one query layer.</p>
-    <p class="positioning">Think SQLite, but for connected data you want to query by relationship, semantics, and text.</p>
-
-    <div class="install-tabs">
-      <button class="active" onclick="showInstall('cli')">CLI</button>
-      <button onclick="showInstall('python')">Python</button>
-      <button onclick="showInstall('npm')">Node.js</button>
-      <button onclick="showInstall('wasm')">Browser / WASM</button>
-      <button onclick="showInstall('java')">Java</button>
-      <button onclick="showInstall('swift')">Swift</button>
-    </div>
-    <div class="install-cmd">
-      <code id="install-cli" class="active">curl -fsSL https://raw.githubusercontent.com/jeffhajewski/latticedb/main/dist/install.sh | bash</code>
-      <code id="install-python">pip install latticedb</code>
-      <code id="install-npm">npm install @hajewski/latticedb</code>
-      <code id="install-wasm">npm install @hajewski/latticedb-wasm</code>
-      <code id="install-java">implementation("org.latticedb:latticedb:0.24.0")</code>
-      <code id="install-swift">.package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.24.0")</code>
-    </div>
-    <div style="margin-top:22px;">
-      <a href="./playground.html" style="display:inline-block;background:#4a90d9;color:#fff;font-weight:600;font-size:15px;padding:11px 24px;border-radius:7px;text-decoration:none;box-shadow:0 2px 8px rgba(74,144,217,0.25);">Try Live in Browser (WASM) &rarr;</a>
-      <div style="margin-top:8px;font-size:13px;color:#777;">1.9 MB WebAssembly + SIMD128 &middot; Zero backend &middot; Hybrid Cypher, Temporal <code>AS OF</code> &amp; CoW Branching</div>
-    </div>
-  </div>
-</section>
-
-<!-- Code example -->
-<section class="code-example">
-  <div class="container">
-    <h2>One query. Three search modes.</h2>
-    <p class="caption">Vector similarity, full-text search, and graph traversal in a single Cypher query.</p>
-    <pre><span class="cm">-- Find chunks similar to a query, traverse to their document, then to the author</span>
-<span class="kw">MATCH</span> (chunk:Chunk)-[:PART_OF]-&gt;(doc:Document)-[:AUTHORED_BY]-&gt;(author:Person)
-<span class="kw">WHERE</span> chunk.embedding <span class="op">&lt;=&gt;</span> <span class="var">$query_vector</span> &lt; <span class="str">0.3</span>
-  <span class="kw">AND</span> doc.content <span class="op">@@</span> <span class="str">"neural networks"</span>
-<span class="kw">RETURN</span> doc.title, chunk.text, author.name
-<span class="kw">ORDER BY</span> chunk.embedding <span class="op">&lt;=&gt;</span> <span class="var">$query_vector</span>
-<span class="kw">LIMIT</span> <span class="str">10</span></pre>
-  </div>
-</section>
-
-<!-- Stats -->
-<section class="stats">
-  <div class="container">
-    <h2>Built for speed</h2>
-    <div class="stats-grid">
-      <div class="stat-card">
-        <div class="stat-number">0.24<span class="stat-unit"> &micro;s</span></div>
-        <div class="stat-label">Property read by node id</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-number">2.09<span class="stat-unit">M/s</span></div>
-        <div class="stat-label">Durable batch node inserts (WAL + fsync)</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-number">338<span class="stat-unit"> &micro;s</span></div>
-        <div class="stat-label">Hybrid BM25 + HNSW + 2-hop @ 100K</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-number">39.8<span class="stat-unit"> &micro;s</span></div>
-        <div class="stat-label">Single-row durable commit, fsynced</div>
-      </div>
-    </div>
-    <p class="stats-note">
-      Medians for 0.21, measured through the public C API on an Apple M5 (<code>2.09M/s</code> with
-      <code>changefeed=off</code>; <code>953K/s</code> with 4 durable CDC events/node).
-      <a href="https://docs.latticedb.org/performance/benchmarks">Method, spreads and full tables</a>.
-    </p>
-  </div>
-</section>
-
-<!-- Competitive Comparison -->
-<section class="comparison">
-  <div class="container">
-    <h2>How LatticeDB stacks up</h2>
-
-    <h3>1. Head-to-head with SQLite &mdash; same machine, same WAL + fsync durability</h3>
-    <div class="table-wrapper">
-      <table>
-        <thead>
-          <tr><th>Workload (Apple M5, 100 MB cache)</th><th>LatticeDB 0.21</th><th>SQLite 3.51</th><th>Result</th></tr>
-        </thead>
-        <tbody>
-          <tr><td>Single-row durable commit (p50)</td><td>39.8 &micro;s</td><td>37.5 &micro;s</td><td>Parity</td></tr>
-          <tr class="highlight"><td>Batch inserts, 1,000/txn (WAL + fsync, no CDC)</td><td>2.09M nodes/s</td><td>1.82M rows/s</td><td>1.15&times; faster (953K/s w/ 4 CDC events/node)</td></tr>
-          <tr><td>Indexed point lookup @ 100K (p50)</td><td>2.5 &micro;s</td><td>2.8 &micro;s</td><td>Parity (0.24 &micro;s direct C API)</td></tr>
-          <tr><td>2-hop count / 2-hop DISTINCT @ 100K (p50)</td><td>9.7 &micro;s / 8.0 &micro;s</td><td>9.3 &micro;s / 18.2 &micro;s</td><td>2.3&times; faster on DISTINCT</td></tr>
-          <tr class="highlight"><td>1..5-hop DISTINCT reachability @ 100K (p50)</td><td>919 &micro;s</td><td>3,168 &micro;s</td><td>3.45&times; faster (O(V+E) BFS vs CTE)</td></tr>
-          <tr><td>BM25 full-text top-10 @ 100K (p50)</td><td>92 &micro;s</td><td>133 &micro;s (FTS5)</td><td>1.45&times; faster</td></tr>
-          <tr class="highlight"><td>128-d Vector top-10 + 1-hop graph @ 100K (p50)</td><td>160 &micro;s</td><td>23,103 &micro;s</td><td>144&times; faster (VSQ8/f32 HNSW vs scan)</td></tr>
-          <tr class="highlight"><td>Hybrid BM25 + Vector + RRF + 2-hop @ 100K (p50)</td><td>338 &micro;s</td><td>25,072 &micro;s</td><td>74&times; faster (12.1 ms w/ Local PPR + prompt)</td></tr>
-        </tbody>
-      </table>
+      <a href="/llms.txt">llms.txt</a>
     </div>
 
-    <h3>2. One portable file instead of four stitched local stores</h3>
-    <div class="table-wrapper">
-      <table>
-        <thead>
-          <tr><th>Capability</th><th>LatticeDB</th><th>SQLite + extensions</th><th>LanceDB / Chroma</th><th>LadybugDB (ex-K&ugrave;zu)</th><th>Neo4j</th></tr>
-        </thead>
-        <tbody>
-          <tr class="highlight"><td>Deployment</td><td>1 embedded file</td><td>1 file + extensions</td><td>Embedded dir / server</td><td>Embedded OLAP dir</td><td>JVM server cluster</td></tr>
-          <tr><td>Property graph &amp; Cypher</td><td>Native OLTP + BFS</td><td>SQL joins / CTEs</td><td>None</td><td>Columnar OLAP</td><td>Full Cypher + APOC</td></tr>
-          <tr><td>ANN vector search</td><td>VSQ8 + exact f32 HNSW</td><td>Brute-force scan</td><td>IVF-PQ / HNSW</td><td>Native HNSW</td><td>Native HNSW</td></tr>
-          <tr><td>BM25 + fuzzy text search</td><td>Native</td><td>FTS5 extension</td><td>Native / sparse</td><td>Native</td><td>Lucene</td></tr>
-          <tr class="highlight"><td>One-call GraphRAG &amp; Local PPR</td><td>Built-in retrieveContext</td><td>DIY app code</td><td>Flat reranking only</td><td>DIY app code</td><td>GDS server plugin</td></tr>
-          <tr class="highlight"><td>CoW fork / diff / ACID merge</td><td>Microsecond in-memory</td><td>File copy only</td><td>Dataset versions</td><td>None</td><td>None</td></tr>
-          <tr><td>Durable streams &amp; CDC</td><td>Native in same WAL</td><td>Triggers / polling</td><td>None</td><td>None</td><td>Enterprise CDC</td></tr>
-          <tr><td>Studio UI, MCP &amp; Prometheus</td><td>Built into CLI binary</td><td>External tools</td><td>External tools</td><td>Separate UI</td><td>Browser / Bloom / Ops</td></tr>
-        </tbody>
-      </table>
+    <div class="nav-actions">
+      <a href="https://github.com/jeffhajewski/latticedb" class="nav-gh">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.4 5.4 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4"/>
+          <path d="M9 18c-4.51 2-5-2-7-2"/>
+        </svg>
+        GitHub
+      </a>
+      <a href="./playground.html" class="btn-island">
+        <span>Try Live in Browser (WASM)</span>
+        <span class="btn-cap" aria-hidden="true">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M7 17L17 7M9 7h8v8"/>
+          </svg>
+        </span>
+      </a>
     </div>
+  </nav>
+</div>
 
-    <p class="compare-note">
-      Every SQLite number above is reproduced from one C benchmark binary
-      (<code>zig build capi-benchmark -- --suite core --suite options --suite sqlite --suite hybrid</code>).
-      SQLite builds unindexed vector blobs faster (<code>1.3 s</code> / <code>126 MB</code> vs
-      <code>43.5 s</code> / <code>324 MB</code> for LatticeDB's HNSW + positional BM25 + CDC @ 100K) and
-      supports multi-process writers/readers; LatticeDB invests at index time for sub-millisecond hybrid
-      retrieval in a single owning process.
-      <a href="https://docs.latticedb.org/performance/competitive-analysis">Full methodology &amp; trade-offs</a>:
-    </p>
-    <div class="compare-links">
-      <a href="https://docs.latticedb.org/comparisons/overview">Landscape overview</a>
-      <a href="https://docs.latticedb.org/comparisons/vs-sqlite">vs SQLite</a>
-      <a href="https://docs.latticedb.org/comparisons/vs-kuzu">vs K&ugrave;zu / LadybugDB</a>
-      <a href="https://docs.latticedb.org/comparisons/vs-neo4j">vs Neo4j</a>
-      <a href="https://docs.latticedb.org/comparisons/vs-vector-databases">vs vector databases</a>
+<main id="main">
+
+  <!-- =========================================================
+       HERO — ABOVE-THE-FOLD SPLIT + LIVE 4-ACT ENGINE FILM
+       ========================================================= -->
+  <section class="hero">
+    <div class="shell hero-grid">
+
+      <!-- Left: High-Conviction Positioning & Instant Install -->
+      <div class="hero-copy">
+        <div class="eyebrow">
+          <span class="eyebrow-dot"></span>
+          <span>Single-File Graph + Vector + BM25 + Encrypted Vault</span>
+        </div>
+
+        <h1 class="hero-title">
+          One encrypted file.<br>
+          <em>Graph, vector, and on-device AI search</em> at microsecond speed.
+        </h1>
+
+        <p class="hero-lead">
+          Replace four stitched data stores with one embedded engine. LatticeDB packs a <strong>Cypher property graph</strong>, <strong>two-tier HNSW vectors</strong>, <strong>BM25 full-text search</strong>, <strong>built-in Metal/SIMD neural embeddings</strong>, and <strong>XChaCha20-Poly1305 on-disk encryption</strong> into a single portable <code>.ltdb</code> file.
+        </p>
+
+        <div class="hero-signals">
+          <div class="signal-chip">
+            <span class="signal-icon" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="11" width="18" height="10" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+              </svg>
+            </span>
+            <div>
+              <h3>On-disk AEAD encryption</h3>
+              <p>XChaCha20-Poly1305 across pages, WAL &amp; backups</p>
+            </div>
+          </div>
+
+          <div class="signal-chip">
+            <span class="signal-icon" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="4" y="4" width="16" height="16" rx="3"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 15h3M1 9h3M1 15h3"/>
+              </svg>
+            </span>
+            <div>
+              <h3>On-device GGUF embeddings</h3>
+              <p>Native Metal, Apple AMX &amp; SIMD — zero API keys</p>
+            </div>
+          </div>
+
+          <div class="signal-chip">
+            <span class="signal-icon" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M13 2L3 14h8l-1 8 10-12h-8l1-8z"/>
+              </svg>
+            </span>
+            <div>
+              <h3 class="num">160 &micro;s search &middot; 91.7% recall</h3>
+              <p class="num">144&times; faster than SQLite scan, 11&times; flat BM25 recall</p>
+            </div>
+          </div>
+
+          <div class="signal-chip">
+            <span class="signal-icon" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/>
+              </svg>
+            </span>
+            <div>
+              <h3>7 native SDKs + 1.9 MB WASM</h3>
+              <p>Swift, Maven, TypeScript, Rust, Python, Go &amp; Web</p>
+            </div>
+          </div>
+        </div>
+
+        <!-- 8-Runtime Copyable Install Switcher -->
+        <div class="install-dock">
+          <div class="install-tabs" role="tablist" aria-label="Install LatticeDB">
+            <button class="active" type="button" onclick="showInstall('swift', this)">Swift</button>
+            <button type="button" onclick="showInstall('java', this)">Maven / Gradle</button>
+            <button type="button" onclick="showInstall('npm', this)">TypeScript</button>
+            <button type="button" onclick="showInstall('rust', this)">Rust</button>
+            <button type="button" onclick="showInstall('python', this)">Python</button>
+            <button type="button" onclick="showInstall('go', this)">Go</button>
+            <button type="button" onclick="showInstall('wasm', this)">Browser WASM</button>
+            <button type="button" onclick="showInstall('cli', this)">CLI / MCP</button>
+          </div>
+          <div class="install-bar">
+            <div class="install-cmd">
+              <code id="install-swift" class="active">.package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.24.0")</code>
+              <code id="install-java">implementation("org.latticedb:latticedb:0.24.0")</code>
+              <code id="install-npm">npm install @hajewski/latticedb</code>
+              <code id="install-rust">cargo add latticedb</code>
+              <code id="install-python">pip install latticedb</code>
+              <code id="install-go">go get github.com/jeffhajewski/latticedb/bindings/go@v0.24.0</code>
+              <code id="install-wasm">npm install @hajewski/latticedb-wasm</code>
+              <code id="install-cli">curl -fsSL https://raw.githubusercontent.com/jeffhajewski/latticedb/main/dist/install.sh | bash</code>
+            </div>
+            <button class="copy-btn" type="button" onclick="copyActiveInstall()" id="copyInstallBtn">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+              </svg>
+              <span id="copyInstallLabel">Copy</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="hero-ctas">
+          <a href="./playground.html" class="btn-island btn-island-lg">
+            <span>Try Live in Browser (WASM)</span>
+            <span class="btn-cap" aria-hidden="true">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M7 17L17 7M9 7h8v8"/>
+              </svg>
+            </span>
+          </a>
+          <a href="#use-cases" class="btn-secondary">
+            <span>See what you can build</span>
+          </a>
+        </div>
+      </div>
+
+      <!-- Right: Auto-Playing Interactive 4-Act Engine Reel ("Product Film") -->
+      <div class="bezel-dark" aria-label="Interactive LatticeDB Engine Demonstration">
+        <div class="bezel-dark-core">
+          <div class="reel-topbar">
+            <div class="reel-status">
+              <span class="reel-rec"></span>
+              <span class="num">ENGINE FILM &middot; 4 SCENES &middot; LIVE 60FPS</span>
+            </div>
+            <div class="reel-controls">
+              <button class="reel-play-btn" type="button" id="reelPlayToggle" onclick="toggleReelPlay()">
+                <span id="reelPlayLabel">Pause</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="reel-chapters" role="tablist" aria-label="Engine film chapters">
+            <button class="reel-chap active" type="button" onclick="selectScene(0)" id="chap-0">
+              <span class="reel-chap-num">01 / VAULT</span>
+              <span class="reel-chap-label">Encrypt + Embed</span>
+              <span class="reel-chap-bar" id="bar-0"></span>
+            </button>
+            <button class="reel-chap" type="button" onclick="selectScene(1)" id="chap-1">
+              <span class="reel-chap-num">02 / SEARCH</span>
+              <span class="reel-chap-label">160&micro;s GraphRAG</span>
+              <span class="reel-chap-bar" id="bar-1"></span>
+            </button>
+            <button class="reel-chap" type="button" onclick="selectScene(2)" id="chap-2">
+              <span class="reel-chap-num">03 / BRANCH</span>
+              <span class="reel-chap-label">CoW Fork + AS OF</span>
+              <span class="reel-chap-bar" id="bar-2"></span>
+            </button>
+            <button class="reel-chap" type="button" onclick="selectScene(3)" id="chap-3">
+              <span class="reel-chap-num">04 / SHIP</span>
+              <span class="reel-chap-label">7 Native SDKs</span>
+              <span class="reel-chap-bar" id="bar-3"></span>
+            </button>
+          </div>
+
+          <div class="reel-viewport">
+            <canvas id="reelCanvas"></canvas>
+            <div class="reel-hud">
+              <div class="reel-caption-box">
+                <div class="reel-scene-tag" id="reelTag">SCENE 01 &middot; ZERO-CLOUD PRIVACY</div>
+                <div class="reel-scene-headline" id="reelHeadline">On-device Metal GGUF embedding straight into an XChaCha20-Poly1305 vault.</div>
+              </div>
+              <div class="reel-metric-pill num" id="reelBadge">0 bytes leave device</div>
+            </div>
+          </div>
+
+          <div class="reel-bottom">
+            <div class="reel-code" id="reelCode"></div>
+            <div class="reel-telemetry" id="reelTelemetry"></div>
+          </div>
+        </div>
+      </div>
+
     </div>
-  </div>
-</section>
+  </section>
 
-<!-- Features -->
-<section class="features">
-  <div class="container">
-    <h2>Everything in one library</h2>
-    <div class="features-grid">
-      <div class="feature-card">
-        <h3>Graph &amp; Temporal Cypher</h3>
-        <ul>
-          <li>Temporal <code>MATCH ... AS OF</code> point-in-time validity queries</li>
-          <li>Multi-hop traversal, BFS <code>*1..5</code> &amp; <code>shortestPath</code></li>
-          <li>Copy-on-Write <code>fork()</code>, structural <code>diff()</code> &amp; ACID merge</li>
-          <li>MERGE, WITH, UNWIND, expression LIMIT/SKIP, aggregations</li>
-        </ul>
+  <!-- =========================================================
+       SECTION 2: ASYMMETRIC BENTO 2.0 — THE 4 PILLARS
+       ========================================================= -->
+  <section class="section" id="pillars">
+    <div class="shell">
+      <div class="section-header reveal">
+        <div class="eyebrow">
+          <span class="eyebrow-dot"></span>
+          <span>Engineered Without Compromise</span>
+        </div>
+        <h2 class="section-title">Four capabilities you normally assemble across four separate servers—compiled into one library.</h2>
+        <p class="section-sub">
+          No sidecar daemons, no Docker compose stacks, and no plaintext user data sitting unprotected on local disks.
+        </p>
       </div>
-      <div class="feature-card">
-        <h3>Vectors, Embeddings &amp; Reranking</h3>
-        <ul>
-          <li>Two-tier <code>VSQ8</code> + exact <code>f32</code> HNSW (0.21 ms @ 1M warm)</li>
-          <li>Built-in GGUF BERT embedder &amp; cross-encoder <code>rerank()</code></li>
-          <li>Metal GPU + Apple AMX + cross-platform SIMD inside <code>liblattice</code></li>
-          <li>Auto-downloaded presets (<code>bge-small</code>, <code>ms-marco-minilm</code>) or HTTP</li>
-        </ul>
-      </div>
-      <div class="feature-card">
-        <h3>Codebase Indexer &amp; Agents</h3>
-        <ul>
-          <li><code>lattice index</code> incremental repo, symbol &amp; Markdown graph sync</li>
-          <li>One-call <code>retrieveContext</code> (BM25 + HNSW + Local PPR + Rerank)</li>
-          <li>Drop-in LangChain, LlamaIndex, Vercel AI SDK &amp; ChatMemory adapters</li>
-          <li>Zero-dep <code>lattice mcp --watch --studio</code> via <code>uvx</code> / <code>npx</code></li>
-        </ul>
-      </div>
-      <div class="feature-card">
-        <h3>Streams and Changefeeds</h3>
-        <ul>
-          <li>Durable named streams stored in system B+Trees</li>
-          <li>Per-stream sequences and explicit consumer offsets</li>
-          <li>Manual trim for retention control</li>
-          <li>Built-in graph changefeed with large-value summaries</li>
-        </ul>
-      </div>
-      <div class="feature-card">
-        <h3>Backup and Restore</h3>
-        <ul>
-          <li>Copy a database without closing it</li>
-          <li>Ship changes continuously to a directory or a mounted volume</li>
-          <li>Restore to a point in time, not just to the last snapshot</li>
-          <li>Restoring replays through the same recovery path as a crash</li>
-        </ul>
-      </div>
-      <div class="feature-card">
-        <h3>Portable &amp; Browser WASM</h3>
-        <ul>
-          <li>1.9 MB <code>wasm32-wasi</code> + <code>simd128</code> engine runs in any browser</li>
-          <li>Zero COOP/COEP header requirements + OPFS/IndexedDB persistence</li>
-          <li>Serialize/deserialize <code>.ltdb</code> bytes across native &amp; browser</li>
-          <li>Open <code>:memory:</code> and never touch the disk</li>
-        </ul>
-      </div>
-      <div class="feature-card">
-        <h3>Safe &amp; Encrypted</h3>
-        <ul>
-          <li>Single-writer file lock with concurrent cross-process WAL snapshot readers</li>
-          <li>Optional zero-dependency <code>XChaCha20-Poly1305</code> AEAD encrypted-at-rest vaults</li>
-          <li>The write-ahead log is checkpointed as it grows, deferring safely while readers inspect</li>
-          <li>Every write goes through the log, tested against simulated power loss</li>
-        </ul>
+
+      <div class="bento-grid">
+
+        <!-- Pillar 1 (col-span-7): On-Disk Encryption -->
+        <article class="bezel bento-7 reveal">
+          <div class="bezel-core">
+            <div class="pillar-kicker">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="11" width="18" height="10" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+              </svg>
+              <span>01 &middot; Cryptographic Storage Vaults</span>
+            </div>
+            <h3 class="pillar-title">Full-database XChaCha20-Poly1305 encryption at rest—with post-quantum symmetric resilience.</h3>
+            <p class="pillar-copy">
+              Pass <code>encryptionKey</code> (or set <code>LATTICE_ENCRYPTION_KEY</code>) and every 4 KB B+Tree page, write-ahead log frame, crash journal, and hot backup is authenticated with per-file random salts, 24-byte nonces, and 32-byte anti-splice AAD headers. Keyed with 256-bit entropy, symmetric <code>XChaCha20-Poly1305</code> is immune to Shor's algorithm and retains 128-bit post-quantum security under Grover's bound.
+            </p>
+
+            <div class="vault-widget">
+              <div class="vault-toolbar">
+                <div class="vault-switch" role="tablist" aria-label="Inspect on-disk page bytes">
+                  <button type="button" id="btnDiskEnc" class="active" onclick="setVaultView('encrypted')">Encrypted LENC Vault</button>
+                  <button type="button" id="btnDiskPlain" onclick="setVaultView('plain')">Unencrypted SQLite / Disk</button>
+                </div>
+                <span class="vault-badge num" id="vaultStatusBadge">POLY1305 TAG VERIFIED &middot; ZERO PLAINTEXT</span>
+              </div>
+              <div class="vault-hex num" id="vaultHexView">0000  4c 45 4e 43 01 00 00 00  <span class="aead">9f 3a c4 18 e2 77 0b 5d</span>  |LENC....:..w.]|
+0010  <span class="aead">41 d0 8e 63 2b 91 f4 06</span>  <span class="aead">c8 72 19 a5 3e 80 4b d1</span>  |A..c+....r..&gt;.K.|
+1000  <span class="aead">e7 51 90 2c b4 08 6f 33</span>  <span class="aead">1a f9 7c 4e 82 d5 03 9b</span>  |.Q.,..o3..|N....|
+1010  <span class="aead">64 2e a8 c1 57 30 9e f2</span>  <span class="aead">0c 85 b7 49 d9 14 6a 38</span>  |d...W0.....I..j8|</div>
+            </div>
+
+            <div class="vault-facts">
+              <span class="micro-tag">Zero OpenSSL / SQLCipher C deps</span>
+              <span class="micro-tag">HKDF-SHA256 domain separation</span>
+              <span class="micro-tag">Pre-encryption LZ4 page compression</span>
+            </div>
+          </div>
+        </article>
+
+        <!-- Pillar 2 (col-span-5): On-Device Embeddings -->
+        <article class="bezel bento-5 reveal">
+          <div class="bezel-core">
+            <div class="pillar-kicker">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="4" y="4" width="16" height="16" rx="3"/><rect x="9" y="9" width="6" height="6"/>
+              </svg>
+              <span>02 &middot; On-Device Neural Engine</span>
+            </div>
+            <h3 class="pillar-title">Built-in GGUF embeddings and cross-encoder reranking. No Python sidecar.</h3>
+            <p class="pillar-copy">
+              LatticeDB compiles its own BERT/bi-encoder and cross-encoder execution engine directly into <code>liblattice</code>—dispatching across Apple <code>Metal</code> GPU, <code>Accelerate</code> AMX, and cross-platform SIMD. Call <code>embed()</code> and <code>rerank()</code> inline inside Cypher or from any SDK offline.
+            </p>
+
+            <div class="embed-stage">
+              <div class="embed-flow">
+                <div class="embed-step">
+                  <code>embed(note.body, 'bge-small')</code>
+                  <span class="embed-hw">Metal + AMX</span>
+                </div>
+                <div class="embed-step">
+                  <code>rerank($q, chunk.text, 'ms-marco')</code>
+                  <span class="embed-hw">Cross-Encoder</span>
+                </div>
+                <div class="embed-step">
+                  <code>AutoEmbedder.syncOnce()</code>
+                  <span class="embed-hw">CDC Reactive</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="vault-facts">
+              <span class="micro-tag">Auto-cached HF / GGUF presets</span>
+              <span class="micro-tag">Works offline on iOS &amp; macOS</span>
+            </div>
+          </div>
+        </article>
+
+        <!-- Pillar 3 (col-span-5): Search Quality & Speed -->
+        <article class="bezel bento-5 reveal">
+          <div class="bezel-core">
+            <div class="pillar-kicker">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M13 2L3 14h8l-1 8 10-12h-8l1-8z"/>
+              </svg>
+              <span>03 &middot; Search Quality &amp; Speed</span>
+            </div>
+            <h3 class="pillar-title">Sub-millisecond latency with 11&times; higher multi-hop answer recall.</h3>
+            <p class="pillar-copy">
+              Two-tier <code>VSQ8</code> quantized HNSW beam traversal with exact <code>f32</code> finalist rescoring hits <strong>0.21 ms</strong> at 1M vectors. Fusing BM25, pre-filtered HNSW, Forward-Push Personalized PageRank, and CSR Leiden communities solves multi-hop questions flat vector stores miss.
+            </p>
+
+            <div class="recall-bars num">
+              <div>
+                <div class="bar-group-label">
+                  <span>LatticeDB Hybrid + Local PPR</span>
+                  <span>91.7% recall &middot; 130 &micro;s</span>
+                </div>
+                <div class="bar-track"><div class="bar-fill" style="width:91.7%"></div></div>
+              </div>
+              <div>
+                <div class="bar-group-label">
+                  <span>Flat Vector Top-K Only</span>
+                  <span>33.3% recall</span>
+                </div>
+                <div class="bar-track"><div class="bar-fill bar-fill-muted" style="width:33.3%"></div></div>
+              </div>
+              <div>
+                <div class="bar-group-label">
+                  <span>Flat Lexical BM25 Only</span>
+                  <span>8.3% recall</span>
+                </div>
+                <div class="bar-track"><div class="bar-fill bar-fill-muted" style="width:8.3%"></div></div>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- Pillar 4 (col-span-7): 7 First-Class SDKs -->
+        <article class="bezel bento-7 reveal">
+          <div class="bezel-core">
+            <div class="pillar-kicker">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M16 18l6-6-6-6M8 6l-6 6 6 6"/>
+              </svg>
+              <span>04 &middot; Universal Native SDK Parity</span>
+            </div>
+            <h3 class="pillar-title">First-class libraries for Swift, Maven, TypeScript, Rust, Python, Go, and Browser WASM.</h3>
+            <p class="pillar-copy">
+              Every release ships prebuilt zero-toolchain binaries across all major package managers—and a portable <code>.ltdb</code> file created in Python or Rust opens unchanged on an iPhone in Swift, inside a Spring Boot service in Java, or inside a browser WebWorker via WebAssembly.
+            </p>
+
+            <div class="sdk-pills-grid">
+              <a href="#sdks" class="sdk-tile" onclick="selectWorkbench('swift')">
+                <div>
+                  <span class="sdk-name">Swift 6 (macOS &amp; iOS)</span>
+                  <span class="sdk-coord">Universal LatticeDBCore.xcframework</span>
+                </div>
+                <span class="sdk-channel">SwiftPM</span>
+              </a>
+              <a href="#sdks" class="sdk-tile" onclick="selectWorkbench('java')">
+                <div>
+                  <span class="sdk-name">Java 17+ &amp; Kotlin</span>
+                  <span class="sdk-coord">org.latticedb:latticedb:0.24.0</span>
+                </div>
+                <span class="sdk-channel">Maven Central</span>
+              </a>
+              <a href="#sdks" class="sdk-tile" onclick="selectWorkbench('ts')">
+                <div>
+                  <span class="sdk-name">TypeScript / Node.js</span>
+                  <span class="sdk-coord">@hajewski/latticedb + Vercel AI</span>
+                </div>
+                <span class="sdk-channel">npm</span>
+              </a>
+              <a href="#sdks" class="sdk-tile" onclick="selectWorkbench('rust')">
+                <div>
+                  <span class="sdk-name">Rust (Tauri &amp; Systems)</span>
+                  <span class="sdk-coord">Send + Sync &middot; Zero crate deps</span>
+                </div>
+                <span class="sdk-channel">crates.io</span>
+              </a>
+              <a href="#sdks" class="sdk-tile" onclick="selectWorkbench('python')">
+                <div>
+                  <span class="sdk-name">Python 3.9+</span>
+                  <span class="sdk-coord">latticedb + LangChain / LlamaIndex</span>
+                </div>
+                <span class="sdk-channel">PyPI Wheels</span>
+              </a>
+              <a href="#sdks" class="sdk-tile" onclick="selectWorkbench('wasm')">
+                <div>
+                  <span class="sdk-name">Browser &amp; Edge WASM</span>
+                  <span class="sdk-coord">@hajewski/latticedb-wasm &middot; OPFS</span>
+                </div>
+                <span class="sdk-channel">1.9 MB SIMD</span>
+              </a>
+            </div>
+          </div>
+        </article>
+
       </div>
     </div>
-  </div>
-</section>
+  </section>
 
-<!-- Release Notes -->
-<section class="release-notes">
-  <div class="container">
-    <h2>What's new in 0.24.0</h2>
-    <p class="caption">AEAD encrypted vaults, cross-process WAL snapshot readers, CSR graph analytics (<code>algo.leiden</code> / <code>algo.pageRank</code>), temporal &amp; provenance primitives, <code>@hajewski/latticedb-wasm</code>, Rust SDK, and agent-native docs.</p>
-    <div class="release-grid">
-      <div class="release-card">
-        <h3>AEAD Encryption &amp; Live Readers</h3>
-        <ul>
-          <li>Zero-dependency <code>XChaCha20-Poly1305</code> encrypted vaults (<code>--encryption-key</code>)</li>
-          <li>Concurrent cross-process WAL snapshot readers alongside an active writer</li>
-          <li><code>lattice query --read-only</code>, Studio &amp; MCP live inspection with zero lock conflicts</li>
-          <li>Encrypted hot <code>backup()</code> and 32-byte AAD anti-splice page authentication</li>
-        </ul>
+  <!-- =========================================================
+       SECTION 3: WHAT WILL YOU BUILD? — INTERACTIVE BLUEPRINTS
+       ========================================================= -->
+  <section class="section" id="use-cases">
+    <div class="shell">
+      <div class="section-header reveal">
+        <div class="eyebrow">
+          <span class="eyebrow-dot"></span>
+          <span>Possibilities Unlocked</span>
+        </div>
+        <h2 class="section-title">What becomes possible when an entire encrypted GraphRAG engine weighs one file?</h2>
+        <p class="section-sub">
+          Explore six architectures developers build with LatticeDB that used to require cloud infrastructure, API bills, or brittle glue code.
+        </p>
       </div>
-      <div class="release-card">
-        <h3>CSR Analytics &amp; Temporal GraphRAG</h3>
-        <ul>
-          <li>Sub-10ms <code>CALL algo.pageRank()</code>, <code>leiden()</code>, <code>louvain()</code>, <code>wcc()</code> &amp; <code>degree()</code></li>
-          <li><code>assert_temporal_edge</code> supersession, <code>forget_closure</code> &amp; O(1) <code>upsert_node_by_key</code></li>
-          <li>Pre-filtered HNSW &amp; BM25 pushdown + numeric <code>[window_start_ms, window_end_ms]</code></li>
-          <li>91.7% multi-hop GraphRAG chain recall at 0.13 ms p50 (vs 8.3% flat BM25)</li>
-        </ul>
-      </div>
-      <div class="release-card">
-        <h3>WASM, Rust &amp; Agent-Native Docs</h3>
-        <ul>
-          <li><code>@hajewski/latticedb-wasm</code> with OPFS, IndexedDB &amp; Cloudflare Worker support</li>
-          <li>Zero-dependency <code>Send + Sync</code> Rust crate (<code>latticedb</code>) for CLI &amp; Tauri v2</li>
-          <li><code>lattice docs</code>, <code>install-skill</code>, MCP <code>lattice://docs/*</code> &amp; <code>llms-*.txt</code> twins</li>
-          <li>Self-repairing Cypher diagnostic hints for Neo4j / SQL hallucinations</li>
-        </ul>
+
+      <div class="usecase-layout reveal">
+        <div class="usecase-list" role="tablist" aria-label="LatticeDB architecture blueprints">
+          <button class="usecase-btn active" type="button" onclick="selectUseCase(0, this)">
+            <div class="uc-top">
+              <span class="uc-title">Private iOS &amp; macOS Personal AI Vaults</span>
+              <span class="uc-stack">Swift 6 + Metal</span>
+            </div>
+            <p class="uc-desc">Index notes, mail, and documents locally on Apple Silicon inside a Keychain-encrypted vault with zero cloud inference.</p>
+          </button>
+
+          <button class="usecase-btn" type="button" onclick="selectUseCase(1, this)">
+            <div class="uc-top">
+              <span class="uc-title">Autonomous Coding Agents &amp; IDE Memory</span>
+              <span class="uc-stack">Rust / MCP --watch</span>
+            </div>
+            <p class="uc-desc">Live AST + Markdown repo indexing, speculative Copy-on-Write branch sandboxes, and persistent project memory for Claude/Cursor.</p>
+          </button>
+
+          <button class="usecase-btn" type="button" onclick="selectUseCase(2, this)">
+            <div class="uc-top">
+              <span class="uc-title">Per-Tenant Encrypted JVM Microservices</span>
+              <span class="uc-stack">Java 17+ / Maven</span>
+            </div>
+            <p class="uc-desc">Isolate each enterprise customer into their own encrypted .ltdb file or pre-filtered HNSW index with zero network RTT.</p>
+          </button>
+
+          <button class="usecase-btn" type="button" onclick="selectUseCase(3, this)">
+            <div class="uc-top">
+              <span class="uc-title">Local-First Browser &amp; Offline Knowledge Apps</span>
+              <span class="uc-stack">TypeScript + WASM</span>
+            </div>
+            <p class="uc-desc">Run full Cypher, BM25, and vector search inside a WebWorker backed by OPFS—zero database server cost per user.</p>
+          </button>
+
+          <button class="usecase-btn" type="button" onclick="selectUseCase(4, this)">
+            <div class="uc-top">
+              <span class="uc-title">Auditable Temporal &amp; GDPR-Compliant Memory</span>
+              <span class="uc-stack">Python + Provenance</span>
+            </div>
+            <p class="uc-desc">Query exactly what an agent knew AS OF any millisecond and cascade right-to-be-forgotten deletions across derived facts.</p>
+          </button>
+        </div>
+
+        <div class="bezel-dark">
+          <div class="bezel-dark-core blueprint-pane">
+            <div class="bp-header">
+              <div class="bp-replaces" id="bpReplaces">Replaces: SQLite + SQLCipher + CoreML glue + custom graph BFS</div>
+              <h3 class="bp-title" id="bpTitle">On-Device Apple Silicon Memory Vault</h3>
+              <p class="bp-summary" id="bpSummary">
+                Drop LatticeDBCore.xcframework into Xcode via SwiftPM. Generate neural embeddings locally on Metal/AMX, link entities automatically, and seal the entire database with a Keychain secret.
+              </p>
+              <div class="bp-metrics num">
+                <div class="bp-stat">
+                  <div class="bp-stat-val" id="bpM1">0 API keys</div>
+                  <div class="bp-stat-lbl" id="bpL1">100% offline capable</div>
+                </div>
+                <div class="bp-stat">
+                  <div class="bp-stat-val" id="bpM2">338 &micro;s</div>
+                  <div class="bp-stat-lbl" id="bpL2">Hybrid 2-hop GraphRAG</div>
+                </div>
+                <div class="bp-stat">
+                  <div class="bp-stat-val" id="bpM3">AEAD 256-bit</div>
+                  <div class="bp-stat-lbl" id="bpL3">XChaCha20-Poly1305</div>
+                </div>
+              </div>
+            </div>
+            <div class="bp-code-wrap">
+              <pre id="bpCode"></pre>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
-    <p class="release-meta">
-      0.24.0 follows 0.23.0. No file format change and no migration for unencrypted databases.
-      <a href="https://github.com/jeffhajewski/latticedb/blob/main/docs/release_notes_0.24.0.md">Read the 0.24.0 release notes</a>
-    </p>
-  </div>
-</section>
+  </section>
 
-<!-- Example Graph -->
-<section class="example-graph">
-  <div class="container">
-    <h2>From Sample Code to Graph</h2>
-    <p class="caption">This graph is rendered from the exact creation/query pattern shown below.</p>
-    <div class="example-layout">
-      <div class="example-code">
-        <h3>Construct and Query</h3>
-        <p>These statements build the graph shown below.</p>
-        <pre><span class="kw">CREATE</span> (alice:Person {name: <span class="str">"Alice"</span>})
-<span class="kw">CREATE</span> (doc:Document {title: <span class="str">"Attention Is All You Need"</span>})
-<span class="kw">CREATE</span> (c1:Chunk {text: <span class="str">"Self-attention..."</span>})
-<span class="kw">CREATE</span> (c2:Chunk {text: <span class="str">"Transformer blocks..."</span>})
-
-<span class="kw">CREATE</span> (c1)-[:PART_OF]-&gt;(doc)
-<span class="kw">CREATE</span> (c2)-[:PART_OF]-&gt;(doc)
-<span class="kw">CREATE</span> (doc)-[:AUTHORED_BY]-&gt;(alice)
-
-<span class="kw">MATCH</span> (chunk:Chunk)-[:PART_OF]-&gt;(doc:Document)-[:AUTHORED_BY]-&gt;(author:Person)
-<span class="kw">RETURN</span> doc.title, chunk.text, author.name;</pre>
+  <!-- =========================================================
+       SECTION 4: 7-LANGUAGE INTERACTIVE SDK WORKBENCH
+       ========================================================= -->
+  <section class="section" id="sdks">
+    <div class="shell">
+      <div class="section-header reveal">
+        <div class="eyebrow">
+          <span class="eyebrow-dot"></span>
+          <span>Write In Your Stack</span>
+        </div>
+        <h2 class="section-title">One C ABI. Seven idiomatic client libraries kept in lockstep on every release.</h2>
+        <p class="section-sub">
+          Encrypted vaults, temporal facts, pre-filtered HNSW/BM25 search, Copy-on-Write branching, and one-call GraphRAG retrieval work identically everywhere.
+        </p>
       </div>
-      <figure class="graph-showcase">
-        <img src="assets/quickstart-graph.svg" alt="Knowledge graph visualization with Chunk, Document, and Person nodes connected by PART_OF and AUTHORED_BY relationships." loading="lazy">
-        <figcaption>Rendered from the snippet above. <a href="assets/quickstart-graph.dot">Download DOT source</a>.</figcaption>
-      </figure>
-    </div>
-  </div>
-</section>
 
-<!-- Quick Start -->
-<section class="quickstart">
-  <div class="container">
-    <h2>Get started in 30 seconds</h2>
+      <div class="bezel-dark reveal">
+        <div class="bezel-dark-core">
+          <div class="workbench-tabs" role="tablist" aria-label="SDK Code Examples">
+            <button class="wb-tab active" type="button" data-sdk="swift" onclick="selectWorkbench('swift')">Swift 6</button>
+            <button class="wb-tab" type="button" data-sdk="java" onclick="selectWorkbench('java')">Java / Maven</button>
+            <button class="wb-tab" type="button" data-sdk="ts" onclick="selectWorkbench('ts')">TypeScript</button>
+            <button class="wb-tab" type="button" data-sdk="rust" onclick="selectWorkbench('rust')">Rust</button>
+            <button class="wb-tab" type="button" data-sdk="python" onclick="selectWorkbench('python')">Python</button>
+            <button class="wb-tab" type="button" data-sdk="go" onclick="selectWorkbench('go')">Go</button>
+            <button class="wb-tab" type="button" data-sdk="wasm" onclick="selectWorkbench('wasm')">Browser WASM</button>
+          </div>
 
-    <div class="quickstart-block">
-      <h3>Python</h3>
-      <div class="install-cmd" style="margin-bottom:12px"><code class="active">pip install latticedb</code></div>
-      <pre><span class="kw">from</span> latticedb <span class="kw">import</span> Database
-<span class="kw">from</span> latticedb.embedding <span class="kw">import</span> hash_embed
+          <!-- Swift -->
+          <div class="wb-panel active" id="wb-swift">
+            <div class="wb-meta">
+              <div>
+                <h3>Swift 6 (macOS 13+ &amp; iOS 16+)</h3>
+                <p>Prebuilt universal <code>LatticeDBCore.xcframework</code> (macOS arm64/x86_64, iOS arm64, iOS Simulator) with <code>Sendable</code> types and Apple Metal + Accelerate AMX local embeddings.</p>
+                <div class="wb-install-box">.package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.24.0")</div>
+                <ul class="wb-bullets">
+                  <li>Zero Zig or C toolchain required in Xcode</li>
+                  <li>Keychain-ready <code>OpenOptions(encryptionKey:)</code></li>
+                  <li>Native <code>LocalEmbedder</code> + <code>AutoEmbedder</code></li>
+                </ul>
+              </div>
+              <a href="https://github.com/jeffhajewski/latticedb-swift" class="btn-island" style="align-self:flex-start;">
+                <span>latticedb-swift Repo</span>
+                <span class="btn-cap">&rarr;</span>
+              </a>
+            </div>
+            <div class="wb-code"><pre><span class="kw">import</span> LatticeDB
 
-<span class="kw">with</span> Database(<span class="str">"knowledge.db"</span>, create=<span class="var">True</span>, enable_vectors=<span class="var">True</span>, vector_dimensions=<span class="str">128</span>) <span class="kw">as</span> db:
-    <span class="kw">with</span> db.write() <span class="kw">as</span> txn:
-        alice = txn.create_node(labels=[<span class="str">"Person"</span>], properties={<span class="str">"name"</span>: <span class="str">"Alice"</span>})
-        doc = txn.create_node(labels=[<span class="str">"Document"</span>], properties={<span class="str">"title"</span>: <span class="str">"Attention Is All You Need"</span>})
-        chunk = txn.create_node(labels=[<span class="str">"Chunk"</span>], properties={<span class="str">"text"</span>: <span class="str">"Self-attention..."</span>})
+<span class="kw">let</span> db = <span class="kw">try</span> Database.open(
+    path: <span class="str">"vault.ltdb"</span>,
+    options: OpenOptions(create: <span class="kw">true</span>, encryptionKey: keychainSecret)
+)
+<span class="kw">defer</span> { <span class="kw">try</span>? db.close() }
 
-        txn.set_vector(chunk.id, <span class="str">"embedding"</span>, hash_embed(<span class="str">"transformer"</span>, dimensions=<span class="str">128</span>))
-        txn.create_edge(chunk.id, doc.id, <span class="str">"PART_OF"</span>)
-        txn.create_edge(doc.id, alice.id, <span class="str">"AUTHORED_BY"</span>)
-        txn.commit()
+<span class="kw">try</span> db.createNodeFTSIndex(label: <span class="str">"Note"</span>, property: <span class="str">"body"</span>)
+<span class="kw">let</span> embedder = <span class="kw">try</span> LocalEmbedder(model: <span class="str">"bge-small"</span>)
+<span class="kw">let</span> autoEmbed = <span class="kw">try</span> AutoEmbedder(
+    database: db, label: <span class="str">"Note"</span>, sourceProperties: [<span class="str">"title"</span>, <span class="str">"body"</span>], localEmbedder: embedder
+)
 
-    results = db.query(<span class="str">"""
-        MATCH (chunk:Chunk)-[:PART_OF]-&gt;(doc:Document)-[:AUTHORED_BY]-&gt;(author:Person)
-        WHERE chunk.embedding &lt;=&gt; $query &lt; 0.5
-        RETURN doc.title, chunk.text, author.name
-        ORDER BY chunk.embedding &lt;=&gt; $query
-        LIMIT 5
-    """</span>, parameters={<span class="str">"query"</span>: hash_embed(<span class="str">"attention mechanism"</span>, dimensions=<span class="str">128</span>)})
+<span class="kw">try</span> db.write { txn <span class="kw">in</span>
+    <span class="kw">let</span> ids = <span class="kw">try</span> txn.batchInsertNodes([
+        NodeSpec(labels: [<span class="str">"Note"</span>], properties: [<span class="str">"title"</span>: <span class="str">"PPR"</span>, <span class="str">"body"</span>: <span class="str">"Spreading activation over graph edges."</span>]),
+        NodeSpec(labels: [<span class="str">"Note"</span>], properties: [<span class="str">"title"</span>: <span class="str">"Vaults"</span>, <span class="str">"body"</span>: <span class="str">"XChaCha20-Poly1305 page encryption."</span>]),
+    ])
+    <span class="kw">try</span> txn.batchInsertEdges([EdgeSpec(from: ids[<span class="num-lit">0</span>], to: ids[<span class="num-lit">1</span>], type: <span class="str">"COMBINES_WITH"</span>)])
+}
+<span class="kw">try</span> autoEmbed.syncOnce()
 
-    <span class="kw">for</span> row <span class="kw">in</span> results:
-        print(f<span class="str">"{row['doc.title']} by {row['author.name']}"</span>)</pre>
-    </div>
+<span class="kw">let</span> ctx = <span class="kw">try</span> db.retrieveContext(
+    options: ContextOptions(query: <span class="str">"how does encrypted graph search work?"</span>, useLocalEmbed: <span class="kw">true</span>, embedModel: <span class="str">"bge-small"</span>)
+)
+print(ctx.text)</pre></div>
+          </div>
 
-    <div class="quickstart-block">
-      <h3>TypeScript</h3>
-      <div class="install-cmd" style="margin-bottom:12px"><code class="active">npm install @hajewski/latticedb</code></div>
-      <pre><span class="kw">import</span> { Database } <span class="kw">from</span> <span class="str">"@hajewski/latticedb"</span>;
-<span class="kw">import</span> { hashEmbed } <span class="kw">from</span> <span class="str">"@hajewski/latticedb/embedding"</span>;
+          <!-- Java -->
+          <div class="wb-panel" id="wb-java">
+            <div class="wb-meta">
+              <div>
+                <h3>Java 17+ &amp; Kotlin (Maven Central)</h3>
+                <p>Single self-contained JAR bundling native JNI binaries for Linux, macOS, and Windows (<code>x86_64</code> + <code>aarch64</code>)—zero <code>-Djava.library.path</code> flags.</p>
+                <div class="wb-install-box">implementation("org.latticedb:latticedb:0.24.0")</div>
+                <ul class="wb-bullets">
+                  <li><code>AutoCloseable</code> handles &amp; packed LPR1 decoding</li>
+                  <li>Pre-filtered multi-tenant HNSW &amp; BM25 pushdown</li>
+                  <li>Sub-10ms <code>CALL algo.leiden()</code> &amp; <code>pageRank()</code></li>
+                </ul>
+              </div>
+              <a href="https://docs.latticedb.org/api/java.html" class="btn-island" style="align-self:flex-start;">
+                <span>Java SDK Docs</span>
+                <span class="btn-cap">&rarr;</span>
+              </a>
+            </div>
+            <div class="wb-code"><pre><span class="kw">import</span> io.latticedb.*;
+<span class="kw">import</span> java.util.List;
+<span class="kw">import</span> java.util.Map;
 
-<span class="kw">const</span> db = <span class="kw">new</span> Database(<span class="str">"knowledge.db"</span>, {
-  create: <span class="var">true</span>, enableVectors: <span class="var">true</span>, vectorDimensions: <span class="str">128</span>,
+<span class="kw">var</span> embedder = <span class="kw">new</span> Embedding.LocalEmbedder(<span class="str">"bge-small"</span>);
+
+<span class="kw">try</span> (Database db = Database.open(<span class="str">"service.ltdb"</span>,
+        OpenOptions.defaults().create(<span class="kw">true</span>).encryptionKey(System.getenv(<span class="str">"VAULT_KEY"</span>)));
+     AutoEmbedder auto = db.autoEmbedLocal(<span class="str">"Note"</span>, <span class="str">"body"</span>, embedder).build()) {
+
+    db.createNodeFtsIndex(<span class="str">"Note"</span>, <span class="str">"body"</span>);
+    db.createNodePropertyIndex(<span class="str">"Entity"</span>, <span class="str">"key"</span>);
+
+    db.write(tx -&gt; {
+        UpsertNodeResult svc = tx.upsertNodeByKey(<span class="str">"Entity"</span>, <span class="str">"key"</span>, <span class="str">"svc:checkout"</span>, Map.of(<span class="str">"tier"</span>, <span class="num-lit">1</span>));
+        List&lt;Long&gt; notes = tx.batchInsertNodes(List.of(
+            NodeSpec.of(<span class="str">"Note"</span>, Map.of(<span class="str">"tenant"</span>, <span class="str">"enterprise"</span>, <span class="str">"body"</span>, <span class="str">"Retry storm saturated connection pool"</span>))
+        ));
+        tx.assertTemporalEdge(TemporalEdgeOptions.of(notes.get(<span class="num-lit">0</span>), svc.nodeId(), <span class="str">"IMPACTS"</span>, <span class="num-lit">1735000000000L</span>));
+        <span class="kw">return null</span>;
+    });
+    auto.backfill();
+
+    ContextResult ctx = db.retrieveContext(<span class="kw">new</span> ContextOptions()
+        .query(<span class="str">"what impacted checkout?"</span>).embedModel(<span class="str">"bge-small"</span>).filter(<span class="str">"tenant"</span>, <span class="str">"enterprise"</span>));
+    System.out.println(ctx.text());
+}</pre></div>
+          </div>
+
+          <!-- TypeScript -->
+          <div class="wb-panel" id="wb-ts">
+            <div class="wb-meta">
+              <div>
+                <h3>TypeScript &amp; Node.js</h3>
+                <p>Prebuilt native binaries across macOS, Linux, and Windows plus drop-in toolsets for the <strong>Vercel AI SDK</strong> and <strong>LangChain.js</strong>.</p>
+                <div class="wb-install-box">npm install @hajewski/latticedb</div>
+                <ul class="wb-bullets">
+                  <li><code>@hajewski/latticedb/integrations/vercel-ai</code></li>
+                  <li>Copy-on-Write <code>fork()</code>, <code>diff()</code> &amp; <code>mergeFork()</code></li>
+                  <li>Bundled <code>LLM_REFERENCE.md</code> for AI coding agents</li>
+                </ul>
+              </div>
+              <a href="https://docs.latticedb.org/api/typescript.html" class="btn-island" style="align-self:flex-start;">
+                <span>TypeScript Docs</span>
+                <span class="btn-cap">&rarr;</span>
+              </a>
+            </div>
+            <div class="wb-code"><pre><span class="kw">import</span> { Database } <span class="kw">from</span> <span class="str">"@hajewski/latticedb"</span>;
+<span class="kw">import</span> { LocalEmbedder } <span class="kw">from</span> <span class="str">"@hajewski/latticedb/embedding"</span>;
+
+<span class="kw">const</span> db = <span class="kw">new</span> Database(<span class="str">"agent.ltdb"</span>, {
+  create: <span class="kw">true</span>,
+  encryptionKey: process.env.LATTICE_ENCRYPTION_KEY,
 });
 <span class="kw">await</span> db.open();
+<span class="kw">await</span> db.createNodeFtsIndex(<span class="str">"Memory"</span>, <span class="str">"text"</span>);
+
+<span class="kw">const</span> embedder = <span class="kw">new</span> LocalEmbedder(<span class="str">"bge-small"</span>);
+<span class="kw">const</span> auto = <span class="kw">await</span> db.autoEmbedLocal(<span class="str">"Memory"</span>, <span class="str">"text"</span>, embedder);
 
 <span class="kw">await</span> db.write(<span class="kw">async</span> (txn) =&gt; {
-  <span class="kw">const</span> alice = <span class="kw">await</span> txn.createNode({ labels: [<span class="str">"Person"</span>], properties: { name: <span class="str">"Alice"</span> } });
-  <span class="kw">const</span> doc = <span class="kw">await</span> txn.createNode({ labels: [<span class="str">"Document"</span>], properties: { title: <span class="str">"Attention Is All You Need"</span> } });
-  <span class="kw">const</span> chunk = <span class="kw">await</span> txn.createNode({ labels: [<span class="str">"Chunk"</span>], properties: { text: <span class="str">"Self-attention..."</span> } });
-
-  <span class="kw">await</span> txn.setVector(chunk.id, <span class="str">"embedding"</span>, hashEmbed(<span class="str">"transformer"</span>, <span class="str">128</span>));
-  <span class="kw">await</span> txn.createEdge(chunk.id, doc.id, <span class="str">"PART_OF"</span>);
-  <span class="kw">await</span> txn.createEdge(doc.id, alice.id, <span class="str">"AUTHORED_BY"</span>);
+  <span class="kw">const</span> [m1] = <span class="kw">await</span> txn.batchInsertNodes([
+    { labels: [<span class="str">"Memory"</span>], properties: { text: <span class="str">"Migrated auth tokens to XChaCha20 vaults"</span>, tenant: <span class="str">"core"</span> } },
+  ]);
+  <span class="kw">const</span> ent = <span class="kw">await</span> txn.resolveEntity(<span class="str">"Entity"</span>, <span class="str">"Auth-Service"</span>);
+  <span class="kw">await</span> txn.batchInsertEdges([{ sourceId: m1!, targetId: ent.nodeId, edgeType: <span class="str">"ABOUT"</span> }]);
 });
+<span class="kw">await</span> auto.syncOnce();
 
-<span class="kw">const</span> results = <span class="kw">await</span> db.query(
-  <span class="str">`MATCH (chunk:Chunk)-[:PART_OF]-&gt;(doc:Document)-[:AUTHORED_BY]-&gt;(author:Person)
-   WHERE chunk.embedding &lt;=&gt; $query &lt; 0.5
-   RETURN doc.title, chunk.text, author.name
-   ORDER BY chunk.embedding &lt;=&gt; $query
-   LIMIT 5`</span>,
-  { query: hashEmbed(<span class="str">"attention mechanism"</span>, <span class="str">128</span>) }
-);
+<span class="kw">const</span> ctx = <span class="kw">await</span> db.retrieveContext({
+  query: <span class="str">"how are auth tokens stored?"</span>,
+  useLocalEmbed: <span class="kw">true</span>,
+  embedModel: <span class="str">"bge-small"</span>,
+  filterProperty: <span class="str">"tenant"</span>,
+  filterValue: <span class="str">"core"</span>,
+});
+console.log(ctx.text);</pre></div>
+          </div>
 
-<span class="kw">for</span> (<span class="kw">const</span> row <span class="kw">of</span> results.rows) {
-  console.log(<span class="str">`${row["doc.title"]} by ${row["author.name"]}`</span>);
-}
+          <!-- Rust -->
+          <div class="wb-panel" id="wb-rust">
+            <div class="wb-meta">
+              <div>
+                <h3>Rust (Zero External Dependencies)</h3>
+                <p>Idiomatic <code>Send + Sync</code> safe wrapper over <code>core::ffi</code> with an empty <code>[dependencies]</code> table—built for Tauri v2 desktop apps, CLIs, and high-throughput servers.</p>
+                <div class="wb-install-box">cargo add latticedb</div>
+                <ul class="wb-bullets">
+                  <li>Share via <code>Arc&lt;Database&gt;</code> with parallel readers</li>
+                  <li>RAII panic-safe rollback on <code>db.write(|tx| ...)</code></li>
+                  <li>Packed binary <code>LPR1</code> zero-overhead row decoding</li>
+                </ul>
+              </div>
+              <a href="https://docs.latticedb.org/api/rust.html" class="btn-island" style="align-self:flex-start;">
+                <span>Rust SDK Docs</span>
+                <span class="btn-cap">&rarr;</span>
+              </a>
+            </div>
+            <div class="wb-code"><pre><span class="kw">use</span> latticedb::{ContextOptions, Database, OpenOptions, TemporalEdgeOptions};
 
-<span class="kw">await</span> db.close();</pre>
-    </div>
+<span class="kw">fn</span> <span class="fn">main</span>() -&gt; latticedb::Result&lt;()&gt; {
+    <span class="kw">let</span> db = Database::open(
+        <span class="str">"vault.ltdb"</span>,
+        OpenOptions::create().enable_vectors(<span class="num-lit">384</span>).encryption_key(<span class="str">"rust-secret-key"</span>),
+    )?;
+    db.create_node_property_index(<span class="str">"Service"</span>, <span class="str">"key"</span>)?;
+    db.create_node_fts_index(<span class="str">"Incident"</span>, <span class="str">"summary"</span>)?;
 
-    <div class="quickstart-block">
-      <h3>Browser, WebWorkers &amp; Cloudflare Workers (WebAssembly)</h3>
-      <div class="install-cmd" style="margin-bottom:12px"><code class="active">npm install @hajewski/latticedb-wasm</code></div>
-      <pre><span class="kw">import</span> { LatticeDatabase, OpfsStorageAdapter, hashEmbed } <span class="kw">from</span> <span class="str">"@hajewski/latticedb-wasm"</span>;
+    db.write(|tx| {
+        <span class="kw">let</span> pg = tx.upsert_node_by_key(<span class="str">"Service"</span>, <span class="str">"key"</span>, <span class="str">"pg-primary"</span>, &amp;[(<span class="str">"name"</span>, <span class="str">"PostgreSQL"</span>.into())])?;
+        <span class="kw">let</span> inc = tx.create_node_with_props(<span class="str">"Incident"</span>, &amp;[(<span class="str">"summary"</span>, <span class="str">"Connection saturation on retry storm"</span>.into())])?;
+        tx.assert_temporal_edge(&amp;TemporalEdgeOptions::new(inc, pg.node_id, <span class="str">"AFFECTS"</span>, <span class="num-lit">1_735_000_000_000</span>))?;
+        Ok(())
+    })?;
 
-<span class="kw">const</span> db = <span class="kw">await</span> LatticeDatabase.open(<span class="str">"notes.ltdb"</span>, {
-  storage: <span class="kw">new</span> OpfsStorageAdapter(), <span class="cm">// or IndexedDBStorageAdapter / :memory:</span>
+    <span class="kw">let</span> ctx = db.retrieve_context(
+        &amp;ContextOptions::new(<span class="str">"retry storm database impact"</span>)
+            .fts_index(<span class="str">"Incident"</span>, <span class="str">"summary"</span>)
+            .use_local_embed(<span class="str">"bge-small"</span>)
+            .max_hops(<span class="num-lit">2</span>),
+    )?;
+    println!(<span class="str">"{}"</span>, ctx.text);
+    Ok(())
+}</pre></div>
+          </div>
+
+          <!-- Python -->
+          <div class="wb-panel" id="wb-python">
+            <div class="wb-meta">
+              <div>
+                <h3>Python 3.9+ (AI &amp; RAG Pipelines)</h3>
+                <p>Self-contained wheels across Linux, macOS, and Windows with built-in <strong>LangChain</strong>, <strong>LangGraph</strong>, and <strong>LlamaIndex</strong> property-graph &amp; vector adapters.</p>
+                <div class="wb-install-box">pip install latticedb</div>
+                <ul class="wb-bullets">
+                  <li><code>from latticedb.integrations.langchain import LatticeVectorStore</code></li>
+                  <li><code>from latticedb.integrations.llamaindex import LatticePropertyGraphStore</code></li>
+                  <li>NumPy zero-copy float32 vector binding</li>
+                </ul>
+              </div>
+              <a href="https://docs.latticedb.org/api/python.html" class="btn-island" style="align-self:flex-start;">
+                <span>Python SDK Docs</span>
+                <span class="btn-cap">&rarr;</span>
+              </a>
+            </div>
+            <div class="wb-code"><pre><span class="kw">from</span> latticedb <span class="kw">import</span> Database
+<span class="kw">from</span> latticedb.embedding <span class="kw">import</span> LocalEmbedder
+
+embedder = LocalEmbedder(<span class="str">"bge-small"</span>)
+
+<span class="kw">with</span> Database(<span class="str">"memory.ltdb"</span>, create=<span class="kw">True</span>, encryption_key=<span class="str">"vault-passphrase"</span>) <span class="kw">as</span> db:
+    db.create_node_fts_index(<span class="str">"Chunk"</span>, <span class="str">"text"</span>)
+    db.create_node_property_index(<span class="str">"Entity"</span>, <span class="str">"key"</span>)
+    auto = db.auto_embed_local(<span class="str">"Chunk"</span>, <span class="str">"text"</span>, embedder)
+
+    <span class="kw">with</span> db.write() <span class="kw">as</span> txn:
+        alice, _ = txn.upsert_node_by_key(<span class="str">"Entity"</span>, <span class="str">"key"</span>, <span class="str">"user:alice"</span>, {<span class="str">"name"</span>: <span class="str">"Alice"</span>})
+        team, _ = txn.upsert_node_by_key(<span class="str">"Entity"</span>, <span class="str">"key"</span>, <span class="str">"team:infra"</span>, {<span class="str">"name"</span>: <span class="str">"Core Infra"</span>})
+        txn.assert_temporal_edge(alice, team, <span class="str">"LEADS"</span>, valid_from_ms=<span class="num-lit">1735000000000</span>)
+        c_ids = txn.batch_insert_nodes([{<span class="str">"labels"</span>: [<span class="str">"Chunk"</span>], <span class="str">"properties"</span>: {<span class="str">"text"</span>: <span class="str">"Alice leads Core Infra vault rollout."</span>}}])
+        txn.batch_insert_edges([(c_ids[<span class="num-lit">0</span>], alice, <span class="str">"MENTIONS"</span>, {})])
+        txn.commit()
+
+    auto.backfill()
+    ctx = db.retrieve_context(query=<span class="str">"who leads the vault rollout?"</span>, use_local_embed=<span class="kw">True</span>, embed_model=<span class="str">"bge-small"</span>)
+    print(ctx.text)</pre></div>
+          </div>
+
+          <!-- Go -->
+          <div class="wb-panel" id="wb-go">
+            <div class="wb-meta">
+              <div>
+                <h3>Go (Goroutine-Safe Reader Concurrency)</h3>
+                <p>Closure-scoped ACID transactions (<code>db.Update</code> / <code>db.View</code>), parallel shared-lock Cypher readers, and native local GGUF embeddings.</p>
+                <div class="wb-install-box">go get github.com/jeffhajewski/latticedb/bindings/go@v0.24.0</div>
+                <ul class="wb-bullets">
+                  <li>Packed binary result decoding in a single cgo call</li>
+                  <li>Typed <code>errors.As</code> Cypher parse &amp; execution locations</li>
+                  <li>Reactive <code>ChangefeedWorker</code> over <code>__lattice_changes</code></li>
+                </ul>
+              </div>
+              <a href="https://docs.latticedb.org/api/go.html" class="btn-island" style="align-self:flex-start;">
+                <span>Go SDK Docs</span>
+                <span class="btn-cap">&rarr;</span>
+              </a>
+            </div>
+            <div class="wb-code"><pre><span class="kw">package</span> main
+
+<span class="kw">import</span> (
+    <span class="str">"fmt"</span>
+    latticedb <span class="str">"github.com/jeffhajewski/latticedb/bindings/go"</span>
+)
+
+<span class="kw">func</span> <span class="fn">main</span>() {
+    db, _ := latticedb.Open(<span class="str">"vault.ltdb"</span>, latticedb.OpenOptions{
+        Create:        <span class="kw">true</span>,
+        EncryptionKey: <span class="str">"go-service-vault-key"</span>,
+    })
+    <span class="kw">defer</span> db.Close()
+
+    _ = db.CreateNodePropertyIndex(<span class="str">"Entity"</span>, <span class="str">"key"</span>)
+    _ = db.CreateNodeFTSIndex(<span class="str">"Note"</span>, <span class="str">"body"</span>)
+
+    _ = db.Update(<span class="kw">func</span>(tx *latticedb.Tx) error {
+        u, err := tx.UpsertNodeByKey(<span class="str">"Entity"</span>, <span class="str">"key"</span>, <span class="str">"db:lattice"</span>, map[string]latticedb.Value{<span class="str">"name"</span>: <span class="str">"LatticeDB"</span>})
+        <span class="kw">if</span> err != <span class="kw">nil</span> { <span class="kw">return</span> err }
+        _, err = tx.CreateNode(latticedb.CreateNodeOptions{
+            Labels: []string{<span class="str">"Note"</span>}, Properties: map[string]latticedb.Value{<span class="str">"body"</span>: <span class="str">"Embedded graph + vector engine"</span>, <span class="str">"ref"</span>: int64(u.NodeID)},
+        })
+        <span class="kw">return</span> err
+    })
+
+    ctx, _ := db.RetrieveContext(latticedb.ContextOptions{Query: <span class="str">"embedded graph vector"</span>, UseLocalEmbed: <span class="kw">true</span>})
+    fmt.Println(ctx.Text)
+}</pre></div>
+          </div>
+
+          <!-- WASM -->
+          <div class="wb-panel" id="wb-wasm">
+            <div class="wb-meta">
+              <div>
+                <h3>Browser &amp; Cloudflare Workers (1.9 MB WASM)</h3>
+                <p>Full Zig storage engine compiled to <code>wasm32-wasi + simd128</code> with Origin-Private File System (<code>OPFS</code>) and <code>IndexedDB</code> persistence—zero COOP/COEP headers needed.</p>
+                <div class="wb-install-box">npm install @hajewski/latticedb-wasm</div>
+                <ul class="wb-bullets">
+                  <li>Dual ESM + CommonJS + full TypeScript <code>.d.ts</code></li>
+                  <li>Byte-compatible <code>.ltdb</code> snapshots with native SDKs</li>
+                  <li>Powers the live interactive browser playground</li>
+                </ul>
+              </div>
+              <a href="./playground.html" class="btn-island" style="align-self:flex-start;">
+                <span>Launch WASM Playground</span>
+                <span class="btn-cap">&rarr;</span>
+              </a>
+            </div>
+            <div class="wb-code"><pre><span class="kw">import</span> { LatticeDatabase, OpfsStorageAdapter, hashEmbed } <span class="kw">from</span> <span class="str">"@hajewski/latticedb-wasm"</span>;
+
+<span class="kw">const</span> db = <span class="kw">await</span> LatticeDatabase.open(<span class="str">"workspace.ltdb"</span>, {
+  storage: <span class="kw">new</span> OpfsStorageAdapter(), <span class="cm">// persists in browser OPFS across reloads</span>
 });
 
 db.createNodeFtsIndex(<span class="str">"Chunk"</span>, <span class="str">"text"</span>);
-db.createNodeVectorIndex(<span class="str">"Chunk"</span>, <span class="str">"vec"</span>, <span class="str">64</span>);
+db.createNodeVectorIndex(<span class="str">"Chunk"</span>, <span class="str">"vec"</span>, <span class="num-lit">64</span>);
+
 db.query(
   <span class="str">`CREATE (:Chunk {text: $text, vec: $vec})-[:PART_OF]-&gt;(:Document {title: $title})`</span>,
   {
-    title: <span class="str">"Attention Is All You Need"</span>,
-    text: <span class="str">"Self-attention connects all positions with O(1) sequential operations"</span>,
-    vec: hashEmbed(<span class="str">"transformer self-attention"</span>, <span class="str">64</span>),
+    title: <span class="str">"Local-First Knowledge Graph"</span>,
+    text: <span class="str">"Full Cypher, HNSW vectors, and BM25 running inside a 1.9 MB WASM binary"</span>,
+    vec: hashEmbed(<span class="str">"cypher hnsw bm25 webassembly"</span>, <span class="num-lit">64</span>),
   }
 );
 
 <span class="kw">const</span> { rows } = db.query(
   <span class="str">`MATCH (c:Chunk)-[:PART_OF]-&gt;(d:Document)
-   WHERE c.text @@ 'attention'
-   RETURN d.title AS title, c.vec &lt;=&gt; $q AS dist ORDER BY dist ASC`</span>,
-  { q: hashEmbed(<span class="str">"attention mechanism"</span>, <span class="str">64</span>) }
+   WHERE c.text @@ 'Cypher' RETURN d.title AS title, c.vec &lt;=&gt; $q AS dist ORDER BY dist`</span>,
+  { q: hashEmbed(<span class="str">"webassembly graph query"</span>, <span class="num-lit">64</span>) }
 );
-<span class="kw">await</span> db.persist();
-<span class="kw">await</span> db.close();</pre>
+<span class="kw">await</span> db.persist();</pre></div>
+          </div>
+
+        </div>
+      </div>
     </div>
+  </section>
 
-    <div class="quickstart-block">
-      <h3>Java</h3>
-      <div class="install-cmd" style="margin-bottom:12px"><code class="active">implementation("org.latticedb:latticedb:0.24.0")</code></div>
-      <pre><span class="kw">import</span> io.latticedb.*;
-<span class="kw">import</span> java.util.List;
-<span class="kw">import</span> java.util.Map;
+  <!-- =========================================================
+       SECTION 5: BENCHMARKS & HONEST ARCHITECTURAL COMPARISON
+       ========================================================= -->
+  <section class="section" id="benchmarks">
+    <div class="shell">
+      <div class="section-header reveal">
+        <div class="eyebrow">
+          <span class="eyebrow-dot"></span>
+          <span>Reproducible C-API Benchmarks</span>
+        </div>
+        <h2 class="section-title">SQLite-class durable write speed. 144&times; faster hybrid vector and graph retrieval.</h2>
+        <p class="section-sub">
+          Measured on an Apple M5 through each engine's public C API with identical <code>WAL + synchronous fsync</code> durability and a 100 MB page cache (<code>zig build capi-benchmark</code>).
+        </p>
+      </div>
 
-<span class="kw">try</span> (Database db = Database.open(<span class="str">"knowledge.db"</span>,
-        OpenOptions.defaults().create(<span class="var">true</span>).enableVectors(<span class="var">true</span>).vectorDimensions(<span class="str">128</span>))) {
-    db.write(txn -&gt; {
-        Node alice = txn.createNode(List.of(<span class="str">"Person"</span>), Map.of(<span class="str">"name"</span>, <span class="str">"Alice"</span>));
-        Node doc = txn.createNode(List.of(<span class="str">"Document"</span>), Map.of(<span class="str">"title"</span>, <span class="str">"Attention Is All You Need"</span>));
-        Node chunk = txn.createNode(List.of(<span class="str">"Chunk"</span>), Map.of(<span class="str">"text"</span>, <span class="str">"Self-attention..."</span>));
+      <div class="stats-strip num reveal">
+        <div class="stat-box">
+          <div class="stat-val">0.24<span> &micro;s</span></div>
+          <div class="stat-caption">Direct property read by node ID</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-val">2.09<span>M/s</span></div>
+          <div class="stat-caption">Durable batch inserts (WAL + fsync)</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-val">160<span> &micro;s</span></div>
+          <div class="stat-caption">128-d Vector top-10 + 1-hop @ 100K</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-val">0.21<span> ms</span></div>
+          <div class="stat-caption">1M-vector HNSW 10-NN warm p50</div>
+        </div>
+      </div>
 
-        txn.setVector(chunk.id(), <span class="str">"embedding"</span>, Embedding.hashEmbed(<span class="str">"transformer"</span>, <span class="str">128</span>));
-        txn.createEdge(chunk.id(), doc.id(), <span class="str">"PART_OF"</span>);
-        txn.createEdge(doc.id(), alice.id(), <span class="str">"AUTHORED_BY"</span>);
-        <span class="kw">return null</span>;
-    });
+      <div class="bezel table-card reveal">
+        <div class="bezel-core">
+          <h3>1. Head-to-head vs SQLite 3.51 (100K nodes, 500K edges, WAL + fsync)</h3>
+          <div class="table-scroll">
+            <table class="num">
+              <thead>
+                <tr>
+                  <th>Workload (Apple M5, 100 MB cache)</th>
+                  <th>LatticeDB</th>
+                  <th>SQLite 3.51</th>
+                  <th>Measured Advantage</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Single-row durable commit (p50)</td>
+                  <td>39.8 &micro;s</td>
+                  <td>37.5 &micro;s</td>
+                  <td>Parity (5.4 &micro;s in normal sync mode)</td>
+                </tr>
+                <tr class="highlight">
+                  <td>Batch inserts, 1,000/txn (WAL + fsync)</td>
+                  <td>2.09M nodes/s</td>
+                  <td>1.82M rows/s</td>
+                  <td>1.15&times; faster (953K/s w/ 4 CDC events/node)</td>
+                </tr>
+                <tr>
+                  <td>Indexed point lookup @ 100K (p50)</td>
+                  <td>2.5 &micro;s</td>
+                  <td>2.8 &micro;s</td>
+                  <td>1.12&times; faster (0.24 &micro;s direct node ID)</td>
+                </tr>
+                <tr class="highlight">
+                  <td>1..5-hop DISTINCT reachability @ 100K (p50)</td>
+                  <td>919 &micro;s</td>
+                  <td>3,168 &micro;s</td>
+                  <td>3.45&times; faster (native BFS vs recursive CTE)</td>
+                </tr>
+                <tr>
+                  <td>BM25 full-text top-10 @ 100K (p50)</td>
+                  <td>92 &micro;s</td>
+                  <td>133 &micro;s (FTS5)</td>
+                  <td>1.45&times; faster</td>
+                </tr>
+                <tr class="highlight">
+                  <td>128-d Vector top-10 + 1-hop graph @ 100K (p50)</td>
+                  <td>160 &micro;s</td>
+                  <td>23,103 &micro;s</td>
+                  <td>144&times; faster (two-tier VSQ8/f32 HNSW vs scan)</td>
+                </tr>
+                <tr class="highlight">
+                  <td>Hybrid BM25 + Vector + RRF + 2-hop @ 100K (p50)</td>
+                  <td>338 &micro;s</td>
+                  <td>25,072 &micro;s</td>
+                  <td>74&times; faster</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
 
-    QueryResult results = db.query(
-            <span class="str">"MATCH (chunk:Chunk)-[:PART_OF]-&gt;(doc:Document)-[:AUTHORED_BY]-&gt;(author:Person) "</span> +
-            <span class="str">"WHERE chunk.embedding &lt;=&gt; $query &lt; 0.5 "</span> +
-            <span class="str">"RETURN doc.title AS title, chunk.text AS text, author.name AS author "</span> +
-            <span class="str">"ORDER BY chunk.embedding &lt;=&gt; $query LIMIT 5"</span>,
-            Map.of(<span class="str">"query"</span>, Embedding.hashEmbed(<span class="str">"attention mechanism"</span>, <span class="str">128</span>)));
+      <div class="bezel table-card reveal">
+        <div class="bezel-core">
+          <h3>2. Architectural comparison across embedded and server databases</h3>
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Capability</th>
+                  <th>LatticeDB</th>
+                  <th>SQLite + extensions</th>
+                  <th>LanceDB / Chroma</th>
+                  <th>LadybugDB (ex-K&ugrave;zu)</th>
+                  <th>Neo4j</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr class="highlight">
+                  <td>Deployment footprint</td>
+                  <td>1 embedded .ltdb file</td>
+                  <td>1 file + C extensions</td>
+                  <td>Directory / server</td>
+                  <td>Columnar directory</td>
+                  <td>JVM server cluster</td>
+                </tr>
+                <tr class="highlight">
+                  <td>On-disk encryption</td>
+                  <td>Built-in XChaCha20-Poly1305</td>
+                  <td>Paid SEE / SQLCipher fork</td>
+                  <td>Cloud / OS level</td>
+                  <td>None built-in</td>
+                  <td>Enterprise / OS level</td>
+                </tr>
+                <tr class="highlight">
+                  <td>On-device embeddings</td>
+                  <td>Built-in GGUF (Metal/AMX/SIMD)</td>
+                  <td>External Python / API</td>
+                  <td>External Python / API</td>
+                  <td>External</td>
+                  <td>External plugin / API</td>
+                </tr>
+                <tr>
+                  <td>ANN vector + pre-filtering</td>
+                  <td>Two-tier VSQ8 + f32 HNSW</td>
+                  <td>Linear scan (sqlite-vec)</td>
+                  <td>IVF-PQ / HNSW</td>
+                  <td>Native HNSW</td>
+                  <td>Native HNSW</td>
+                </tr>
+                <tr class="highlight">
+                  <td>GraphRAG &amp; CSR analytics</td>
+                  <td>Local PPR + sub-10ms Leiden</td>
+                  <td>Manual app code</td>
+                  <td>None (flat chunks)</td>
+                  <td>Manual app code</td>
+                  <td>GDS server plugin</td>
+                </tr>
+                <tr>
+                  <td>CoW fork / diff / merge</td>
+                  <td>Microsecond in-memory</td>
+                  <td>Full file copy</td>
+                  <td>Dataset versions</td>
+                  <td>None</td>
+                  <td>None</td>
+                </tr>
+                <tr>
+                  <td>Browser WASM + Studio + MCP</td>
+                  <td>1.9 MB WASM + built-in CLI</td>
+                  <td>WASM (no HNSW/graph)</td>
+                  <td>Server required</td>
+                  <td>WASM build</td>
+                  <td>Server required</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
 
-    <span class="kw">for</span> (Map&lt;String, Object&gt; row : results.rows()) {
-        System.out.println(row.get(<span class="str">"title"</span>) + <span class="str">" by "</span> + row.get(<span class="str">"author"</span>));
-    }
-}</pre>
+          <div class="compare-links">
+            <a href="https://docs.latticedb.org/performance/benchmarks">Benchmark methodology</a>
+            <a href="https://docs.latticedb.org/comparisons/vs-sqlite">vs SQLite</a>
+            <a href="https://docs.latticedb.org/comparisons/vs-neo4j">vs Neo4j</a>
+            <a href="https://docs.latticedb.org/comparisons/vs-vector-databases">vs Vector DBs</a>
+            <a href="https://docs.latticedb.org/comparisons/vs-kuzu">vs K&ugrave;zu / LadybugDB</a>
+          </div>
+        </div>
+      </div>
+
     </div>
-  </div>
-</section>
+  </section>
 
-<!-- Footer -->
+  <!-- =========================================================
+       SECTION 6: RELEASE HIGHLIGHTS & AGENT-NATIVE ONBOARDING
+       ========================================================= -->
+  <section class="section" id="release">
+    <div class="shell release-layout reveal">
+      <div class="release-header-block">
+        <div class="eyebrow">
+          <span class="eyebrow-dot"></span>
+          <span>Latest Release &amp; Agent Tooling</span>
+        </div>
+        <h2>What's new in 0.24.0</h2>
+        <p>
+          Full-database <code>XChaCha20-Poly1305</code> encrypted vaults, cross-process concurrent WAL snapshot readers, sub-10ms CSR graph analytics (<code>CALL algo.leiden()</code>, <code>algo.pageRank()</code>), SQL:2011 temporal relationship supersession, transitive provenance invalidation, <code>@hajewski/latticedb-wasm</code>, zero-dependency Rust bindings, and full 7-SDK parity.
+        </p>
+        <p style="margin-top:16px;">
+          <a href="https://github.com/jeffhajewski/latticedb/blob/main/docs/release_notes_0.24.0.md" style="font-weight:700;">Read the 0.24.0 release notes &rarr;</a>
+        </p>
+      </div>
+
+      <div class="release-stack">
+        <div class="release-item">
+          <h3>Built for AI coding agents out of the box</h3>
+          <p>
+            Install the official agent skill into Claude Code, Cursor, or Codex with <code>lattice docs install-skill .claude/skills/latticedb</code>, start a live repo memory server with <code>lattice mcp --memory --watch .</code>, or point any LLM at <a href="https://docs.latticedb.org/llms.txt"><code>docs.latticedb.org/llms.txt</code></a>.
+          </p>
+        </div>
+        <div class="release-item">
+          <h3>Concurrent live inspection while your app writes</h3>
+          <p>
+            Open <code>lattice studio app.ltdb --read-only</code> or run read-only SDK handles from separate processes alongside an active writer—snapshot-isolated over the WAL with zero lock conflicts.
+          </p>
+        </div>
+        <div class="release-item">
+          <h3>Try the real Zig engine in your browser in 1 second</h3>
+          <p>
+            No sign-up, no container, and no server round-trip—the 1.9 MB WebAssembly engine boots directly in your tab with sample knowledge graphs, temporal <code>AS OF</code> queries, and Copy-on-Write branching.
+          </p>
+          <div style="margin-top:14px;">
+            <a href="./playground.html" class="btn-island">
+              <span>Try Live in Browser (WASM)</span>
+              <span class="btn-cap">&rarr;</span>
+            </a>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+</main>
+
 <footer>
-  <div class="container">
+  <div class="shell footer-inner">
+    <div class="brand">Lattice<span>DB</span></div>
     <div class="footer-links">
-      <a href="./playground.html">Live WASM Playground</a>
+      <a href="./playground.html">WASM Playground</a>
       <a href="https://docs.latticedb.org">Documentation</a>
+      <a href="/llms.txt">llms.txt</a>
       <a href="https://github.com/jeffhajewski/latticedb">GitHub</a>
+      <a href="https://github.com/jeffhajewski/latticedb-swift">Swift SDK</a>
+      <a href="https://central.sonatype.com/artifact/org.latticedb/latticedb">Maven Central</a>
     </div>
-    <p>MIT License &middot; Built with Zig &middot; No dependencies</p>
+    <div class="footer-copy">MIT License &middot; Written in Zig with zero external dependencies</div>
   </div>
 </footer>
 
 <script>
-function showInstall(tab) {
+/* =========================================================
+   1. INSTALL SWITCHER & CLIPBOARD COPY
+   ========================================================= */
+let currentInstallId = 'install-swift';
+
+function showInstall(key, btn) {
   document.querySelectorAll('.install-tabs button').forEach(b => b.classList.remove('active'));
-  document.querySelectorAll('.hero .install-cmd code').forEach(c => c.classList.remove('active'));
-  document.querySelector(`.install-tabs button[onclick="showInstall('${tab}')"]`).classList.add('active');
-  document.getElementById('install-' + tab).classList.add('active');
+  document.querySelectorAll('.install-cmd code').forEach(c => c.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+  currentInstallId = 'install-' + key;
+  const el = document.getElementById(currentInstallId);
+  if (el) el.classList.add('active');
 }
+
+function copyActiveInstall() {
+  const el = document.getElementById(currentInstallId);
+  if (!el) return;
+  const label = document.getElementById('copyInstallLabel');
+  navigator.clipboard.writeText(el.textContent.trim()).then(() => {
+    label.textContent = 'Copied';
+    setTimeout(() => { label.textContent = 'Copy'; }, 1600);
+  }).catch(() => {});
+}
+
+/* =========================================================
+   2. INTERACTIVE DISK HEX INSPECTOR (ENCRYPTED VS PLAINTEXT)
+   ========================================================= */
+function setVaultView(mode) {
+  const encBtn = document.getElementById('btnDiskEnc');
+  const plainBtn = document.getElementById('btnDiskPlain');
+  const hex = document.getElementById('vaultHexView');
+  const badge = document.getElementById('vaultStatusBadge');
+  if (mode === 'encrypted') {
+    encBtn.classList.add('active');
+    plainBtn.classList.remove('active');
+    badge.textContent = 'POLY1305 TAG VERIFIED · ZERO PLAINTEXT';
+    badge.style.color = '#6df0be';
+    hex.innerHTML =
+`0000  4c 45 4e 43 01 00 00 00  <span class="aead">9f 3a c4 18 e2 77 0b 5d</span>  |LENC....:..w.]|
+0010  <span class="aead">41 d0 8e 63 2b 91 f4 06</span>  <span class="aead">c8 72 19 a5 3e 80 4b d1</span>  |A..c+....r..>.K.|
+1000  <span class="aead">e7 51 90 2c b4 08 6f 33</span>  <span class="aead">1a f9 7c 4e 82 d5 03 9b</span>  |.Q.,..o3..|N....|
+1010  <span class="aead">64 2e a8 c1 57 30 9e f2</span>  <span class="aead">0c 85 b7 49 d9 14 6a 38</span>  |d...W0.....I..j8|`;
+  } else {
+    plainBtn.classList.add('active');
+    encBtn.classList.remove('active');
+    badge.textContent = 'UNENCRYPTED DISK PAGE · READABLE STRINGS EXPOSED';
+    badge.style.color = '#fda4af';
+    hex.innerHTML =
+`0000  4c 54 44 42 05 00 00 10  00 01 00 00 42 00 00 00  |LTDB........B...|
+1000  02 00 14 00 75 73 65 72  3a 61 6c 69 63 65 00 04  |<span class="leak">....user:alice..</span>|
+1010  53 53 4e 2d 39 34 38 2d  32 32 31 30 20 4d 26 41  |<span class="leak">SSN-948-2210 M&amp;A</span>|
+1020  42 6f 61 72 64 20 74 65  72 6d 20 73 68 65 65 74  |<span class="leak">Board term sheet</span>|`;
+  }
+}
+
+/* =========================================================
+   3. 7-LANGUAGE SDK WORKBENCH TABS
+   ========================================================= */
+function selectWorkbench(sdk) {
+  document.querySelectorAll('.wb-tab').forEach(t => {
+    t.classList.toggle('active', t.getAttribute('data-sdk') === sdk);
+  });
+  document.querySelectorAll('.wb-panel').forEach(p => {
+    p.classList.toggle('active', p.id === 'wb-' + sdk);
+  });
+}
+
+/* =========================================================
+   4. INTERACTIVE USE-CASE BLUEPRINT STUDIO
+   ========================================================= */
+const USE_CASES = [
+  {
+    replaces: 'Replaces: SQLite + SQLCipher + cloud embedding API + custom graph code',
+    title: 'On-Device Apple Silicon Personal AI Vault',
+    summary: 'Ship private semantic search, entity memory, and multi-hop recall inside your iOS or macOS app. Embeddings run locally on Metal/AMX and every page on disk is sealed with a Keychain-backed XChaCha20-Poly1305 key.',
+    m1: '0 API keys', l1: '100% offline capable',
+    m2: '338 µs', l2: 'Hybrid 2-hop GraphRAG',
+    m3: 'AEAD 256-bit', l3: 'Keychain-sealed .ltdb',
+    code: `import LatticeDB
+
+let vault = try Database.open(
+    path: appSupportURL.appendingPathComponent("personal.ltdb").path,
+    options: OpenOptions(create: true, encryptionKey: try Keychain.loadVaultSecret())
+)
+let embedder = try LocalEmbedder(model: "bge-small") // Metal GPU + Accelerate AMX
+let auto = try AutoEmbedder(database: vault, label: "Memory", sourceProperties: ["text"], localEmbedder: embedder)
+
+try vault.write { txn in
+    let note = try txn.createNode(labels: ["Memory"], properties: ["text": " Pediatrician recommended 400 IU vitamin D daily"])
+    let ent = try txn.resolveEntity(label: "Topic", name: "Vitamin-D")
+    try txn.createEdge(from: note.id, to: ent.nodeID, type: "RELATES_TO")
+}
+try auto.syncOnce()
+
+let answerContext = try vault.retrieveContext(
+    options: ContextOptions(query: "what dosage was recommended?", useLocalEmbed: true, embedModel: "bge-small")
+)`
+  },
+  {
+    replaces: 'Replaces: Neo4j container + Qdrant container + tree-sitter scripts + custom MCP glue',
+    title: 'Live Codebase & Speculative Sandbox for Coding Agents',
+    summary: 'Point lattice mcp --memory --watch . at any repository. It incrementally indexes symbols, imports, and Markdown docs, and lets agents fork microsecond Copy-on-Write branches to test graph plans before merging.',
+    m1: '1 command', l1: 'Claude / Cursor / Codex',
+    m2: '< 5 µs', l2: 'Copy-on-Write db.fork()',
+    m3: 'SHA-256', l3: 'O(1) unchanged-file skip',
+    code: `# Zero-config live repo indexer + persistent temporal memory MCP server:
+$ LATTICE_ENCRYPTION_KEY="$SECRET" lattice mcp --memory --watch .
+
+# Or embed directly in a Rust / Tauri v2 agent runtime:
+let db = Database::open(".lattice/memory.ltdb", OpenOptions::create().encryption_key(secret))?;
+db.index_directory(".", &IndexOptions::default().use_local_embed("bge-small"))?;
+
+// Speculate safely in an isolated Copy-on-Write branch:
+let sandbox = db.fork()?;
+sandbox.query("MATCH (s:Symbol {name: 'BufferPool'}) SET s.refactor_plan = 'RwLock'", params!{})?;
+let diff_json = sandbox.diff_json(&db)?;
+db.merge_fork(&sandbox)?;`
+  },
+  {
+    replaces: 'Replaces: External vector DB cluster + Redis cache + cross-VPC gRPC hops',
+    title: 'Per-Tenant Encrypted JVM RAG Microservices',
+    summary: 'Add one Maven coordinate (org.latticedb:latticedb) and give every enterprise tenant a cryptographically isolated .ltdb vault—or share one index using pre-filtered HNSW & BM25 predicate pushdown with zero top-K starvation.',
+    m1: '0 network RTT', l1: 'In-process JNI speed',
+    m2: '6 platforms', l2: 'Bundled inside 1 JAR',
+    m3: '160 µs', l3: 'Pre-filtered HNSW search',
+    code: `try (Database tenantVault = Database.open(
+        Path.of("/data/tenants", tenantId + ".ltdb"),
+        OpenOptions.defaults().create(true).encryptionKey(kms.unwrapTenantKey(tenantId)))) {
+
+    // Or run pre-filtered multi-tenant search with index-level predicate pushdown:
+    List<VectorSearchResult> hits = tenantVault.vectorSearchFiltered(
+        "Chunk", "embedding", Embedding.localEmbed(userQuestion, "bge-small"),
+        10, 64, "department", "legal"
+    );
+
+    QueryResult communities = tenantVault.query(
+        "CALL algo.leiden({resolution: 1.0}) YIELD nodeId, communityId RETURN communityId, count(nodeId) AS size",
+        Map.of()
+    );
+}`
+  },
+  {
+    replaces: 'Replaces: Cloud Postgres/Pinecone backend + auth plumbing + hosting costs',
+    title: 'Local-First Browser & Offline Web Applications',
+    summary: 'Ship the real 1.9 MB LatticeDB WebAssembly + SIMD128 engine inside a browser WebWorker. Persist multi-megabyte knowledge graphs to OPFS or IndexedDB and export .ltdb files users truly own.',
+    m1: '1.9 MB', l1: 'wasm32-wasi + SIMD128',
+    m2: '$0 / user', l2: 'Runs 100% client-side',
+    m3: 'OPFS + IDB', l3: 'Durable WAL in browser',
+    code: `import { LatticeDatabase, OpfsStorageAdapter, hashEmbed } from "@hajewski/latticedb-wasm";
+
+const db = await LatticeDatabase.open("research-notebook.ltdb", {
+  storage: new OpfsStorageAdapter(),
+});
+db.createNodeFtsIndex("Card", "body");
+db.createNodeVectorIndex("Card", "vec", 128);
+
+// Instant Copy-on-Write "What-If" branch inside the browser tab:
+const draft = db.fork();
+draft.query("CREATE (:Card {body: $b, vec: $v})", {
+  b: " attention sinks stabilize streaming transformer KV caches",
+  v: hashEmbed("streaming transformer kv cache", 128),
+});
+db.mergeFork(draft);
+await db.persist();`
+  },
+  {
+    replaces: 'Replaces: Append-only event hacks + manual lineage tables + full re-indexing on delete',
+    title: 'Point-in-Time Temporal & Provenance-Auditable Memory',
+    summary: 'Assert SQL:2011 temporal facts that automatically close superseded relationships, query the graph AS OF any historical timestamp, and execute transitive GDPR/HIPAA provenance erasure in one ACID call.',
+    m1: 'SQL:2011', l1: 'Automatic valid_to close',
+    m2: 'MATCH AS OF', l2: 'Millisecond time-travel',
+    m3: '1 call', l3: 'Transitive forget_closure',
+    code: `with db.write() as txn:
+    # Supersedes prior active WORKS_AT edge automatically (sets old valid_to = 1735689600000):
+    txn.assert_temporal_edge(alice_id, anthropic_id, "WORKS_AT", valid_from_ms=1735689600000)
+
+    # Right-to-be-forgotten: cascades from source Document -> Chunks -> derived Claims/Summaries
+    stats = txn.forget_closure([revoked_doc_id], mode="tombstone", preserve_property="external_id")
+    txn.commit()
+
+# Audit exactly what the system knew before the transition:
+past = db.query(
+    "MATCH (p:Person {name: 'Alice'})-[:WORKS_AT]->(c:Company) AS OF $ts RETURN c.name",
+    parameters={"ts": 1720000000000},
+)`
+  }
+];
+
+function selectUseCase(idx, btn) {
+  document.querySelectorAll('.usecase-btn').forEach(b => b.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+  const uc = USE_CASES[idx];
+  document.getElementById('bpReplaces').textContent = uc.replaces;
+  document.getElementById('bpTitle').textContent = uc.title;
+  document.getElementById('bpSummary').textContent = uc.summary;
+  document.getElementById('bpM1').textContent = uc.m1;
+  document.getElementById('bpL1').textContent = uc.l1;
+  document.getElementById('bpM2').textContent = uc.m2;
+  document.getElementById('bpL2').textContent = uc.l2;
+  document.getElementById('bpM3').textContent = uc.m3;
+  document.getElementById('bpL3').textContent = uc.l3;
+  document.getElementById('bpCode').textContent = uc.code;
+}
+selectUseCase(0, document.querySelector('.usecase-btn'));
+
+/* =========================================================
+   5. AUTO-PLAYING 4-ACT LIVE ENGINE REEL (60FPS CANVAS FILM)
+   ========================================================= */
+const SCENES = [
+  {
+    tag: 'SCENE 01 · ENCRYPTED VAULT + ON-DEVICE EMBED',
+    headline: 'Built-in Metal/SIMD GGUF embedding straight into an XChaCha20-Poly1305 vault.',
+    badge: '0 bytes leave device',
+    code: `let db = try Database.open(path: "vault.ltdb",
+    options: OpenOptions(create: true, encryptionKey: secret))
+// Built-in Metal / AMX neural embedder — no API key:
+try db.query("CREATE (n:Note {body: $t}) SET n.vec = embed($t, 'bge-small')")`,
+    telemetry: [
+      ['Cipher', 'XChaCha20-Poly1305'],
+      ['Embed engine', 'Metal + AMX GGUF'],
+      ['Plaintext on disk', '0 bytes (LENC)']
+    ]
+  },
+  {
+    tag: 'SCENE 02 · 160 µs HYBRID SEARCH & 91.7% RECALL',
+    headline: 'VSQ8 -> f32 HNSW + BM25 seeds expand via Forward-Push Personalized PageRank.',
+    badge: '144× faster · 91.7% recall',
+    code: `MATCH (c:Chunk)-[:PART_OF]->(d:Doc)-[:OWNED_BY]->(t:Team)
+WHERE c.vec <=> embed($q, 'bge-small') < 0.32 AND c.text @@ 'retry storm'
+RETURN d.title, t.name ORDER BY c.vec <=> embed($q, 'bge-small') LIMIT 5`,
+    telemetry: [
+      ['LatticeDB p50', '160 µs (HNSW + 1-hop)'],
+      ['SQLite scan p50', '23,103 µs (144× slower)'],
+      ['Multi-hop recall', '91.7% vs 8.3% flat']
+    ]
+  },
+  {
+    tag: 'SCENE 03 · SPECULATIVE COW FORK & TEMPORAL AS OF',
+    headline: 'Agents clone writable branches in microseconds and query history AS OF any ms.',
+    badge: '< 5 µs CoW fork()',
+    code: `const branch = await db.fork(); // zero disk copy (4 KB page refcounts)
+await branch.query("MATCH (s:Service) SET s.status = 'mitigated'");
+const delta = await branch.diff(db);
+await db.mergeFork(branch); // atomic 3-way ACID merge`,
+    telemetry: [
+      ['Fork latency', '< 5 µs (zero file copy)'],
+      ['Time travel', 'MATCH ... AS OF $ts'],
+      ['Provenance', 'forget_closure()']
+    ]
+  },
+  {
+    tag: 'SCENE 04 · ONE .LTDB FILE ACROSS 7 RUNTIMES',
+    headline: 'Swift, Maven Central, TypeScript, Rust, Python, Go, and 1.9 MB Browser WASM.',
+    badge: '7 SDKs · 1 file format',
+    code: `SwiftPM   -> .package(url: ".../latticedb-swift.git", from: "0.24.0")
+Maven     -> implementation("org.latticedb:latticedb:0.24.0")
+npm/WASM  -> @hajewski/latticedb  |  @hajewski/latticedb-wasm
+Rust/Py   -> cargo add latticedb  |  pip install latticedb`,
+    telemetry: [
+      ['Apple XCFramework', 'macOS + iOS universal'],
+      ['Maven Central JAR', '6 OS/arch JNI bundled'],
+      ['Browser WASM', '1.9 MB + OPFS / SIMD']
+    ]
+  }
+];
+
+const SCENE_DURATION_MS = 6200;
+let activeScene = 0;
+let sceneElapsed = 0;
+let reelPlaying = true;
+let lastFrameTs = performance.now();
+
+function applySceneText(idx) {
+  const s = SCENES[idx];
+  document.getElementById('reelTag').textContent = s.tag;
+  document.getElementById('reelHeadline').textContent = s.headline;
+  document.getElementById('reelBadge').textContent = s.badge;
+  document.getElementById('reelCode').textContent = s.code;
+  document.getElementById('reelTelemetry').innerHTML = s.telemetry
+    .map(([k, v]) => `<div class="tele-row"><span class="tele-key">${k}</span><span class="tele-val num">${v}</span></div>`)
+    .join('');
+  for (let i = 0; i < 4; i++) {
+    const chap = document.getElementById('chap-' + i);
+    const bar = document.getElementById('bar-' + i);
+    chap.classList.toggle('active', i === idx);
+    bar.style.transform = i < idx ? 'scaleX(1)' : 'scaleX(0)';
+  }
+}
+
+function selectScene(idx) {
+  activeScene = idx;
+  sceneElapsed = 0;
+  applySceneText(idx);
+}
+
+function toggleReelPlay() {
+  reelPlaying = !reelPlaying;
+  document.getElementById('reelPlayLabel').textContent = reelPlaying ? 'Pause' : 'Play';
+}
+
+applySceneText(0);
+
+const canvas = document.getElementById('reelCanvas');
+const ctx2d = canvas.getContext('2d');
+
+function resizeReelCanvas() {
+  const rect = canvas.parentElement.getBoundingClientRect();
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.max(320, Math.floor(rect.width * dpr));
+  canvas.height = Math.max(220, Math.floor(rect.height * dpr));
+  ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+window.addEventListener('resize', resizeReelCanvas);
+resizeReelCanvas();
+
+const GRAPH_NODES = [
+  { x: 0.20, y: 0.54, r: 9, label: 'Query Seed', group: 0 },
+  { x: 0.37, y: 0.38, r: 8, label: 'Chunk #42', group: 0 },
+  { x: 0.39, y: 0.70, r: 7, label: 'BM25 Hit', group: 0 },
+  { x: 0.57, y: 0.48, r: 10, label: 'AuthService', group: 1 },
+  { x: 0.59, y: 0.77, r: 7, label: 'INC-402', group: 1 },
+  { x: 0.77, y: 0.36, r: 8, label: 'VaultKey', group: 2 },
+  { x: 0.81, y: 0.66, r: 9, label: 'CoreInfra', group: 2 }
+];
+const GRAPH_EDGES = [
+  [0, 1], [0, 2], [1, 3], [2, 3], [2, 4], [3, 5], [3, 6], [4, 6]
+];
+
+function drawRoundedRect(c, x, y, w, h, r) {
+  c.beginPath();
+  c.moveTo(x + r, y);
+  c.arcTo(x + w, y, x + w, y + h, r);
+  c.arcTo(x + w, y + h, x, y + h, r);
+  c.arcTo(x, y + h, x, y, r);
+  c.arcTo(x, y, x + w, y, r);
+  c.closePath();
+}
+
+function renderScene0(c, w, h, p) {
+  const cy = h * 0.60;
+  const boxW = Math.min(138, w * 0.25);
+  const x1 = w * 0.07;
+  const x2 = w * 0.38;
+  const x3 = w * 0.69;
+
+  // Connecting pipeline beams
+  c.strokeStyle = 'rgba(124, 176, 255, 0.24)';
+  c.lineWidth = 2;
+  c.beginPath();
+  c.moveTo(x1 + boxW, cy);
+  c.lineTo(x3, cy);
+  c.stroke();
+
+  // Animated packet moving left -> GGUF -> Encrypted Vault
+  const travel = (p * 1.35) % 1;
+  const px = (x1 + boxW * 0.5) + travel * (x3 + boxW * 0.5 - (x1 + boxW * 0.5));
+  const grad = c.createRadialGradient(px, cy, 2, px, cy, 22);
+  grad.addColorStop(0, 'rgba(109, 240, 190, 0.95)');
+  grad.addColorStop(1, 'rgba(34, 88, 216, 0)');
+  c.fillStyle = grad;
+  c.beginPath();
+  c.arc(px, cy, 22, 0, Math.PI * 2);
+  c.fill();
+
+  // Stage 1: Raw Local Text
+  drawRoundedRect(c, x1, cy - 42, boxW, 84, 12);
+  c.fillStyle = 'rgba(20, 28, 44, 0.92)';
+  c.fill();
+  c.strokeStyle = 'rgba(255,255,255,0.12)';
+  c.lineWidth = 1;
+  c.stroke();
+  c.fillStyle = '#8fa3bf';
+  c.font = '600 10px "JetBrains Mono", monospace';
+  c.fillText('LOCAL TEXT', x1 + 12, cy - 18);
+  c.fillStyle = '#eef4fc';
+  c.font = '500 11px "Plus Jakarta Sans", sans-serif';
+  c.fillText('"Board M&A notes"', x1 + 12, cy + 3);
+  c.fillStyle = '#6df0be';
+  c.font = '500 10px "JetBrains Mono", monospace';
+  c.fillText('in-process RAM', x1 + 12, cy + 23);
+
+  // Stage 2: Metal / AMX GGUF Embedder
+  drawRoundedRect(c, x2, cy - 46, boxW, 92, 12);
+  c.fillStyle = 'rgba(24, 48, 98, 0.55)';
+  c.fill();
+  c.strokeStyle = 'rgba(104, 160, 255, 0.45)';
+  c.stroke();
+  c.fillStyle = '#8ab8ff';
+  c.font = '600 10px "JetBrains Mono", monospace';
+  c.fillText('GGUF METAL / AMX', x2 + 12, cy - 22);
+  // Animated mini vector bars
+  for (let i = 0; i < 12; i++) {
+    const bh = 10 + Math.abs(Math.sin(p * 8 + i * 0.7)) * 24;
+    c.fillStyle = i % 2 === 0 ? '#5c9dff' : '#6df0be';
+    c.fillRect(x2 + 12 + i * 9, cy + 16 - bh, 6, bh);
+  }
+  c.fillStyle = '#cbd8ea';
+  c.font = '500 10px "JetBrains Mono", monospace';
+  c.fillText('384-d VSQ8 + f32', x2 + 12, cy + 32);
+
+  // Stage 3: Sealed XChaCha20-Poly1305 Vault
+  drawRoundedRect(c, x3, cy - 46, boxW, 92, 12);
+  c.fillStyle = 'rgba(12, 42, 34, 0.62)';
+  c.fill();
+  c.strokeStyle = 'rgba(72, 224, 168, 0.5)';
+  c.stroke();
+  c.fillStyle = '#6df0be';
+  c.font = '600 10px "JetBrains Mono", monospace';
+  c.fillText('LENC AEAD VAULT', x3 + 12, cy - 22);
+  const hexChars = '9F3AC418E2770B5D41D08E63';
+  const shift = Math.floor(p * 24) % 12;
+  c.fillStyle = '#d7f9ec';
+  c.font = '500 10.5px "JetBrains Mono", monospace';
+  c.fillText(hexChars.slice(shift, shift + 12), x3 + 12, cy + 2);
+  c.fillText(hexChars.slice(12 - shift, 24 - shift), x3 + 12, cy + 18);
+  c.fillStyle = '#7de2bc';
+  c.fillText('Poly1305 MAC OK', x3 + 12, cy + 34);
+}
+
+function renderScene1(c, w, h, p) {
+  // Leiden community halos
+  const commCenters = [
+    { x: w * 0.32, y: h * 0.55, r: 68, col: 'rgba(64, 132, 255, 0.11)' },
+    { x: w * 0.68, y: h * 0.56, r: 78, col: 'rgba(24, 185, 129, 0.11)' }
+  ];
+  commCenters.forEach(cc => {
+    c.fillStyle = cc.col;
+    c.beginPath();
+    c.arc(cc.x, cc.y, cc.r, 0, Math.PI * 2);
+    c.fill();
+  });
+
+  // Edges + PPR spreading wave
+  const wave = Math.min(1, p * 1.45);
+  GRAPH_EDGES.forEach(([a, b], idx) => {
+    const na = GRAPH_NODES[a];
+    const nb = GRAPH_NODES[b];
+    const active = wave > idx * 0.1;
+    c.strokeStyle = active ? 'rgba(110, 178, 255, 0.62)' : 'rgba(255,255,255,0.1)';
+    c.lineWidth = active ? 1.8 : 1;
+    c.beginPath();
+    c.moveTo(na.x * w, na.y * h);
+    c.lineTo(nb.x * w, nb.y * h);
+    c.stroke();
+
+    if (active) {
+      const t = ((p * 2.2) + idx * 0.17) % 1;
+      const dx = na.x * w + (nb.x - na.x) * w * t;
+      const dy = na.y * h + (nb.y - na.y) * h * t;
+      c.fillStyle = '#6df0be';
+      c.beginPath();
+      c.arc(dx, dy, 2.6, 0, Math.PI * 2);
+      c.fill();
+    }
+  });
+
+  GRAPH_NODES.forEach((n, idx) => {
+    const nx = n.x * w;
+    const ny = n.y * h;
+    const lit = wave >= idx * 0.11;
+    c.fillStyle = lit ? (n.group === 2 ? '#18b981' : '#3b82f6') : '#253146';
+    c.beginPath();
+    c.arc(nx, ny, n.r, 0, Math.PI * 2);
+    c.fill();
+    c.strokeStyle = lit ? '#ffffff' : 'rgba(255,255,255,0.2)';
+    c.lineWidth = 1.4;
+    c.stroke();
+
+    c.fillStyle = '#dce6f5';
+    c.font = '600 10.5px "Plus Jakarta Sans", sans-serif';
+    c.fillText(n.label, nx - 24, ny + n.r + 14);
+  });
+
+  // Bottom Latency Race Overlay: LatticeDB 160 µs vs SQLite 23,103 µs
+  const bx = 18;
+  const by = h - 48;
+  const bw = w - 36;
+  drawRoundedRect(c, bx, by, bw, 36, 9);
+  c.fillStyle = 'rgba(11, 16, 26, 0.86)';
+  c.fill();
+  c.fillStyle = '#6df0be';
+  c.font = '600 10.5px "JetBrains Mono", monospace';
+  c.fillText('LatticeDB 160 µs (DONE)', bx + 12, by + 15);
+  c.fillRect(bx + 185, by + 7, Math.min(1, p * 6) * (bw - 205), 7);
+
+  c.fillStyle = '#94a3b8';
+  c.fillText('SQLite scan 23,103 µs', bx + 12, by + 29);
+  c.fillStyle = 'rgba(248, 113, 113, 0.65)';
+  c.fillRect(bx + 185, by + 21, Math.min(1, p * 0.14) * (bw - 205), 6);
+}
+
+function renderScene2(c, w, h, p) {
+  const midY = h * 0.56;
+  const forkX = w * 0.28;
+  const mergeX = w * 0.76;
+  const branchOffset = 52;
+
+  // Main timeline trunk
+  c.strokeStyle = 'rgba(124, 176, 255, 0.55)';
+  c.lineWidth = 3;
+  c.beginPath();
+  c.moveTo(w * 0.08, midY);
+  c.lineTo(w * 0.92, midY);
+  c.stroke();
+
+  // CoW speculative branch arc
+  const branchProg = Math.min(1, Math.max(0, (p - 0.08) / 0.7));
+  c.strokeStyle = '#34d399';
+  c.lineWidth = 2.5;
+  c.beginPath();
+  c.moveTo(forkX, midY);
+  const curX = forkX + (mergeX - forkX) * branchProg;
+  c.bezierCurveTo(forkX + 45, midY - branchOffset, mergeX - 45, midY - branchOffset, curX, branchProg > 0.92 ? midY : midY - branchOffset * Math.sin(branchProg * Math.PI));
+  c.stroke();
+
+  // Commit nodes
+  const points = [
+    { x: w * 0.14, y: midY, col: '#5c9dff', lbl: 'AS OF t0' },
+    { x: forkX, y: midY, col: '#5c9dff', lbl: 'db.fork()' },
+    { x: (forkX + mergeX) * 0.5, y: midY - branchOffset * 0.76, col: '#34d399', lbl: 'Sandbox Write' },
+    { x: mergeX, y: midY, col: branchProg > 0.9 ? '#34d399' : '#475569', lbl: 'mergeFork()' }
+  ];
+  points.forEach(pt => {
+    c.fillStyle = pt.col;
+    c.beginPath();
+    c.arc(pt.x, pt.y, 7, 0, Math.PI * 2);
+    c.fill();
+    c.strokeStyle = '#fff';
+    c.lineWidth = 1.5;
+    c.stroke();
+    c.fillStyle = '#dce6f5';
+    c.font = '600 10.5px "JetBrains Mono", monospace';
+    c.fillText(pt.lbl, pt.x - 28, pt.y + 22);
+  });
+
+  // Scrubber cursor
+  const scrubX = w * 0.12 + p * (w * 0.80);
+  c.strokeStyle = 'rgba(255, 255, 255, 0.25)';
+  c.setLineDash([4, 4]);
+  c.beginPath();
+  c.moveTo(scrubX, h * 0.28);
+  c.lineTo(scrubX, h * 0.84);
+  c.stroke();
+  c.setLineDash([]);
+}
+
+function renderScene3(c, w, h, p) {
+  const cx = w * 0.5;
+  const cy = h * 0.58;
+  const targets = [
+    { lbl: 'Swift 6', sub: 'iOS / macOS' },
+    { lbl: 'Java 17+', sub: 'Maven JAR' },
+    { lbl: 'TypeScript', sub: 'Node / AI' },
+    { lbl: 'Rust', sub: 'Tauri / CLI' },
+    { lbl: 'Python', sub: 'PyPI Wheels' },
+    { lbl: 'Go', sub: 'cgo / Server' },
+    { lbl: 'WASM', sub: '1.9 MB OPFS' }
+  ];
+  const rx = Math.min(w * 0.36, 200);
+  const ry = Math.min(h * 0.31, 88);
+
+  targets.forEach((t, i) => {
+    const ang = (i / targets.length) * Math.PI * 2 - Math.PI / 2;
+    const tx = cx + Math.cos(ang) * rx;
+    const ty = cy + Math.sin(ang) * ry;
+
+    c.strokeStyle = 'rgba(104, 162, 255, 0.28)';
+    c.lineWidth = 1.4;
+    c.beginPath();
+    c.moveTo(cx, cy);
+    c.lineTo(tx, ty);
+    c.stroke();
+
+    const pulse = (p * 1.8 + i * 0.14) % 1;
+    c.fillStyle = '#6df0be';
+    c.beginPath();
+    c.arc(cx + (tx - cx) * pulse, cy + (ty - cy) * pulse, 2.5, 0, Math.PI * 2);
+    c.fill();
+
+    drawRoundedRect(c, tx - 44, ty - 18, 88, 36, 9);
+    c.fillStyle = 'rgba(19, 27, 43, 0.94)';
+    c.fill();
+    c.strokeStyle = 'rgba(124, 176, 255, 0.36)';
+    c.lineWidth = 1;
+    c.stroke();
+    c.fillStyle = '#f1f5f9';
+    c.font = '700 11px "Plus Jakarta Sans", sans-serif';
+    c.fillText(t.lbl, tx - 34, ty - 2);
+    c.fillStyle = '#7fa6e8';
+    c.font = '500 9.5px "JetBrains Mono", monospace';
+    c.fillText(t.sub, tx - 34, ty + 11);
+  });
+
+  // Center core .ltdb file
+  drawRoundedRect(c, cx - 52, cy - 24, 104, 48, 13);
+  c.fillStyle = '#1e4fd6';
+  c.fill();
+  c.strokeStyle = '#93c5fd';
+  c.lineWidth = 1.4;
+  c.stroke();
+  c.fillStyle = '#ffffff';
+  c.font = '700 12px "JetBrains Mono", monospace';
+  c.fillText('vault.ltdb', cx - 37, cy - 3);
+  c.fillStyle = '#bfdbfe';
+  c.font = '500 9.5px "JetBrains Mono", monospace';
+  c.fillText('ACID + AEAD', cx - 35, cy + 12);
+}
+
+function tickReel(now) {
+  const dt = Math.min(80, now - lastFrameTs);
+  lastFrameTs = now;
+
+  if (reelPlaying) {
+    sceneElapsed += dt;
+    if (sceneElapsed >= SCENE_DURATION_MS) {
+      activeScene = (activeScene + 1) % SCENES.length;
+      sceneElapsed = 0;
+      applySceneText(activeScene);
+    }
+    const bar = document.getElementById('bar-' + activeScene);
+    if (bar) {
+      bar.style.transform = `scaleX(${Math.min(1, sceneElapsed / SCENE_DURATION_MS)})`;
+    }
+  }
+
+  const rect = canvas.parentElement.getBoundingClientRect();
+  const w = rect.width;
+  const h = rect.height;
+  ctx2d.clearRect(0, 0, w, h);
+
+  const progress = Math.min(1, sceneElapsed / SCENE_DURATION_MS);
+  if (activeScene === 0) renderScene0(ctx2d, w, h, progress);
+  else if (activeScene === 1) renderScene1(ctx2d, w, h, progress);
+  else if (activeScene === 2) renderScene2(ctx2d, w, h, progress);
+  else renderScene3(ctx2d, w, h, progress);
+
+  requestAnimationFrame(tickReel);
+}
+requestAnimationFrame(tickReel);
+
+/* =========================================================
+   6. GPU-SAFE SCROLL REVEALS (INTERSECTION OBSERVER)
+   ========================================================= */
+const observer = new IntersectionObserver((entries) => {
+  entries.forEach(entry => {
+    if (entry.isIntersecting) {
+      entry.target.classList.add('is-visible');
+      observer.unobserve(entry.target);
+    }
+  });
+}, { threshold: 0.1 });
+
+document.querySelectorAll('.reveal').forEach(el => observer.observe(el));
 </script>
 
 </body>

@@ -1,11 +1,12 @@
 /**
- * Zero-dependency agent memory toolkits, speculative CoW branching, and 3-way snapshot sync.
+ * Zero-dependency agent memory toolkits, speculative CoW branching, 3-way snapshot sync,
+ * and drop-in Vercel AI SDK & LangChain.js framework adapters.
  */
 
-import { EmbedFunction } from './auto_embed';
-import { Database, deserialize } from './database';
-import { EmbeddingClient, LocalEmbedder } from './embedding';
-import { LatticeError, LatticeErrorCode } from './ffi';
+import { EmbedFunction } from '../auto_embed';
+import { Database, deserialize } from '../database';
+import { EmbeddingClient, LocalEmbedder } from '../embedding';
+import { LatticeError, LatticeErrorCode } from '../ffi';
 import {
   BatchEdgeSpec,
   ContextOptions,
@@ -14,7 +15,11 @@ import {
   GraphDiff,
   MergeStats,
   PropertyValue,
-} from './types';
+} from '../types';
+import { serializeLatticeJson } from './vercel-ai';
+
+export * from './vercel-ai';
+export * from './langchain';
 
 export type ToolkitEmbedder = EmbedFunction | EmbeddingClient | LocalEmbedder;
 
@@ -63,30 +68,6 @@ export interface AgentToolDefinition {
     description: string;
     parameters: Record<string, unknown>;
   };
-}
-
-function serializeJsonValue(val: unknown): unknown {
-  if (typeof val === 'bigint') {
-    const asNum = Number(val);
-    return Number.isSafeInteger(asNum) ? asNum : val.toString();
-  }
-  if (val instanceof Float32Array) {
-    return Array.from(val);
-  }
-  if (val instanceof Uint8Array) {
-    return Array.from(val);
-  }
-  if (Array.isArray(val)) {
-    return val.map((item) => serializeJsonValue(item));
-  }
-  if (typeof val === 'object' && val !== null) {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(val)) {
-      out[k] = serializeJsonValue(v);
-    }
-    return out;
-  }
-  return val;
 }
 
 /**
@@ -445,7 +426,7 @@ export class AgentMemoryToolkit {
         kind: parsed.kind !== undefined ? String(parsed.kind) : 'fact',
         importance: parsed.importance !== undefined ? Number(parsed.importance) : 1.0,
       });
-      return { memoryId: serializeJsonValue(memId) };
+      return { memoryId: serializeLatticeJson(memId) };
     }
 
     if (name === 'lattice_recall') {
@@ -469,7 +450,7 @@ export class AgentMemoryToolkit {
         relation: String(parsed.relation ?? ''),
         target: String(parsed.target ?? ''),
       });
-      return { edgeId: serializeJsonValue(edgeId) };
+      return { edgeId: serializeLatticeJson(edgeId) };
     }
 
     if (name === 'lattice_resolve_entity') {
@@ -478,12 +459,12 @@ export class AgentMemoryToolkit {
         createIfMissing:
           parsed.createIfMissing !== undefined ? Boolean(parsed.createIfMissing) : true,
       });
-      return serializeJsonValue(res) as Record<string, unknown>;
+      return serializeLatticeJson(res) as Record<string, unknown>;
     }
 
     if (name === 'lattice_query') {
       const result = await this.db.query(String(parsed.cypher ?? ''));
-      return { rows: serializeJsonValue(result.rows) };
+      return { rows: serializeLatticeJson(result.rows) };
     }
 
     throw new Error(`Unknown LatticeDB agent tool: ${name}`);
@@ -629,10 +610,6 @@ export async function syncSnapshot<T>(
   }
 }
 
-// ============================================================================
-// Drop-in Framework Adapters (Vercel AI SDK, LangChain.js, Chat Memory)
-// ============================================================================
-
 export interface VercelAiToolEntry {
   description: string;
   /** JSON Schema accepted by Vercel AI SDK `jsonSchema()`, OpenAI, and MCP. */
@@ -643,8 +620,7 @@ export interface VercelAiToolEntry {
 }
 
 /**
- * Build a ready-to-use tool map for Vercel AI SDK (`generateText` / `streamText`),
- * LangGraph.js, or custom agent tool loops without hard third-party dependencies.
+ * Build a ready-to-use tool map over `AgentMemoryToolkit` for Vercel AI SDK (`generateText` / `streamText`).
  */
 export async function createVercelAiTools(
   dbOrToolkit: Database | AgentMemoryToolkit,
@@ -697,7 +673,7 @@ export async function createVercelAiTools(
         useLocalEmbed: Boolean(args.useLocalEmbed),
         embedModel: args.embedModel !== undefined ? String(args.embedModel) : undefined,
       });
-      return serializeJsonValue(stats) as Record<string, unknown>;
+      return serializeLatticeJson(stats) as Record<string, unknown>;
     },
   };
 
@@ -779,22 +755,22 @@ export class LatticeRetriever {
         }
       }
       if (!pageContent) {
-        pageContent = JSON.stringify(serializeJsonValue(props));
+        pageContent = JSON.stringify(serializeLatticeJson(props));
       }
 
       const relationships = ctx.edges
         .filter((e) => e.sourceId === node.id || e.targetId === node.id)
         .map((e) => ({
-          id: serializeJsonValue(e.id),
-          sourceId: serializeJsonValue(e.sourceId),
-          targetId: serializeJsonValue(e.targetId),
+          id: serializeLatticeJson(e.id),
+          sourceId: serializeLatticeJson(e.sourceId),
+          targetId: serializeLatticeJson(e.targetId),
           type: e.type,
         }));
 
       const cleanProps: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(props)) {
         if (!(v instanceof Float32Array)) {
-          cleanProps[k] = serializeJsonValue(v);
+          cleanProps[k] = serializeLatticeJson(v);
         }
       }
 
@@ -803,7 +779,7 @@ export class LatticeRetriever {
         pageContent,
         metadata: {
           ...cleanProps,
-          nodeId: serializeJsonValue(node.id),
+          nodeId: serializeLatticeJson(node.id),
           labels: node.labels,
           score: node.score,
           hop: node.hop,

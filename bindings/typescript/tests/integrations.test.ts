@@ -5,13 +5,22 @@ import * as path from 'path';
 import {
   Database,
   LatticeChatMemory,
+  LatticeChatMessageHistory,
+  LatticeGraphRAGRetriever,
   LatticeRetriever,
+  LatticeSandboxManager,
+  LatticeToolSpec,
+  LatticeVectorStore,
+  SimpleLangChainMessage,
   SnapshotSession,
   createAgentMemoryToolkit,
+  createLatticeTools,
   createVercelAiTools,
   deserialize,
   isLibraryAvailable,
   syncSnapshot,
+  toAnthropicTools,
+  toOpenAiTools,
 } from '../src';
 import {
   LocalEmbedder,
@@ -464,6 +473,292 @@ describeIfLib('LocalEmbedder, AgentMemoryToolkit, and SnapshotSession', () => {
       const deleted = await chat.clear();
       expect(deleted).toBe(2);
       expect(await chat.getMessages()).toEqual([]);
+    } finally {
+      await db.close();
+    }
+  });
+
+  it('supports createLatticeTools with toolWrapper, temporal assertions, CoW sandboxes, and provenance forget', async () => {
+    const db = new Database(path.join(tmpDir, 'vercel_tools.ltdb'), { create: true });
+    await db.open();
+    try {
+      const wrappedNames: string[] = [];
+      const mockVercelTool = (spec: LatticeToolSpec, name: string) => {
+        wrappedNames.push(name);
+        return { ...spec, wrappedByVercelAi: true as const };
+      };
+
+      const sandbox = new LatticeSandboxManager(db);
+      const tools = createLatticeTools(db, {
+        useHashEmbed: true,
+        vectorDimensions: 32,
+        sandbox,
+        toolWrapper: mockVercelTool,
+      });
+
+      expect(wrappedNames).toEqual([
+        'rememberFact',
+        'assertTemporalFact',
+        'recallContext',
+        'forgetProvenance',
+        'queryCypher',
+        'forkSandbox',
+        'diffSandbox',
+        'mergeSandbox',
+      ]);
+      expect(tools.rememberFact.wrappedByVercelAi).toBe(true);
+      expect(toOpenAiTools(tools).length).toBe(8);
+      expect(toAnthropicTools(tools).length).toBe(8);
+
+      const memRes = await tools.rememberFact.execute({
+        text: 'ServiceMesh routes traffic across edge clusters.',
+        entities: ['ServiceMesh', 'EdgeCluster'],
+      });
+      expect(memRes.entitiesLinked).toBe(2);
+
+      // Temporal assertion + functional supersession
+      const t1 = await tools.assertTemporalFact.execute({
+        source: 'ServiceMesh',
+        relation: 'DEPLOYED_ON',
+        target: 'ClusterV1',
+        validFromMs: 1000,
+      });
+      expect(t1.supersededCount).toBe(0);
+
+      const t2 = await tools.assertTemporalFact.execute({
+        source: 'ServiceMesh',
+        relation: 'DEPLOYED_ON',
+        target: 'ClusterV2',
+        validFromMs: 2000,
+      });
+      expect(t2.supersededCount).toBe(1);
+
+      const pastAsOf = await tools.queryCypher.execute({
+        cypher:
+          "MATCH (:Entity {name: 'ServiceMesh'})-[:DEPLOYED_ON]->(c:Entity) AS OF $ts RETURN c.name AS name",
+        parameters: { ts: 1500 },
+      });
+      expect((pastAsOf.rows as Array<{ name: string }>).map((r) => r.name)).toEqual([
+        'ClusterV1',
+      ]);
+
+      const recalledCtx = await tools.recallContext.execute({
+        query: 'ServiceMesh',
+        activeOnly: true,
+      });
+      expect(Number(recalledCtx.nodeCount)).toBeGreaterThanOrEqual(1);
+
+      // Speculative CoW sandbox workflow: fork -> mutate -> diff -> merge
+      const forked = await tools.forkSandbox.execute({ name: 'canary' });
+      expect(forked.sandbox).toBe('canary');
+
+      await tools.rememberFact.execute({
+        text: 'Canary rollout validated zero-copy snapshots.',
+        entities: ['CanaryFlag'],
+        sandbox: 'canary',
+      });
+
+      const mainBefore = await tools.queryCypher.execute({
+        cypher: "MATCH (e:Entity {name: 'CanaryFlag'}) RETURN count(e) AS c",
+      });
+      expect((mainBefore.rows as Array<{ c: number }>)[0]?.c).toBe(0);
+
+      const diffRes = await tools.diffSandbox.execute({ sandbox: 'canary' });
+      expect(diffRes.isEmpty).toBe(false);
+
+      await tools.mergeSandbox.execute({ sandbox: 'canary' });
+      const mainAfter = await tools.queryCypher.execute({
+        cypher: "MATCH (e:Entity {name: 'CanaryFlag'}) RETURN count(e) AS c",
+      });
+      expect((mainAfter.rows as Array<{ c: number }>)[0]?.c).toBe(1);
+
+      // Transitive provenance cascade invalidation via forgetProvenance
+      let rawDocId = BigInt(0);
+      await db.write(async (txn) => {
+        const src = await txn.createNode({
+          labels: ['RawSource'],
+          properties: { id: 'doc-99', secret: 'pii' },
+        });
+        const derived = await txn.createNode({
+          labels: ['DerivedSummary'],
+          properties: { text: 'summary of pii' },
+        });
+        await txn.createEdge(derived.id, src.id, 'DERIVED_FROM');
+        rawDocId = src.id;
+      });
+
+      const forgetRes = await tools.forgetProvenance.execute({
+        rootNodeIds: [Number(rawDocId)],
+        mode: 'tombstone',
+        preserveProperty: 'id',
+      });
+      expect(forgetRes.rootsProcessed).toBe(1);
+      expect(forgetRes.derivedAffected).toBe(1);
+    } finally {
+      await db.close();
+    }
+  });
+
+  it('supports @langchain/core-compatible LatticeVectorStore, LatticeGraphRAGRetriever, and LatticeChatMessageHistory', async () => {
+    const db = new Database(path.join(tmpDir, 'langchain_ts.ltdb'), { create: true });
+    await db.open();
+    try {
+      const fakeEmbeddings = {
+        embedQuery: async (text: string): Promise<number[]> => {
+          const lower = text.toLowerCase();
+          const v = [
+            lower.includes('graph') ? 1 : 0,
+            lower.includes('vector') ? 1 : 0,
+            lower.includes('temporal') ? 1 : 0,
+            0.1,
+          ];
+          const norm = Math.hypot(...v);
+          return v.map((x) => x / norm);
+        },
+        embedDocuments: async (texts: string[]): Promise<number[][]> => {
+          const out: number[][] = [];
+          for (const t of texts) {
+            out.push(await fakeEmbeddings.embedQuery(t));
+          }
+          return out;
+        },
+      };
+
+      const store = new LatticeVectorStore(fakeEmbeddings, {
+        db,
+        label: 'Chunk',
+        metadataProperties: ['tenant', 'tier'],
+      });
+      expect(store._vectorstoreType()).toBe('latticedb');
+
+      const ids = await store.addTexts(
+        [
+          'Graph Personalized PageRank traversal',
+          'Graph traversal for tenant beta',
+          'Vector HNSW SQ8 quantization',
+          'Temporal AS OF Cypher queries',
+        ],
+        [
+          { tenant: 'acme', tier: 'pro' },
+          { tenant: 'beta', tier: 'pro' },
+          { tenant: 'acme', tier: 'free' },
+          { tenant: 'acme', tier: 'pro' },
+        ],
+        { ids: ['k1', 'k2', 'k3', 'k4'] }
+      );
+      expect(ids).toEqual(['k1', 'k2', 'k3', 'k4']);
+
+      // Upsert existing ID updates pageContent cleanly
+      await store.addDocuments([
+        {
+          id: 'k1',
+          pageContent: 'Graph Personalized PageRank traversal v2',
+          metadata: { tenant: 'acme', tier: 'pro' },
+        },
+      ]);
+
+      // Single-key filter pushes down to db.vectorSearchFiltered
+      const scored = await store.similaritySearchWithScore('graph traversal', 3, {
+        tenant: 'acme',
+      });
+      expect(scored.length).toBeGreaterThanOrEqual(1);
+      expect(scored.every(([doc]) => doc.metadata.tenant === 'acme')).toBe(true);
+      expect(scored[0]?.[0].id).toBe('k1');
+      expect(scored[0]?.[0].pageContent).toContain('v2');
+      expect(scored[0]?.[1]).toBeGreaterThan(0.8);
+
+      // Multi-key filter + asRetriever
+      const multi = await store.similaritySearch('temporal', 4, {
+        tenant: 'acme',
+        tier: 'pro',
+      });
+      expect(multi.every((d) => d.metadata.tenant === 'acme' && d.metadata.tier === 'pro')).toBe(
+        true
+      );
+
+      const lcVecRetriever = store.asRetriever({ k: 2, filter: { tenant: 'acme' } });
+      const retrievedVecDocs = await lcVecRetriever.getRelevantDocuments('vector quantization');
+      expect(retrievedVecDocs.some((d) => d.id === 'k3')).toBe(true);
+
+      await store.delete({ ids: ['k1'] });
+      const afterDelete = await store.similaritySearch('graph', 4, { tenant: 'acme' });
+      expect(afterDelete.every((d) => d.id !== 'k1')).toBe(true);
+
+      // LatticeGraphRAGRetriever with temporal AS OF & rendered subgraph context
+      await db.createNodePropertyIndex('PersonNode', 'name');
+      await db.createNodeFtsIndex('PersonNode', 'name');
+      await db.write(async (txn) => {
+        const alice = await txn.upsertNodeByKey('PersonNode', 'name', 'Alice', {
+          text: 'Alice database architect',
+        });
+        const oldTeam = await txn.upsertNodeByKey('PersonNode', 'name', 'StorageV1', {
+          text: 'Legacy storage team',
+          valid_from: 1000,
+          valid_to: 2000,
+        });
+        const newTeam = await txn.upsertNodeByKey('PersonNode', 'name', 'StorageV2', {
+          text: 'ARIES WAL storage team',
+          valid_from: 2000,
+        });
+        await txn.assertTemporalEdge({
+          sourceId: alice.nodeId,
+          targetId: oldTeam.nodeId,
+          type: 'LEADS',
+          validFromMs: 1000,
+        });
+        await txn.assertTemporalEdge({
+          sourceId: alice.nodeId,
+          targetId: newTeam.nodeId,
+          type: 'LEADS',
+          validFromMs: 2000,
+        });
+      });
+
+      const activeGraphRet = new LatticeGraphRAGRetriever(db, {
+        ftsLabel: 'PersonNode',
+        ftsProperty: 'name',
+        activeOnly: true,
+        includeRenderedContext: true,
+      });
+      const graphDocs = await activeGraphRet._getRelevantDocuments('Alice');
+      expect(graphDocs[0]?.metadata.kind).toBe('subgraph_context');
+      const activeNames = graphDocs.slice(1).map((d) => d.metadata.name);
+      expect(activeNames).toContain('StorageV2');
+      expect(activeNames).not.toContain('StorageV1');
+
+      const pastGraphRet = new LatticeGraphRAGRetriever(db, {
+        ftsLabel: 'PersonNode',
+        ftsProperty: 'name',
+        asOfMs: 1500,
+      });
+      const pastGraphDocs = await pastGraphRet.getRelevantDocuments('Alice');
+      expect(pastGraphDocs.map((d) => d.metadata.name)).toContain('StorageV1');
+
+      // LatticeChatMessageHistory (@langchain/core BaseChatMessageHistory methods)
+      const chatHistory = new LatticeChatMessageHistory(db, { sessionId: 'lc-ts-chat' });
+      await chatHistory.addUserMessage('Hello from LangChain.js', {
+        entities: ['LangChain'],
+        timestampMs: 1000,
+      });
+      await chatHistory.addAIMessage('LatticeDB persistent history active.', {
+        entities: ['LatticeDB'],
+        timestampMs: 2000,
+      });
+      await chatHistory.addMessage(
+        new SimpleLangChainMessage('human', 'Follow-up turn', { timestampMs: 3000 })
+      );
+
+      const lcMsgs = await chatHistory.getMessages();
+      expect(lcMsgs.map((m) => m._getType())).toEqual(['human', 'ai', 'human']);
+      const asOfMsgs = await chatHistory.getMessagesAsOf(1500);
+      expect(asOfMsgs.length).toBe(1);
+      expect(asOfMsgs[0]?.content).toBe('Hello from LangChain.js');
+
+      const chatRecall = await chatHistory.recall('LangChain');
+      expect(chatRecall.nodes.length).toBeGreaterThanOrEqual(1);
+
+      await chatHistory.clear();
+      expect(await chatHistory.getMessages()).toEqual([]);
     } finally {
       await db.close();
     }

@@ -25,6 +25,8 @@ pub const Procedure = enum {
     leiden,
     wcc,
     degree,
+    hierarchy_refresh,
+    hierarchy_dirty,
 
     pub const all = [_]Procedure{
         .labels,
@@ -40,6 +42,8 @@ pub const Procedure = enum {
         .leiden,
         .wcc,
         .degree,
+        .hierarchy_refresh,
+        .hierarchy_dirty,
     };
 
     /// The dotted procedure name used in `CALL`.
@@ -58,6 +62,15 @@ pub const Procedure = enum {
             .leiden => "algo.leiden",
             .wcc => "algo.wcc",
             .degree => "algo.degree",
+            .hierarchy_refresh => "algo.hierarchy.refresh",
+            .hierarchy_dirty => "algo.hierarchy.dirty",
+        };
+    }
+
+    pub fn writesData(self: Procedure) bool {
+        return switch (self) {
+            .hierarchy_refresh => true,
+            else => false,
         };
     }
 
@@ -73,6 +86,8 @@ pub const Procedure = enum {
             .leiden,
             .wcc,
             .degree,
+            .hierarchy_refresh,
+            .hierarchy_dirty,
             => 0,
             .ppr, .retrieve_context => 1,
             .shortest_path => 2,
@@ -82,7 +97,7 @@ pub const Procedure = enum {
     pub fn maxArgs(self: Procedure) usize {
         return switch (self) {
             .labels, .relationship_types, .property_keys, .indexes, .metrics => 0,
-            .page_rank, .louvain, .leiden, .wcc, .degree => 1,
+            .page_rank, .louvain, .leiden, .wcc, .degree, .hierarchy_refresh, .hierarchy_dirty => 1,
             .ppr, .retrieve_context => 2,
             .shortest_path => 3,
         };
@@ -91,7 +106,7 @@ pub const Procedure = enum {
     pub fn signature(self: Procedure) []const u8 {
         return switch (self) {
             .labels, .relationship_types, .property_keys, .indexes, .metrics => "()",
-            .page_rank, .louvain, .leiden, .wcc, .degree => "([options])",
+            .page_rank, .louvain, .leiden, .wcc, .degree, .hierarchy_refresh, .hierarchy_dirty => "([options])",
             .ppr => "(seeds[, options])",
             .shortest_path => "(source, target[, options])",
             .retrieve_context => "(queryText[, options])",
@@ -113,6 +128,8 @@ pub const Procedure = enum {
             .louvain, .leiden => &.{ "node", "nodeId", "communityId", "communitySize", "modularity" },
             .wcc => &.{ "node", "nodeId", "componentId", "componentSize" },
             .degree => &.{ "node", "nodeId", "inDegree", "outDegree", "degree" },
+            .hierarchy_refresh => &.{ "levelsBuilt", "communitiesCreated", "communitiesUpdated", "communitiesUnchanged", "communitiesRemoved", "modularity" },
+            .hierarchy_dirty => &.{ "node", "nodeId", "communityKey", "level", "memberCount", "summary" },
         };
     }
 
@@ -126,6 +143,7 @@ pub const Procedure = enum {
             .leiden,
             .wcc,
             .degree,
+            .hierarchy_dirty,
             => if (std.mem.eql(u8, col_name, "node")) .node else .scalar,
             .shortest_path => if (std.mem.eql(u8, col_name, "node"))
                 .node

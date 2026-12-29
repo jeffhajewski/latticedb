@@ -105,6 +105,10 @@ pub const ContextOptions = struct {
     filter_property: ?[]const u8 = null,
     /// Required property value when `filter_property` is set.
     filter_value: ?PropertyValue = null,
+    /// Blend Global `:Community` hierarchy summaries with Local PPR subgraph context.
+    include_communities: bool = true,
+    /// Maximum `:Community` summaries included in `=== Global Community Themes ===`.
+    global_community_limit: u32 = 3,
 };
 
 pub const ContextResult = struct {
@@ -731,10 +735,149 @@ pub fn personalizedPageRankInTxn(
     return out;
 }
 
+const GlobalCommunityCand = struct {
+    node_id: NodeId,
+    community_key: []const u8,
+    level: i64,
+    member_count: i64,
+    chosen_summary: []const u8,
+    searchable_text: []const u8,
+    score: f64 = 0.0,
+};
+
+fn isStopwordToken(tok: []const u8) bool {
+    const stops = [_][]const u8{
+        "is",   "in",    "of",    "to",   "on",   "at",   "by",   "or",
+        "an",   "as",    "be",    "it",   "we",   "do",   "if",   "so",
+        "the",  "and",   "for",   "are",  "was",  "were", "what", "how",
+        "why",  "who",   "with",  "from", "that", "this", "into", "which",
+        "when", "where", "about", "can",  "all",  "main",
+    };
+    for (stops) |sw| {
+        if (std.mem.eql(u8, tok, sw)) return true;
+    }
+    return false;
+}
+
+fn tokenizeLowerAlnum(arena: Allocator, text: []const u8, filter_stops: bool) DatabaseError![][]const u8 {
+    var tokens: std.ArrayListUnmanaged([]const u8) = .empty;
+    var cur: std.ArrayListUnmanaged(u8) = .empty;
+
+    for (text) |ch| {
+        if (std.ascii.isAlphanumeric(ch) or ch == '_') {
+            cur.append(arena, std.ascii.toLower(ch)) catch return DatabaseError.OutOfMemory;
+        } else if (cur.items.len > 0) {
+            if (cur.items.len >= 2 and (!filter_stops or !isStopwordToken(cur.items))) {
+                const duped = arena.dupe(u8, cur.items) catch return DatabaseError.OutOfMemory;
+                tokens.append(arena, duped) catch return DatabaseError.OutOfMemory;
+            }
+            cur.clearRetainingCapacity();
+        }
+    }
+    if (cur.items.len >= 2 and (!filter_stops or !isStopwordToken(cur.items))) {
+        const duped = arena.dupe(u8, cur.items) catch return DatabaseError.OutOfMemory;
+        tokens.append(arena, duped) catch return DatabaseError.OutOfMemory;
+    }
+    return tokens.items;
+}
+
+fn scoreCommunitiesLexicalBm25(
+    arena: Allocator,
+    query_text: []const u8,
+    cands: []GlobalCommunityCand,
+) DatabaseError!void {
+    if (cands.len == 0 or query_text.len == 0) return;
+
+    var q_tokens = try tokenizeLowerAlnum(arena, query_text, true);
+    if (q_tokens.len == 0) {
+        q_tokens = try tokenizeLowerAlnum(arena, query_text, false);
+    }
+    if (q_tokens.len == 0) return;
+
+    // Deduplicate query tokens
+    var uniq_q: std.ArrayListUnmanaged([]const u8) = .empty;
+    outer_q: for (q_tokens) |qt| {
+        for (uniq_q.items) |existing| {
+            if (std.mem.eql(u8, existing, qt)) continue :outer_q;
+        }
+        uniq_q.append(arena, qt) catch return DatabaseError.OutOfMemory;
+    }
+
+    const num_docs = cands.len;
+    const num_q = uniq_q.items.len;
+
+    const doc_lens = arena.alloc(f64, num_docs) catch return DatabaseError.OutOfMemory;
+    const tf_matrix = arena.alloc(u32, num_docs * num_q) catch return DatabaseError.OutOfMemory;
+    @memset(tf_matrix, 0);
+    const df = arena.alloc(u32, num_q) catch return DatabaseError.OutOfMemory;
+    @memset(df, 0);
+
+    var total_dl: f64 = 0.0;
+    for (cands, 0..) |cand, d_idx| {
+        const d_toks = try tokenizeLowerAlnum(arena, cand.searchable_text, false);
+        doc_lens[d_idx] = @floatFromInt(@max(@as(usize, 1), d_toks.len));
+        total_dl += doc_lens[d_idx];
+
+        for (uniq_q.items, 0..) |qt, q_idx| {
+            var count: u32 = 0;
+            for (d_toks) |dt| {
+                if (std.mem.eql(u8, dt, qt) or (qt.len >= 4 and std.mem.startsWith(u8, dt, qt))) {
+                    count += 1;
+                }
+            }
+            if (count > 0) {
+                tf_matrix[d_idx * num_q + q_idx] = count;
+                df[q_idx] += 1;
+            }
+        }
+    }
+
+    const avg_dl = @max(1.0, total_dl / @as(f64, @floatFromInt(num_docs)));
+    const n_f: f64 = @floatFromInt(num_docs);
+    const k1: f64 = 1.2;
+    const b: f64 = 0.75;
+
+    const LexHit = struct {
+        idx: usize,
+        bm25: f64,
+    };
+    var hits: std.ArrayListUnmanaged(LexHit) = .empty;
+
+    for (0..num_docs) |d_idx| {
+        var bm25: f64 = 0.0;
+        const dl = doc_lens[d_idx];
+        for (0..num_q) |q_idx| {
+            const tf_u = tf_matrix[d_idx * num_q + q_idx];
+            if (tf_u == 0) continue;
+            const tf: f64 = @floatFromInt(tf_u);
+            const df_f: f64 = @floatFromInt(df[q_idx]);
+            const idf = @log(1.0 + (@max(0.0, n_f - df_f) + 0.5) / (df_f + 0.5));
+            const numer = tf * (k1 + 1.0);
+            const denom = tf + k1 * (1.0 - b + b * (dl / avg_dl));
+            bm25 += idf * (numer / denom);
+        }
+        if (bm25 > 0.0) {
+            hits.append(arena, .{ .idx = d_idx, .bm25 = bm25 }) catch return DatabaseError.OutOfMemory;
+        }
+    }
+
+    std.mem.sort(LexHit, hits.items, cands, struct {
+        fn desc(cs: []const GlobalCommunityCand, lhs: LexHit, rhs: LexHit) bool {
+            if (lhs.bm25 != rhs.bm25) return lhs.bm25 > rhs.bm25;
+            return cs[lhs.idx].node_id < cs[rhs.idx].node_id;
+        }
+    }.desc);
+
+    for (hits.items, 0..) |h, rank| {
+        cands[h.idx].score += 1.15 / @as(f64, @floatFromInt(12 + rank + 1));
+    }
+}
+
 /// One-call hybrid GraphRAG context retrieval:
 /// Seeds from explicit IDs + BM25/fuzzy FTS + HNSW vector search (fused via RRF),
-/// expands via Forward-Push Local PPR, extracts induced connecting edges, and
-/// packs both structured JSON and an LLM-ready context block within `max_tokens`.
+/// expands via Forward-Push Local PPR, blends Global `:Community` hierarchy themes,
+/// extracts induced connecting edges, and packs both structured JSON and an
+/// LLM-ready context block within `max_tokens`.
 pub fn retrieveContextInTxn(
     allocator: Allocator,
     db: *Database,
@@ -762,6 +905,23 @@ pub fn retrieveContextInTxn(
         options.filter_value != null;
     const deleted_sym: ?symbols_mod.SymbolId = db.symbol_table.lookup("deleted") catch null;
 
+    const raw_comm_ids = try db.getNodesByLabelInTxn(txn, "Community");
+    defer db.allocator.free(raw_comm_ids);
+
+    var community_node_set = std.AutoHashMap(NodeId, void).init(a);
+    for (raw_comm_ids) |cid| {
+        community_node_set.put(cid, {}) catch return DatabaseError.OutOfMemory;
+    }
+
+    var explicit_seed_set = std.AutoHashMap(NodeId, void).init(a);
+    for (options.seed_node_ids) |sid| {
+        explicit_seed_set.put(sid, {}) catch return DatabaseError.OutOfMemory;
+    }
+
+    const explicitly_targets_community =
+        (options.fts_label != null and std.mem.eql(u8, options.fts_label.?, "Community")) or
+        (options.vector_label != null and std.mem.eql(u8, options.vector_label.?, "Community"));
+
     const ScopedAllowed = struct {
         ids: []NodeId,
         set: *const std.AutoHashMap(NodeId, void),
@@ -787,10 +947,16 @@ pub fn retrieveContextInTxn(
         has_window: bool,
         has_prop_filter: bool,
         deleted_sym: ?symbols_mod.SymbolId,
+        community_set: *const std.AutoHashMap(NodeId, void),
+        explicit_seeds: *const std.AutoHashMap(NodeId, void),
+        allow_community_nodes: bool,
         memo: std.AutoHashMap(NodeId, bool),
         scoped_cache: std.StringHashMap(ScopedAllowed),
 
         fn passesNonPropertyChecks(self: *@This(), nid: NodeId) bool {
+            if (!self.allow_community_nodes and self.community_set.contains(nid) and !self.explicit_seeds.contains(nid)) {
+                return false;
+            }
             if (!(self.db.nodeVisibleInTxn(self.txn, nid) catch false)) return false;
             if (nodeIsTombstonedInTxn(self.db, self.txn, nid, self.deleted_sym)) return false;
             if (!nodePassesTemporalFilterInTxn(self.db, self.txn, nid, self.opts.active_only, self.opts.as_of_ms)) {
@@ -847,7 +1013,8 @@ pub fn retrieveContextInTxn(
                 self.opts.active_only or
                 self.opts.as_of_ms != null or
                 (self.has_window and self.opts.window_strict) or
-                self.deleted_sym != null;
+                self.deleted_sym != null or
+                (!self.allow_community_nodes and self.community_set.count() > 0);
         }
 
         fn searchFilter(self: *@This()) ?hnsw_mod.Filter {
@@ -904,6 +1071,9 @@ pub fn retrieveContextInTxn(
         .has_window = has_window,
         .has_prop_filter = has_prop_filter,
         .deleted_sym = deleted_sym,
+        .community_set = &community_node_set,
+        .explicit_seeds = &explicit_seed_set,
+        .allow_community_nodes = explicitly_targets_community,
         .memo = std.AutoHashMap(NodeId, bool).init(a),
         .scoped_cache = std.StringHashMap(ScopedAllowed).init(a),
     };
@@ -968,6 +1138,7 @@ pub fn retrieveContextInTxn(
                     while (iter.next() catch null) |def| {
                         const scope_name = db.symbol_table.resolve(def.scope_id) catch continue;
                         defer db.symbol_table.freeString(scope_name);
+                        if (!explicitly_targets_community and std.mem.eql(u8, scope_name, "Community")) continue;
                         if (options.fts_label) |wanted_lbl| {
                             if (!std.mem.eql(u8, scope_name, wanted_lbl)) continue;
                         }
@@ -1231,6 +1402,148 @@ pub fn retrieveContextInTxn(
         }
     }
 
+    // 3c. Global `:Community` hierarchy candidates & BM25 thematic matching (DRIFT Global -> Local + Local -> Global)
+    const use_global_communities = options.include_communities and
+        options.global_community_limit > 0 and
+        raw_comm_ids.len > 0;
+
+    var comm_cands: std.ArrayListUnmanaged(GlobalCommunityCand) = .empty;
+    var comm_idx_by_id = std.AutoHashMap(NodeId, usize).init(a);
+
+    if (use_global_communities) {
+        for (raw_comm_ids) |cid| {
+            if (!(db.nodeVisibleInTxn(txn, cid) catch false)) continue;
+            if (nodeIsTombstonedInTxn(db, txn, cid, deleted_sym)) continue;
+            if (!nodePassesTemporalFilterInTxn(db, txn, cid, options.active_only, options.as_of_ms)) continue;
+            if (has_window and options.window_strict) {
+                const wc = nodeWindowOverlapStatusInTxn(
+                    db,
+                    txn,
+                    cid,
+                    options.window_start_ms,
+                    options.window_end_ms,
+                    options.recency_property,
+                );
+                if (wc.status == .outside) continue;
+            }
+
+            const cprops = db.getNodePropertiesInTxn(txn, cid) catch continue;
+            defer db.freePropertyEntries(cprops);
+
+            var ckey: []const u8 = "";
+            var clevel: i64 = 0;
+            var cmember_count: i64 = 0;
+            var custom_sum: []const u8 = "";
+            var extractive_sum: []const u8 = "";
+
+            for (cprops) |cp| {
+                if (std.mem.eql(u8, cp.key, "community_key") and cp.value == .string_val) {
+                    ckey = a.dupe(u8, cp.value.string_val) catch return DatabaseError.OutOfMemory;
+                } else if (std.mem.eql(u8, cp.key, "level") and cp.value == .int_val) {
+                    clevel = cp.value.int_val;
+                } else if (std.mem.eql(u8, cp.key, "member_count") and cp.value == .int_val) {
+                    cmember_count = cp.value.int_val;
+                } else if (std.mem.eql(u8, cp.key, "summary") and cp.value == .string_val) {
+                    custom_sum = a.dupe(u8, cp.value.string_val) catch return DatabaseError.OutOfMemory;
+                } else if (std.mem.eql(u8, cp.key, "extractive_summary") and cp.value == .string_val) {
+                    extractive_sum = a.dupe(u8, cp.value.string_val) catch return DatabaseError.OutOfMemory;
+                }
+            }
+
+            const chosen = if (custom_sum.len > 0) custom_sum else extractive_sum;
+            if (chosen.len == 0) continue;
+
+            const searchable = if (custom_sum.len > 0 and extractive_sum.len > 0)
+                (std.fmt.allocPrint(a, "{s} {s}", .{ custom_sum, extractive_sum }) catch return DatabaseError.OutOfMemory)
+            else
+                chosen;
+
+            if (ckey.len == 0) {
+                ckey = std.fmt.allocPrint(a, "L{d}:{d}", .{ clevel, cid }) catch return DatabaseError.OutOfMemory;
+            }
+
+            const idx = comm_cands.items.len;
+            comm_cands.append(a, .{
+                .node_id = cid,
+                .community_key = ckey,
+                .level = clevel,
+                .member_count = cmember_count,
+                .chosen_summary = chosen,
+                .searchable_text = searchable,
+                .score = 0.0,
+            }) catch return DatabaseError.OutOfMemory;
+            comm_idx_by_id.put(cid, idx) catch return DatabaseError.OutOfMemory;
+        }
+
+        if (comm_cands.items.len > 0) {
+            if (options.query_text) |q_text| {
+                if (q_text.len > 0) {
+                    const comm_fts_k: u32 = @max(@as(u32, 16), options.global_community_limit * 4);
+                    const comm_props = [_][]const u8{ "extractive_summary", "summary" };
+                    var any_fts_hit = false;
+
+                    for (comm_props) |cprop| {
+                        if (db.ftsSearchIndexWhereInTxn(txn, .node, "Community", cprop, q_text, comm_fts_k, null)) |hits| {
+                            defer db.freeFtsSearchResults(hits);
+                            for (hits, 0..) |hit, rank| {
+                                if (comm_idx_by_id.get(hit.doc_id)) |c_idx| {
+                                    comm_cands.items[c_idx].score += 1.25 / @as(f64, @floatFromInt(12 + rank + 1));
+                                    any_fts_hit = true;
+                                }
+                            }
+                        } else |_| {}
+                    }
+
+                    if (!any_fts_hit) {
+                        if (db.ftsSearchIndexFuzzyWhereInTxn(txn, .node, "Community", "extractive_summary", q_text, comm_fts_k, 0, 0, null)) |fhits| {
+                            defer db.freeFtsSearchResults(fhits);
+                            for (fhits, 0..) |hit, rank| {
+                                if (comm_idx_by_id.get(hit.doc_id)) |c_idx| {
+                                    comm_cands.items[c_idx].score += 0.85 / @as(f64, @floatFromInt(12 + rank + 1));
+                                }
+                            }
+                        } else |_| {}
+                    }
+
+                    // Also score custom `summary` + `extractive_summary` lexically via BM25 so
+                    // custom LLM summaries and multi-term global queries match even when no single
+                    // index or chunk carries all terms.
+                    try scoreCommunitiesLexicalBm25(a, q_text, comm_cands.items);
+
+                    // Global-to-Local bridging: when a broad global query matched `:Community`
+                    // themes via BM25 but zero local entity chunks matched directly, seed Local PPR
+                    // from representative `:COMPILED_FROM` members of the top matched communities.
+                    if (seed_weights.count() == 0) {
+                        if (db.symbol_table.lookup("COMPILED_FROM") catch null) |compiled_sym| {
+                            const order = a.alloc(usize, comm_cands.items.len) catch return DatabaseError.OutOfMemory;
+                            for (0..comm_cands.items.len) |i| order[i] = i;
+                            std.mem.sort(usize, order, comm_cands.items, struct {
+                                fn desc(cs: []const GlobalCommunityCand, lhs: usize, rhs: usize) bool {
+                                    if (cs[lhs].score != cs[rhs].score) return cs[lhs].score > cs[rhs].score;
+                                    return cs[lhs].node_id < cs[rhs].node_id;
+                                }
+                            }.desc);
+
+                            var bridged: usize = 0;
+                            const top_c_take = @min(order.len, 2);
+                            outer_bridge: for (order[0..top_c_take]) |c_idx| {
+                                if (comm_cands.items[c_idx].score <= 0.0) break;
+                                const m_refs = db.getOutgoingEdgeRefsByTypeInTxn(txn, comm_cands.items[c_idx].node_id, compiled_sym) catch continue;
+                                defer db.allocator.free(m_refs);
+                                for (m_refs) |mr| {
+                                    if (!eval_filter.allows(mr.target)) continue;
+                                    try addSeedWeight(&seed_weights, mr.target, 0.8 / @as(f64, @floatFromInt(30 + bridged + 1)));
+                                    bridged += 1;
+                                    if (bridged >= 8) break :outer_bridge;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 4. Run Forward-Push Local PPR from fused seeds
     var seeds_list: std.ArrayList(PprSeed) = .empty;
     var sw_it = seed_weights.iterator();
@@ -1337,13 +1650,126 @@ pub fn retrieveContextInTxn(
         }
     }
 
+    // 4c. Local-to-Global `:Community` structural scoring & `=== Global Community Themes ===` rendering
+    var prompt_communities = JsonBuf.init(a);
+    var json_communities = JsonBuf.init(a);
+    var selected_comm_count: usize = 0;
+    var truncated = false;
+
+    if (use_global_communities and comm_cands.items.len > 0) {
+        const in_comm_sym_opt: ?symbols_mod.SymbolId = db.symbol_table.lookup("IN_COMMUNITY") catch null;
+        const parent_comm_sym_opt: ?symbols_mod.SymbolId = db.symbol_table.lookup("PARENT_COMMUNITY") catch null;
+
+        if (in_comm_sym_opt) |in_comm_sym| {
+            const ppr_inspect = @min(ppr_ranked.len, @as(usize, max_nodes));
+            for (ppr_ranked[0..ppr_inspect], 0..) |local_cand, rank| {
+                const base_w = 0.6 * local_cand.score + 1.0 / @as(f64, @floatFromInt(15 + rank + 1));
+                const comm_refs = db.getOutgoingEdgeRefsByTypeInTxn(txn, local_cand.node_id, in_comm_sym) catch continue;
+                defer db.allocator.free(comm_refs);
+
+                for (comm_refs) |cref| {
+                    if (comm_idx_by_id.get(cref.target)) |c_idx| {
+                        comm_cands.items[c_idx].score += base_w;
+                    }
+                    // Walk upward through `:PARENT_COMMUNITY` hierarchy (up to 3 ancestor hops)
+                    if (parent_comm_sym_opt) |parent_sym| {
+                        var cur_comm = cref.target;
+                        var hop: usize = 1;
+                        while (hop <= 3) : (hop += 1) {
+                            const p_refs = db.getOutgoingEdgeRefsByTypeInTxn(txn, cur_comm, parent_sym) catch break;
+                            defer db.allocator.free(p_refs);
+                            if (p_refs.len == 0) break;
+                            const p_nid = p_refs[0].target;
+                            if (comm_idx_by_id.get(p_nid)) |p_idx| {
+                                comm_cands.items[p_idx].score += base_w * std.math.pow(f64, 0.75, @as(f64, @floatFromInt(hop)));
+                            }
+                            cur_comm = p_nid;
+                        }
+                    }
+                }
+            }
+        }
+
+        std.mem.sort(GlobalCommunityCand, comm_cands.items, {}, struct {
+            fn desc(_: void, lhs: GlobalCommunityCand, rhs: GlobalCommunityCand) bool {
+                if (lhs.score != rhs.score) return lhs.score > rhs.score;
+                if (lhs.level != rhs.level) return lhs.level > rhs.level;
+                if (lhs.member_count != rhs.member_count) return lhs.member_count > rhs.member_count;
+                return lhs.node_id < rhs.node_id;
+            }
+        }.desc);
+
+        // Budget up to ~45% of usable `max_chars` when local PPR nodes also exist so Global themes
+        // complement rather than starve Local subgraph facts even under tight token budgets.
+        const comm_char_cap: usize = if (ppr_ranked.len > 0)
+            ((max_chars -| 96) * 45) / 100
+        else
+            max_chars -| 96;
+
+        for (comm_cands.items) |cc| {
+            if (cc.score <= 0.0) break;
+            if (selected_comm_count >= options.global_community_limit) break;
+
+            var line = JsonBuf.init(a);
+            line.print(
+                "- [Community L{d} | key={s} | {d} members]: ",
+                .{ cc.level, cc.community_key, cc.member_count },
+            ) catch return DatabaseError.OutOfMemory;
+
+            var summary_slice = cc.chosen_summary;
+            const header_overhead: usize = 34; // "=== Global Community Themes ===\n\n"
+            const cur_used = header_overhead + prompt_communities.list.items.len + line.list.items.len + 1;
+
+            if (cur_used >= comm_char_cap) {
+                truncated = true;
+                break;
+            }
+            const avail_for_summary = comm_char_cap - cur_used;
+            if (summary_slice.len > avail_for_summary) {
+                if (selected_comm_count > 0 or avail_for_summary < 32) {
+                    truncated = true;
+                    break;
+                }
+                var cut = avail_for_summary -| 3;
+                while (cut > 0 and (summary_slice[cut] & 0xC0) == 0x80) : (cut -= 1) {}
+                line.writeAll(summary_slice[0..cut]) catch return DatabaseError.OutOfMemory;
+                line.writeAll("...") catch return DatabaseError.OutOfMemory;
+                truncated = true;
+            } else {
+                line.writeAll(summary_slice) catch return DatabaseError.OutOfMemory;
+            }
+            line.writeByte('\n') catch return DatabaseError.OutOfMemory;
+
+            prompt_communities.writeAll(line.list.items) catch return DatabaseError.OutOfMemory;
+
+            if (selected_comm_count > 0) json_communities.writeByte(',') catch return DatabaseError.OutOfMemory;
+            json_communities.print(
+                "{{\"id\":{d},\"key\":",
+                .{cc.node_id},
+            ) catch return DatabaseError.OutOfMemory;
+            writeJsonString(&json_communities, cc.community_key) catch return DatabaseError.OutOfMemory;
+            json_communities.print(
+                ",\"level\":{d},\"member_count\":{d},\"score\":{d:.6},\"summary\":",
+                .{ cc.level, cc.member_count, cc.score },
+            ) catch return DatabaseError.OutOfMemory;
+            writeJsonString(&json_communities, cc.chosen_summary) catch return DatabaseError.OutOfMemory;
+            json_communities.writeByte('}') catch return DatabaseError.OutOfMemory;
+
+            selected_comm_count += 1;
+        }
+    }
+
+    const comm_block_chars: usize = if (selected_comm_count > 0)
+        34 + prompt_communities.list.items.len
+    else
+        0;
+
     // 5. Pack top-ranked nodes within max_nodes and max_tokens, hydrating labels & properties
     var selected_nodes: std.ArrayList(PprNode) = .empty;
     var selected_set = std.AutoHashMap(NodeId, void).init(a);
 
     var prompt_nodes = JsonBuf.init(a);
     var json_nodes = JsonBuf.init(a);
-    var truncated = false;
 
     for (ppr_ranked) |cand| {
         if (selected_nodes.items.len >= max_nodes) {
@@ -1384,7 +1810,7 @@ pub fn retrieveContextInTxn(
         }
         node_prompt.writeByte('\n') catch return DatabaseError.OutOfMemory;
 
-        if (selected_nodes.items.len > 0 and (96 + prompt_nodes.list.items.len + node_prompt.list.items.len) > max_chars) {
+        if (selected_nodes.items.len > 0 and (96 + comm_block_chars + prompt_nodes.list.items.len + node_prompt.list.items.len) > max_chars) {
             truncated = true;
             break;
         }
@@ -1453,7 +1879,7 @@ pub fn retrieveContextInTxn(
             }
             edge_line.writeByte('\n') catch return DatabaseError.OutOfMemory;
 
-            if ((96 + prompt_nodes.list.items.len + prompt_edges.list.items.len + edge_line.list.items.len) > max_chars) {
+            if ((96 + comm_block_chars + prompt_nodes.list.items.len + prompt_edges.list.items.len + edge_line.list.items.len) > max_chars) {
                 truncated = true;
                 break;
             }
@@ -1490,6 +1916,11 @@ pub fn retrieveContextInTxn(
     // 7. Assemble final prompt text and full JSON payload
     var full_text = JsonBuf.init(allocator);
     errdefer full_text.deinit();
+    if (selected_comm_count > 0) {
+        full_text.writeAll("=== Global Community Themes ===\n") catch return DatabaseError.OutOfMemory;
+        full_text.writeAll(prompt_communities.list.items) catch return DatabaseError.OutOfMemory;
+        full_text.writeByte('\n') catch return DatabaseError.OutOfMemory;
+    }
     full_text.print(
         "## Knowledge Graph Context ({d} entities, {d} relationships)\n",
         .{ selected_nodes.items.len, owned_edges.items.len },
@@ -1511,6 +1942,10 @@ pub fn retrieveContextInTxn(
     full_json.writeAll(json_nodes.list.items) catch return DatabaseError.OutOfMemory;
     full_json.writeAll("],\"edges\":[") catch return DatabaseError.OutOfMemory;
     full_json.writeAll(json_edges.list.items) catch return DatabaseError.OutOfMemory;
+    if (selected_comm_count > 0) {
+        full_json.writeAll("],\"communities\":[") catch return DatabaseError.OutOfMemory;
+        full_json.writeAll(json_communities.list.items) catch return DatabaseError.OutOfMemory;
+    }
     full_json.writeAll("],\"text\":") catch return DatabaseError.OutOfMemory;
     writeJsonString(&full_json, full_text.list.items) catch return DatabaseError.OutOfMemory;
     full_json.print(",\"estimated_tokens\":{d},\"truncated\":{}}}", .{ est_tokens, truncated }) catch return DatabaseError.OutOfMemory;

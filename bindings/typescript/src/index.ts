@@ -29,7 +29,15 @@
  * ```
  */
 
-export { Database, DatabaseOptions, deserialize } from './database';
+export {
+  Database,
+  DatabaseOptions,
+  deserialize,
+  snapshotManifestBytes,
+  snapshotDiffBytes,
+  snapshotApplyBytes,
+  snapshotInspectDelta,
+} from './database';
 export { Transaction } from './transaction';
 export {
   ChangefeedWorker,
@@ -122,6 +130,9 @@ export {
   ForgetClosureStats,
   IndexOptions,
   IndexStats,
+  HierarchyOptions,
+  HierarchyStats,
+  SnapshotDeltaInfo,
 } from './types';
 import {
   hashEmbed as embeddingHashEmbed,

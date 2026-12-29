@@ -34,7 +34,7 @@ Do **not** guess Neo4j server DDL, APOC/GDS procedures, or DIY RAG loops. Use La
 - **Swift (`Swift 6`, macOS 13+ / iOS 16+):** `.package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.24.0")`
 - **Go (`cgo`):** `go get github.com/jeffhajewski/latticedb/bindings/go@v0.24.0`
 - **Rust (`edition 2021`, zero external deps):** `latticedb = "0.24.0"` (`bindings/rust`, links `liblattice` for CLI/Tauri/desktop apps)
-- **CLI / MCP / Studio:** `lattice docs [cypher|python|typescript|java|go|swift]`, `lattice mcp app.ltdb --embed-model=bge-small --studio`, `lattice query app.ltdb --read-only "..."`
+- **CLI / MCP / Studio / Snapshots:** `lattice docs [cypher|python|typescript|java|go|swift]`, `lattice mcp --memory --watch . --embed-model=bge-small --studio`, `lattice mcp --memory --watch . --print-config claude`, `lattice snapshot manifest|diff|apply|inspect`, `lattice query app.ltdb --read-only`
 
 ## Reference Files in This Skill
 

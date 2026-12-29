@@ -35,6 +35,7 @@ pub const Command = enum {
     checkpoint,
     changefeed,
     backup,
+    snapshot,
     replicate,
     restore,
     check,
@@ -78,6 +79,7 @@ pub const Command = enum {
         if (std.mem.eql(u8, s, "checkpoint")) return .checkpoint;
         if (std.mem.eql(u8, s, "changefeed")) return .changefeed;
         if (std.mem.eql(u8, s, "backup")) return .backup;
+        if (std.mem.eql(u8, s, "snapshot")) return .snapshot;
         if (std.mem.eql(u8, s, "replicate")) return .replicate;
         if (std.mem.eql(u8, s, "restore")) return .restore;
         if (std.mem.eql(u8, s, "check")) return .check;
@@ -106,7 +108,7 @@ pub const Command = enum {
 
     pub fn requiresPath(self: Command) bool {
         return switch (self) {
-            .index, .mcp, .docs, .models, .embed, .rerank, .update, .version, .help => false,
+            .snapshot, .index, .mcp, .docs, .models, .embed, .rerank, .update, .version, .help => false,
             else => true,
         };
     }
@@ -123,6 +125,7 @@ pub const Command = enum {
             .checkpoint => "Flush pending writes and reset the write-ahead log",
             .changefeed => "Show or trim the changefeed and set how much of it to keep",
             .backup => "Copy a database to another file without closing it",
+            .snapshot => "Create or apply zero-knowledge incremental snapshot manifests and binary deltas",
             .replicate => "Ship changes to a directory, once or continuously",
             .restore => "Rebuild a database from what replication shipped",
             .check => "Verify main database file checksums",
@@ -599,6 +602,11 @@ pub const Args = struct {
                         // Not a known command - treat as path and default to query (REPL)
                         args.command = .query;
                         args.path = arg;
+                    } else if (args.command.? == .snapshot) {
+                        for (argv[i + 1 ..]) |rem| {
+                            try positional.append(rem);
+                        }
+                        break;
                     }
                 } else if (args.path == null and args.command.?.acceptsPath()) {
                     args.path = arg;
@@ -945,4 +953,25 @@ test "parse turnkey mcp --memory, --watch, --watch-interval-ms, and --print-conf
 
     try std.testing.expectError(error.InvalidWatchInterval, Args.parse(allocator, &.{ "lattice", "mcp", "--watch-interval-ms=0" }));
     try std.testing.expectError(error.InvalidPrintConfig, Args.parse(allocator, &.{ "lattice", "mcp", "--print-config=" }));
+}
+
+test "parse snapshot command forwards subcommand flags verbatim" {
+    const allocator = std.testing.allocator;
+    var snap = try Args.parse(allocator, &.{
+        "lattice",
+        "snapshot",
+        "diff",
+        "vault.ltdb",
+        "--base",
+        "v1.lsm",
+        "-o",
+        "patch.lsd",
+        "--json",
+    });
+    defer snap.deinit(allocator);
+    try std.testing.expectEqual(Command.snapshot, snap.command.?);
+    try std.testing.expect(!snap.command.?.requiresPath());
+    try std.testing.expectEqual(@as(usize, 7), snap.positional.len);
+    try std.testing.expectEqualStrings("diff", snap.positional[0]);
+    try std.testing.expectEqualStrings("--json", snap.positional[6]);
 }

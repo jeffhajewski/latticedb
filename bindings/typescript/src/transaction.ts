@@ -917,6 +917,14 @@ export class Transaction {
   }
 
   /**
+   * Attach a custom thematic summary to a `:Community` node inside this write transaction.
+   */
+  async setCommunitySummary(communityNodeId: bigint, summary: string): Promise<void> {
+    this.ensureWritable();
+    this.ffi.setCommunitySummaryInTxn(this.txnHandle!, communityNodeId, summary);
+  }
+
+  /**
    * Check if this is a read-only transaction.
    */
   isReadOnly(): boolean {

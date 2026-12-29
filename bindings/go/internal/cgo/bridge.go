@@ -3912,6 +3912,265 @@ func (db *DB) IndexDirectory(dirPath string, opts IndexOptions) (IndexStats, err
 	}, nil
 }
 
+type HierarchyOptions struct {
+	Levels             uint8
+	BaseResolution     float64
+	ResolutionScale    float64
+	Label              string
+	RelationshipType   string
+	SummaryMaxEntities uint32
+	DisableIncremental bool
+}
+
+type HierarchyStats struct {
+	LevelsBuilt          uint32
+	CommunitiesCreated   uint32
+	CommunitiesUpdated   uint32
+	CommunitiesUnchanged uint32
+	CommunitiesRemoved   uint32
+	Modularity           float64
+}
+
+type SnapshotDeltaInfo struct {
+	IsEncrypted          bool
+	IsBootstrap          bool
+	HeaderSize           uint32
+	BlockSize            uint32
+	BaseBlocks           uint32
+	TargetBlocks         uint32
+	ChangedBlocks        uint32
+	UnchangedBlocks      uint32
+	DBID                 [16]byte
+	DeltaBytes           uint64
+	TargetFileBytes      uint64
+	ExpectedTargetCRC32C uint32
+	DeltaCRC32C          uint32
+	SavingsRatio         float64
+}
+
+func takeOwnedCBytes(cBytes *C.uint8_t, cLen C.size_t) []byte {
+	if cBytes == nil {
+		return []byte{}
+	}
+	defer C.lattice_free_bytes(cBytes, cLen)
+	if cLen == 0 {
+		return []byte{}
+	}
+	return copyCBytes(unsafe.Pointer(cBytes), uint64(cLen))
+}
+
+func (db *DB) RefreshHierarchy(opts *HierarchyOptions) (HierarchyStats, error) {
+	if db == nil || db.ptr == nil {
+		return HierarchyStats{}, &Error{Code: ErrorInvalidArg, Message: "database is closed"}
+	}
+
+	var cOptsPtr *C.lattice_hierarchy_options
+	var cOpts C.lattice_hierarchy_options
+	if opts != nil {
+		cOpts.struct_size = C.size_t(unsafe.Sizeof(cOpts))
+		cOpts.levels = C.uint8_t(opts.Levels)
+		cOpts.base_resolution = C.double(opts.BaseResolution)
+		cOpts.resolution_scale = C.double(opts.ResolutionScale)
+		if opts.Label != "" {
+			cLabel := C.CString(opts.Label)
+			defer C.free(unsafe.Pointer(cLabel))
+			cOpts.label = cLabel
+		}
+		if opts.RelationshipType != "" {
+			cRel := C.CString(opts.RelationshipType)
+			defer C.free(unsafe.Pointer(cRel))
+			cOpts.relationship_type = cRel
+		}
+		cOpts.summary_max_entities = C.uint32_t(opts.SummaryMaxEntities)
+		cOpts.disable_incremental = C.bool(opts.DisableIncremental)
+		cOptsPtr = &cOpts
+	}
+
+	var cStats C.lattice_hierarchy_stats
+	rc := C.lattice_refresh_hierarchy(db.ptr, cOptsPtr, &cStats)
+	if err := errorFromCode(ErrorCode(rc)); err != nil {
+		return HierarchyStats{}, err
+	}
+	return HierarchyStats{
+		LevelsBuilt:          uint32(cStats.levels_built),
+		CommunitiesCreated:   uint32(cStats.communities_created),
+		CommunitiesUpdated:   uint32(cStats.communities_updated),
+		CommunitiesUnchanged: uint32(cStats.communities_unchanged),
+		CommunitiesRemoved:   uint32(cStats.communities_removed),
+		Modularity:           float64(cStats.modularity),
+	}, nil
+}
+
+func (db *DB) SetCommunitySummary(communityNodeID uint64, summary string) error {
+	if db == nil || db.ptr == nil {
+		return &Error{Code: ErrorInvalidArg, Message: "database is closed"}
+	}
+	var cSummary *C.char
+	if len(summary) > 0 {
+		raw := C.CBytes([]byte(summary))
+		defer C.free(raw)
+		cSummary = (*C.char)(raw)
+	}
+	rc := C.lattice_set_community_summary(
+		db.ptr,
+		C.lattice_node_id(communityNodeID),
+		cSummary,
+		C.size_t(len(summary)),
+	)
+	return errorFromCode(ErrorCode(rc))
+}
+
+func (tx *Tx) SetCommunitySummary(communityNodeID uint64, summary string) error {
+	if tx == nil || tx.ptr == nil {
+		return &Error{Code: ErrorInvalidArg, Message: "transaction is closed"}
+	}
+	var cSummary *C.char
+	if len(summary) > 0 {
+		raw := C.CBytes([]byte(summary))
+		defer C.free(raw)
+		cSummary = (*C.char)(raw)
+	}
+	rc := C.lattice_set_community_summary_txn(
+		tx.ptr,
+		C.lattice_node_id(communityNodeID),
+		cSummary,
+		C.size_t(len(summary)),
+	)
+	return errorFromCode(ErrorCode(rc))
+}
+
+func (db *DB) SnapshotManifest() ([]byte, error) {
+	if db == nil || db.ptr == nil {
+		return nil, &Error{Code: ErrorInvalidArg, Message: "database is closed"}
+	}
+	var cOut *C.uint8_t
+	var cLen C.size_t
+	rc := C.lattice_database_snapshot_manifest(db.ptr, &cOut, &cLen)
+	if err := errorFromCode(ErrorCode(rc)); err != nil {
+		return nil, err
+	}
+	return takeOwnedCBytes(cOut, cLen), nil
+}
+
+func (db *DB) SnapshotDiff(baseManifest []byte) ([]byte, error) {
+	if db == nil || db.ptr == nil {
+		return nil, &Error{Code: ErrorInvalidArg, Message: "database is closed"}
+	}
+	var basePtr *C.uint8_t
+	if len(baseManifest) > 0 {
+		basePtr = (*C.uint8_t)(unsafe.Pointer(&baseManifest[0]))
+	}
+	var cOut *C.uint8_t
+	var cLen C.size_t
+	rc := C.lattice_database_snapshot_diff(
+		db.ptr,
+		basePtr,
+		C.size_t(len(baseManifest)),
+		&cOut,
+		&cLen,
+	)
+	if err := errorFromCode(ErrorCode(rc)); err != nil {
+		return nil, err
+	}
+	return takeOwnedCBytes(cOut, cLen), nil
+}
+
+func SnapshotManifestBytes(dbBytes []byte) ([]byte, error) {
+	var ptr *C.uint8_t
+	if len(dbBytes) > 0 {
+		ptr = (*C.uint8_t)(unsafe.Pointer(&dbBytes[0]))
+	}
+	var cOut *C.uint8_t
+	var cLen C.size_t
+	rc := C.lattice_snapshot_manifest_bytes(ptr, C.size_t(len(dbBytes)), &cOut, &cLen)
+	if err := errorFromCode(ErrorCode(rc)); err != nil {
+		return nil, err
+	}
+	return takeOwnedCBytes(cOut, cLen), nil
+}
+
+func SnapshotDiffBytes(targetBytes, baseManifest []byte) ([]byte, error) {
+	var basePtr *C.uint8_t
+	if len(baseManifest) > 0 {
+		basePtr = (*C.uint8_t)(unsafe.Pointer(&baseManifest[0]))
+	}
+	var targetPtr *C.uint8_t
+	if len(targetBytes) > 0 {
+		targetPtr = (*C.uint8_t)(unsafe.Pointer(&targetBytes[0]))
+	}
+	var cOut *C.uint8_t
+	var cLen C.size_t
+	rc := C.lattice_snapshot_diff_bytes(
+		basePtr,
+		C.size_t(len(baseManifest)),
+		targetPtr,
+		C.size_t(len(targetBytes)),
+		&cOut,
+		&cLen,
+	)
+	if err := errorFromCode(ErrorCode(rc)); err != nil {
+		return nil, err
+	}
+	return takeOwnedCBytes(cOut, cLen), nil
+}
+
+func SnapshotApplyBytes(baseBytes, deltaBytes []byte) ([]byte, error) {
+	var basePtr *C.uint8_t
+	if len(baseBytes) > 0 {
+		basePtr = (*C.uint8_t)(unsafe.Pointer(&baseBytes[0]))
+	}
+	var deltaPtr *C.uint8_t
+	if len(deltaBytes) > 0 {
+		deltaPtr = (*C.uint8_t)(unsafe.Pointer(&deltaBytes[0]))
+	}
+	var cOut *C.uint8_t
+	var cLen C.size_t
+	rc := C.lattice_snapshot_apply_bytes(
+		basePtr,
+		C.size_t(len(baseBytes)),
+		deltaPtr,
+		C.size_t(len(deltaBytes)),
+		&cOut,
+		&cLen,
+	)
+	if err := errorFromCode(ErrorCode(rc)); err != nil {
+		return nil, err
+	}
+	return takeOwnedCBytes(cOut, cLen), nil
+}
+
+func SnapshotInspectDelta(deltaBytes []byte) (SnapshotDeltaInfo, error) {
+	var deltaPtr *C.uint8_t
+	if len(deltaBytes) > 0 {
+		deltaPtr = (*C.uint8_t)(unsafe.Pointer(&deltaBytes[0]))
+	}
+	var cInfo C.lattice_snapshot_delta_info
+	rc := C.lattice_snapshot_inspect_delta(deltaPtr, C.size_t(len(deltaBytes)), &cInfo)
+	if err := errorFromCode(ErrorCode(rc)); err != nil {
+		return SnapshotDeltaInfo{}, err
+	}
+	var dbID [16]byte
+	for i := 0; i < 16; i++ {
+		dbID[i] = byte(cInfo.db_id[i])
+	}
+	return SnapshotDeltaInfo{
+		IsEncrypted:          bool(cInfo.is_encrypted),
+		IsBootstrap:          bool(cInfo.is_bootstrap),
+		HeaderSize:           uint32(cInfo.header_size),
+		BlockSize:            uint32(cInfo.block_size),
+		BaseBlocks:           uint32(cInfo.base_blocks),
+		TargetBlocks:         uint32(cInfo.target_blocks),
+		ChangedBlocks:        uint32(cInfo.changed_blocks),
+		UnchangedBlocks:      uint32(cInfo.unchanged_blocks),
+		DBID:                 dbID,
+		DeltaBytes:           uint64(cInfo.delta_bytes),
+		TargetFileBytes:      uint64(cInfo.target_file_bytes),
+		ExpectedTargetCRC32C: uint32(cInfo.expected_target_crc32c),
+		DeltaCRC32C:          uint32(cInfo.delta_crc32c),
+		SavingsRatio:         float64(cInfo.savings_ratio),
+	}, nil
+}
+
 func RunCLI(argv []string) int {
 	if len(argv) == 0 {
 		argv = []string{"lattice"}

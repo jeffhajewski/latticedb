@@ -858,6 +858,49 @@ class LatticeIndexStats(Structure):
         ("duration_ns", c_uint64),
     ]
 
+
+class LatticeHierarchyOptions(Structure):
+    _fields_ = [
+        ("struct_size", c_size_t),
+        ("levels", ctypes.c_uint8),
+        ("base_resolution", c_double),
+        ("resolution_scale", c_double),
+        ("label", c_char_p),
+        ("relationship_type", c_char_p),
+        ("summary_max_entities", c_uint32),
+        ("disable_incremental", c_bool),
+    ]
+
+
+class LatticeHierarchyStats(Structure):
+    _fields_ = [
+        ("levels_built", c_uint32),
+        ("communities_created", c_uint32),
+        ("communities_updated", c_uint32),
+        ("communities_unchanged", c_uint32),
+        ("communities_removed", c_uint32),
+        ("modularity", c_double),
+    ]
+
+
+class LatticeSnapshotDeltaInfo(Structure):
+    _fields_ = [
+        ("is_encrypted", c_bool),
+        ("is_bootstrap", c_bool),
+        ("header_size", c_uint32),
+        ("block_size", c_uint32),
+        ("base_blocks", c_uint32),
+        ("target_blocks", c_uint32),
+        ("changed_blocks", c_uint32),
+        ("unchanged_blocks", c_uint32),
+        ("db_id", ctypes.c_uint8 * 16),
+        ("delta_bytes", c_uint64),
+        ("target_file_bytes", c_uint64),
+        ("expected_target_crc32c", c_uint32),
+        ("delta_crc32c", c_uint32),
+        ("savings_ratio", c_double),
+    ]
+
 LATTICE_PACKED_RESULT_MAGIC = 0x4C505231
 LATTICE_PACKED_RESULT_VERSION = 1
 
@@ -930,6 +973,8 @@ class LatticeLib:
         self._has_local_embed = hasattr(self._lib, "lattice_local_embed")
         self._has_local_rerank = hasattr(self._lib, "lattice_local_rerank")
         self._has_index_directory = hasattr(self._lib, "lattice_index_directory")
+        self._has_hierarchy = hasattr(self._lib, "lattice_refresh_hierarchy")
+        self._has_snapshot_delta = hasattr(self._lib, "lattice_database_snapshot_manifest")
         self._setup_functions()
 
     def _setup_functions(self) -> None:
@@ -2231,6 +2276,85 @@ class LatticeLib:
                 POINTER(LatticeIndexStats),
             ]
             self._lib.lattice_index_directory.restype = c_int
+
+        if self._has_hierarchy:
+            self._lib.lattice_refresh_hierarchy.argtypes = [
+                LatticeDatabase,
+                POINTER(LatticeHierarchyOptions),
+                POINTER(LatticeHierarchyStats),
+            ]
+            self._lib.lattice_refresh_hierarchy.restype = c_int
+
+            self._lib.lattice_set_community_summary.argtypes = [
+                LatticeDatabase,
+                LatticeNodeId,
+                c_char_p,
+                c_size_t,
+            ]
+            self._lib.lattice_set_community_summary.restype = c_int
+
+            self._lib.lattice_set_community_summary_txn.argtypes = [
+                LatticeTxn,
+                LatticeNodeId,
+                c_char_p,
+                c_size_t,
+            ]
+            self._lib.lattice_set_community_summary_txn.restype = c_int
+
+        if self._has_snapshot_delta:
+            self._lib.lattice_free_bytes.argtypes = [POINTER(c_ubyte), c_size_t]
+            self._lib.lattice_free_bytes.restype = None
+
+            self._lib.lattice_database_snapshot_manifest.argtypes = [
+                LatticeDatabase,
+                POINTER(POINTER(c_ubyte)),
+                POINTER(c_size_t),
+            ]
+            self._lib.lattice_database_snapshot_manifest.restype = c_int
+
+            self._lib.lattice_database_snapshot_diff.argtypes = [
+                LatticeDatabase,
+                POINTER(c_ubyte),
+                c_size_t,
+                POINTER(POINTER(c_ubyte)),
+                POINTER(c_size_t),
+            ]
+            self._lib.lattice_database_snapshot_diff.restype = c_int
+
+            self._lib.lattice_snapshot_manifest_bytes.argtypes = [
+                POINTER(c_ubyte),
+                c_size_t,
+                POINTER(POINTER(c_ubyte)),
+                POINTER(c_size_t),
+            ]
+            self._lib.lattice_snapshot_manifest_bytes.restype = c_int
+
+            self._lib.lattice_snapshot_diff_bytes.argtypes = [
+                POINTER(c_ubyte),
+                c_size_t,
+                POINTER(c_ubyte),
+                c_size_t,
+                POINTER(POINTER(c_ubyte)),
+                POINTER(c_size_t),
+            ]
+            self._lib.lattice_snapshot_diff_bytes.restype = c_int
+
+            self._lib.lattice_snapshot_apply_bytes.argtypes = [
+                POINTER(c_ubyte),
+                c_size_t,
+                POINTER(c_ubyte),
+                c_size_t,
+                POINTER(POINTER(c_ubyte)),
+                POINTER(c_size_t),
+            ]
+            self._lib.lattice_snapshot_apply_bytes.restype = c_int
+
+            self._lib.lattice_snapshot_inspect_delta.argtypes = [
+                POINTER(c_ubyte),
+                c_size_t,
+                POINTER(LatticeSnapshotDeltaInfo),
+            ]
+            self._lib.lattice_snapshot_inspect_delta.restype = c_int
 
 
 # Global library instance (lazy loaded)

@@ -1,3 +1,4 @@
+use core::borrow::Borrow;
 use core::ffi::{c_char, CStr};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
@@ -631,6 +632,112 @@ pub struct IndexStats {
     pub duration_ns: u64,
 }
 
+/// Options for incremental multi-level Leiden community hierarchy materialization
+/// ([`Database::refresh_hierarchy`]).
+#[derive(Debug, Clone)]
+pub struct HierarchyOptions {
+    /// Number of hierarchy levels to build (`1..=4`; `0` uses engine default `2`).
+    pub levels: u8,
+    /// Base Leiden resolution at level 0 (`0.0` uses engine default `1.0`).
+    pub base_resolution: f64,
+    /// Resolution scaling factor per macro level (`0.0` uses engine default `0.35`).
+    pub resolution_scale: f64,
+    /// Restrict clustering to a single node label (`None` = all non-`Community` labels).
+    pub label: Option<String>,
+    /// Restrict clustering to a single relationship type (`None` = all relationship types).
+    pub relationship_type: Option<String>,
+    /// Maximum top entities included in auto-generated extractive summaries (`0` = default `8`).
+    pub summary_max_entities: u32,
+    /// Skip unchanged communities via `__lattice_changes` (`true` by default).
+    pub incremental: bool,
+}
+
+impl Default for HierarchyOptions {
+    fn default() -> Self {
+        Self {
+            levels: 0,
+            base_resolution: 0.0,
+            resolution_scale: 0.0,
+            label: None,
+            relationship_type: None,
+            summary_max_entities: 0,
+            incremental: true,
+        }
+    }
+}
+
+impl HierarchyOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn levels(mut self, levels: u8) -> Self {
+        self.levels = levels;
+        self
+    }
+
+    pub fn base_resolution(mut self, base_resolution: f64) -> Self {
+        self.base_resolution = base_resolution;
+        self
+    }
+
+    pub fn resolution_scale(mut self, resolution_scale: f64) -> Self {
+        self.resolution_scale = resolution_scale;
+        self
+    }
+
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    pub fn relationship_type(mut self, relationship_type: impl Into<String>) -> Self {
+        self.relationship_type = Some(relationship_type.into());
+        self
+    }
+
+    pub fn summary_max_entities(mut self, max_entities: u32) -> Self {
+        self.summary_max_entities = max_entities;
+        self
+    }
+
+    pub fn incremental(mut self, incremental: bool) -> Self {
+        self.incremental = incremental;
+        self
+    }
+}
+
+/// Summary statistics returned by [`Database::refresh_hierarchy`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct HierarchyStats {
+    pub levels_built: u32,
+    pub communities_created: u32,
+    pub communities_updated: u32,
+    pub communities_unchanged: u32,
+    pub communities_removed: u32,
+    pub modularity: f64,
+}
+
+/// Metadata, block counts, compression savings, and CRC32C checksums inspected from an
+/// `LSD1` binary snapshot delta ([`Database::snapshot_inspect_delta`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SnapshotDeltaInfo {
+    pub is_encrypted: bool,
+    pub is_bootstrap: bool,
+    pub header_size: u32,
+    pub block_size: u32,
+    pub base_blocks: u32,
+    pub target_blocks: u32,
+    pub changed_blocks: u32,
+    pub unchanged_blocks: u32,
+    pub db_id: [u8; 16],
+    pub delta_bytes: u64,
+    pub target_file_bytes: u64,
+    pub expected_target_crc32c: u32,
+    pub delta_crc32c: u32,
+    pub savings_ratio: f64,
+}
+
 /// Summary statistics returned by [`Database::merge_fork`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MergeStats {
@@ -1182,6 +1289,67 @@ impl Database {
         })
     }
 
+    /// Materialize or incrementally refresh the multi-level Leiden `:Community` hierarchy
+    /// for Global GraphRAG.
+    ///
+    /// Unchanged communities preserve custom summaries and `dirty = false`;
+    /// [`Database::retrieve_context`] automatically blends Global `:Community` themes with
+    /// Local Personalized PageRank neighborhoods.
+    pub fn refresh_hierarchy(
+        &self,
+        options: impl Borrow<HierarchyOptions>,
+    ) -> Result<HierarchyStats> {
+        let opts = options.borrow();
+        let label_c = match &opts.label {
+            Some(s) => Some(to_cstring(s, "label")?),
+            None => None,
+        };
+        let rel_c = match &opts.relationship_type {
+            Some(s) => Some(to_cstring(s, "relationship_type")?),
+            None => None,
+        };
+        let c_opts = ffi::lattice_hierarchy_options {
+            struct_size: core::mem::size_of::<ffi::lattice_hierarchy_options>(),
+            levels: opts.levels,
+            base_resolution: opts.base_resolution,
+            resolution_scale: opts.resolution_scale,
+            label: label_c.as_ref().map_or(core::ptr::null(), |c| c.as_ptr()),
+            relationship_type: rel_c.as_ref().map_or(core::ptr::null(), |c| c.as_ptr()),
+            summary_max_entities: opts.summary_max_entities,
+            disable_incremental: !opts.incremental,
+        };
+        let mut raw_stats = ffi::lattice_hierarchy_stats::default();
+        let rc = unsafe { ffi::lattice_refresh_hierarchy(self.raw, &c_opts, &mut raw_stats) };
+        check(rc)?;
+        Ok(HierarchyStats {
+            levels_built: raw_stats.levels_built,
+            communities_created: raw_stats.communities_created,
+            communities_updated: raw_stats.communities_updated,
+            communities_unchanged: raw_stats.communities_unchanged,
+            communities_removed: raw_stats.communities_removed,
+            modularity: raw_stats.modularity,
+        })
+    }
+
+    /// Attach a custom (e.g. LLM-generated) thematic summary to a `:Community` node,
+    /// clearing `dirty = false` and stamping `summarized_at`.
+    pub fn set_community_summary(&self, community_node_id: NodeId, summary: &str) -> Result<()> {
+        let summary_ptr = if summary.is_empty() {
+            c"".as_ptr()
+        } else {
+            summary.as_ptr() as *const c_char
+        };
+        let rc = unsafe {
+            ffi::lattice_set_community_summary(
+                self.raw,
+                community_node_id,
+                summary_ptr,
+                summary.len(),
+            )
+        };
+        check(rc)
+    }
+
     /// Create an instant Copy-on-Write writable in-memory fork of this database.
     pub fn fork(&self) -> Result<Self> {
         let mut fork_ptr: *mut ffi::lattice_database = core::ptr::null_mut();
@@ -1221,14 +1389,7 @@ impl Database {
         let mut len: usize = 0;
         let rc = unsafe { ffi::lattice_serialize(self.raw, &mut bytes_ptr, &mut len) };
         check(rc)?;
-        if bytes_ptr.is_null() || len == 0 {
-            return Ok(Vec::new());
-        }
-        let out = unsafe { slice::from_raw_parts(bytes_ptr, len).to_vec() };
-        unsafe {
-            ffi::lattice_free_bytes(bytes_ptr, len);
-        }
-        Ok(out)
+        Ok(take_owned_bytes(bytes_ptr, len))
     }
 
     /// Open an independent writable database from bytes produced by [`Database::serialize`].
@@ -1243,6 +1404,129 @@ impl Database {
         let rc = unsafe { ffi::lattice_deserialize_v5(ptr, bytes.len(), &c_opts, &mut db_ptr) };
         check(rc)?;
         Ok(Self { raw: db_ptr })
+    }
+
+    /// Quiesce committed writes and export the database's `LSM1` page/block manifest.
+    ///
+    /// Works transparently for both plaintext `.ltdb` databases and `LENC` encrypted-at-rest vaults.
+    pub fn snapshot_manifest(&self) -> Result<Vec<u8>> {
+        let mut ptr: *mut u8 = core::ptr::null_mut();
+        let mut len: usize = 0;
+        let rc = unsafe { ffi::lattice_database_snapshot_manifest(self.raw, &mut ptr, &mut len) };
+        check(rc)?;
+        Ok(take_owned_bytes(ptr, len))
+    }
+
+    /// Quiesce committed writes and export a compact `LSD1` binary page delta relative to
+    /// `base_manifest` (or a full bootstrap `LSD1` snapshot when `base_manifest` is `None`).
+    ///
+    /// Preserves zero-knowledge ciphertext block boundaries on `LENC` encrypted databases.
+    pub fn snapshot_diff(&self, base_manifest: Option<&[u8]>) -> Result<Vec<u8>> {
+        let (base_ptr, base_len) = match base_manifest {
+            Some(b) if !b.is_empty() => (b.as_ptr(), b.len()),
+            _ => (core::ptr::null(), 0),
+        };
+        let mut ptr: *mut u8 = core::ptr::null_mut();
+        let mut len: usize = 0;
+        let rc = unsafe {
+            ffi::lattice_database_snapshot_diff(self.raw, base_ptr, base_len, &mut ptr, &mut len)
+        };
+        check(rc)?;
+        Ok(take_owned_bytes(ptr, len))
+    }
+
+    /// Compute an `LSM1` page/block manifest directly from serialized `.ltdb` or raw `LENC`
+    /// encrypted database bytes (without needing the encryption key).
+    pub fn snapshot_manifest_bytes(db_bytes: &[u8]) -> Result<Vec<u8>> {
+        let (db_ptr, db_len) = if db_bytes.is_empty() {
+            (core::ptr::null(), 0)
+        } else {
+            (db_bytes.as_ptr(), db_bytes.len())
+        };
+        let mut ptr: *mut u8 = core::ptr::null_mut();
+        let mut len: usize = 0;
+        let rc =
+            unsafe { ffi::lattice_snapshot_manifest_bytes(db_ptr, db_len, &mut ptr, &mut len) };
+        check(rc)?;
+        Ok(take_owned_bytes(ptr, len))
+    }
+
+    /// Compute an `LSD1` binary page delta between `base_manifest` (or `None` for a bootstrap
+    /// snapshot) and `target_bytes` (`.ltdb` or `LENC` ciphertext).
+    pub fn snapshot_diff_bytes(
+        base_manifest: Option<&[u8]>,
+        target_bytes: &[u8],
+    ) -> Result<Vec<u8>> {
+        let (base_ptr, base_len) = match base_manifest {
+            Some(b) if !b.is_empty() => (b.as_ptr(), b.len()),
+            _ => (core::ptr::null(), 0),
+        };
+        let (target_ptr, target_len) = if target_bytes.is_empty() {
+            (core::ptr::null(), 0)
+        } else {
+            (target_bytes.as_ptr(), target_bytes.len())
+        };
+        let mut ptr: *mut u8 = core::ptr::null_mut();
+        let mut len: usize = 0;
+        let rc = unsafe {
+            ffi::lattice_snapshot_diff_bytes(
+                base_ptr, base_len, target_ptr, target_len, &mut ptr, &mut len,
+            )
+        };
+        check(rc)?;
+        Ok(take_owned_bytes(ptr, len))
+    }
+
+    /// Reconstruct target `.ltdb` or `LENC` encrypted database bytes by applying an `LSD1`
+    /// `delta_bytes` patch onto `base_bytes` (`None` for a bootstrap delta), verifying CRC32C.
+    pub fn snapshot_apply_bytes(base_bytes: Option<&[u8]>, delta_bytes: &[u8]) -> Result<Vec<u8>> {
+        let (base_ptr, base_len) = match base_bytes {
+            Some(b) if !b.is_empty() => (b.as_ptr(), b.len()),
+            _ => (core::ptr::null(), 0),
+        };
+        let (delta_ptr, delta_len) = if delta_bytes.is_empty() {
+            (core::ptr::null(), 0)
+        } else {
+            (delta_bytes.as_ptr(), delta_bytes.len())
+        };
+        let mut ptr: *mut u8 = core::ptr::null_mut();
+        let mut len: usize = 0;
+        let rc = unsafe {
+            ffi::lattice_snapshot_apply_bytes(
+                base_ptr, base_len, delta_ptr, delta_len, &mut ptr, &mut len,
+            )
+        };
+        check(rc)?;
+        Ok(take_owned_bytes(ptr, len))
+    }
+
+    /// Inspect metadata, block counts, compression savings, and CRC32C checksums of an
+    /// `LSD1` snapshot delta.
+    pub fn snapshot_inspect_delta(delta_bytes: &[u8]) -> Result<SnapshotDeltaInfo> {
+        let (delta_ptr, delta_len) = if delta_bytes.is_empty() {
+            (core::ptr::null(), 0)
+        } else {
+            (delta_bytes.as_ptr(), delta_bytes.len())
+        };
+        let mut raw = ffi::lattice_snapshot_delta_info::default();
+        let rc = unsafe { ffi::lattice_snapshot_inspect_delta(delta_ptr, delta_len, &mut raw) };
+        check(rc)?;
+        Ok(SnapshotDeltaInfo {
+            is_encrypted: raw.is_encrypted,
+            is_bootstrap: raw.is_bootstrap,
+            header_size: raw.header_size,
+            block_size: raw.block_size,
+            base_blocks: raw.base_blocks,
+            target_blocks: raw.target_blocks,
+            changed_blocks: raw.changed_blocks,
+            unchanged_blocks: raw.unchanged_blocks,
+            db_id: raw.db_id,
+            delta_bytes: raw.delta_bytes,
+            target_file_bytes: raw.target_file_bytes,
+            expected_target_crc32c: raw.expected_target_crc32c,
+            delta_crc32c: raw.delta_crc32c,
+            savings_ratio: raw.savings_ratio,
+        })
     }
 
     /// Create a non-blocking online hot backup at `dest_path`.
@@ -1309,6 +1593,22 @@ impl Drop for Database {
 pub(crate) fn to_cstring(s: &str, field: &str) -> Result<CString> {
     CString::new(s)
         .map_err(|_| LatticeError::invalid_arg(format!("{field} contains interior NUL byte")))
+}
+
+fn take_owned_bytes(ptr: *mut u8, len: usize) -> Vec<u8> {
+    if ptr.is_null() || len == 0 {
+        if !ptr.is_null() {
+            unsafe {
+                ffi::lattice_free_bytes(ptr, len);
+            }
+        }
+        return Vec::new();
+    }
+    let out = unsafe { slice::from_raw_parts(ptr, len).to_vec() };
+    unsafe {
+        ffi::lattice_free_bytes(ptr, len);
+    }
+    out
 }
 
 fn take_owned_string(ptr: *mut c_char, len: usize) -> Result<String> {

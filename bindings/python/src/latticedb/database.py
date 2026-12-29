@@ -4,6 +4,7 @@ Database class for Lattice Python bindings.
 
 import ctypes
 import json
+import math
 import warnings
 from ctypes import POINTER, byref, c_char_p, c_size_t, c_ubyte, c_void_p
 from pathlib import Path
@@ -43,13 +44,18 @@ from latticedb._bindings import (
     LATTICE_CHECKPOINT_TRUNCATE,
     LatticeBackupStats,
     LatticeCheckpointStats,
+    LatticeHierarchyOptions,
+    LatticeHierarchyStats,
     LatticeIndexOptions,
     LatticeIndexStats,
     LatticeMergeStats,
+    LatticeSnapshotDeltaInfo,
     LATTICE_OK,
+    LATTICE_ERROR_INVALID_ARG,
     LATTICE_ERROR_IO,
     LATTICE_ERROR_UNSUPPORTED,
     LatticeChangesTrimmedError,
+    LatticeInvalidArgError,
     LatticeNotFoundError,
     LatticeUnsupportedError,
     check_error,
@@ -68,11 +74,13 @@ from latticedb.types import (
     CheckpointStats,
     ContextResult,
     FtsSearchResult,
+    HierarchyStats,
     IndexStats,
     MergeStats,
     PprNode,
     PropertyValue,
     QueryResult,
+    SnapshotDeltaInfo,
     StreamRecord,
     VectorSearchResult,
 )
@@ -167,6 +175,33 @@ def _vector_metric_code(vector_metric: Optional[str]) -> int:
 def _is_numpy_array(value: Any) -> bool:
     """Check if a value is a numpy array without importing numpy."""
     return type(value).__module__ == "numpy" and type(value).__name__ == "ndarray"
+
+
+def _as_ubyte_ptr(data: Optional[bytes], name: str) -> Tuple[Any, int, Any]:
+    """Borrow a bytes-like buffer as ``POINTER(c_ubyte)`` with a keepalive reference."""
+    if data is None:
+        return POINTER(c_ubyte)(), 0, None
+    if isinstance(data, (bytearray, memoryview)):
+        raw = bytes(data)
+    elif isinstance(data, bytes):
+        raw = data
+    else:
+        raise TypeError(f"{name} must be bytes, not {type(data).__name__}")
+    if len(raw) == 0:
+        return POINTER(c_ubyte)(), 0, None
+    holder = ctypes.c_char_p(raw)
+    return ctypes.cast(holder, POINTER(c_ubyte)), len(raw), (raw, holder)
+
+
+def _copy_and_free_bytes(lib: Any, out: Any, length: c_size_t) -> bytes:
+    """Copy a native ``uint8_t*`` output buffer and release it with ``lattice_free_bytes``."""
+    try:
+        if not out or length.value == 0:
+            return b""
+        return ctypes.string_at(out, length.value)
+    finally:
+        if out:
+            lib._lib.lattice_free_bytes(out, length)
 
 
 class Database:
@@ -2030,6 +2065,281 @@ class Database:
             links_created=int(raw_stats.links_created),
             embeddings_computed=int(raw_stats.embeddings_computed),
             duration_ns=int(raw_stats.duration_ns),
+        )
+
+    def refresh_hierarchy(
+        self,
+        *,
+        levels: int = 2,
+        base_resolution: float = 1.0,
+        resolution_scale: float = 0.35,
+        label: Optional[str] = None,
+        relationship_type: Optional[str] = None,
+        summary_max_entities: int = 8,
+        incremental: bool = True,
+    ) -> HierarchyStats:
+        """Materialize or incrementally refresh the multi-level Leiden ``:Community`` hierarchy."""
+        if self._handle is None:
+            raise RuntimeError("Database is not open")
+        lib = get_lib()
+        if not getattr(lib, "_has_hierarchy", False):
+            raise LatticeUnsupportedError(
+                "lattice_refresh_hierarchy is not available in the native library",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+
+        if isinstance(levels, bool) or not isinstance(levels, int):
+            raise TypeError(f"levels must be an int, not {type(levels).__name__}")
+        if levels < 1 or levels > 4:
+            raise LatticeInvalidArgError(
+                f"levels must be between 1 and 4, not {levels}",
+                LATTICE_ERROR_INVALID_ARG,
+            )
+
+        base_res = float(base_resolution)
+        if not math.isfinite(base_res) or base_res <= 0.0:
+            raise LatticeInvalidArgError(
+                "base_resolution must be finite and positive",
+                LATTICE_ERROR_INVALID_ARG,
+            )
+
+        res_scale = float(resolution_scale)
+        if not math.isfinite(res_scale) or res_scale <= 0.0:
+            raise LatticeInvalidArgError(
+                "resolution_scale must be finite and positive",
+                LATTICE_ERROR_INVALID_ARG,
+            )
+
+        if isinstance(summary_max_entities, bool) or not isinstance(summary_max_entities, int):
+            raise TypeError(
+                f"summary_max_entities must be an int, not {type(summary_max_entities).__name__}"
+            )
+        if summary_max_entities < 0:
+            raise LatticeInvalidArgError(
+                "summary_max_entities must be non-negative",
+                LATTICE_ERROR_INVALID_ARG,
+            )
+
+        label_bytes = label.encode("utf-8") if label else None
+        rel_bytes = relationship_type.encode("utf-8") if relationship_type else None
+
+        opts = LatticeHierarchyOptions(
+            struct_size=ctypes.sizeof(LatticeHierarchyOptions),
+            levels=levels,
+            base_resolution=base_res,
+            resolution_scale=res_scale,
+            label=label_bytes,
+            relationship_type=rel_bytes,
+            summary_max_entities=summary_max_entities,
+            disable_incremental=not bool(incremental),
+        )
+        raw_stats = LatticeHierarchyStats()
+        code = lib._lib.lattice_refresh_hierarchy(
+            self._handle,
+            byref(opts),
+            byref(raw_stats),
+        )
+        check_error(code)
+        return HierarchyStats(
+            levels_built=int(raw_stats.levels_built),
+            communities_created=int(raw_stats.communities_created),
+            communities_updated=int(raw_stats.communities_updated),
+            communities_unchanged=int(raw_stats.communities_unchanged),
+            communities_removed=int(raw_stats.communities_removed),
+            modularity=float(raw_stats.modularity),
+        )
+
+    def set_community_summary(self, community_node_id: int, summary: str) -> None:
+        """Attach a custom thematic summary to a ``:Community`` node."""
+        if self._handle is None:
+            raise RuntimeError("Database is not open")
+        if not isinstance(summary, str):
+            raise TypeError(f"summary must be a str, not {type(summary).__name__}")
+        lib = get_lib()
+        if not getattr(lib, "_has_hierarchy", False):
+            raise LatticeUnsupportedError(
+                "lattice_set_community_summary is not available in the native library",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+
+        summary_bytes = summary.encode("utf-8")
+        code = lib._lib.lattice_set_community_summary(
+            self._handle,
+            int(community_node_id),
+            summary_bytes,
+            len(summary_bytes),
+        )
+        check_error(code)
+
+    def snapshot_manifest(self) -> bytes:
+        """Export a compact ``LSM1`` block-hash manifest for this database."""
+        if self._handle is None:
+            raise RuntimeError("Database is not open")
+        lib = get_lib()
+        if not getattr(lib, "_has_snapshot_delta", False):
+            raise LatticeUnsupportedError(
+                "lattice_database_snapshot_manifest is not available in the native library",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+
+        out = POINTER(c_ubyte)()
+        length = c_size_t(0)
+        code = lib._lib.lattice_database_snapshot_manifest(
+            self._handle,
+            byref(out),
+            byref(length),
+        )
+        check_error(code)
+        return _copy_and_free_bytes(lib, out, length)
+
+    def snapshot_diff(self, base_manifest: Optional[bytes] = None) -> bytes:
+        """Export a binary ``LSD1`` page delta relative to ``base_manifest`` (or bootstrap)."""
+        if self._handle is None:
+            raise RuntimeError("Database is not open")
+        lib = get_lib()
+        if not getattr(lib, "_has_snapshot_delta", False):
+            raise LatticeUnsupportedError(
+                "lattice_database_snapshot_diff is not available in the native library",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+
+        base_ptr, base_len, _keep = _as_ubyte_ptr(base_manifest, "base_manifest")
+        out = POINTER(c_ubyte)()
+        length = c_size_t(0)
+        code = lib._lib.lattice_database_snapshot_diff(
+            self._handle,
+            base_ptr,
+            base_len,
+            byref(out),
+            byref(length),
+        )
+        del _keep
+        check_error(code)
+        return _copy_and_free_bytes(lib, out, length)
+
+    @staticmethod
+    def snapshot_manifest_bytes(db_bytes: bytes) -> bytes:
+        """Build an ``LSM1`` manifest directly from raw ``.ltdb`` or ``LENC`` database bytes."""
+        lib = get_lib()
+        if not getattr(lib, "_has_snapshot_delta", False):
+            raise LatticeUnsupportedError(
+                "lattice_snapshot_manifest_bytes is not available in the native library",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+        if db_bytes is None:
+            raise TypeError("db_bytes must be bytes, not NoneType")
+
+        db_ptr, db_len, _keep = _as_ubyte_ptr(db_bytes, "db_bytes")
+        out = POINTER(c_ubyte)()
+        length = c_size_t(0)
+        code = lib._lib.lattice_snapshot_manifest_bytes(
+            db_ptr,
+            db_len,
+            byref(out),
+            byref(length),
+        )
+        del _keep
+        check_error(code)
+        return _copy_and_free_bytes(lib, out, length)
+
+    @staticmethod
+    def snapshot_diff_bytes(
+        target_bytes: bytes,
+        base_manifest: Optional[bytes] = None,
+    ) -> bytes:
+        """Compute an ``LSD1`` delta for ``target_bytes`` relative to ``base_manifest``."""
+        lib = get_lib()
+        if not getattr(lib, "_has_snapshot_delta", False):
+            raise LatticeUnsupportedError(
+                "lattice_snapshot_diff_bytes is not available in the native library",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+        if target_bytes is None:
+            raise TypeError("target_bytes must be bytes, not NoneType")
+
+        base_ptr, base_len, _keep_base = _as_ubyte_ptr(base_manifest, "base_manifest")
+        target_ptr, target_len, _keep_target = _as_ubyte_ptr(target_bytes, "target_bytes")
+        out = POINTER(c_ubyte)()
+        length = c_size_t(0)
+        code = lib._lib.lattice_snapshot_diff_bytes(
+            base_ptr,
+            base_len,
+            target_ptr,
+            target_len,
+            byref(out),
+            byref(length),
+        )
+        del _keep_base, _keep_target
+        check_error(code)
+        return _copy_and_free_bytes(lib, out, length)
+
+    @staticmethod
+    def snapshot_apply_bytes(
+        delta_bytes: bytes,
+        base_bytes: Optional[bytes] = None,
+    ) -> bytes:
+        """Apply an ``LSD1`` delta onto ``base_bytes`` (or ``None`` for a bootstrap delta)."""
+        lib = get_lib()
+        if not getattr(lib, "_has_snapshot_delta", False):
+            raise LatticeUnsupportedError(
+                "lattice_snapshot_apply_bytes is not available in the native library",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+        if delta_bytes is None:
+            raise TypeError("delta_bytes must be bytes, not NoneType")
+
+        base_ptr, base_len, _keep_base = _as_ubyte_ptr(base_bytes, "base_bytes")
+        delta_ptr, delta_len, _keep_delta = _as_ubyte_ptr(delta_bytes, "delta_bytes")
+        out = POINTER(c_ubyte)()
+        length = c_size_t(0)
+        code = lib._lib.lattice_snapshot_apply_bytes(
+            base_ptr,
+            base_len,
+            delta_ptr,
+            delta_len,
+            byref(out),
+            byref(length),
+        )
+        del _keep_base, _keep_delta
+        check_error(code)
+        return _copy_and_free_bytes(lib, out, length)
+
+    @staticmethod
+    def snapshot_inspect_delta(delta_bytes: bytes) -> SnapshotDeltaInfo:
+        """Inspect header and block statistics of an ``LSD1`` snapshot delta."""
+        lib = get_lib()
+        if not getattr(lib, "_has_snapshot_delta", False):
+            raise LatticeUnsupportedError(
+                "lattice_snapshot_inspect_delta is not available in the native library",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+        if delta_bytes is None:
+            raise TypeError("delta_bytes must be bytes, not NoneType")
+
+        delta_ptr, delta_len, _keep = _as_ubyte_ptr(delta_bytes, "delta_bytes")
+        raw_info = LatticeSnapshotDeltaInfo()
+        code = lib._lib.lattice_snapshot_inspect_delta(
+            delta_ptr,
+            delta_len,
+            byref(raw_info),
+        )
+        del _keep
+        check_error(code)
+        return SnapshotDeltaInfo(
+            is_encrypted=bool(raw_info.is_encrypted),
+            is_bootstrap=bool(raw_info.is_bootstrap),
+            header_size=int(raw_info.header_size),
+            block_size=int(raw_info.block_size),
+            base_blocks=int(raw_info.base_blocks),
+            target_blocks=int(raw_info.target_blocks),
+            changed_blocks=int(raw_info.changed_blocks),
+            unchanged_blocks=int(raw_info.unchanged_blocks),
+            db_id=bytes(raw_info.db_id).hex(),
+            delta_bytes=int(raw_info.delta_bytes),
+            target_file_bytes=int(raw_info.target_file_bytes),
+            expected_target_crc32c=int(raw_info.expected_target_crc32c),
+            delta_crc32c=int(raw_info.delta_crc32c),
+            savings_ratio=float(raw_info.savings_ratio),
         )
 
 

@@ -24,6 +24,9 @@ import {
   ContextResult,
   IndexOptions,
   IndexStats,
+  HierarchyOptions,
+  HierarchyStats,
+  SnapshotDeltaInfo,
 } from './types';
 import {
   getFFI,
@@ -927,6 +930,66 @@ export class Database {
   }
 
   /**
+   * Materialize or incrementally refresh the multi-level Leiden `:Community` hierarchy.
+   */
+  async refreshHierarchy(options: HierarchyOptions = {}): Promise<HierarchyStats> {
+    this.ensureOpen();
+    return this.ffi!.refreshHierarchy(this.dbHandle!, options);
+  }
+
+  /**
+   * Attach a custom thematic summary to a `:Community` node.
+   */
+  async setCommunitySummary(communityNodeId: bigint, summary: string): Promise<void> {
+    this.ensureOpen();
+    this.ffi!.setCommunitySummary(this.dbHandle!, communityNodeId, summary);
+  }
+
+  /**
+   * Export a compact `LSM1` block-hash manifest for this database.
+   */
+  async snapshotManifest(): Promise<Uint8Array> {
+    this.ensureOpen();
+    return this.ffi!.snapshotManifest(this.dbHandle!);
+  }
+
+  /**
+   * Export a binary `LSD1` page delta relative to `baseManifest` (or bootstrap when omitted/null).
+   */
+  async snapshotDiff(baseManifest?: Uint8Array | null): Promise<Uint8Array> {
+    this.ensureOpen();
+    return this.ffi!.snapshotDiff(this.dbHandle!, baseManifest);
+  }
+
+  /**
+   * Build an `LSM1` manifest directly from raw `.ltdb` or `LENC` database bytes.
+   */
+  static snapshotManifestBytes(dbBytes: Uint8Array): Uint8Array {
+    return getFFI().snapshotManifestBytes(dbBytes);
+  }
+
+  /**
+   * Compute an `LSD1` delta for `targetBytes` relative to `baseManifest`.
+   */
+  static snapshotDiffBytes(targetBytes: Uint8Array, baseManifest?: Uint8Array | null): Uint8Array {
+    return getFFI().snapshotDiffBytes(targetBytes, baseManifest);
+  }
+
+  /**
+   * Apply an `LSD1` delta onto `baseBytes` (or `null` / omitted for a bootstrap delta).
+   */
+  static snapshotApplyBytes(deltaBytes: Uint8Array, baseBytes?: Uint8Array | null): Uint8Array {
+    return getFFI().snapshotApplyBytes(deltaBytes, baseBytes);
+  }
+
+  /**
+   * Inspect header and block statistics of an `LSD1` snapshot delta.
+   */
+  static snapshotInspectDelta(deltaBytes: Uint8Array): SnapshotDeltaInfo {
+    return getFFI().snapshotInspectDelta(deltaBytes);
+  }
+
+  /**
    * Clear the query cache.
    *
    * Removes all cached parsed queries, forcing re-parsing on next execution.
@@ -1045,4 +1108,38 @@ export function deserialize(
     borrowed: copy ? null : bytes,
   });
   return db;
+}
+
+/**
+ * Build an `LSM1` manifest directly from raw `.ltdb` or `LENC` database bytes.
+ */
+export function snapshotManifestBytes(dbBytes: Uint8Array): Uint8Array {
+  return Database.snapshotManifestBytes(dbBytes);
+}
+
+/**
+ * Compute an `LSD1` delta for `targetBytes` relative to `baseManifest`.
+ */
+export function snapshotDiffBytes(
+  targetBytes: Uint8Array,
+  baseManifest?: Uint8Array | null
+): Uint8Array {
+  return Database.snapshotDiffBytes(targetBytes, baseManifest);
+}
+
+/**
+ * Apply an `LSD1` delta onto `baseBytes` (or `null` / omitted for a bootstrap delta).
+ */
+export function snapshotApplyBytes(
+  deltaBytes: Uint8Array,
+  baseBytes?: Uint8Array | null
+): Uint8Array {
+  return Database.snapshotApplyBytes(deltaBytes, baseBytes);
+}
+
+/**
+ * Inspect header and block statistics of an `LSD1` snapshot delta.
+ */
+export function snapshotInspectDelta(deltaBytes: Uint8Array): SnapshotDeltaInfo {
+  return Database.snapshotInspectDelta(deltaBytes);
 }

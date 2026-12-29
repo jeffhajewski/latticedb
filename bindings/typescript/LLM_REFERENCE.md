@@ -29,7 +29,7 @@ Do **not** guess Neo4j server DDL, APOC/GDS procedures, or DIY RAG loops. Use La
 - **Swift (`Swift 6`, macOS 13+ / iOS 16+):** `.package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.24.0")`
 - **Go (`cgo`):** `go get github.com/jeffhajewski/latticedb/bindings/go@v0.24.0`
 - **Rust (`edition 2021`, zero external deps):** `latticedb = "0.24.0"` (`bindings/rust`, links `liblattice` for CLI/Tauri/desktop apps)
-- **CLI / MCP / Studio:** `lattice docs [cypher|python|typescript|java|go|swift]`, `lattice mcp app.ltdb --embed-model=bge-small --studio`, `lattice query app.ltdb --read-only "..."`
+- **CLI / MCP / Studio / Snapshots:** `lattice docs [cypher|python|typescript|java|go|swift]`, `lattice mcp --memory --watch . --embed-model=bge-small --studio`, `lattice mcp --memory --watch . --print-config claude`, `lattice snapshot manifest|diff|apply|inspect`, `lattice query app.ltdb --read-only`
 
 ---
 
@@ -59,7 +59,8 @@ Do **not** guess Neo4j server DDL, APOC/GDS procedures, or DIY RAG loops. Use La
 | Entity resolution | `const ent = await txn.resolveEntity({ label: "Entity", name: "Postgre-SQL" });` | Returns `{ found, created, nodeId, matchKind, confidence }` |
 | Cypher query | `const res = await db.query("MATCH (n:Note) WHERE n.id = $id RETURN n.body AS b", { id: 1 });` | Rows are in `res.rows` (`Record<string, PropertyValue>[]`) |
 | Local GGUF embed | `const embedder = new LocalEmbedder({ model: "bge-small" });`<br>`const auto = await db.autoEmbed({ label: "Note", sourceProperty: ["title", "body"], embedder });`<br>`await auto.syncOnce();` | Uses built-in Apple AMX / Metal / SIMD GGUF engine |
-| GraphRAG context | `const ctx = await db.retrieveContext({ query: "...", useLocalEmbed: true, embedModel: "bge-small", maxHops: 2, maxTokens: 1500 });` | Returns `{ text, nodes, edges, estimatedTokens, truncated }`; supports `filterProperty`/`filterValue` & `windowStartMs`/`windowEndMs` |
+| GraphRAG context & hierarchy | `await db.refreshHierarchy({ levels: 2 }); await db.setCommunitySummary(cid, "...");`<br>`const ctx = await db.retrieveContext({ query: "...", useLocalEmbed: true, embedModel: "bge-small", maxHops: 2, maxTokens: 1500 });` | Returns `{ text, nodes, edges, estimatedTokens, truncated }`; blends Global `:Community` themes + Local PPR |
+| Snapshot deltas | `const m = await db.snapshotManifest(); const d = await db.snapshotDiff(m); Database.snapshotApplyBytes(d, baseBytes);` | Zero-knowledge `LSM1`/`LSD1` incremental page deltas |
 | Index directory | `const stats = await db.indexDirectory("./docs", { embedModel: "bge-small", useLocalEmbed: true });` | Incremental Markdown + 11-language code graph indexer |
 | Chat & Vercel AI | `const chat = new LatticeChatMemory(db, { sessionId: "s1" });`<br>`const tools = createVercelAiTools(db);` | Drop-in tools for Vercel AI SDK `generateText` / `streamText` |
 | CoW fork & merge | `const fork = await db.fork(); const diff = await fork.diff(db); await db.mergeFork(fork); await fork.close();` | Instant Copy-on-Write sandbox |
@@ -157,6 +158,8 @@ RETURN c.name
 | `CALL algo.shortestPath(src, dst[, opts])` | `step`, `node`, `nodeId`, `edge`, `edgeId`, `relationshipType` | Unweighted BFS shortest path (`{maxHops, direction, relationshipType}`) |
 | `CALL algo.pageRank([opts])` | `node`, `nodeId`, `score` | Sub-10ms CSR global PageRank (`{damping, iterations, tolerance, label, relationshipType}`) |
 | `CALL algo.leiden([opts])` | `node`, `nodeId`, `communityId`, `modularity` | Leiden community detection with connectivity refinement (`{resolution, maxPasses, label, relationshipType}`) |
+| `CALL algo.hierarchy.refresh([opts])` | `levelsBuilt`, `communitiesCreated`, `communitiesUpdated`, `communitiesUnchanged`, `communitiesRemoved`, `modularity` | Materialize/incrementally refresh multi-level `:Community` hierarchy for Global GraphRAG (`{levels, baseResolution, resolutionScale, label, relationshipType, incremental, summaryMaxEntities}`) |
+| `CALL algo.hierarchy.dirty([opts])` | `node`, `nodeId`, `communityKey`, `level`, `memberCount`, `summary` | List `:Community` nodes needing custom LLM summarization (`{level}`) |
 | `CALL algo.louvain([opts])` | `node`, `nodeId`, `communityId`, `modularity` | Multi-level Louvain modularity community detection (`{resolution, maxPasses, label, relationshipType}`) |
 | `CALL algo.wcc([opts])` | `node`, `nodeId`, `componentId` | Weakly Connected Components (`{label, relationshipType}`) |
 | `CALL algo.degree([opts])` | `node`, `nodeId`, `inDegree`, `outDegree`, `degree` | In/out/total degree centrality (`{label, relationshipType}`) |

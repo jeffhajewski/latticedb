@@ -16,6 +16,10 @@ import {
   Value,
   VirtualFileSystem,
   hashEmbed,
+  snapshotApplyBytes,
+  snapshotDiffBytes,
+  snapshotInspectDelta,
+  snapshotManifestBytes,
   splitCypherStatements,
   version,
 } from '../dist/esm/index.js';
@@ -668,4 +672,170 @@ test('website/playground.html presets & website/index.html WASM links execute cl
     db.close();
   }
 });
+
+test('Hierarchical Leiden refreshHierarchy(), setCommunitySummary(), and Global GraphRAG retrieveContext()', async () => {
+  const db = await LatticeDatabase.open(':memory:');
+  try {
+    db.createNodeFtsIndex('Service', 'description');
+
+    // Two dense service cliques bridged by a single edge
+    db.exec(`
+      CREATE (a1:Service {name: 'AuthGateway', description: 'OAuth2 login gateway and token validation'}),
+             (a2:Service {name: 'JwtSigner', description: 'Signs Ed25519 JWT access tokens'}),
+             (a3:Service {name: 'MfaChallenge', description: 'WebAuthn passkey and TOTP verification'}),
+             (a4:Service {name: 'SessionStore', description: 'Revocable session state store'}),
+             (b1:Service {name: 'LedgerCore', description: 'Double-entry ledger journal postings'}),
+             (b2:Service {name: 'StripeAdapter', description: 'Payment capture and webhook settlement'}),
+             (b3:Service {name: 'TaxEngine', description: 'Jurisdiction VAT and sales tax calculation'}),
+             (b4:Service {name: 'PayoutWorker', description: 'Automated merchant ACH settlement payouts'}),
+             (a1)-[:CALLS]->(a2), (a2)-[:CALLS]->(a1),
+             (a1)-[:CALLS]->(a3), (a3)-[:CALLS]->(a4),
+             (a2)-[:CALLS]->(a4), (a4)-[:CALLS]->(a1),
+             (b1)-[:CALLS]->(b2), (b2)-[:CALLS]->(b1),
+             (b1)-[:CALLS]->(b3), (b3)-[:CALLS]->(b4),
+             (b2)-[:CALLS]->(b4), (b4)-[:CALLS]->(b1),
+             (a1)-[:CALLS]->(b2);
+    `);
+
+    const stats1 = db.refreshHierarchy({
+      levels: 2,
+      baseResolution: 1.0,
+      resolutionScale: 0.35,
+    });
+    assert.ok(stats1.levelsBuilt >= 1);
+    assert.ok(stats1.communitiesCreated >= 2);
+    assert.equal(stats1.communitiesUpdated, 0);
+    assert.equal(stats1.communitiesUnchanged, 0);
+    assert.equal(stats1.communitiesRemoved, 0);
+    assert.ok(stats1.modularity > 0.2);
+
+    const comms = db.query(`
+      MATCH (c:Community)
+      RETURN id(c) AS id, c.level AS level, c.extractive_summary AS extractive, c.dirty AS dirty
+      ORDER BY level DESC, id ASC
+    `);
+    assert.equal(comms.rows.length, stats1.communitiesCreated);
+
+    let ledgerCommunityId = null;
+    for (const row of comms.rows) {
+      assert.equal(row.dirty, true);
+      if (String(row.extractive).includes('LedgerCore') && ledgerCommunityId === null) {
+        ledgerCommunityId = row.id;
+        db.setCommunitySummary(
+          row.id,
+          'Financial Settlement Architecture: double-entry ledger accounting, PCI payment capture, tax compliance, and merchant payout orchestration.'
+        );
+      } else {
+        db.setCommunitySummary(row.id, `Curated architectural summary for community ${row.id}`);
+      }
+    }
+    assert.notEqual(ledgerCommunityId, null);
+
+    // Zero-mutation refresh skips all unchanged communities and preserves custom summaries
+    const stats2 = db.refreshHierarchy({
+      levels: 2,
+      baseResolution: 1.0,
+      resolutionScale: 0.35,
+    });
+    assert.equal(stats2.communitiesUnchanged, stats1.communitiesCreated);
+    assert.equal(stats2.communitiesCreated, 0);
+    assert.equal(stats2.communitiesUpdated, 0);
+
+    const cleanCheck = db.query(
+      `MATCH (c:Community) WHERE id(c) = $cid RETURN c.dirty AS dirty, c.summary AS summary`,
+      { cid: ledgerCommunityId }
+    );
+    assert.equal(cleanCheck.rows[0].dirty, false);
+    assert.ok(String(cleanCheck.rows[0].summary).includes('Financial Settlement Architecture'));
+
+    // Global GraphRAG retrieveContext blends Global :Community themes with concrete entities
+    const ctx = db.retrieveContext({
+      query: 'Financial Settlement Architecture merchant payout orchestration',
+      maxNodes: 6,
+      maxTokens: 1200,
+    });
+    assert.ok(ctx.text.includes('=== Global Community Themes ==='));
+    assert.ok(ctx.text.includes('Financial Settlement Architecture'));
+    assert.ok(ctx.nodes.length > 0);
+  } finally {
+    await db.close();
+  }
+});
+
+test('Incremental LSM1/LSD1 snapshotManifest, snapshotDiff, snapshotInspectDelta, snapshotApplyBytes, and deserialize()', async () => {
+  const db = await LatticeDatabase.open(':memory:');
+  try {
+    // Seed enough nodes so the database spans multiple 4 KB pages
+    for (let i = 0; i < 60; i++) {
+      db.query(`CREATE (:Record {idx: $idx, payload: $payload})`, {
+        idx: i,
+        payload: `record-${i}-${'x'.repeat(160)}`,
+      });
+    }
+
+    const v1Bytes = db.serialize();
+    const v1Manifest = db.snapshotManifest();
+    const v1ManifestFromBytes = snapshotManifestBytes(v1Bytes);
+    assert.deepEqual(v1ManifestFromBytes, v1Manifest);
+    assert.deepEqual(LatticeDatabase.snapshotManifestBytes(v1Bytes), v1Manifest);
+
+    // Bootstrap delta (no base manifest) reconstructs v1Bytes from empty base
+    const bootDelta = db.snapshotDiff();
+    const bootInfo = snapshotInspectDelta(bootDelta);
+    assert.equal(bootInfo.isEncrypted, false);
+    assert.equal(bootInfo.isBootstrap, true);
+    assert.equal(bootInfo.blockSize, 4096);
+    assert.equal(bootInfo.baseBlocks, 0);
+    assert.ok(bootInfo.targetBlocks >= 4);
+    assert.equal(bootInfo.changedBlocks, bootInfo.targetBlocks);
+    assert.equal(bootInfo.dbId.byteLength, 16);
+    assert.equal(bootInfo.deltaBytes, BigInt(bootDelta.byteLength));
+    assert.equal(bootInfo.targetFileBytes, BigInt(v1Bytes.byteLength));
+    const bootPatched = snapshotApplyBytes(null, bootDelta);
+    assert.deepEqual(bootPatched, v1Bytes);
+
+    // Small v2 mutation touches only a subset of pages
+    db.query(`MATCH (r:Record {idx: 7}) SET r.payload = 'updated-v2-payload', r.version = 2`);
+    db.query(`CREATE (:Record {idx: 60, payload: 'newly-appended-v2-record', version: 2})`);
+
+    const v2Bytes = db.serialize();
+    const incDelta = db.snapshotDiff(v1Manifest);
+    const incDeltaFromBytes = snapshotDiffBytes(v1Manifest, v2Bytes);
+    assert.deepEqual(incDeltaFromBytes, incDelta);
+
+    const info = LatticeDatabase.snapshotInspectDelta(incDelta);
+    assert.equal(info.isEncrypted, false);
+    assert.equal(info.isBootstrap, false);
+    assert.equal(info.blockSize, 4096);
+    assert.ok(info.changedBlocks > 0);
+    assert.ok(info.changedBlocks < info.targetBlocks);
+    assert.ok(info.unchangedBlocks > 0);
+    assert.equal(info.changedBlocks + info.unchangedBlocks, info.targetBlocks);
+    assert.equal(info.deltaBytes, BigInt(incDelta.byteLength));
+    assert.equal(info.targetFileBytes, BigInt(v2Bytes.byteLength));
+    assert.ok(info.expectedTargetCrc32c !== 0);
+    assert.ok(info.deltaCrc32c !== 0);
+    assert.ok(info.savingsRatio > 0);
+
+    // Apply incremental LSD1 delta onto v1Bytes and verify byte-exact match + deserialize()
+    const patchedV2 = LatticeDatabase.snapshotApplyBytes(v1Bytes, incDelta);
+    assert.deepEqual(patchedV2, v2Bytes);
+
+    const replica = await LatticeDatabase.deserialize(patchedV2);
+    try {
+      const countRes = replica.query(`MATCH (r:Record) RETURN count(r) AS total`);
+      assert.equal(countRes.rows[0].total, 61n);
+
+      const updatedRes = replica.query(
+        `MATCH (r:Record {idx: 7}) RETURN r.payload AS payload, r.version AS version`
+      );
+      assert.deepEqual(updatedRes.rows, [{ payload: 'updated-v2-payload', version: 2n }]);
+    } finally {
+      await replica.close();
+    }
+  } finally {
+    await db.close();
+  }
+});
+
 

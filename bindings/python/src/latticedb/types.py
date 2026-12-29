@@ -347,3 +347,35 @@ class IndexStats:
     links_created: int
     embeddings_computed: int
     duration_ns: int
+
+
+@dataclass(frozen=True)
+class HierarchyStats:
+    """Summary statistics returned by :meth:`Database.refresh_hierarchy`."""
+
+    levels_built: int
+    communities_created: int
+    communities_updated: int
+    communities_unchanged: int
+    communities_removed: int
+    modularity: float
+
+
+@dataclass(frozen=True)
+class SnapshotDeltaInfo:
+    """Header and block metadata decoded from an ``LSD1`` snapshot delta."""
+
+    is_encrypted: bool
+    is_bootstrap: bool
+    header_size: int
+    block_size: int
+    base_blocks: int
+    target_blocks: int
+    changed_blocks: int
+    unchanged_blocks: int
+    db_id: str
+    delta_bytes: int
+    target_file_bytes: int
+    expected_target_crc32c: int
+    delta_crc32c: int
+    savings_ratio: float

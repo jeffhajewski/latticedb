@@ -2123,6 +2123,31 @@ class Transaction:
         check_error(code)
         return exists.value
 
+    def set_community_summary(self, community_node_id: int, summary: str) -> None:
+        """Attach a custom thematic summary to a ``:Community`` node in this transaction."""
+        if self._read_only:
+            raise RuntimeError("Cannot set community summary in read-only transaction")
+        if self._handle is None:
+            raise RuntimeError("Transaction not started")
+        if not isinstance(summary, str):
+            raise TypeError(f"summary must be a str, not {type(summary).__name__}")
+
+        lib = get_lib()
+        if not getattr(lib, "_has_hierarchy", False):
+            raise LatticeUnsupportedError(
+                "the native library does not support set_community_summary",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+
+        summary_bytes = summary.encode("utf-8")
+        code = lib._lib.lattice_set_community_summary_txn(
+            self._handle,
+            int(community_node_id),
+            summary_bytes,
+            len(summary_bytes),
+        )
+        check_error(code)
+
     def personalized_pagerank(
         self,
         seeds: Union[Sequence[int], Mapping[int, float]],

@@ -846,4 +846,16 @@ public final class Transaction implements AutoCloseable {
                 EntityMatchKind.fromCode((Integer) raw[3]),
                 (Double) raw[4]);
     }
+
+    /**
+     * Attaches a custom (e.g. LLM-generated) thematic summary to a {@code :Community} node
+     * inside this write transaction, clearing {@code dirty = false} and stamping {@code summarized_at}.
+     */
+    public void setCommunitySummary(long communityNodeId, String summary) {
+        ensureWritable();
+        if (summary == null) {
+            throw new LatticeException(ErrorCode.INVALID_ARG, "summary must not be null");
+        }
+        Native.setCommunitySummaryTxn(handle, communityNodeId, summary);
+    }
 }

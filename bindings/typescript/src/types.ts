@@ -642,3 +642,56 @@ export interface IndexStats {
   embeddingsComputed: number;
   durationNs: number;
 }
+
+/**
+ * Options for incremental multi-level Leiden community hierarchy materialization.
+ */
+export interface HierarchyOptions {
+  /** Number of hierarchy levels (`1..4`). Default: 2 */
+  levels?: number;
+  /** Leiden modularity resolution at level 0. Default: 1.0 */
+  baseResolution?: number;
+  /** Multiplicative coarsening factor per level. Default: 0.35 */
+  resolutionScale?: number;
+  /** Optional target node label (`undefined` = all non-Community labels) */
+  label?: string;
+  /** Optional target relationship type (`undefined` = all relationship types) */
+  relationshipType?: string;
+  /** Maximum PageRank-ordered core entities per community summary. Default: 8 */
+  summaryMaxEntities?: number;
+  /** Skip unchanged communities via `__lattice_changes` changefeed tracking. Default: true */
+  incremental?: boolean;
+}
+
+/**
+ * Summary statistics returned by {@link Database.refreshHierarchy}.
+ */
+export interface HierarchyStats {
+  levelsBuilt: number;
+  communitiesCreated: number;
+  communitiesUpdated: number;
+  communitiesUnchanged: number;
+  communitiesRemoved: number;
+  modularity: number;
+}
+
+/**
+ * Header and block metadata decoded from an `LSD1` snapshot delta.
+ */
+export interface SnapshotDeltaInfo {
+  isEncrypted: boolean;
+  isBootstrap: boolean;
+  headerSize: number;
+  blockSize: number;
+  baseBlocks: number;
+  targetBlocks: number;
+  changedBlocks: number;
+  unchangedBlocks: number;
+  /** 32-character lowercase hexadecimal database/vault identifier */
+  dbId: string;
+  deltaBytes: number;
+  targetFileBytes: number;
+  expectedTargetCrc32c: number;
+  deltaCrc32c: number;
+  savingsRatio: number;
+}

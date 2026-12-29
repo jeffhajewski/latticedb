@@ -54,7 +54,7 @@ class TestDatabaseLifecycle:
         db_path = tmp_path / "nonexistent.db"
 
         with pytest.raises(LatticeError):
-            with Database(db_path, create=False) as db:
+            with Database(db_path, create=False):
                 pass
 
     def test_reopen_existing(self, tmp_path):
@@ -530,7 +530,7 @@ class TestEdgeOperations:
             with db.write() as txn:
                 alice = txn.create_node(labels=["Person"])
                 bob = txn.create_node(labels=["Person"])
-                edge = txn.create_edge(alice.id, bob.id, "KNOWS")
+                txn.create_edge(alice.id, bob.id, "KNOWS")
 
                 txn.delete_edge(alice.id, bob.id, "KNOWS")
                 txn.commit()

@@ -13,6 +13,7 @@ const rdf = import_export.rdf;
 pub const mcp_mod = @import("mcp.zig");
 pub const studio_mod = @import("studio.zig");
 pub const agent_docs = @import("agent_docs.zig");
+pub const snapshot_cmd = @import("snapshot_cmd.zig");
 
 // A file's tests reach the test binary only once something analyzes the file,
 // and much of the CLI is generic code no test instantiates, so the files are
@@ -26,6 +27,7 @@ test {
     _ = mcp_mod;
     _ = studio_mod;
     _ = agent_docs;
+    _ = snapshot_cmd;
     _ = @import("history.zig");
     _ = @import("rdf/rdf.zig");
 }
@@ -266,6 +268,10 @@ fn runCommand(
         .checkpoint => try cmdCheckpoint(allocator, stdout, stderr, parsed_args),
         .changefeed => try cmdChangefeed(allocator, stdout, stderr, parsed_args),
         .backup => try cmdBackup(allocator, stdout, stderr, parsed_args),
+        .snapshot => {
+            const rc = try snapshot_cmd.run(allocator, parsed_args.positional, stdout, stderr);
+            if (rc != 0) return error.CommandFailed;
+        },
         .replicate => try cmdReplicate(allocator, stdout, stderr, parsed_args),
         .restore => try cmdRestore(allocator, stdout, stderr, parsed_args),
         .count => try cmdCount(allocator, stdout, stderr, parsed_args),
@@ -2826,6 +2832,15 @@ fn cmdMcp(
     });
 }
 
+fn fileHasEncryptedMagic(path: []const u8) bool {
+    if (path.len == 0 or std.mem.eql(u8, path, ":memory:")) return false;
+    var f = compat.fs.cwd().openFile(path, .{}) catch return false;
+    defer f.close();
+    var hdr: [4]u8 = undefined;
+    const n = f.preadAll(&hdr, 0) catch return false;
+    return n == 4 and lattice.storage.encrypted_vfs.hasEncryptedMagic(&hdr);
+}
+
 fn cmdStudio(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -2840,19 +2855,22 @@ fn cmdStudio(
         opts.create = true;
     }
 
-    const db = Database.open(allocator, path, opts) catch |err| blk: {
+    const db_opt: ?*Database = Database.open(allocator, path, opts) catch |err| blk: {
         if (!parsed_args.read_only and err == DatabaseError.NeedsNewerWriter) {
             break :blk try openDatabase(allocator, stderr, parsed_args, .read_only);
         }
+        if (err == DatabaseError.InvalidDatabase and opts.encryption_key == null and fileHasEncryptedMagic(path)) {
+            break :blk null;
+        }
         return failOpen(stderr, path, err, parsed_args.enable_vector);
     };
-    defer db.close();
-    applyAutoCheckpoint(db, parsed_args);
+    defer if (db_opt) |d| d.close();
+    if (db_opt) |d| applyAutoCheckpoint(d, parsed_args);
 
-    try studio_mod.serve(io, allocator, db, stdout, stderr, .{
+    try studio_mod.serve(io, allocator, db_opt, stdout, stderr, .{
         .host = parsed_args.host,
         .port = parsed_args.studio_port orelse parsed_args.port,
-        .read_only = parsed_args.read_only or db.isReadOnly(),
+        .read_only = parsed_args.read_only or (if (db_opt) |d| d.isReadOnly() else false),
         .open_browser = parsed_args.open_browser,
         .db_path = path,
         .embed_model = parsed_args.embed_model,
@@ -3527,6 +3545,7 @@ fn printUsage(writer: anytype) void {
         \\    checkpoint <path>   Flush pending writes and reset the WAL
         \\    changefeed <path>   Show or trim the changefeed (__lattice_changes)
         \\    backup <path>       Copy to another file, database stays open
+        \\    snapshot <subcmd>   Create/apply incremental LSM1 manifests & LSD1 binary deltas
         \\    replicate <path>    Ship changes to a directory, once or continuously
         \\    restore <dir>       Rebuild a database from what replication shipped
         \\    check <path>        Verify main database file checksums
@@ -3852,6 +3871,7 @@ fn printCommandHelp(writer: anytype, command: Command) void {
             \\  lattice query mydb.lattice
             \\
         ) catch {},
+        .snapshot => snapshot_cmd.printUsage(writer) catch {},
         .backup => writer.writeAll(
             \\Usage: lattice backup <path> --file=<destination>
             \\
@@ -4400,6 +4420,10 @@ fn runForTest(allocator: std.mem.Allocator, argv: []const []const u8, out: *std.
         .check => try cmdCheck(allocator, &out.writer, &err_buf.writer, &parsed),
         .checkpoint => try cmdCheckpoint(allocator, &out.writer, &err_buf.writer, &parsed),
         .backup => try cmdBackup(allocator, &out.writer, &err_buf.writer, &parsed),
+        .snapshot => {
+            const rc = try snapshot_cmd.run(allocator, parsed.positional, &out.writer, &err_buf.writer);
+            if (rc != 0) return error.CommandFailed;
+        },
         .metrics => try cmdMetrics(allocator, &out.writer, &err_buf.writer, &parsed),
         .models => try cmdModels(allocator, &out.writer, &err_buf.writer, &parsed),
         .embed => try cmdEmbed(allocator, &out.writer, &err_buf.writer, &parsed),

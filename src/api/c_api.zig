@@ -38,6 +38,8 @@ const context_mod = lattice.graph.context;
 const entity_resolution_mod = lattice.graph.entity_resolution;
 const indexer_mod = lattice.graph.indexer;
 const temporal_memory_mod = lattice.graph.temporal_memory;
+const community_hierarchy_mod = lattice.graph.community_hierarchy;
+const snapshot_delta_mod = lattice.storage.snapshot_delta;
 const changefeed_mod = lattice.stream.changefeed;
 const txn_mod = lattice.transaction.manager;
 const Transaction = txn_mod.Transaction;
@@ -7475,6 +7477,333 @@ pub export fn lattice_index_directory(
     return .ok;
 }
 
+pub const lattice_hierarchy_options = extern struct {
+    struct_size: usize = @sizeOf(lattice_hierarchy_options),
+    levels: u8 = 0,
+    base_resolution: f64 = 0.0,
+    resolution_scale: f64 = 0.0,
+    label: [*c]const u8 = null,
+    relationship_type: [*c]const u8 = null,
+    summary_max_entities: u32 = 0,
+    disable_incremental: bool = false,
+};
+
+pub const lattice_hierarchy_stats = extern struct {
+    levels_built: u32 = 0,
+    communities_created: u32 = 0,
+    communities_updated: u32 = 0,
+    communities_unchanged: u32 = 0,
+    communities_removed: u32 = 0,
+    modularity: f64 = 0.0,
+};
+
+pub export fn lattice_refresh_hierarchy(
+    db: ?*lattice_database,
+    options: ?*const lattice_hierarchy_options,
+    stats_out: ?*lattice_hierarchy_stats,
+) lattice_error {
+    if (stats_out) |out| out.* = .{};
+
+    var zig_opts: community_hierarchy_mod.HierarchyOptions = .{};
+    if (options) |opts| {
+        if (opts.struct_size != 0 and opts.struct_size < @sizeOf(lattice_hierarchy_options)) {
+            return .err_invalid_arg;
+        }
+        if (opts.levels != 0) zig_opts.levels = opts.levels;
+        if (opts.base_resolution != 0.0) zig_opts.base_resolution = opts.base_resolution;
+        if (opts.resolution_scale != 0.0) zig_opts.resolution_scale = opts.resolution_scale;
+        if (cStrToSlice(opts.label)) |lbl| {
+            if (lbl.len > 0) zig_opts.label = lbl;
+        }
+        if (cStrToSlice(opts.relationship_type)) |rel| {
+            if (rel.len > 0) zig_opts.relationship_type = rel;
+        }
+        if (opts.summary_max_entities > 0) zig_opts.summary_max_entities = opts.summary_max_entities;
+        zig_opts.incremental = !opts.disable_incremental;
+    }
+
+    const db_handle = acquireDb(db) orelse return .err_invalid_arg;
+    defer releaseDb(db_handle);
+
+    db_handle.rwlock.lock();
+    defer db_handle.rwlock.unlock();
+    const active = ensureActiveDbLocked(db_handle);
+    if (active != .ok) return active;
+
+    const stats = community_hierarchy_mod.refreshHierarchy(global_allocator, db_handle.db, zig_opts) catch |err| {
+        return mapDatabaseError(err);
+    };
+    if (stats_out) |out| {
+        out.* = .{
+            .levels_built = stats.levels_built,
+            .communities_created = stats.communities_created,
+            .communities_updated = stats.communities_updated,
+            .communities_unchanged = stats.communities_unchanged,
+            .communities_removed = stats.communities_removed,
+            .modularity = stats.modularity,
+        };
+    }
+    return .ok;
+}
+
+pub export fn lattice_set_community_summary(
+    db: ?*lattice_database,
+    community_node_id: lattice_node_id,
+    summary: [*c]const u8,
+    summary_len: usize,
+) lattice_error {
+    if (summary_len > 0 and summary == null) return .err_invalid_arg;
+    const summary_slice: []const u8 = if (summary_len > 0) summary[0..summary_len] else "";
+
+    const db_handle = acquireDb(db) orelse return .err_invalid_arg;
+    defer releaseDb(db_handle);
+
+    db_handle.rwlock.lock();
+    defer db_handle.rwlock.unlock();
+    const active = ensureActiveDbLocked(db_handle);
+    if (active != .ok) return active;
+
+    community_hierarchy_mod.setCommunitySummary(db_handle.db, null, community_node_id, summary_slice) catch |err| {
+        return mapDatabaseError(err);
+    };
+    return .ok;
+}
+
+pub export fn lattice_set_community_summary_txn(
+    txn: ?*lattice_txn,
+    community_node_id: lattice_node_id,
+    summary: [*c]const u8,
+    summary_len: usize,
+) lattice_error {
+    if (summary_len > 0 and summary == null) return .err_invalid_arg;
+    const summary_slice: []const u8 = if (summary_len > 0) summary[0..summary_len] else "";
+
+    const txn_handle = acquireTxn(txn) orelse return .err_invalid_arg;
+    defer releaseTxn(txn_handle);
+
+    const active = lockActiveTxnDb(txn_handle);
+    if (active != .ok) return active;
+    defer unlockTxnDb(txn_handle);
+
+    if (txn_handle.txn.mode == .read_only) return .err_read_only;
+    const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
+
+    community_hierarchy_mod.setCommunitySummary(
+        txn_handle.db_handle.db,
+        txn_ptr,
+        community_node_id,
+        summary_slice,
+    ) catch |err| {
+        return mapDatabaseError(err);
+    };
+    return .ok;
+}
+
+pub const lattice_snapshot_delta_info = extern struct {
+    is_encrypted: bool = false,
+    is_bootstrap: bool = false,
+    header_size: u32 = 0,
+    block_size: u32 = 0,
+    base_blocks: u32 = 0,
+    target_blocks: u32 = 0,
+    changed_blocks: u32 = 0,
+    unchanged_blocks: u32 = 0,
+    db_id: [16]u8 = [_]u8{0} ** 16,
+    delta_bytes: u64 = 0,
+    target_file_bytes: u64 = 0,
+    expected_target_crc32c: u32 = 0,
+    delta_crc32c: u32 = 0,
+    savings_ratio: f64 = 0.0,
+};
+
+fn mapSnapshotError(err: snapshot_delta_mod.SnapshotError) lattice_error {
+    return switch (err) {
+        snapshot_delta_mod.SnapshotError.InvalidDatabase,
+        snapshot_delta_mod.SnapshotError.InvalidManifest,
+        snapshot_delta_mod.SnapshotError.InvalidDelta,
+        snapshot_delta_mod.SnapshotError.CorruptDeltaPayload,
+        => .err_corruption,
+        snapshot_delta_mod.SnapshotError.ChecksumMismatch => .err_checksum,
+        snapshot_delta_mod.SnapshotError.DatabaseIdentityMismatch,
+        snapshot_delta_mod.SnapshotError.TruncatedBaseFile,
+        snapshot_delta_mod.SnapshotError.BaseSizeMismatch,
+        snapshot_delta_mod.SnapshotError.MissingBaseFile,
+        => .err_invalid_arg,
+        snapshot_delta_mod.SnapshotError.TransactionConflict => .err_lock_timeout,
+        snapshot_delta_mod.SnapshotError.FileNotFound => .err_not_found,
+        snapshot_delta_mod.SnapshotError.PermissionDenied => .err_read_only,
+        snapshot_delta_mod.SnapshotError.IoError => .err_io,
+        snapshot_delta_mod.SnapshotError.OutOfMemory => .err_out_of_memory,
+    };
+}
+
+pub export fn lattice_database_snapshot_manifest(
+    db: ?*lattice_database,
+    manifest_out: ?*?[*]u8,
+    manifest_len_out: ?*usize,
+) lattice_error {
+    const out_bytes = manifest_out orelse return .err_invalid_arg;
+    const out_len = manifest_len_out orelse return .err_invalid_arg;
+    out_bytes.* = null;
+    out_len.* = 0;
+
+    const db_handle = acquireDb(db) orelse return .err_invalid_arg;
+    defer releaseDb(db_handle);
+
+    db_handle.rwlock.lock();
+    defer db_handle.rwlock.unlock();
+    const active = ensureActiveDbLocked(db_handle);
+    if (active != .ok) return active;
+
+    const manifest = snapshot_delta_mod.exportDatabaseManifest(global_allocator, db_handle.db) catch |err| {
+        return mapSnapshotError(err);
+    };
+    out_bytes.* = manifest.ptr;
+    out_len.* = manifest.len;
+    return .ok;
+}
+
+pub export fn lattice_database_snapshot_diff(
+    db: ?*lattice_database,
+    base_manifest: [*c]const u8,
+    base_manifest_len: usize,
+    delta_out: ?*?[*]u8,
+    delta_len_out: ?*usize,
+) lattice_error {
+    const out_bytes = delta_out orelse return .err_invalid_arg;
+    const out_len = delta_len_out orelse return .err_invalid_arg;
+    out_bytes.* = null;
+    out_len.* = 0;
+    if (base_manifest_len > 0 and base_manifest == null) return .err_invalid_arg;
+
+    const base_opt: ?[]const u8 = if (base_manifest != null and base_manifest_len > 0)
+        base_manifest[0..base_manifest_len]
+    else
+        null;
+
+    const db_handle = acquireDb(db) orelse return .err_invalid_arg;
+    defer releaseDb(db_handle);
+
+    db_handle.rwlock.lock();
+    defer db_handle.rwlock.unlock();
+    const active = ensureActiveDbLocked(db_handle);
+    if (active != .ok) return active;
+
+    const delta = snapshot_delta_mod.exportDatabaseDelta(global_allocator, db_handle.db, base_opt) catch |err| {
+        return mapSnapshotError(err);
+    };
+    out_bytes.* = delta.ptr;
+    out_len.* = delta.len;
+    return .ok;
+}
+
+pub export fn lattice_snapshot_manifest_bytes(
+    db_bytes: [*c]const u8,
+    db_len: usize,
+    manifest_out: ?*?[*]u8,
+    manifest_len_out: ?*usize,
+) lattice_error {
+    const out_bytes = manifest_out orelse return .err_invalid_arg;
+    const out_len = manifest_len_out orelse return .err_invalid_arg;
+    out_bytes.* = null;
+    out_len.* = 0;
+    if (db_bytes == null or db_len == 0) return .err_invalid_arg;
+
+    const manifest = snapshot_delta_mod.createManifestFromBytes(global_allocator, db_bytes[0..db_len]) catch |err| {
+        return mapSnapshotError(err);
+    };
+    out_bytes.* = manifest.ptr;
+    out_len.* = manifest.len;
+    return .ok;
+}
+
+pub export fn lattice_snapshot_diff_bytes(
+    base_manifest: [*c]const u8,
+    base_manifest_len: usize,
+    target_bytes: [*c]const u8,
+    target_len: usize,
+    delta_out: ?*?[*]u8,
+    delta_len_out: ?*usize,
+) lattice_error {
+    const out_bytes = delta_out orelse return .err_invalid_arg;
+    const out_len = delta_len_out orelse return .err_invalid_arg;
+    out_bytes.* = null;
+    out_len.* = 0;
+    if (base_manifest_len > 0 and base_manifest == null) return .err_invalid_arg;
+    if (target_bytes == null or target_len == 0) return .err_invalid_arg;
+
+    const base_opt: ?[]const u8 = if (base_manifest != null and base_manifest_len > 0)
+        base_manifest[0..base_manifest_len]
+    else
+        null;
+
+    const delta = snapshot_delta_mod.computeDeltaFromBytes(global_allocator, base_opt, target_bytes[0..target_len]) catch |err| {
+        return mapSnapshotError(err);
+    };
+    out_bytes.* = delta.ptr;
+    out_len.* = delta.len;
+    return .ok;
+}
+
+pub export fn lattice_snapshot_apply_bytes(
+    base_bytes: [*c]const u8,
+    base_len: usize,
+    delta_bytes: [*c]const u8,
+    delta_len: usize,
+    target_out: ?*?[*]u8,
+    target_len_out: ?*usize,
+) lattice_error {
+    const out_bytes = target_out orelse return .err_invalid_arg;
+    const out_len = target_len_out orelse return .err_invalid_arg;
+    out_bytes.* = null;
+    out_len.* = 0;
+    if (base_len > 0 and base_bytes == null) return .err_invalid_arg;
+    if (delta_bytes == null or delta_len == 0) return .err_invalid_arg;
+
+    const base_slice: []const u8 = if (base_bytes != null and base_len > 0)
+        base_bytes[0..base_len]
+    else
+        &.{};
+
+    const patched = snapshot_delta_mod.applyDeltaToBytes(global_allocator, base_slice, delta_bytes[0..delta_len]) catch |err| {
+        return mapSnapshotError(err);
+    };
+    out_bytes.* = patched.ptr;
+    out_len.* = patched.len;
+    return .ok;
+}
+
+pub export fn lattice_snapshot_inspect_delta(
+    delta_bytes: [*c]const u8,
+    delta_len: usize,
+    info_out: ?*lattice_snapshot_delta_info,
+) lattice_error {
+    const out = info_out orelse return .err_invalid_arg;
+    out.* = .{};
+    if (delta_bytes == null or delta_len == 0) return .err_invalid_arg;
+
+    const info = snapshot_delta_mod.inspectDelta(delta_bytes[0..delta_len]) catch |err| {
+        return mapSnapshotError(err);
+    };
+    out.* = .{
+        .is_encrypted = info.is_encrypted,
+        .is_bootstrap = info.is_bootstrap,
+        .header_size = info.header_size,
+        .block_size = info.block_size,
+        .base_blocks = info.base_blocks,
+        .target_blocks = info.target_blocks,
+        .changed_blocks = info.changed_blocks,
+        .unchanged_blocks = info.unchanged_blocks,
+        .db_id = info.db_id,
+        .delta_bytes = info.delta_bytes,
+        .target_file_bytes = info.target_file_bytes,
+        .expected_target_crc32c = info.expected_target_crc32c,
+        .delta_crc32c = info.delta_crc32c,
+        .savings_ratio = info.savings_ratio,
+    };
+    return .ok;
+}
+
 pub export fn lattice_retrieve_context(
     db: ?*lattice_database,
     options: ?*const lattice_context_options,
@@ -9078,4 +9407,104 @@ test "the default checkpoint interval follows cache_size_mb; a chosen one is use
     try std.testing.expectEqual(lattice_error.ok, lattice_open(path, &options, &db));
     defer _ = lattice_close(db);
     try std.testing.expectEqual(@as(?u64, 1000), try frames(db));
+}
+
+test "c_api: refresh_hierarchy, set_community_summary, and incremental snapshot deltas roundtrip" {
+    var db: ?*lattice_database = null;
+    const open_opts = lattice_open_options{ .create = true };
+    try std.testing.expectEqual(lattice_error.ok, lattice_open(":memory:", &open_opts, &db));
+    defer _ = lattice_close(db);
+
+    var n1: lattice_node_id = 0;
+    var n2: lattice_node_id = 0;
+    var n3: lattice_node_id = 0;
+    {
+        var txn: ?*lattice_txn = null;
+        try std.testing.expectEqual(lattice_error.ok, lattice_begin(db, .read_write, &txn));
+        try std.testing.expectEqual(lattice_error.ok, lattice_node_create(txn, "Service", &n1));
+        try std.testing.expectEqual(lattice_error.ok, lattice_node_create(txn, "Service", &n2));
+        try std.testing.expectEqual(lattice_error.ok, lattice_node_create(txn, "Service", &n3));
+        var eid: lattice_edge_id = 0;
+        try std.testing.expectEqual(lattice_error.ok, lattice_edge_create(txn, n1, n2, "CALLS", &eid));
+        try std.testing.expectEqual(lattice_error.ok, lattice_edge_create(txn, n2, n3, "CALLS", &eid));
+        try std.testing.expectEqual(lattice_error.ok, lattice_edge_create(txn, n1, n3, "CALLS", &eid));
+        try std.testing.expectEqual(lattice_error.ok, lattice_commit(txn));
+    }
+
+    var hstats = lattice_hierarchy_stats{};
+    var hopts = lattice_hierarchy_options{
+        .levels = 2,
+        .base_resolution = 1.0,
+        .resolution_scale = 0.35,
+    };
+    try std.testing.expectEqual(lattice_error.ok, lattice_refresh_hierarchy(db, &hopts, &hstats));
+    try std.testing.expect(hstats.levels_built >= 1);
+    try std.testing.expect(hstats.communities_created >= 1);
+
+    var comm_ids: ?[*]lattice_node_id = null;
+    var comm_count: usize = 0;
+    try std.testing.expectEqual(
+        lattice_error.ok,
+        lattice_get_nodes_by_label(db, "Community", "Community".len, &comm_ids, &comm_count),
+    );
+    defer if (comm_ids) |ids| lattice_free_node_ids(ids, comm_count);
+    try std.testing.expect(comm_count >= 1);
+
+    const custom_summary = "Core service triangle handling internal RPC orchestration";
+    try std.testing.expectEqual(
+        lattice_error.ok,
+        lattice_set_community_summary(db, comm_ids.?[0], custom_summary.ptr, custom_summary.len),
+    );
+
+    // Export v1 serialized bytes and LSM1 manifest
+    var v1_bytes: ?[*]u8 = null;
+    var v1_len: usize = 0;
+    try std.testing.expectEqual(lattice_error.ok, lattice_serialize(db, &v1_bytes, &v1_len));
+    defer lattice_free_bytes(v1_bytes, v1_len);
+
+    var manifest_ptr: ?[*]u8 = null;
+    var manifest_len: usize = 0;
+    try std.testing.expectEqual(lattice_error.ok, lattice_database_snapshot_manifest(db, &manifest_ptr, &manifest_len));
+    defer lattice_free_bytes(manifest_ptr, manifest_len);
+    try std.testing.expect(manifest_len >= 48);
+
+    // Mutate one node and compute incremental LSD1 delta
+    {
+        var txn: ?*lattice_txn = null;
+        try std.testing.expectEqual(lattice_error.ok, lattice_begin(db, .read_write, &txn));
+        var n4: lattice_node_id = 0;
+        try std.testing.expectEqual(lattice_error.ok, lattice_node_create(txn, "Service", &n4));
+        try std.testing.expectEqual(lattice_error.ok, lattice_commit(txn));
+    }
+
+    var delta_ptr: ?[*]u8 = null;
+    var delta_len: usize = 0;
+    try std.testing.expectEqual(
+        lattice_error.ok,
+        lattice_database_snapshot_diff(db, manifest_ptr, manifest_len, &delta_ptr, &delta_len),
+    );
+    defer lattice_free_bytes(delta_ptr, delta_len);
+
+    var dinfo = lattice_snapshot_delta_info{};
+    try std.testing.expectEqual(lattice_error.ok, lattice_snapshot_inspect_delta(delta_ptr, delta_len, &dinfo));
+    try std.testing.expect(!dinfo.is_bootstrap);
+    try std.testing.expect(dinfo.changed_blocks > 0);
+    try std.testing.expect(dinfo.changed_blocks < dinfo.target_blocks);
+
+    // Apply LSD1 delta onto v1 bytes and verify byte-exact equality with v2 serialize!
+    var v2_expected: ?[*]u8 = null;
+    var v2_expected_len: usize = 0;
+    try std.testing.expectEqual(lattice_error.ok, lattice_serialize(db, &v2_expected, &v2_expected_len));
+    defer lattice_free_bytes(v2_expected, v2_expected_len);
+
+    var patched_ptr: ?[*]u8 = null;
+    var patched_len: usize = 0;
+    try std.testing.expectEqual(
+        lattice_error.ok,
+        lattice_snapshot_apply_bytes(v1_bytes, v1_len, delta_ptr, delta_len, &patched_ptr, &patched_len),
+    );
+    defer lattice_free_bytes(patched_ptr, patched_len);
+
+    try std.testing.expectEqual(v2_expected_len, patched_len);
+    try std.testing.expectEqualSlices(u8, v2_expected.?[0..v2_expected_len], patched_ptr.?[0..patched_len]);
 }

@@ -1006,6 +1006,132 @@ func (db *DB) IndexDirectory(dirPath string, opts ...IndexOptions) (IndexStats, 
 	}, nil
 }
 
+// RefreshHierarchy materializes or incrementally refreshes the multi-level
+// Leiden :Community hierarchy used by Global GraphRAG context retrieval.
+func (db *DB) RefreshHierarchy(opts *HierarchyOptions) (HierarchyStats, error) {
+	if db == nil || db.raw == nil {
+		return HierarchyStats{}, ErrDatabaseClosed
+	}
+	var rawOpts *cgobridge.HierarchyOptions
+	if opts != nil {
+		rawOpts = &cgobridge.HierarchyOptions{
+			Levels:             opts.Levels,
+			BaseResolution:     opts.BaseResolution,
+			ResolutionScale:    opts.ResolutionScale,
+			Label:              opts.Label,
+			RelationshipType:   opts.RelationshipType,
+			SummaryMaxEntities: opts.SummaryMaxEntities,
+			DisableIncremental: opts.DisableIncremental,
+		}
+	}
+	raw, err := db.raw.RefreshHierarchy(rawOpts)
+	if err != nil {
+		return HierarchyStats{}, wrapError(err)
+	}
+	return HierarchyStats{
+		LevelsBuilt:          raw.LevelsBuilt,
+		CommunitiesCreated:   raw.CommunitiesCreated,
+		CommunitiesUpdated:   raw.CommunitiesUpdated,
+		CommunitiesUnchanged: raw.CommunitiesUnchanged,
+		CommunitiesRemoved:   raw.CommunitiesRemoved,
+		Modularity:           raw.Modularity,
+	}, nil
+}
+
+// SetCommunitySummary attaches a custom thematic summary to a :Community node,
+// clearing dirty=false and stamping summarized_at.
+func (db *DB) SetCommunitySummary(communityNodeID NodeID, summary string) error {
+	if db == nil || db.raw == nil {
+		return ErrDatabaseClosed
+	}
+	return wrapError(db.raw.SetCommunitySummary(uint64(communityNodeID), summary))
+}
+
+// SnapshotManifest quiesces committed WAL state and exports the database's
+// compact LSM1 block-digest manifest (works for both plaintext .ltdb and
+// encrypted LENC vaults).
+func (db *DB) SnapshotManifest() ([]byte, error) {
+	if db == nil || db.raw == nil {
+		return nil, ErrDatabaseClosed
+	}
+	out, err := db.raw.SnapshotManifest()
+	if err != nil {
+		return nil, wrapError(err)
+	}
+	return out, nil
+}
+
+// SnapshotDiff quiesces committed WAL state and exports an LSD1 page delta
+// relative to baseManifest. Pass nil or an empty slice for baseManifest to
+// export a self-contained bootstrap LSD1 delta.
+func (db *DB) SnapshotDiff(baseManifest []byte) ([]byte, error) {
+	if db == nil || db.raw == nil {
+		return nil, ErrDatabaseClosed
+	}
+	out, err := db.raw.SnapshotDiff(baseManifest)
+	if err != nil {
+		return nil, wrapError(err)
+	}
+	return out, nil
+}
+
+// SnapshotManifestBytes computes an LSM1 block-digest manifest from raw
+// database snapshot bytes (plaintext .ltdb or zero-knowledge LENC ciphertext).
+func SnapshotManifestBytes(dbBytes []byte) ([]byte, error) {
+	out, err := cgobridge.SnapshotManifestBytes(dbBytes)
+	if err != nil {
+		return nil, wrapError(err)
+	}
+	return out, nil
+}
+
+// SnapshotDiffBytes computes an LSD1 binary page delta for targetBytes relative
+// to baseManifest (or a self-contained bootstrap LSD1 delta when baseManifest
+// is nil or empty).
+func SnapshotDiffBytes(targetBytes, baseManifest []byte) ([]byte, error) {
+	out, err := cgobridge.SnapshotDiffBytes(targetBytes, baseManifest)
+	if err != nil {
+		return nil, wrapError(err)
+	}
+	return out, nil
+}
+
+// SnapshotApplyBytes applies an LSD1 binary page delta onto baseBytes (which
+// may be nil or empty for bootstrap deltas) and verifies the resulting target
+// image's full-file CRC32C checksum byte-for-byte.
+func SnapshotApplyBytes(baseBytes, deltaBytes []byte) ([]byte, error) {
+	out, err := cgobridge.SnapshotApplyBytes(baseBytes, deltaBytes)
+	if err != nil {
+		return nil, wrapError(err)
+	}
+	return out, nil
+}
+
+// SnapshotInspectDelta validates an LSD1 delta's CRC32C trailer and returns its
+// structural metadata without requiring the base snapshot or encryption key.
+func SnapshotInspectDelta(deltaBytes []byte) (SnapshotDeltaInfo, error) {
+	raw, err := cgobridge.SnapshotInspectDelta(deltaBytes)
+	if err != nil {
+		return SnapshotDeltaInfo{}, wrapError(err)
+	}
+	return SnapshotDeltaInfo{
+		IsEncrypted:          raw.IsEncrypted,
+		IsBootstrap:          raw.IsBootstrap,
+		HeaderSize:           raw.HeaderSize,
+		BlockSize:            raw.BlockSize,
+		BaseBlocks:           raw.BaseBlocks,
+		TargetBlocks:         raw.TargetBlocks,
+		ChangedBlocks:        raw.ChangedBlocks,
+		UnchangedBlocks:      raw.UnchangedBlocks,
+		DBID:                 raw.DBID,
+		DeltaBytes:           raw.DeltaBytes,
+		TargetFileBytes:      raw.TargetFileBytes,
+		ExpectedTargetCRC32C: raw.ExpectedTargetCRC32C,
+		DeltaCRC32C:          raw.DeltaCRC32C,
+		SavingsRatio:         raw.SavingsRatio,
+	}, nil
+}
+
 func toCGOContextOptions(opts ContextOptions) cgobridge.ContextOptions {
 	seeds := make([]uint64, len(opts.Seeds))
 	for i, id := range opts.Seeds {

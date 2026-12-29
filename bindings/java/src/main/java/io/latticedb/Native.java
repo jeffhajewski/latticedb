@@ -379,6 +379,32 @@ final class Native {
             boolean disablePruneDeleted, boolean disableGitignore,
             boolean useHashEmbed, boolean useLocalEmbed);
 
+    /* Hierarchical Leiden community materialization (Global GraphRAG) */
+    /** Returns Object[2]: long[5] counts and Double modularity. */
+    static native Object[] refreshHierarchy(
+            long db, boolean hasOptions, int levels,
+            double baseResolution, double resolutionScale,
+            String label, String relationshipType,
+            int summaryMaxEntities, boolean disableIncremental);
+
+    static native void setCommunitySummary(long db, long communityNodeId, String summary);
+
+    static native void setCommunitySummaryTxn(long txn, long communityNodeId, String summary);
+
+    /* Incremental encrypted & plaintext snapshot manifests and page deltas (LSM1 / LSD1) */
+    static native byte[] databaseSnapshotManifest(long db);
+
+    static native byte[] databaseSnapshotDiff(long db, byte[] baseManifest);
+
+    static native byte[] snapshotManifestBytes(byte[] dbBytes);
+
+    static native byte[] snapshotDiffBytes(byte[] targetBytes, byte[] baseManifest);
+
+    static native byte[] snapshotApplyBytes(byte[] baseBytes, byte[] deltaBytes);
+
+    /** Returns Object[3]: long[12] fields, byte[16] dbId, Double savingsRatio. */
+    static native Object[] snapshotInspectDelta(byte[] deltaBytes);
+
     /* Embedded CLI entrypoint */
     static native int cliRun(String[] argv);
 }

@@ -1136,7 +1136,8 @@ test "btree: delete removes an overflow entry even when freeing its chain fails"
     const first_chain_page = db.pm.pageCount();
     const big = try allocator.alloc(u8, 3 * 4000);
     defer allocator.free(big);
-    @memset(big, 'o');
+    var prng = std.Random.DefaultPrng.init(1);
+    prng.random().bytes(big);
     try tree.insert("big", big);
     try tree.insert("small", "s");
     try std.testing.expectEqual(first_chain_page + 3, db.pm.pageCount());

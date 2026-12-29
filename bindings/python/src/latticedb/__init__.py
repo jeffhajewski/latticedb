@@ -57,6 +57,8 @@ from latticedb.types import (
     TemporalEdgeResult,
     ForgetClosureStats,
     IndexStats,
+    HierarchyStats,
+    SnapshotDeltaInfo,
 )
 from latticedb.embedding import (
     hash_embed as _hash_embed,
@@ -172,6 +174,8 @@ __all__ = [
     "TemporalEdgeResult",
     "ForgetClosureStats",
     "IndexStats",
+    "HierarchyStats",
+    "SnapshotDeltaInfo",
     # Exceptions
     "LatticeError",
     "LatticeIOError",

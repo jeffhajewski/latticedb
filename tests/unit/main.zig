@@ -32,6 +32,8 @@ const local_embed_test = @import("local_embed_test.zig");
 const indexer_test = @import("indexer_test.zig");
 const encrypted_vfs_test = @import("encrypted_vfs_test.zig");
 const temporal_memory_test = @import("temporal_memory_test.zig");
+const community_hierarchy_test = @import("community_hierarchy_test.zig");
+const snapshot_delta_test = @import("snapshot_delta_test.zig");
 
 // Re-export tests from all modules
 test {
@@ -44,6 +46,8 @@ test {
     _ = lattice.storage.page;
     _ = lattice.storage.btree;
     _ = lattice.storage.encrypted_vfs;
+    _ = lattice.storage.lz4;
+    _ = lattice.storage.snapshot_delta;
 
     // Vector search & local GGUF embedding engine
     _ = lattice.vector.hnsw;
@@ -79,6 +83,7 @@ test {
     _ = lattice.graph.edge;
     _ = lattice.graph.label_index;
     _ = lattice.graph.temporal_memory;
+    _ = lattice.graph.community_hierarchy;
 
     // Behavioral tests
     _ = btree_test;
@@ -105,6 +110,8 @@ test {
     _ = indexer_test;
     _ = encrypted_vfs_test;
     _ = temporal_memory_test;
+    _ = community_hierarchy_test;
+    _ = snapshot_delta_test;
 }
 
 test "lattice version" {

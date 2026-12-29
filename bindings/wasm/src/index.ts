@@ -26,6 +26,8 @@ import type {
   FtsSearchOptions,
   FtsSearchResult,
   GraphDiff,
+  HierarchyOptions,
+  HierarchyStats,
   MergeStats,
   PprNode,
   PprOptions,
@@ -33,6 +35,7 @@ import type {
   PropertyValue,
   QueryErrorLocation,
   QueryResult,
+  SnapshotDeltaInfo,
   SyncMode,
   VectorIndexOptions,
   VectorMetric,
@@ -83,6 +86,8 @@ export type {
   FtsSearchOptions,
   FtsSearchResult,
   GraphDiff,
+  HierarchyOptions,
+  HierarchyStats,
   IndexedDBStorageOptions,
   MergeStats,
   OpfsDirectoryHandleLike,
@@ -94,6 +99,7 @@ export type {
   PropertyValue,
   QueryErrorLocation,
   QueryResult,
+  SnapshotDeltaInfo,
   StorageAdapter,
   SyncMode,
   VectorIndexOptions,
@@ -146,6 +152,9 @@ const SIZEOF_QUERY_PARAM = 24;
 const SIZEOF_CHECKPOINT_STATS = 32;
 const SIZEOF_MERGE_STATS = 48;
 const SIZEOF_CONTEXT_OPTIONS_V2 = 128;
+const SIZEOF_HIERARCHY_OPTIONS = 40;
+const SIZEOF_HIERARCHY_STATS = 32;
+const SIZEOF_SNAPSHOT_DELTA_INFO = 80;
 
 interface WasmExports {
   memory: WebAssembly.Memory;
@@ -330,6 +339,58 @@ interface WasmExports {
   ): number;
   lattice_context_result_json(result: number, jsonOutPtr: number, lenOutPtr: number): number;
   lattice_context_result_free(result: number): void;
+  lattice_refresh_hierarchy(db: number, optsPtr: number, statsOutPtr: number): number;
+  lattice_set_community_summary(
+    db: number,
+    communityNodeId: bigint,
+    summaryPtr: number,
+    summaryLen: number
+  ): number;
+  lattice_set_community_summary_txn(
+    txn: number,
+    communityNodeId: bigint,
+    summaryPtr: number,
+    summaryLen: number
+  ): number;
+  lattice_database_snapshot_manifest(
+    db: number,
+    manifestOutPtr: number,
+    manifestLenOutPtr: number
+  ): number;
+  lattice_database_snapshot_diff(
+    db: number,
+    baseManifestPtr: number,
+    baseManifestLen: number,
+    deltaOutPtr: number,
+    deltaLenOutPtr: number
+  ): number;
+  lattice_snapshot_manifest_bytes(
+    dbBytesPtr: number,
+    dbLen: number,
+    manifestOutPtr: number,
+    manifestLenOutPtr: number
+  ): number;
+  lattice_snapshot_diff_bytes(
+    baseManifestPtr: number,
+    baseManifestLen: number,
+    targetBytesPtr: number,
+    targetLen: number,
+    deltaOutPtr: number,
+    deltaLenOutPtr: number
+  ): number;
+  lattice_snapshot_apply_bytes(
+    baseBytesPtr: number,
+    baseLen: number,
+    deltaBytesPtr: number,
+    deltaLen: number,
+    targetOutPtr: number,
+    targetLenOutPtr: number
+  ): number;
+  lattice_snapshot_inspect_delta(
+    deltaBytesPtr: number,
+    deltaLen: number,
+    infoOutPtr: number
+  ): number;
   lattice_database_metrics_json(db: number, jsonOutPtr: number, lenOutPtr: number): number;
   lattice_database_metrics_prometheus(db: number, textOutPtr: number, lenOutPtr: number): number;
 }
@@ -462,6 +523,24 @@ let defaultSharedRuntimePromise: Promise<LatticeWasmRuntime> | null = null;
 
 function toBufferSource(bytes: Uint8Array): BufferSource {
   return (bytes.buffer instanceof ArrayBuffer ? bytes : bytes.slice()) as BufferSource;
+}
+
+function toUint8Array(input: Uint8Array | ArrayBuffer): Uint8Array {
+  if (input instanceof Uint8Array) return input;
+  if (input instanceof ArrayBuffer) return new Uint8Array(input);
+  throw new TypeError('Expected Uint8Array or ArrayBuffer');
+}
+
+function readOwnedBytes(runtime: LatticeWasmRuntime, outScratch: number): Uint8Array {
+  const v = new DataView(runtime.memory.buffer, outScratch, 8);
+  const ptr = v.getUint32(0, true);
+  const len = v.getUint32(4, true);
+  if (!ptr || len === 0) return new Uint8Array(0);
+  try {
+    return new Uint8Array(runtime.memory.buffer, ptr, len).slice();
+  } finally {
+    runtime.exports.lattice_free_bytes(ptr, len);
+  }
 }
 
 function isResponseOrPromise(source: WasmSource): source is Response | Promise<Response> {
@@ -723,6 +802,111 @@ export class LatticeWasmRuntime {
       this.freeAll(allocs);
     }
   }
+
+  snapshotManifestBytes(dbBytes: Uint8Array | ArrayBuffer): Uint8Array {
+    const u8 = toUint8Array(dbBytes);
+    const allocs: Allocation[] = [];
+    const dbAlloc = this.allocBytes(u8, allocs);
+    const outScratch = this.allocZeroed(8, allocs);
+    try {
+      const rc = this.exports.lattice_snapshot_manifest_bytes(
+        dbAlloc.ptr,
+        dbAlloc.len,
+        outScratch,
+        outScratch + 4
+      );
+      this.checkError(rc);
+      return readOwnedBytes(this, outScratch);
+    } finally {
+      this.freeAll(allocs);
+    }
+  }
+
+  snapshotDiffBytes(
+    baseManifest: Uint8Array | ArrayBuffer | null | undefined,
+    targetBytes: Uint8Array | ArrayBuffer
+  ): Uint8Array {
+    const targetU8 = toUint8Array(targetBytes);
+    const allocs: Allocation[] = [];
+    const baseAlloc =
+      baseManifest != null ? this.allocBytes(toUint8Array(baseManifest), allocs) : { ptr: 0, len: 0 };
+    const targetAlloc = this.allocBytes(targetU8, allocs);
+    const outScratch = this.allocZeroed(8, allocs);
+    try {
+      const rc = this.exports.lattice_snapshot_diff_bytes(
+        baseAlloc.ptr,
+        baseAlloc.len,
+        targetAlloc.ptr,
+        targetAlloc.len,
+        outScratch,
+        outScratch + 4
+      );
+      this.checkError(rc);
+      return readOwnedBytes(this, outScratch);
+    } finally {
+      this.freeAll(allocs);
+    }
+  }
+
+  snapshotApplyBytes(
+    baseBytes: Uint8Array | ArrayBuffer | null | undefined,
+    deltaBytes: Uint8Array | ArrayBuffer
+  ): Uint8Array {
+    const deltaU8 = toUint8Array(deltaBytes);
+    const allocs: Allocation[] = [];
+    const baseAlloc =
+      baseBytes != null ? this.allocBytes(toUint8Array(baseBytes), allocs) : { ptr: 0, len: 0 };
+    const deltaAlloc = this.allocBytes(deltaU8, allocs);
+    const outScratch = this.allocZeroed(8, allocs);
+    try {
+      const rc = this.exports.lattice_snapshot_apply_bytes(
+        baseAlloc.ptr,
+        baseAlloc.len,
+        deltaAlloc.ptr,
+        deltaAlloc.len,
+        outScratch,
+        outScratch + 4
+      );
+      this.checkError(rc);
+      return readOwnedBytes(this, outScratch);
+    } finally {
+      this.freeAll(allocs);
+    }
+  }
+
+  snapshotInspectDelta(deltaBytes: Uint8Array | ArrayBuffer): SnapshotDeltaInfo {
+    const deltaU8 = toUint8Array(deltaBytes);
+    const allocs: Allocation[] = [];
+    const deltaAlloc = this.allocBytes(deltaU8, allocs);
+    const infoPtr = this.allocZeroed(SIZEOF_SNAPSHOT_DELTA_INFO, allocs);
+    try {
+      const rc = this.exports.lattice_snapshot_inspect_delta(
+        deltaAlloc.ptr,
+        deltaAlloc.len,
+        infoPtr
+      );
+      this.checkError(rc);
+      const view = new DataView(this.memory.buffer, infoPtr, SIZEOF_SNAPSHOT_DELTA_INFO);
+      return {
+        isEncrypted: view.getUint8(0) !== 0,
+        isBootstrap: view.getUint8(1) !== 0,
+        headerSize: view.getUint32(4, true),
+        blockSize: view.getUint32(8, true),
+        baseBlocks: view.getUint32(12, true),
+        targetBlocks: view.getUint32(16, true),
+        changedBlocks: view.getUint32(20, true),
+        unchangedBlocks: view.getUint32(24, true),
+        dbId: new Uint8Array(this.memory.buffer, infoPtr + 28, 16).slice(),
+        deltaBytes: view.getBigUint64(48, true),
+        targetFileBytes: view.getBigUint64(56, true),
+        expectedTargetCrc32c: view.getUint32(64, true),
+        deltaCrc32c: view.getUint32(68, true),
+        savingsRatio: view.getFloat64(72, true),
+      };
+    } finally {
+      this.freeAll(allocs);
+    }
+  }
 }
 
 async function resolveRuntime(options?: WasmInitOptions): Promise<LatticeWasmRuntime> {
@@ -769,6 +953,42 @@ function ensureDefaultRuntimeSync(): LatticeWasmRuntime {
  */
 export function hashEmbed(text: string, dimensions = 128): Float32Array {
   return ensureDefaultRuntimeSync().hashEmbed(text, dimensions);
+}
+
+/**
+ * Compute an `LSM1` page/block manifest directly from serialized `.ltdb` (or `LENC` encrypted) database bytes.
+ */
+export function snapshotManifestBytes(dbBytes: Uint8Array | ArrayBuffer): Uint8Array {
+  return ensureDefaultRuntimeSync().snapshotManifestBytes(dbBytes);
+}
+
+/**
+ * Compute a compact `LSD1` binary page delta between `baseManifest` (or `null` for a full bootstrap snapshot)
+ * and `targetBytes`.
+ */
+export function snapshotDiffBytes(
+  baseManifest: Uint8Array | ArrayBuffer | null | undefined,
+  targetBytes: Uint8Array | ArrayBuffer
+): Uint8Array {
+  return ensureDefaultRuntimeSync().snapshotDiffBytes(baseManifest, targetBytes);
+}
+
+/**
+ * Reconstruct the exact target `.ltdb` (or `LENC` encrypted) database bytes by applying an `LSD1`
+ * `deltaBytes` patch onto `baseBytes` (or `null` for a bootstrap delta), verifying CRC32C integrity.
+ */
+export function snapshotApplyBytes(
+  baseBytes: Uint8Array | ArrayBuffer | null | undefined,
+  deltaBytes: Uint8Array | ArrayBuffer
+): Uint8Array {
+  return ensureDefaultRuntimeSync().snapshotApplyBytes(baseBytes, deltaBytes);
+}
+
+/**
+ * Inspect metadata, block counts, compression savings, and CRC32C checksums of an `LSD1` snapshot delta.
+ */
+export function snapshotInspectDelta(deltaBytes: Uint8Array | ArrayBuffer): SnapshotDeltaInfo {
+  return ensureDefaultRuntimeSync().snapshotInspectDelta(deltaBytes);
 }
 
 /**
@@ -1353,10 +1573,44 @@ export class LatticeDatabase {
   }
 
   /**
-   * Return the LatticeDB engine version (`"0.23.0"`).
+   * Return the LatticeDB engine version (`"0.24.0"`).
    */
   static async version(options?: WasmInitOptions): Promise<string> {
     return version(options);
+  }
+
+  /**
+   * Compute an `LSM1` page/block manifest directly from `.ltdb` (or `LENC` encrypted) database bytes.
+   */
+  static snapshotManifestBytes(dbBytes: Uint8Array | ArrayBuffer): Uint8Array {
+    return snapshotManifestBytes(dbBytes);
+  }
+
+  /**
+   * Compute an `LSD1` binary page delta between `baseManifest` (or `null` for bootstrap) and `targetBytes`.
+   */
+  static snapshotDiffBytes(
+    baseManifest: Uint8Array | ArrayBuffer | null | undefined,
+    targetBytes: Uint8Array | ArrayBuffer
+  ): Uint8Array {
+    return snapshotDiffBytes(baseManifest, targetBytes);
+  }
+
+  /**
+   * Apply an `LSD1` `deltaBytes` patch onto `baseBytes` (or `null` for bootstrap) to reconstruct target bytes.
+   */
+  static snapshotApplyBytes(
+    baseBytes: Uint8Array | ArrayBuffer | null | undefined,
+    deltaBytes: Uint8Array | ArrayBuffer
+  ): Uint8Array {
+    return snapshotApplyBytes(baseBytes, deltaBytes);
+  }
+
+  /**
+   * Inspect metadata, block counts, compression savings, and CRC32C checksums of an `LSD1` snapshot delta.
+   */
+  static snapshotInspectDelta(deltaBytes: Uint8Array | ArrayBuffer): SnapshotDeltaInfo {
+    return snapshotInspectDelta(deltaBytes);
   }
 
   /**
@@ -2226,6 +2480,125 @@ export class LatticeDatabase {
       if (resHandle) {
         this.runtime.exports.lattice_context_result_free(resHandle);
       }
+      this.runtime.freeAll(allocs);
+    }
+  }
+
+  /**
+   * Materialize or incrementally refresh the multi-level Leiden `:Community` hierarchy for Global GraphRAG.
+   *
+   * Unchanged communities preserve custom summaries and `dirty = false`; `db.retrieveContext()`
+   * automatically blends Global `:Community` themes with Local Personalized PageRank neighborhoods.
+   */
+  refreshHierarchy(options: HierarchyOptions = {}): HierarchyStats {
+    this.ensureOpen();
+    const allocs: Allocation[] = [];
+    const labelPtr = options.label ? this.runtime.allocCString(options.label, allocs).ptr : 0;
+    const relPtr = options.relationshipType
+      ? this.runtime.allocCString(options.relationshipType, allocs).ptr
+      : 0;
+    const optsPtr = this.runtime.allocZeroed(SIZEOF_HIERARCHY_OPTIONS, allocs);
+    const statsPtr = this.runtime.allocZeroed(SIZEOF_HIERARCHY_STATS, allocs);
+
+    const disableIncremental =
+      options.disableIncremental ??
+      (options.incremental !== undefined ? !options.incremental : false);
+
+    const ov = new DataView(this.runtime.memory.buffer, optsPtr, SIZEOF_HIERARCHY_OPTIONS);
+    ov.setUint32(0, SIZEOF_HIERARCHY_OPTIONS, true);
+    ov.setUint8(4, options.levels ?? 0);
+    ov.setFloat64(8, options.baseResolution ?? 0.0, true);
+    ov.setFloat64(16, options.resolutionScale ?? 0.0, true);
+    ov.setUint32(24, labelPtr, true);
+    ov.setUint32(28, relPtr, true);
+    ov.setUint32(32, options.summaryMaxEntities ?? 0, true);
+    ov.setUint8(36, disableIncremental ? 1 : 0);
+
+    try {
+      const rc = this.runtime.exports.lattice_refresh_hierarchy(this.handle, optsPtr, statsPtr);
+      this.runtime.checkError(rc);
+      const sv = new DataView(this.runtime.memory.buffer, statsPtr, SIZEOF_HIERARCHY_STATS);
+      return {
+        levelsBuilt: sv.getUint32(0, true),
+        communitiesCreated: sv.getUint32(4, true),
+        communitiesUpdated: sv.getUint32(8, true),
+        communitiesUnchanged: sv.getUint32(12, true),
+        communitiesRemoved: sv.getUint32(16, true),
+        modularity: sv.getFloat64(24, true),
+      };
+    } finally {
+      this.runtime.freeAll(allocs);
+    }
+  }
+
+  /**
+   * Attach a custom (e.g. LLM-generated) thematic summary to a `:Community` node,
+   * clearing `dirty = false` and stamping `summarized_at`.
+   */
+  setCommunitySummary(communityNodeId: bigint | number, summary: string): void {
+    this.ensureOpen();
+    if (typeof summary !== 'string') {
+      throw new TypeError('summary must be a string');
+    }
+    const allocs: Allocation[] = [];
+    const summaryBytes = textEncoder.encode(summary);
+    const summaryAlloc = this.runtime.allocBytes(summaryBytes, allocs);
+    try {
+      const rc = this.runtime.exports.lattice_set_community_summary(
+        this.handle,
+        BigInt(communityNodeId),
+        summaryAlloc.ptr,
+        summaryAlloc.len
+      );
+      this.runtime.checkError(rc);
+    } finally {
+      this.runtime.freeAll(allocs);
+    }
+  }
+
+  /**
+   * Quiesce committed writes and export the database's `LSM1` page/block manifest (`Uint8Array`).
+   */
+  snapshotManifest(): Uint8Array {
+    this.ensureOpen();
+    const allocs: Allocation[] = [];
+    const outScratch = this.runtime.allocZeroed(8, allocs);
+    try {
+      const rc = this.runtime.exports.lattice_database_snapshot_manifest(
+        this.handle,
+        outScratch,
+        outScratch + 4
+      );
+      this.runtime.checkError(rc);
+      return readOwnedBytes(this.runtime, outScratch);
+    } finally {
+      this.runtime.freeAll(allocs);
+    }
+  }
+
+  /**
+   * Quiesce committed writes and export a compact `LSD1` binary page delta relative to
+   * `baseManifest` (or a full bootstrap `LSD1` snapshot when `baseManifest` is omitted/`null`).
+   */
+  snapshotDiff(baseManifest?: Uint8Array | ArrayBuffer | null): Uint8Array {
+    this.ensureOpen();
+    const allocs: Allocation[] = [];
+    const baseAlloc =
+      baseManifest != null
+        ? this.runtime.allocBytes(toUint8Array(baseManifest), allocs)
+        : { ptr: 0, len: 0 };
+    const outScratch = this.runtime.allocZeroed(8, allocs);
+    try {
+      const rc = this.runtime.exports.lattice_database_snapshot_diff(
+        this.handle,
+        baseAlloc.ptr,
+        baseAlloc.len,
+        outScratch,
+        outScratch + 4
+      );
+      this.runtime.checkError(rc);
+      return readOwnedBytes(this.runtime, outScratch);
+    } finally {
       this.runtime.freeAll(allocs);
     }
   }

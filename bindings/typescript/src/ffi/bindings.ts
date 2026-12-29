@@ -225,6 +225,52 @@ const LatticeIndexStats = defineNamedType(
   })
 );
 
+const LatticeHierarchyOptions = defineNamedType(
+  'lattice_hierarchy_options',
+  () => koffi.struct('lattice_hierarchy_options', {
+    struct_size: 'uintptr_t',
+    levels: 'uint8',
+    base_resolution: 'double',
+    resolution_scale: 'double',
+    label: 'const char*',
+    relationship_type: 'const char*',
+    summary_max_entities: 'uint32',
+    disable_incremental: 'bool',
+  })
+);
+
+const LatticeHierarchyStats = defineNamedType(
+  'lattice_hierarchy_stats',
+  () => koffi.struct('lattice_hierarchy_stats', {
+    levels_built: 'uint32',
+    communities_created: 'uint32',
+    communities_updated: 'uint32',
+    communities_unchanged: 'uint32',
+    communities_removed: 'uint32',
+    modularity: 'double',
+  })
+);
+
+const LatticeSnapshotDeltaInfo = defineNamedType(
+  'lattice_snapshot_delta_info',
+  () => koffi.struct('lattice_snapshot_delta_info', {
+    is_encrypted: 'bool',
+    is_bootstrap: 'bool',
+    header_size: 'uint32',
+    block_size: 'uint32',
+    base_blocks: 'uint32',
+    target_blocks: 'uint32',
+    changed_blocks: 'uint32',
+    unchanged_blocks: 'uint32',
+    db_id: koffi.array('uint8_t', 16),
+    delta_bytes: 'uint64',
+    target_file_bytes: 'uint64',
+    expected_target_crc32c: 'uint32',
+    delta_crc32c: 'uint32',
+    savings_ratio: 'double',
+  })
+);
+
 // Define struct for embedding config
 const LatticeEmbeddingConfig = defineNamedType('lattice_embedding_config', () => koffi.struct('lattice_embedding_config', {
   endpoint: 'const char*',
@@ -1314,6 +1360,62 @@ export interface LatticeBindings {
     options: unknown,
     stats_out: Record<string, unknown>
   ) => number;
+  lattice_refresh_hierarchy?: (
+    db: unknown,
+    options: unknown,
+    stats_out: Record<string, unknown>
+  ) => number;
+  lattice_set_community_summary?: (
+    db: unknown,
+    community_node_id: bigint,
+    summary: Uint8Array | null,
+    summary_len: number
+  ) => number;
+  lattice_set_community_summary_txn?: (
+    txn: unknown,
+    community_node_id: bigint,
+    summary: Uint8Array | null,
+    summary_len: number
+  ) => number;
+  lattice_database_snapshot_manifest?: (
+    db: unknown,
+    manifest_out: unknown[],
+    manifest_len_out: number[]
+  ) => number;
+  lattice_database_snapshot_diff?: (
+    db: unknown,
+    base_manifest: Uint8Array | null,
+    base_manifest_len: number,
+    delta_out: unknown[],
+    delta_len_out: number[]
+  ) => number;
+  lattice_snapshot_manifest_bytes?: (
+    db_bytes: Uint8Array | null,
+    db_len: number,
+    manifest_out: unknown[],
+    manifest_len_out: number[]
+  ) => number;
+  lattice_snapshot_diff_bytes?: (
+    base_manifest: Uint8Array | null,
+    base_manifest_len: number,
+    target_bytes: Uint8Array | null,
+    target_len: number,
+    delta_out: unknown[],
+    delta_len_out: number[]
+  ) => number;
+  lattice_snapshot_apply_bytes?: (
+    base_bytes: Uint8Array | null,
+    base_len: number,
+    delta_bytes: Uint8Array | null,
+    delta_len: number,
+    target_out: unknown[],
+    target_len_out: number[]
+  ) => number;
+  lattice_snapshot_inspect_delta?: (
+    delta_bytes: Uint8Array | null,
+    delta_len: number,
+    info_out: Record<string, unknown>
+  ) => number;
   lattice_context_result_node_count?: (result: unknown) => number;
   lattice_context_result_get_node?: (
     result: unknown,
@@ -1478,6 +1580,9 @@ function createBindings(): LatticeBindings {
   const ResolveEntityResultPtr = koffi.pointer(LatticeResolveEntityResult);
   const IndexOptionsPtr = koffi.pointer(LatticeIndexOptions);
   const IndexStatsPtr = koffi.pointer(LatticeIndexStats);
+  const HierarchyOptionsPtr = koffi.pointer(LatticeHierarchyOptions);
+  const HierarchyStatsPtr = koffi.pointer(LatticeHierarchyStats);
+  const SnapshotDeltaInfoPtr = koffi.pointer(LatticeSnapshotDeltaInfo);
 
   return {
     // Database operations
@@ -2393,6 +2498,88 @@ function createBindings(): LatticeBindings {
       IndexOptionsPtr,
       koffi.out(IndexStatsPtr),
     ]),
+    lattice_refresh_hierarchy: tryOptionalFunc(lib, 'lattice_refresh_hierarchy', 'int', [
+      DatabasePtr,
+      HierarchyOptionsPtr,
+      koffi.out(HierarchyStatsPtr),
+    ]),
+    lattice_set_community_summary: tryOptionalFunc(
+      lib,
+      'lattice_set_community_summary',
+      'int',
+      [DatabasePtr, 'uint64', 'const uint8_t*', 'size_t']
+    ),
+    lattice_set_community_summary_txn: tryOptionalFunc(
+      lib,
+      'lattice_set_community_summary_txn',
+      'int',
+      [TxnPtr, 'uint64', 'const uint8_t*', 'size_t']
+    ),
+    lattice_database_snapshot_manifest: tryOptionalFunc(
+      lib,
+      'lattice_database_snapshot_manifest',
+      'int',
+      [
+        DatabasePtr,
+        koffi.out(koffi.pointer('void*')),
+        koffi.out(koffi.pointer('size_t')),
+      ]
+    ),
+    lattice_database_snapshot_diff: tryOptionalFunc(
+      lib,
+      'lattice_database_snapshot_diff',
+      'int',
+      [
+        DatabasePtr,
+        'const uint8_t*',
+        'size_t',
+        koffi.out(koffi.pointer('void*')),
+        koffi.out(koffi.pointer('size_t')),
+      ]
+    ),
+    lattice_snapshot_manifest_bytes: tryOptionalFunc(
+      lib,
+      'lattice_snapshot_manifest_bytes',
+      'int',
+      [
+        'const uint8_t*',
+        'size_t',
+        koffi.out(koffi.pointer('void*')),
+        koffi.out(koffi.pointer('size_t')),
+      ]
+    ),
+    lattice_snapshot_diff_bytes: tryOptionalFunc(
+      lib,
+      'lattice_snapshot_diff_bytes',
+      'int',
+      [
+        'const uint8_t*',
+        'size_t',
+        'const uint8_t*',
+        'size_t',
+        koffi.out(koffi.pointer('void*')),
+        koffi.out(koffi.pointer('size_t')),
+      ]
+    ),
+    lattice_snapshot_apply_bytes: tryOptionalFunc(
+      lib,
+      'lattice_snapshot_apply_bytes',
+      'int',
+      [
+        'const uint8_t*',
+        'size_t',
+        'const uint8_t*',
+        'size_t',
+        koffi.out(koffi.pointer('void*')),
+        koffi.out(koffi.pointer('size_t')),
+      ]
+    ),
+    lattice_snapshot_inspect_delta: tryOptionalFunc(
+      lib,
+      'lattice_snapshot_inspect_delta',
+      'int',
+      ['const uint8_t*', 'size_t', koffi.out(SnapshotDeltaInfoPtr)]
+    ),
     lattice_context_result_node_count: tryOptionalFunc(
       lib,
       'lattice_context_result_node_count',

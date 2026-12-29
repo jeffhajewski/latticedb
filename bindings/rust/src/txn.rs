@@ -1218,6 +1218,26 @@ impl<'db> Transaction<'db> {
         })
     }
 
+    /// Attach a custom (e.g. LLM-generated) thematic summary to a `:Community` node inside
+    /// this read-write transaction, clearing `dirty = false` and stamping `summarized_at`.
+    pub fn set_community_summary(&self, community_node_id: NodeId, summary: &str) -> Result<()> {
+        self.ensure_writable()?;
+        let summary_ptr = if summary.is_empty() {
+            c"".as_ptr()
+        } else {
+            summary.as_ptr() as *const c_char
+        };
+        let rc = unsafe {
+            ffi::lattice_set_community_summary_txn(
+                self.raw,
+                community_node_id,
+                summary_ptr,
+                summary.len(),
+            )
+        };
+        check(rc)
+    }
+
     /// Execute a Cypher query inside this transaction's snapshot using the
     /// prepare / bind / execute C API (`lattice_query_prepare`, `lattice_query_bind`,
     /// `lattice_query_bind_vector`, `lattice_query_execute`, `lattice_result_*`).

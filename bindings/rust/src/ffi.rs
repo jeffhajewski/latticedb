@@ -502,6 +502,49 @@ pub struct lattice_index_stats {
     pub duration_ns: u64,
 }
 
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct lattice_hierarchy_options {
+    pub struct_size: usize,
+    pub levels: u8,
+    pub base_resolution: f64,
+    pub resolution_scale: f64,
+    pub label: *const c_char,
+    pub relationship_type: *const c_char,
+    pub summary_max_entities: u32,
+    pub disable_incremental: bool,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct lattice_hierarchy_stats {
+    pub levels_built: u32,
+    pub communities_created: u32,
+    pub communities_updated: u32,
+    pub communities_unchanged: u32,
+    pub communities_removed: u32,
+    pub modularity: f64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct lattice_snapshot_delta_info {
+    pub is_encrypted: bool,
+    pub is_bootstrap: bool,
+    pub header_size: u32,
+    pub block_size: u32,
+    pub base_blocks: u32,
+    pub target_blocks: u32,
+    pub changed_blocks: u32,
+    pub unchanged_blocks: u32,
+    pub db_id: [u8; 16],
+    pub delta_bytes: u64,
+    pub target_file_bytes: u64,
+    pub expected_target_crc32c: u32,
+    pub delta_crc32c: u32,
+    pub savings_ratio: f64,
+}
+
 extern "C" {
     // Database lifecycle, checkpoint, backup, branching, serialization
     pub fn lattice_open_v5(
@@ -1017,6 +1060,66 @@ extern "C" {
         dir_path: *const c_char,
         options: *const lattice_index_options,
         stats_out: *mut lattice_index_stats,
+    ) -> lattice_error;
+
+    // Hierarchical Leiden community materialization (Global GraphRAG)
+    pub fn lattice_refresh_hierarchy(
+        db: *mut lattice_database,
+        options: *const lattice_hierarchy_options,
+        stats_out: *mut lattice_hierarchy_stats,
+    ) -> lattice_error;
+    pub fn lattice_set_community_summary(
+        db: *mut lattice_database,
+        community_node_id: lattice_node_id,
+        summary: *const c_char,
+        summary_len: usize,
+    ) -> lattice_error;
+    pub fn lattice_set_community_summary_txn(
+        txn: *mut lattice_txn,
+        community_node_id: lattice_node_id,
+        summary: *const c_char,
+        summary_len: usize,
+    ) -> lattice_error;
+
+    // Incremental encrypted (LENC) & plaintext (.ltdb) snapshot deltas
+    pub fn lattice_database_snapshot_manifest(
+        db: *mut lattice_database,
+        manifest_out: *mut *mut u8,
+        manifest_len_out: *mut usize,
+    ) -> lattice_error;
+    pub fn lattice_database_snapshot_diff(
+        db: *mut lattice_database,
+        base_manifest: *const u8,
+        base_manifest_len: usize,
+        delta_out: *mut *mut u8,
+        delta_len_out: *mut usize,
+    ) -> lattice_error;
+    pub fn lattice_snapshot_manifest_bytes(
+        db_bytes: *const u8,
+        db_len: usize,
+        manifest_out: *mut *mut u8,
+        manifest_len_out: *mut usize,
+    ) -> lattice_error;
+    pub fn lattice_snapshot_diff_bytes(
+        base_manifest: *const u8,
+        base_manifest_len: usize,
+        target_bytes: *const u8,
+        target_len: usize,
+        delta_out: *mut *mut u8,
+        delta_len_out: *mut usize,
+    ) -> lattice_error;
+    pub fn lattice_snapshot_apply_bytes(
+        base_bytes: *const u8,
+        base_len: usize,
+        delta_bytes: *const u8,
+        delta_len: usize,
+        target_out: *mut *mut u8,
+        target_len_out: *mut usize,
+    ) -> lattice_error;
+    pub fn lattice_snapshot_inspect_delta(
+        delta_bytes: *const u8,
+        delta_len: usize,
+        info_out: *mut lattice_snapshot_delta_info,
     ) -> lattice_error;
 
     // Embeddings & Reranking

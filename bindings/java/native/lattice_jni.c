@@ -4354,6 +4354,323 @@ Java_io_latticedb_Native_indexDirectory(
 }
 
 /* ------------------------------------------------------------------ */
+/* Hierarchical Leiden Communities & Snapshot Deltas (LSM1 / LSD1)     */
+/* ------------------------------------------------------------------ */
+
+static jbyteArray owned_bytes_to_jbytearray(JNIEnv *env, uint8_t *bytes, size_t len) {
+    if (len > INT32_MAX) {
+        if (bytes != NULL) lattice_free_bytes(bytes, len);
+        throw_lattice(env, LATTICE_ERROR_VALUE_TOO_LARGE);
+        return NULL;
+    }
+    jbyteArray out = (*env)->NewByteArray(env, (jsize)len);
+    if (out == NULL) {
+        if (bytes != NULL) lattice_free_bytes(bytes, len);
+        return NULL;
+    }
+    if (len > 0 && bytes != NULL) {
+        (*env)->SetByteArrayRegion(env, out, 0, (jsize)len, (const jbyte *)bytes);
+    }
+    if (bytes != NULL) {
+        lattice_free_bytes(bytes, len);
+    }
+    return out;
+}
+
+static int copy_jbytearray_optional(JNIEnv *env, jbyteArray arr, uint8_t **buf_out, size_t *len_out) {
+    *buf_out = NULL;
+    *len_out = 0;
+    if (arr == NULL) {
+        return 1;
+    }
+    jsize len = (*env)->GetArrayLength(env, arr);
+    if (len <= 0) {
+        return 1;
+    }
+    uint8_t *buf = (uint8_t *)malloc((size_t)len);
+    if (buf == NULL) {
+        throw_lattice(env, LATTICE_ERROR_OUT_OF_MEMORY);
+        return 0;
+    }
+    (*env)->GetByteArrayRegion(env, arr, 0, len, (jbyte *)buf);
+    if ((*env)->ExceptionCheck(env)) {
+        free(buf);
+        return 0;
+    }
+    *buf_out = buf;
+    *len_out = (size_t)len;
+    return 1;
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_io_latticedb_Native_refreshHierarchy(
+        JNIEnv *env, jclass cls, jlong db_handle,
+        jboolean has_options, jint levels,
+        jdouble base_resolution, jdouble resolution_scale,
+        jstring label, jstring relationship_type,
+        jint summary_max_entities, jboolean disable_incremental) {
+    init_cache(env); (void)cls;
+    char *lbl_c = NULL;
+    char *rel_c = NULL;
+    lattice_hierarchy_options opts;
+    const lattice_hierarchy_options *opts_ptr = NULL;
+
+    if (has_options == JNI_TRUE) {
+        if (levels < 0 || levels > 255 || summary_max_entities < 0) {
+            throw_lattice(env, LATTICE_ERROR_INVALID_ARG);
+            return NULL;
+        }
+        size_t dummy = 0;
+        lbl_c = label ? jstring_to_utf8(env, label, &dummy) : NULL;
+        if ((*env)->ExceptionCheck(env)) { free(lbl_c); return NULL; }
+        rel_c = relationship_type ? jstring_to_utf8(env, relationship_type, &dummy) : NULL;
+        if ((*env)->ExceptionCheck(env)) { free(lbl_c); free(rel_c); return NULL; }
+
+        memset(&opts, 0, sizeof(opts));
+        opts.struct_size = sizeof(lattice_hierarchy_options);
+        opts.levels = (uint8_t)levels;
+        opts.base_resolution = (double)base_resolution;
+        opts.resolution_scale = (double)resolution_scale;
+        opts.label = lbl_c;
+        opts.relationship_type = rel_c;
+        opts.summary_max_entities = (uint32_t)summary_max_entities;
+        opts.disable_incremental = disable_incremental == JNI_TRUE;
+        opts_ptr = &opts;
+    }
+
+    lattice_hierarchy_stats stats;
+    memset(&stats, 0, sizeof(stats));
+    lattice_error rc = lattice_refresh_hierarchy(
+        (lattice_database *)(uintptr_t)db_handle, opts_ptr, &stats);
+    free(lbl_c);
+    free(rel_c);
+    if (!check(env, rc)) return NULL;
+
+    jlong counts[5] = {
+        (jlong)stats.levels_built,
+        (jlong)stats.communities_created,
+        (jlong)stats.communities_updated,
+        (jlong)stats.communities_unchanged,
+        (jlong)stats.communities_removed
+    };
+    jlongArray j_counts = (*env)->NewLongArray(env, 5);
+    if (j_counts == NULL) return NULL;
+    (*env)->SetLongArrayRegion(env, j_counts, 0, 5, counts);
+
+    jobject j_mod = (*env)->NewObject(env, CLS_DOUBLE, MID_DOUBLE_INIT, (jdouble)stats.modularity);
+    if (j_mod == NULL) return NULL;
+
+    jobjectArray out = (*env)->NewObjectArray(env, 2, CLS_OBJECT, NULL);
+    if (out != NULL) {
+        (*env)->SetObjectArrayElement(env, out, 0, j_counts);
+        (*env)->SetObjectArrayElement(env, out, 1, j_mod);
+    }
+    return out;
+}
+
+JNIEXPORT void JNICALL
+Java_io_latticedb_Native_setCommunitySummary(
+        JNIEnv *env, jclass cls, jlong db_handle,
+        jlong community_node_id, jstring summary) {
+    init_cache(env); (void)cls;
+    if (summary == NULL) {
+        throw_lattice(env, LATTICE_ERROR_INVALID_ARG);
+        return;
+    }
+    size_t sum_len = 0;
+    char *sum_c = jstring_to_utf8(env, summary, &sum_len);
+    if ((*env)->ExceptionCheck(env)) { free(sum_c); return; }
+
+    lattice_error rc = lattice_set_community_summary(
+        (lattice_database *)(uintptr_t)db_handle,
+        (lattice_node_id)community_node_id,
+        sum_c ? sum_c : "",
+        sum_len);
+    free(sum_c);
+    check(env, rc);
+}
+
+JNIEXPORT void JNICALL
+Java_io_latticedb_Native_setCommunitySummaryTxn(
+        JNIEnv *env, jclass cls, jlong txn_handle,
+        jlong community_node_id, jstring summary) {
+    init_cache(env); (void)cls;
+    if (summary == NULL) {
+        throw_lattice(env, LATTICE_ERROR_INVALID_ARG);
+        return;
+    }
+    size_t sum_len = 0;
+    char *sum_c = jstring_to_utf8(env, summary, &sum_len);
+    if ((*env)->ExceptionCheck(env)) { free(sum_c); return; }
+
+    lattice_error rc = lattice_set_community_summary_txn(
+        (lattice_txn *)(uintptr_t)txn_handle,
+        (lattice_node_id)community_node_id,
+        sum_c ? sum_c : "",
+        sum_len);
+    free(sum_c);
+    check(env, rc);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_latticedb_Native_databaseSnapshotManifest(JNIEnv *env, jclass cls, jlong db_handle) {
+    init_cache(env); (void)cls;
+    uint8_t *bytes = NULL;
+    size_t len = 0;
+    lattice_error rc = lattice_database_snapshot_manifest(
+        (lattice_database *)(uintptr_t)db_handle, &bytes, &len);
+    if (!check(env, rc)) return NULL;
+    return owned_bytes_to_jbytearray(env, bytes, len);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_latticedb_Native_databaseSnapshotDiff(
+        JNIEnv *env, jclass cls, jlong db_handle, jbyteArray base_manifest) {
+    init_cache(env); (void)cls;
+    uint8_t *base_c = NULL;
+    size_t base_len = 0;
+    if (!copy_jbytearray_optional(env, base_manifest, &base_c, &base_len)) {
+        return NULL;
+    }
+    uint8_t *delta_c = NULL;
+    size_t delta_len = 0;
+    lattice_error rc = lattice_database_snapshot_diff(
+        (lattice_database *)(uintptr_t)db_handle,
+        base_c,
+        base_len,
+        &delta_c,
+        &delta_len);
+    free(base_c);
+    if (!check(env, rc)) return NULL;
+    return owned_bytes_to_jbytearray(env, delta_c, delta_len);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_latticedb_Native_snapshotManifestBytes(JNIEnv *env, jclass cls, jbyteArray db_bytes) {
+    init_cache(env); (void)cls;
+    uint8_t *db_c = NULL;
+    size_t db_len = 0;
+    if (!copy_jbytearray_optional(env, db_bytes, &db_c, &db_len)) {
+        return NULL;
+    }
+    uint8_t *manifest_c = NULL;
+    size_t manifest_len = 0;
+    lattice_error rc = lattice_snapshot_manifest_bytes(
+        db_c, db_len, &manifest_c, &manifest_len);
+    free(db_c);
+    if (!check(env, rc)) return NULL;
+    return owned_bytes_to_jbytearray(env, manifest_c, manifest_len);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_latticedb_Native_snapshotDiffBytes(
+        JNIEnv *env, jclass cls, jbyteArray target_bytes, jbyteArray base_manifest) {
+    init_cache(env); (void)cls;
+    uint8_t *target_c = NULL;
+    size_t target_len = 0;
+    if (!copy_jbytearray_optional(env, target_bytes, &target_c, &target_len)) {
+        return NULL;
+    }
+    uint8_t *base_c = NULL;
+    size_t base_len = 0;
+    if (!copy_jbytearray_optional(env, base_manifest, &base_c, &base_len)) {
+        free(target_c);
+        return NULL;
+    }
+    uint8_t *delta_c = NULL;
+    size_t delta_len = 0;
+    lattice_error rc = lattice_snapshot_diff_bytes(
+        base_c,
+        base_len,
+        target_c,
+        target_len,
+        &delta_c,
+        &delta_len);
+    free(base_c);
+    free(target_c);
+    if (!check(env, rc)) return NULL;
+    return owned_bytes_to_jbytearray(env, delta_c, delta_len);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_latticedb_Native_snapshotApplyBytes(
+        JNIEnv *env, jclass cls, jbyteArray base_bytes, jbyteArray delta_bytes) {
+    init_cache(env); (void)cls;
+    uint8_t *base_c = NULL;
+    size_t base_len = 0;
+    if (!copy_jbytearray_optional(env, base_bytes, &base_c, &base_len)) {
+        return NULL;
+    }
+    uint8_t *delta_c = NULL;
+    size_t delta_len = 0;
+    if (!copy_jbytearray_optional(env, delta_bytes, &delta_c, &delta_len)) {
+        free(base_c);
+        return NULL;
+    }
+    uint8_t *target_c = NULL;
+    size_t target_len = 0;
+    lattice_error rc = lattice_snapshot_apply_bytes(
+        base_c,
+        base_len,
+        delta_c,
+        delta_len,
+        &target_c,
+        &target_len);
+    free(base_c);
+    free(delta_c);
+    if (!check(env, rc)) return NULL;
+    return owned_bytes_to_jbytearray(env, target_c, target_len);
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_io_latticedb_Native_snapshotInspectDelta(JNIEnv *env, jclass cls, jbyteArray delta_bytes) {
+    init_cache(env); (void)cls;
+    uint8_t *delta_c = NULL;
+    size_t delta_len = 0;
+    if (!copy_jbytearray_optional(env, delta_bytes, &delta_c, &delta_len)) {
+        return NULL;
+    }
+    lattice_snapshot_delta_info info;
+    memset(&info, 0, sizeof(info));
+    lattice_error rc = lattice_snapshot_inspect_delta(delta_c, delta_len, &info);
+    free(delta_c);
+    if (!check(env, rc)) return NULL;
+
+    jlong fields[12] = {
+        info.is_encrypted ? 1 : 0,
+        info.is_bootstrap ? 1 : 0,
+        (jlong)info.header_size,
+        (jlong)info.block_size,
+        (jlong)info.base_blocks,
+        (jlong)info.target_blocks,
+        (jlong)info.changed_blocks,
+        (jlong)info.unchanged_blocks,
+        (jlong)info.delta_bytes,
+        (jlong)info.target_file_bytes,
+        (jlong)(uint64_t)info.expected_target_crc32c,
+        (jlong)(uint64_t)info.delta_crc32c
+    };
+    jlongArray j_fields = (*env)->NewLongArray(env, 12);
+    if (j_fields == NULL) return NULL;
+    (*env)->SetLongArrayRegion(env, j_fields, 0, 12, fields);
+
+    jbyteArray j_dbid = (*env)->NewByteArray(env, 16);
+    if (j_dbid == NULL) return NULL;
+    (*env)->SetByteArrayRegion(env, j_dbid, 0, 16, (const jbyte *)info.db_id);
+
+    jobject j_savings = (*env)->NewObject(env, CLS_DOUBLE, MID_DOUBLE_INIT, (jdouble)info.savings_ratio);
+    if (j_savings == NULL) return NULL;
+
+    jobjectArray out = (*env)->NewObjectArray(env, 3, CLS_OBJECT, NULL);
+    if (out != NULL) {
+        (*env)->SetObjectArrayElement(env, out, 0, j_fields);
+        (*env)->SetObjectArrayElement(env, out, 1, j_dbid);
+        (*env)->SetObjectArrayElement(env, out, 2, j_savings);
+    }
+    return out;
+}
+
+/* ------------------------------------------------------------------ */
 /* Embedded CLI Runner                                                 */
 /* ------------------------------------------------------------------ */
 

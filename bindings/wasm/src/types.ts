@@ -329,6 +329,60 @@ export interface ContextResult {
 }
 
 /**
+ * Options for multi-level Leiden community hierarchy materialization (`db.refreshHierarchy()`).
+ */
+export interface HierarchyOptions {
+  /** Number of hierarchy levels to build (`1..4`, default: `2`). */
+  levels?: number;
+  /** Base Leiden resolution at level 0 (`0` = engine default `1.0`). */
+  baseResolution?: number;
+  /** Resolution scaling factor per macro level (`0` = engine default `0.35`). */
+  resolutionScale?: number;
+  /** Restrict clustering to a single node label (default: all non-`Community` labels). */
+  label?: string;
+  /** Restrict clustering to a single relationship type (default: all relationship types). */
+  relationshipType?: string;
+  /** Maximum top entities included in auto-generated extractive summaries (`0` = default `8`). */
+  summaryMaxEntities?: number;
+  /** Skip unchanged communities via `__lattice_changes` (default: `true`). */
+  incremental?: boolean;
+  /** Force a full non-incremental rebuild when `true` (overrides `incremental`). */
+  disableIncremental?: boolean;
+}
+
+/**
+ * Execution summary returned by `db.refreshHierarchy()`.
+ */
+export interface HierarchyStats {
+  levelsBuilt: number;
+  communitiesCreated: number;
+  communitiesUpdated: number;
+  communitiesUnchanged: number;
+  communitiesRemoved: number;
+  modularity: number;
+}
+
+/**
+ * Metadata and integrity checksums decoded from an `LSD1` binary snapshot delta.
+ */
+export interface SnapshotDeltaInfo {
+  isEncrypted: boolean;
+  isBootstrap: boolean;
+  headerSize: number;
+  blockSize: number;
+  baseBlocks: number;
+  targetBlocks: number;
+  changedBlocks: number;
+  unchangedBlocks: number;
+  dbId: Uint8Array;
+  deltaBytes: bigint;
+  targetFileBytes: bigint;
+  expectedTargetCrc32c: number;
+  deltaCrc32c: number;
+  savingsRatio: number;
+}
+
+/**
  * Summary of mutations applied by `db.mergeFork(fork)`.
  */
 export interface MergeStats {

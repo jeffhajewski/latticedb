@@ -792,6 +792,15 @@ func (tx *Tx) RetrieveContext(opts ContextOptions) (ContextResult, error) {
 	return convertContextResult(rawRes), nil
 }
 
+// SetCommunitySummary attaches a custom thematic summary to a :Community node
+// inside this write transaction, clearing dirty=false and stamping summarized_at.
+func (tx *Tx) SetCommunitySummary(communityNodeID NodeID, summary string) error {
+	if err := tx.ensureWritable(); err != nil {
+		return err
+	}
+	return wrapError(tx.raw.SetCommunitySummary(uint64(communityNodeID), summary))
+}
+
 func (tx *Tx) ensureWritable() error {
 	if err := tx.ensureActive(); err != nil {
 		return err

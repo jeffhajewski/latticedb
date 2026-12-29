@@ -9,8 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use latticedb::{
     embedding, params, run_cli, version, ContextOptions, Database, EdgeSpec, EntityMatchKind,
-    ErrorCode, ForgetClosureOptions, ForgetMode, FtsHit, IndexOptions, LatticeError, NodeSpec,
-    OpenOptions, QueryStage, ResolveOptions, TemporalEdgeOptions, Value, VectorHit, VectorMetric,
+    ErrorCode, ForgetClosureOptions, ForgetMode, FtsHit, HierarchyOptions, IndexOptions,
+    LatticeError, NodeSpec, OpenOptions, QueryStage, ResolveOptions, TemporalEdgeOptions, Value,
+    VectorHit, VectorMetric,
 };
 
 fn unique_temp_dir(prefix: &str) -> PathBuf {
@@ -1154,4 +1155,345 @@ fn prefiltered_search_context_v4_and_csr_graph_analytics() {
     assert_eq!(comm_by_name["B0"], comm_by_name["B2"]);
     assert_eq!(comm_by_name["B0"], comm_by_name["B3"]);
     assert_ne!(comm_by_name["A0"], comm_by_name["B0"]);
+}
+
+#[test]
+fn community_hierarchy_summaries_and_global_graphrag_context() {
+    let db = Database::in_memory().unwrap();
+    db.create_node_fts_index("Service", "description").unwrap();
+
+    let auth_anchor = db
+        .write(|tx| {
+            let ids = tx.batch_insert_nodes(&[
+                NodeSpec::with_label("Service")
+                    .prop("name", "AuthGateway")
+                    .prop("description", "OAuth2 login gateway and JWT token ingress"),
+                NodeSpec::with_label("Service")
+                    .prop("name", "JwtSigner")
+                    .prop("description", "Ed25519 JWT signing and key rotation"),
+                NodeSpec::with_label("Service")
+                    .prop("name", "PasskeyMfa")
+                    .prop("description", "WebAuthn hardware passkey MFA verification"),
+                NodeSpec::with_label("Service")
+                    .prop("name", "SessionVault")
+                    .prop("description", "Revocable session state cache"),
+                NodeSpec::with_label("Service")
+                    .prop("name", "LedgerCore")
+                    .prop("description", "Double-entry ledger journal postings"),
+                NodeSpec::with_label("Service")
+                    .prop("name", "PaymentCapture")
+                    .prop("description", "PCI card authorization and capture"),
+                NodeSpec::with_label("Service")
+                    .prop("name", "TaxCalculator")
+                    .prop(
+                        "description",
+                        "Jurisdictional VAT and sales tax calculation",
+                    ),
+                NodeSpec::with_label("Service")
+                    .prop("name", "PayoutEngine")
+                    .prop("description", "Automated merchant settlement payouts"),
+            ])?;
+            let mut edges = Vec::new();
+            for i in 0..4 {
+                for j in (i + 1)..4 {
+                    edges.push(EdgeSpec::new(ids[i], ids[j], "CALLS"));
+                    edges.push(EdgeSpec::new(ids[j], ids[i], "CALLS"));
+                }
+            }
+            for i in 4..8 {
+                for j in (i + 1)..8 {
+                    edges.push(EdgeSpec::new(ids[i], ids[j], "CALLS"));
+                    edges.push(EdgeSpec::new(ids[j], ids[i], "CALLS"));
+                }
+            }
+            edges.push(EdgeSpec::new(ids[0], ids[4], "CALLS"));
+            tx.batch_insert_edges(&edges)?;
+            Ok(ids[0])
+        })
+        .unwrap();
+
+    let hopts = HierarchyOptions::new()
+        .levels(2)
+        .base_resolution(1.0)
+        .resolution_scale(0.35)
+        .label("Service")
+        .relationship_type("CALLS");
+    let stats1 = db.refresh_hierarchy(&hopts).unwrap();
+    assert!(stats1.levels_built >= 1);
+    assert!(stats1.communities_created >= 2);
+    assert_eq!(stats1.communities_updated, 0);
+    assert_eq!(stats1.communities_unchanged, 0);
+    assert!(stats1.modularity > 0.2);
+
+    let comms = db
+        .query(
+            "MATCH (c:Community)
+             RETURN id(c) AS cid, c.extractive_summary AS extractive, c.dirty AS dirty
+             ORDER BY c.level DESC, cid ASC",
+            (),
+        )
+        .unwrap();
+    assert_eq!(comms.rows.len(), stats1.communities_created as usize);
+
+    let mut ledger_cid: Option<u64> = None;
+    let mut other_cids: Vec<u64> = Vec::new();
+    for row in &comms.rows {
+        assert_eq!(row["dirty"].as_bool(), Some(true));
+        let cid = row["cid"].as_int().unwrap() as u64;
+        let ext = row["extractive"].as_str().unwrap();
+        if ledger_cid.is_none() && ext.contains("LedgerCore") {
+            ledger_cid = Some(cid);
+        } else {
+            other_cids.push(cid);
+        }
+    }
+    let ledger_cid = ledger_cid.expect("expected a Community covering LedgerCore");
+
+    // Set custom summary on Database directly AND via Transaction::set_community_summary
+    db.set_community_summary(
+        ledger_cid,
+        "Treasury & Settlement Subsystem: double-entry ledger accounting, PCI payment capture, tax compliance, and merchant payout orchestration.",
+    )
+    .unwrap();
+
+    db.write(|tx| {
+        for cid in &other_cids {
+            tx.set_community_summary(*cid, &format!("Curated architecture summary for {cid}"))?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    // Read-only transaction must reject set_community_summary with ErrorCode::ReadOnly
+    db.read(|tx| {
+        let err = tx
+            .set_community_summary(ledger_cid, "illegal write")
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ReadOnly);
+        Ok(())
+    })
+    .unwrap();
+
+    // Zero-mutation refresh reports all communities unchanged and preserves custom summaries
+    let stats2 = db.refresh_hierarchy(&hopts).unwrap();
+    assert_eq!(stats2.communities_unchanged, stats1.communities_created);
+    assert_eq!(stats2.communities_created, 0);
+    assert_eq!(stats2.communities_updated, 0);
+
+    // Mutate only the Auth cluster; incremental refresh keeps unrelated Ledger summary clean
+    db.write(|tx| {
+        let nid = tx.create_node(Some("Service"))?;
+        tx.set_property(nid, "name", "DeviceAttestor")?;
+        tx.set_property(nid, "description", "Hardware TPM attestation verifier")?;
+        tx.create_edge(nid, auth_anchor, "CALLS")?;
+        Ok(())
+    })
+    .unwrap();
+
+    let stats3 = db.refresh_hierarchy(&hopts).unwrap();
+    assert!(stats3.communities_updated >= 1);
+    assert!(stats3.communities_unchanged >= 1);
+
+    // Global GraphRAG retrieve_context blends Global :Community themes with Local PPR entities
+    let ctx = db
+        .retrieve_context(
+            &ContextOptions::new("Treasury & Settlement Subsystem merchant payout orchestration")
+                .max_nodes(6)
+                .max_tokens(1200),
+        )
+        .unwrap();
+    assert!(
+        ctx.text.contains("=== Global Community Themes ==="),
+        "expected Global Community Themes header in:\n{}",
+        ctx.text
+    );
+    assert!(ctx.text.contains("Treasury & Settlement Subsystem"));
+    assert!(!ctx.nodes.is_empty());
+}
+
+#[test]
+fn snapshot_manifest_diff_inspect_and_apply_plaintext_and_encrypted() {
+    // 1. Plaintext database snapshot manifest, bootstrap & incremental delta, inspect, and apply
+    let db = Database::in_memory().unwrap();
+    db.write(|tx| {
+        let specs: Vec<NodeSpec> = (0..64)
+            .map(|i| {
+                NodeSpec::with_label("Item")
+                    .prop("idx", i as i64)
+                    .prop("payload", format!("item-{i}-{}", "p".repeat(160)))
+            })
+            .collect();
+        tx.batch_insert_nodes(&specs)?;
+        Ok(())
+    })
+    .unwrap();
+
+    let v1_bytes = db.serialize().unwrap();
+    let v1_manifest = db.snapshot_manifest().unwrap();
+    assert_eq!(
+        Database::snapshot_manifest_bytes(&v1_bytes).unwrap(),
+        v1_manifest
+    );
+
+    // Bootstrap delta (base_manifest = None) reconstructs v1_bytes from None
+    let boot_delta = db.snapshot_diff(None).unwrap();
+    let boot_info = Database::snapshot_inspect_delta(&boot_delta).unwrap();
+    assert!(!boot_info.is_encrypted);
+    assert!(boot_info.is_bootstrap);
+    assert_eq!(boot_info.block_size, 4096);
+    assert_eq!(boot_info.base_blocks, 0);
+    assert!(boot_info.target_blocks >= 4);
+    assert_eq!(boot_info.changed_blocks, boot_info.target_blocks);
+    assert_eq!(boot_info.delta_bytes, boot_delta.len() as u64);
+    assert_eq!(boot_info.target_file_bytes, v1_bytes.len() as u64);
+    assert_eq!(
+        Database::snapshot_apply_bytes(None, &boot_delta).unwrap(),
+        v1_bytes
+    );
+
+    // Small v2 mutation modifies only a fraction of 4 KB blocks
+    db.query(
+        "MATCH (i:Item {idx: 5}) SET i.payload = 'updated-v2-item-5', i.rev = 2",
+        (),
+    )
+    .unwrap();
+    db.query(
+        "CREATE (:Item {idx: 64, payload: 'appended-v2-item-64', rev: 2})",
+        (),
+    )
+    .unwrap();
+
+    let v2_bytes = db.serialize().unwrap();
+    let inc_delta = db.snapshot_diff(Some(&v1_manifest)).unwrap();
+    assert_eq!(
+        Database::snapshot_diff_bytes(Some(&v1_manifest), &v2_bytes).unwrap(),
+        inc_delta
+    );
+
+    let info = Database::snapshot_inspect_delta(&inc_delta).unwrap();
+    assert!(!info.is_encrypted);
+    assert!(!info.is_bootstrap);
+    assert_eq!(info.block_size, 4096);
+    assert!(info.changed_blocks > 0);
+    assert!(info.changed_blocks < info.target_blocks);
+    assert!(info.unchanged_blocks > 0);
+    assert_eq!(
+        info.changed_blocks + info.unchanged_blocks,
+        info.target_blocks
+    );
+    assert_eq!(info.target_file_bytes, v2_bytes.len() as u64);
+    assert!(info.savings_ratio > 0.0);
+
+    let patched_v2 = Database::snapshot_apply_bytes(Some(&v1_bytes), &inc_delta).unwrap();
+    assert_eq!(patched_v2, v2_bytes);
+
+    let restored = Database::deserialize(&patched_v2, OpenOptions::default()).unwrap();
+    let cnt = restored
+        .query("MATCH (i:Item) RETURN count(i) AS total", ())
+        .unwrap();
+    assert_eq!(cnt.rows[0]["total"].as_int(), Some(65));
+    let row5 = restored
+        .query(
+            "MATCH (i:Item {idx: 5}) RETURN i.payload AS p, i.rev AS r",
+            (),
+        )
+        .unwrap();
+    assert_eq!(row5.rows[0]["p"].as_str(), Some("updated-v2-item-5"));
+    assert_eq!(row5.rows[0]["r"].as_int(), Some(2));
+
+    // 2. Zero-knowledge encrypted (`LENC`) database snapshot manifest, diff, inspect, and apply
+    let dir = unique_temp_dir("encrypted_snapshot_delta");
+    let enc_path = dir.join("vault.ltdb");
+    let replica_path = dir.join("replica.ltdb");
+    let secret_key = b"zero-knowledge-vault-secret-key!";
+
+    let enc_db = Database::open(
+        &enc_path,
+        OpenOptions::create().encryption_key(secret_key.to_vec()),
+    )
+    .unwrap();
+
+    enc_db
+        .write(|tx| {
+            let specs: Vec<NodeSpec> = (0..64)
+                .map(|i| {
+                    NodeSpec::with_label("Secret").prop("slot", i as i64).prop(
+                        "ciphertext_note",
+                        format!("classified-{i}-{}", "z".repeat(160)),
+                    )
+                })
+                .collect();
+            tx.batch_insert_nodes(&specs)?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Quiesce & export LSM1 manifest on the live encrypted database, then read raw LENC ciphertext
+    let enc_v1_manifest = enc_db.snapshot_manifest().unwrap();
+    let enc_v1_raw = fs::read(&enc_path).unwrap();
+    assert_eq!(&enc_v1_raw[0..4], b"LENC");
+    // Zero-knowledge manifest computation from raw LENC bytes requires NO encryption key
+    assert_eq!(
+        Database::snapshot_manifest_bytes(&enc_v1_raw).unwrap(),
+        enc_v1_manifest
+    );
+
+    // Mutate one node in the encrypted vault and export incremental zero-knowledge LSD1 delta
+    enc_db
+        .query(
+            "MATCH (s:Secret {slot: 11}) SET s.ciphertext_note = 'rotated-secret-v2'",
+            (),
+        )
+        .unwrap();
+    enc_db
+        .query(
+            "CREATE (:Secret {slot: 64, ciphertext_note: 'added-secret-v2'})",
+            (),
+        )
+        .unwrap();
+
+    let enc_delta = enc_db.snapshot_diff(Some(&enc_v1_manifest)).unwrap();
+    let enc_info = Database::snapshot_inspect_delta(&enc_delta).unwrap();
+    assert!(enc_info.is_encrypted);
+    assert!(!enc_info.is_bootstrap);
+    assert!(enc_info.changed_blocks > 0);
+    assert!(enc_info.changed_blocks < enc_info.target_blocks);
+    assert!(enc_info.unchanged_blocks > 0);
+    assert!(enc_info.savings_ratio > 0.0);
+
+    // Untrusted sync server applies LSD1 delta onto v1 LENC ciphertext WITHOUT the encryption key
+    let enc_v2_patched = Database::snapshot_apply_bytes(Some(&enc_v1_raw), &enc_delta).unwrap();
+    assert_eq!(&enc_v2_patched[0..4], b"LENC");
+    fs::write(&replica_path, &enc_v2_patched).unwrap();
+
+    enc_db.close().unwrap();
+
+    // Wrong key cannot open the patched replica
+    assert!(Database::open(
+        &replica_path,
+        OpenOptions::default().encryption_key(b"wrong-key-must-fail".to_vec()),
+    )
+    .is_err());
+
+    // Authorized client opens patched LENC replica with secret_key and verifies v1 + v2 records
+    let replica_db = Database::open(
+        &replica_path,
+        OpenOptions::default().encryption_key(secret_key.to_vec()),
+    )
+    .unwrap();
+    let total_secrets = replica_db
+        .query("MATCH (s:Secret) RETURN count(s) AS cnt", ())
+        .unwrap();
+    assert_eq!(total_secrets.rows[0]["cnt"].as_int(), Some(65));
+
+    let slot11 = replica_db
+        .query(
+            "MATCH (s:Secret {slot: 11}) RETURN s.ciphertext_note AS note",
+            (),
+        )
+        .unwrap();
+    assert_eq!(slot11.rows[0]["note"].as_str(), Some("rotated-secret-v2"));
+    replica_db.close().unwrap();
+
+    let _ = fs::remove_dir_all(&dir);
 }

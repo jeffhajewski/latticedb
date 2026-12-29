@@ -33,6 +33,8 @@ import type {
   ForgetClosureOptions,
   ForgetClosureStats,
   GraphDiff,
+  HierarchyOptions,
+  HierarchyStats,
   IndexOptions,
   IndexStats,
   MergeStats,
@@ -42,6 +44,7 @@ import type {
   PropertyValue,
   ResolveEntityOptions,
   ResolveEntityResult,
+  SnapshotDeltaInfo,
   StreamRecord,
   TemporalEdgeResult,
   UpsertNodeResult,
@@ -4003,6 +4006,288 @@ export class LatticeFFI {
       linksCreated: Number(rawOut.links_created ?? 0),
       embeddingsComputed: Number(rawOut.embeddings_computed ?? 0),
       durationNs: Number(rawOut.duration_ns ?? 0),
+    };
+  }
+
+  private takeOwnedBytes(bytesOut: unknown[], lenOut: number[]): Uint8Array {
+    const ptr = bytesOut[0];
+    const len = lenOut[0] ?? 0;
+    if (!ptr || len === 0) {
+      return new Uint8Array(0);
+    }
+    try {
+      return copyNativeBytes(ptr, len);
+    } finally {
+      this.bindings.lattice_free_bytes!(ptr, len);
+    }
+  }
+
+  refreshHierarchy(db: DatabaseHandle, options: HierarchyOptions = {}): HierarchyStats {
+    if (!this.bindings.lattice_refresh_hierarchy) {
+      throw new LatticeError(
+        'the native library does not support refreshHierarchy',
+        LatticeErrorCode.Unsupported
+      );
+    }
+
+    const levels = options.levels ?? 2;
+    if (typeof levels !== 'number' || !Number.isInteger(levels) || levels < 1 || levels > 4) {
+      throw new LatticeError(
+        `levels must be an integer between 1 and 4, not ${String(levels)}`,
+        LatticeErrorCode.InvalidArg
+      );
+    }
+
+    const baseResolution = options.baseResolution ?? 1.0;
+    if (typeof baseResolution !== 'number' || !Number.isFinite(baseResolution) || baseResolution <= 0) {
+      throw new LatticeError(
+        'baseResolution must be a finite positive number',
+        LatticeErrorCode.InvalidArg
+      );
+    }
+
+    const resolutionScale = options.resolutionScale ?? 0.35;
+    if (
+      typeof resolutionScale !== 'number' ||
+      !Number.isFinite(resolutionScale) ||
+      resolutionScale <= 0
+    ) {
+      throw new LatticeError(
+        'resolutionScale must be a finite positive number',
+        LatticeErrorCode.InvalidArg
+      );
+    }
+
+    const summaryMaxEntities = options.summaryMaxEntities ?? 8;
+    if (
+      typeof summaryMaxEntities !== 'number' ||
+      !Number.isInteger(summaryMaxEntities) ||
+      summaryMaxEntities < 0
+    ) {
+      throw new LatticeError(
+        'summaryMaxEntities must be a non-negative integer',
+        LatticeErrorCode.InvalidArg
+      );
+    }
+
+    const cOpts = {
+      struct_size: koffi.sizeof('lattice_hierarchy_options'),
+      levels,
+      base_resolution: baseResolution,
+      resolution_scale: resolutionScale,
+      label: options.label ?? null,
+      relationship_type: options.relationshipType ?? null,
+      summary_max_entities: summaryMaxEntities,
+      disable_incremental: options.incremental === false,
+    };
+
+    const rawOut: Record<string, unknown> = {};
+    this.checkError(this.bindings.lattice_refresh_hierarchy(db, cOpts, rawOut));
+
+    return {
+      levelsBuilt: Number(rawOut.levels_built ?? 0),
+      communitiesCreated: Number(rawOut.communities_created ?? 0),
+      communitiesUpdated: Number(rawOut.communities_updated ?? 0),
+      communitiesUnchanged: Number(rawOut.communities_unchanged ?? 0),
+      communitiesRemoved: Number(rawOut.communities_removed ?? 0),
+      modularity: Number(rawOut.modularity ?? 0),
+    };
+  }
+
+  setCommunitySummary(db: DatabaseHandle, communityNodeId: bigint, summary: string): void {
+    if (!this.bindings.lattice_set_community_summary) {
+      throw new LatticeError(
+        'the native library does not support setCommunitySummary',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    if (typeof summary !== 'string') {
+      throw new TypeError('summary must be a string');
+    }
+    const summaryBuf = Buffer.from(summary, 'utf8');
+    this.checkError(
+      this.bindings.lattice_set_community_summary(
+        db,
+        communityNodeId,
+        summaryBuf.length > 0 ? summaryBuf : null,
+        summaryBuf.length
+      )
+    );
+  }
+
+  setCommunitySummaryInTxn(txn: TransactionHandle, communityNodeId: bigint, summary: string): void {
+    if (!this.bindings.lattice_set_community_summary_txn) {
+      throw new LatticeError(
+        'the native library does not support setCommunitySummary',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    if (typeof summary !== 'string') {
+      throw new TypeError('summary must be a string');
+    }
+    const summaryBuf = Buffer.from(summary, 'utf8');
+    this.checkError(
+      this.bindings.lattice_set_community_summary_txn(
+        txn,
+        communityNodeId,
+        summaryBuf.length > 0 ? summaryBuf : null,
+        summaryBuf.length
+      )
+    );
+  }
+
+  snapshotManifest(db: DatabaseHandle): Uint8Array {
+    if (!this.bindings.lattice_database_snapshot_manifest || !this.bindings.lattice_free_bytes) {
+      throw new LatticeError(
+        'the native library does not support snapshotManifest',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    const bytesOut: unknown[] = [null];
+    const lenOut: number[] = [0];
+    this.checkError(this.bindings.lattice_database_snapshot_manifest(db, bytesOut, lenOut));
+    return this.takeOwnedBytes(bytesOut, lenOut);
+  }
+
+  snapshotDiff(db: DatabaseHandle, baseManifest?: Uint8Array | null): Uint8Array {
+    if (!this.bindings.lattice_database_snapshot_diff || !this.bindings.lattice_free_bytes) {
+      throw new LatticeError(
+        'the native library does not support snapshotDiff',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    if (baseManifest !== undefined && baseManifest !== null && !(baseManifest instanceof Uint8Array)) {
+      throw new TypeError('baseManifest must be a Uint8Array');
+    }
+    const basePtr = baseManifest && baseManifest.byteLength > 0 ? baseManifest : null;
+    const baseLen = baseManifest ? baseManifest.byteLength : 0;
+    const bytesOut: unknown[] = [null];
+    const lenOut: number[] = [0];
+    this.checkError(
+      this.bindings.lattice_database_snapshot_diff(db, basePtr, baseLen, bytesOut, lenOut)
+    );
+    return this.takeOwnedBytes(bytesOut, lenOut);
+  }
+
+  snapshotManifestBytes(dbBytes: Uint8Array): Uint8Array {
+    if (!this.bindings.lattice_snapshot_manifest_bytes || !this.bindings.lattice_free_bytes) {
+      throw new LatticeError(
+        'the native library does not support snapshotManifestBytes',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    if (!(dbBytes instanceof Uint8Array)) {
+      throw new TypeError('dbBytes must be a Uint8Array');
+    }
+    const bytesOut: unknown[] = [null];
+    const lenOut: number[] = [0];
+    this.checkError(
+      this.bindings.lattice_snapshot_manifest_bytes(
+        dbBytes.byteLength > 0 ? dbBytes : null,
+        dbBytes.byteLength,
+        bytesOut,
+        lenOut
+      )
+    );
+    return this.takeOwnedBytes(bytesOut, lenOut);
+  }
+
+  snapshotDiffBytes(targetBytes: Uint8Array, baseManifest?: Uint8Array | null): Uint8Array {
+    if (!this.bindings.lattice_snapshot_diff_bytes || !this.bindings.lattice_free_bytes) {
+      throw new LatticeError(
+        'the native library does not support snapshotDiffBytes',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    if (!(targetBytes instanceof Uint8Array)) {
+      throw new TypeError('targetBytes must be a Uint8Array');
+    }
+    if (baseManifest !== undefined && baseManifest !== null && !(baseManifest instanceof Uint8Array)) {
+      throw new TypeError('baseManifest must be a Uint8Array');
+    }
+    const basePtr = baseManifest && baseManifest.byteLength > 0 ? baseManifest : null;
+    const baseLen = baseManifest ? baseManifest.byteLength : 0;
+    const bytesOut: unknown[] = [null];
+    const lenOut: number[] = [0];
+    this.checkError(
+      this.bindings.lattice_snapshot_diff_bytes(
+        basePtr,
+        baseLen,
+        targetBytes.byteLength > 0 ? targetBytes : null,
+        targetBytes.byteLength,
+        bytesOut,
+        lenOut
+      )
+    );
+    return this.takeOwnedBytes(bytesOut, lenOut);
+  }
+
+  snapshotApplyBytes(deltaBytes: Uint8Array, baseBytes?: Uint8Array | null): Uint8Array {
+    if (!this.bindings.lattice_snapshot_apply_bytes || !this.bindings.lattice_free_bytes) {
+      throw new LatticeError(
+        'the native library does not support snapshotApplyBytes',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    if (!(deltaBytes instanceof Uint8Array)) {
+      throw new TypeError('deltaBytes must be a Uint8Array');
+    }
+    if (baseBytes !== undefined && baseBytes !== null && !(baseBytes instanceof Uint8Array)) {
+      throw new TypeError('baseBytes must be a Uint8Array');
+    }
+    const basePtr = baseBytes && baseBytes.byteLength > 0 ? baseBytes : null;
+    const baseLen = baseBytes ? baseBytes.byteLength : 0;
+    const bytesOut: unknown[] = [null];
+    const lenOut: number[] = [0];
+    this.checkError(
+      this.bindings.lattice_snapshot_apply_bytes(
+        basePtr,
+        baseLen,
+        deltaBytes.byteLength > 0 ? deltaBytes : null,
+        deltaBytes.byteLength,
+        bytesOut,
+        lenOut
+      )
+    );
+    return this.takeOwnedBytes(bytesOut, lenOut);
+  }
+
+  snapshotInspectDelta(deltaBytes: Uint8Array): SnapshotDeltaInfo {
+    if (!this.bindings.lattice_snapshot_inspect_delta) {
+      throw new LatticeError(
+        'the native library does not support snapshotInspectDelta',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    if (!(deltaBytes instanceof Uint8Array)) {
+      throw new TypeError('deltaBytes must be a Uint8Array');
+    }
+    const rawOut: Record<string, unknown> = {};
+    this.checkError(
+      this.bindings.lattice_snapshot_inspect_delta(
+        deltaBytes.byteLength > 0 ? deltaBytes : null,
+        deltaBytes.byteLength,
+        rawOut
+      )
+    );
+    const dbIdRaw = rawOut.db_id as Iterable<number> | undefined;
+    const dbId = dbIdRaw ? Buffer.from(Array.from(dbIdRaw)).toString('hex') : '0'.repeat(32);
+
+    return {
+      isEncrypted: Boolean(rawOut.is_encrypted),
+      isBootstrap: Boolean(rawOut.is_bootstrap),
+      headerSize: Number(rawOut.header_size ?? 0),
+      blockSize: Number(rawOut.block_size ?? 0),
+      baseBlocks: Number(rawOut.base_blocks ?? 0),
+      targetBlocks: Number(rawOut.target_blocks ?? 0),
+      changedBlocks: Number(rawOut.changed_blocks ?? 0),
+      unchangedBlocks: Number(rawOut.unchanged_blocks ?? 0),
+      dbId,
+      deltaBytes: Number(rawOut.delta_bytes ?? 0),
+      targetFileBytes: Number(rawOut.target_file_bytes ?? 0),
+      expectedTargetCrc32c: Number(rawOut.expected_target_crc32c ?? 0),
+      deltaCrc32c: Number(rawOut.delta_crc32c ?? 0),
+      savingsRatio: Number(rawOut.savings_ratio ?? 0),
     };
   }
 }

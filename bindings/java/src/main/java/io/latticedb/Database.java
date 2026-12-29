@@ -859,6 +859,143 @@ public final class Database implements AutoCloseable {
         return new IndexStats(s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10]);
     }
 
+    /* ------------------------------------------------------------------ */
+    /* Hierarchical Leiden Communities (Global GraphRAG)                   */
+    /* ------------------------------------------------------------------ */
+
+    /** Materializes or incrementally refreshes the multi-level {@code :Community} hierarchy with default options. */
+    public HierarchyStats refreshHierarchy() {
+        return refreshHierarchy(null);
+    }
+
+    /**
+     * Materializes or incrementally refreshes the multi-level {@code :Community} hierarchy.
+     * Unchanged communities preserve custom summaries and {@code dirty = false};
+     * {@link #retrieveContext(ContextOptions)} automatically blends Global {@code :Community}
+     * themes with Local PPR neighborhoods.
+     */
+    public HierarchyStats refreshHierarchy(HierarchyOptions options) {
+        Object[] raw;
+        if (options == null) {
+            raw = Native.refreshHierarchy(handle(), false, 0, 0.0, 0.0, null, null, 0, false);
+        } else {
+            raw = Native.refreshHierarchy(
+                    handle(),
+                    true,
+                    options.levels(),
+                    options.baseResolution(),
+                    options.resolutionScale(),
+                    options.label(),
+                    options.relationshipType(),
+                    options.summaryMaxEntities(),
+                    !options.incremental());
+        }
+        long[] counts = (long[]) raw[0];
+        double modularity = (Double) raw[1];
+        return new HierarchyStats(counts[0], counts[1], counts[2], counts[3], counts[4], modularity);
+    }
+
+    /**
+     * Attaches a custom (e.g. LLM-generated) thematic summary to a {@code :Community} node,
+     * clearing {@code dirty = false} and stamping {@code summarized_at}.
+     */
+    public void setCommunitySummary(long communityNodeId, String summary) {
+        if (summary == null) {
+            throw new LatticeException(ErrorCode.INVALID_ARG, "summary must not be null");
+        }
+        Native.setCommunitySummary(handle(), communityNodeId, summary);
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Incremental Encrypted & Plaintext Snapshot Page Deltas (LSM1/LSD1)  */
+    /* ------------------------------------------------------------------ */
+
+    /**
+     * Quiesces committed WAL state and exports the database's compact {@code LSM1}
+     * block-digest manifest (works on both plaintext {@code .ltdb} databases and
+     * encrypted {@code LENC} vaults).
+     */
+    public byte[] snapshotManifest() {
+        return Native.databaseSnapshotManifest(handle());
+    }
+
+    /**
+     * Quiesces committed WAL state and exports a self-contained bootstrap {@code LSD1}
+     * snapshot delta.
+     */
+    public byte[] snapshotDiff() {
+        return snapshotDiff(null);
+    }
+
+    /**
+     * Quiesces committed WAL state and exports an {@code LSD1} binary page delta
+     * relative to {@code baseManifest} (or a self-contained bootstrap delta when
+     * {@code baseManifest} is {@code null} or empty).
+     */
+    public byte[] snapshotDiff(byte[] baseManifest) {
+        return Native.databaseSnapshotDiff(handle(), baseManifest);
+    }
+
+    /**
+     * Computes an {@code LSM1} block-digest manifest from raw database bytes
+     * (plaintext {@code .ltdb} or zero-knowledge {@code LENC} ciphertext).
+     */
+    public static byte[] snapshotManifestBytes(byte[] dbBytes) {
+        return Native.snapshotManifestBytes(dbBytes);
+    }
+
+    /**
+     * Computes a self-contained bootstrap {@code LSD1} snapshot delta from {@code targetBytes}.
+     */
+    public static byte[] snapshotDiffBytes(byte[] targetBytes) {
+        return snapshotDiffBytes(targetBytes, null);
+    }
+
+    /**
+     * Computes an {@code LSD1} binary page delta for {@code targetBytes} relative
+     * to {@code baseManifest} (or a self-contained bootstrap delta when {@code baseManifest}
+     * is {@code null} or empty). Works identically on plaintext {@code .ltdb} and
+     * encrypted {@code LENC} ciphertext without needing an encryption key.
+     */
+    public static byte[] snapshotDiffBytes(byte[] targetBytes, byte[] baseManifest) {
+        return Native.snapshotDiffBytes(targetBytes, baseManifest);
+    }
+
+    /**
+     * Applies an {@code LSD1} binary page delta onto {@code baseBytes} ({@code null} or
+     * empty for bootstrap deltas) and verifies the resulting target image's full-file
+     * {@code CRC32C} checksum byte-for-byte.
+     */
+    public static byte[] snapshotApplyBytes(byte[] baseBytes, byte[] deltaBytes) {
+        return Native.snapshotApplyBytes(baseBytes, deltaBytes);
+    }
+
+    /**
+     * Validates an {@code LSD1} delta's {@code CRC32C} trailer and returns its structural
+     * metadata without requiring the base snapshot or encryption key.
+     */
+    public static SnapshotDeltaInfo snapshotInspectDelta(byte[] deltaBytes) {
+        Object[] raw = Native.snapshotInspectDelta(deltaBytes);
+        long[] f = (long[]) raw[0];
+        byte[] dbId = (byte[]) raw[1];
+        double savingsRatio = (Double) raw[2];
+        return new SnapshotDeltaInfo(
+                f[0] != 0,
+                f[1] != 0,
+                f[2],
+                f[3],
+                f[4],
+                f[5],
+                f[6],
+                f[7],
+                dbId,
+                f[8],
+                f[9],
+                f[10],
+                f[11],
+                savingsRatio);
+    }
+
     static List<PprNode> zipPprResults(Object[] raw) {
         long[] ids = (long[]) raw[0];
         double[] scores = (double[]) raw[1];

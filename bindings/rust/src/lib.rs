@@ -51,9 +51,9 @@ use std::ffi::CString;
 
 pub use db::{
     BackupStats, ChangefeedRetention, CheckpointMode, CheckpointStats, ContextEdge, ContextNode,
-    ContextOptions, ContextResult, Database, FtsHit, FtsMatch, FullFsync, IndexOptions, IndexStats,
-    IntoParams, MergeStats, OpenOptions, QueryResult, SyncMode, VectorHit, VectorMatch,
-    VectorMetric,
+    ContextOptions, ContextResult, Database, FtsHit, FtsMatch, FullFsync, HierarchyOptions,
+    HierarchyStats, IndexOptions, IndexStats, IntoParams, MergeStats, OpenOptions, QueryResult,
+    SnapshotDeltaInfo, SyncMode, VectorHit, VectorMatch, VectorMetric,
 };
 pub use error::{ErrorCode, ErrorLocation, LatticeError, QueryStage, Result};
 pub use txn::{

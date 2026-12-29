@@ -1,6 +1,7 @@
 package latticedb
 
 import (
+	"encoding/hex"
 	"fmt"
 	"time"
 
@@ -517,4 +518,44 @@ type IndexStats struct {
 	LinksCreated       uint64
 	EmbeddingsComputed uint64
 	DurationNS         uint64
+}
+
+type HierarchyOptions struct {
+	Levels             uint8
+	BaseResolution     float64
+	ResolutionScale    float64
+	Label              string
+	RelationshipType   string
+	SummaryMaxEntities uint32
+	DisableIncremental bool
+}
+
+type HierarchyStats struct {
+	LevelsBuilt          uint32
+	CommunitiesCreated   uint32
+	CommunitiesUpdated   uint32
+	CommunitiesUnchanged uint32
+	CommunitiesRemoved   uint32
+	Modularity           float64
+}
+
+type SnapshotDeltaInfo struct {
+	IsEncrypted          bool
+	IsBootstrap          bool
+	HeaderSize           uint32
+	BlockSize            uint32
+	BaseBlocks           uint32
+	TargetBlocks         uint32
+	ChangedBlocks        uint32
+	UnchangedBlocks      uint32
+	DBID                 [16]byte
+	DeltaBytes           uint64
+	TargetFileBytes      uint64
+	ExpectedTargetCRC32C uint32
+	DeltaCRC32C          uint32
+	SavingsRatio         float64
+}
+
+func (i SnapshotDeltaInfo) DBIDHex() string {
+	return hex.EncodeToString(i.DBID[:])
 }

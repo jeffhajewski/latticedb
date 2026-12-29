@@ -33,6 +33,8 @@ pub const storage = struct {
     pub const database = @import("storage/database.zig");
     pub const overlay_lookup = @import("storage/overlay_lookup.zig");
     pub const id_key_upgrade = @import("storage/id_key_upgrade.zig");
+    pub const lz4 = @import("storage/lz4.zig");
+    pub const snapshot_delta = @import("storage/snapshot_delta.zig");
 };
 
 // Durable streams
@@ -246,6 +248,15 @@ comptime {
     _ = &c_api.lattice_retrieve_context_txn_v4;
     _ = &c_api.lattice_resolve_entity;
     _ = &c_api.lattice_index_directory;
+    _ = &c_api.lattice_refresh_hierarchy;
+    _ = &c_api.lattice_set_community_summary;
+    _ = &c_api.lattice_set_community_summary_txn;
+    _ = &c_api.lattice_database_snapshot_manifest;
+    _ = &c_api.lattice_database_snapshot_diff;
+    _ = &c_api.lattice_snapshot_manifest_bytes;
+    _ = &c_api.lattice_snapshot_diff_bytes;
+    _ = &c_api.lattice_snapshot_apply_bytes;
+    _ = &c_api.lattice_snapshot_inspect_delta;
     _ = &c_api.lattice_context_result_node_count;
     _ = &c_api.lattice_context_result_get_node;
     _ = &c_api.lattice_context_result_edge_count;

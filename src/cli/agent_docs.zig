@@ -198,7 +198,7 @@ pub const OVERVIEW_MD =
     \\- **Swift (`Swift 6`, macOS 13+ / iOS 16+):** `.package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.24.0")`
     \\- **Go (`cgo`):** `go get github.com/jeffhajewski/latticedb/bindings/go@v0.24.0`
     \\- **Rust (`edition 2021`, zero external deps):** `latticedb = "0.24.0"` (`bindings/rust`, links `liblattice` for CLI/Tauri/desktop apps)
-    \\- **CLI / MCP / Studio:** `lattice docs [cypher|python|typescript|java|go|swift]`, `lattice mcp app.ltdb --embed-model=bge-small --studio`, `lattice query app.ltdb --read-only "..."`
+    \\- **CLI / MCP / Studio / Snapshots:** `lattice docs [cypher|python|typescript|java|go|swift]`, `lattice mcp --memory --watch . --embed-model=bge-small --studio`, `lattice mcp --memory --watch . --print-config claude`, `lattice snapshot manifest|diff|apply|inspect`, `lattice query app.ltdb --read-only`
     \\
 ;
 
@@ -266,6 +266,8 @@ pub const CYPHER_MD =
     \\| `CALL algo.shortestPath(src, dst[, opts])` | `step`, `node`, `nodeId`, `edge`, `edgeId`, `relationshipType` | Unweighted BFS shortest path (`{maxHops, direction, relationshipType}`) |
     \\| `CALL algo.pageRank([opts])` | `node`, `nodeId`, `score` | Sub-10ms CSR global PageRank (`{damping, iterations, tolerance, label, relationshipType}`) |
     \\| `CALL algo.leiden([opts])` | `node`, `nodeId`, `communityId`, `modularity` | Leiden community detection with connectivity refinement (`{resolution, maxPasses, label, relationshipType}`) |
+    \\| `CALL algo.hierarchy.refresh([opts])` | `levelsBuilt`, `communitiesCreated`, `communitiesUpdated`, `communitiesUnchanged`, `communitiesRemoved`, `modularity` | Materialize/incrementally refresh multi-level `:Community` hierarchy for Global GraphRAG (`{levels, baseResolution, resolutionScale, label, relationshipType, incremental, summaryMaxEntities}`) |
+    \\| `CALL algo.hierarchy.dirty([opts])` | `node`, `nodeId`, `communityKey`, `level`, `memberCount`, `summary` | List `:Community` nodes needing custom LLM summarization (`{level}`) |
     \\| `CALL algo.louvain([opts])` | `node`, `nodeId`, `communityId`, `modularity` | Multi-level Louvain modularity community detection (`{resolution, maxPasses, label, relationshipType}`) |
     \\| `CALL algo.wcc([opts])` | `node`, `nodeId`, `componentId` | Weakly Connected Components (`{label, relationshipType}`) |
     \\| `CALL algo.degree([opts])` | `node`, `nodeId`, `inDegree`, `outDegree`, `degree` | In/out/total degree centrality (`{label, relationshipType}`) |
@@ -319,7 +321,9 @@ pub const PYTHON_MD =
     \\| Entity resolution | `res = txn.resolve_entity("Entity", "Postgre-SQL")` | 4-tier exact/folded -> `aliases` -> fuzzy -> vector; returns `res.node_id`, `res.created`, `res.match_kind` |
     \\| Cypher query | `rows = db.query("MATCH (n:Chunk) WHERE n.id = $id RETURN n.text AS t", parameters={"id": 1})` | Auto-picks read vs write txn; `for row in rows:` yields `dict[str, Any]` |
     \\| Local GGUF embed | `embedder = LocalEmbedder(model="bge-small")`<br>`auto = db.auto_embed("Chunk", ["title", "text"], embedder=embedder)`<br>`auto.sync_once()` | Uses built-in Apple Accelerate AMX / Metal GPU / SIMD engine (384-d `bge-small`) |
-    \\| GraphRAG context | `ctx = db.retrieve_context(query="...", use_local_embed=True, embed_model="bge-small", max_hops=2, max_tokens=1500)` | Fuses BM25 + HNSW + RRF + Local PPR; also supports `filter_property`/`filter_value` & `window_start_ms`/`window_end_ms` |
+    \\| GraphRAG context & hierarchy | `db.refresh_hierarchy(levels=2)` -> `db.set_community_summary(cid, "...")`<br>`ctx = db.retrieve_context(query="...", use_local_embed=True, embed_model="bge-small", max_hops=2, max_tokens=1500)` | Fuses Global `:Community` themes + BM25 + HNSW + RRF + Local PPR; supports `filter_property`/`filter_value` & `window_start_ms`/`window_end_ms` |
+    \\| Framework adapters | `from latticedb.integrations import LatticeLangChainRetriever, LatticeChatMessageHistory, create_langchain_tools, LatticeLlamaIndexRetriever, LatticePropertyGraphReader` | Zero-mandatory-dep LangChain/LangGraph & LlamaIndex adapters |
+    \\| Snapshot deltas | `m = db.snapshot_manifest()` -> `d = db.snapshot_diff(m)` -> `Database.snapshot_apply_bytes(d, base_bytes)` | Zero-knowledge `LSM1`/`LSD1` incremental page deltas (plaintext & `LENC` vaults) |
     \\| Index directory | `stats = db.index_directory("./docs", embed_model="bge-small", use_local_embed=True)` | Indexes Markdown (`[[WikiLinks]]`, headings) + code (11 languages) incrementally |
     \\| Chat memory | `chat = LatticeChatMemory(db, session_id="s1")`<br>`chat.add_user_message("...", entities=["LatticeDB"])`<br>`chat.recall("...")` | Supports `chat.get_messages(as_of_ms=...)` and `chat.to_openai_messages()` |
     \\| CoW fork & merge | `fork = db.fork()` -> `delta = fork.diff(db)` -> `stats = db.merge_fork(fork)` | Instant zero-copy in-memory sandbox; `fork.close()` when done |
@@ -394,7 +398,8 @@ pub const TYPESCRIPT_MD =
     \\| Entity resolution | `const ent = await txn.resolveEntity({ label: "Entity", name: "Postgre-SQL" });` | Returns `{ found, created, nodeId, matchKind, confidence }` |
     \\| Cypher query | `const res = await db.query("MATCH (n:Note) WHERE n.id = $id RETURN n.body AS b", { id: 1 });` | Rows are in `res.rows` (`Record<string, PropertyValue>[]`) |
     \\| Local GGUF embed | `const embedder = new LocalEmbedder({ model: "bge-small" });`<br>`const auto = await db.autoEmbed({ label: "Note", sourceProperty: ["title", "body"], embedder });`<br>`await auto.syncOnce();` | Uses built-in Apple AMX / Metal / SIMD GGUF engine |
-    \\| GraphRAG context | `const ctx = await db.retrieveContext({ query: "...", useLocalEmbed: true, embedModel: "bge-small", maxHops: 2, maxTokens: 1500 });` | Returns `{ text, nodes, edges, estimatedTokens, truncated }`; supports `filterProperty`/`filterValue` & `windowStartMs`/`windowEndMs` |
+    \\| GraphRAG context & hierarchy | `await db.refreshHierarchy({ levels: 2 }); await db.setCommunitySummary(cid, "...");`<br>`const ctx = await db.retrieveContext({ query: "...", useLocalEmbed: true, embedModel: "bge-small", maxHops: 2, maxTokens: 1500 });` | Returns `{ text, nodes, edges, estimatedTokens, truncated }`; blends Global `:Community` themes + Local PPR |
+    \\| Snapshot deltas | `const m = await db.snapshotManifest(); const d = await db.snapshotDiff(m); Database.snapshotApplyBytes(d, baseBytes);` | Zero-knowledge `LSM1`/`LSD1` incremental page deltas |
     \\| Index directory | `const stats = await db.indexDirectory("./docs", { embedModel: "bge-small", useLocalEmbed: true });` | Incremental Markdown + 11-language code graph indexer |
     \\| Chat & Vercel AI | `const chat = new LatticeChatMemory(db, { sessionId: "s1" });`<br>`const tools = createVercelAiTools(db);` | Drop-in tools for Vercel AI SDK `generateText` / `streamText` |
     \\| CoW fork & merge | `const fork = await db.fork(); const diff = await fork.diff(db); await db.mergeFork(fork); await fork.close();` | Instant Copy-on-Write sandbox |
@@ -468,7 +473,7 @@ pub const JAVA_MD =
     \\| Entity resolution | `ResolveEntityResult ent = tx.resolveEntity("Entity", "Postgre-SQL");` | `ent.nodeId()`, `ent.created()`, `ent.matchKind()` |
     \\| Cypher & filtered search | `QueryResult res = db.query("MATCH (n:Note) WHERE n.id = $id RETURN n.body AS b", Map.of("id", 1L));`<br>`db.vectorSearchFiltered(null, null, qVec, 10, 64, "tenant", "acme");`<br>`db.ftsSearchFiltered("Note", "body", "graph", 10, "tenant", "acme");` | `res.rows()` is `List<Map<String, Object>>`; `float[]` binds as vector |
     \\| Local GGUF embed | `var embedder = new Embedding.LocalEmbedder("bge-small");`<br>`try (AutoEmbedder auto = db.autoEmbedLocal("Note", "body", embedder).build()) { auto.backfill(); }` | Static helpers: `Embedding.localEmbed`, `localEmbedBatch`, `localRerank` |
-    \\| GraphRAG context | `ContextResult ctx = db.retrieveContext(new ContextOptions().query("...").embedModel("bge-small").filter("tenant", "acme").windowStartMs(1000L).maxHops(2).maxTokens(1500));` | `ctx.text()`, `ctx.nodes()`, `ctx.edges()` |
+    \\| GraphRAG & hierarchy | `db.refreshHierarchy(HierarchyOptions.defaults().levels(2)); db.setCommunitySummary(cid, "...");`<br>`ContextResult ctx = db.retrieveContext(new ContextOptions().query("...").embedModel("bge-small").filter("tenant", "acme").maxHops(2).maxTokens(1500));` | Blends Global `:Community` themes + Local PPR; also `db.snapshotManifest()`, `db.snapshotDiff(m)` |
     \\| Index directory | `IndexStats st = db.indexDirectory(Path.of("./docs"), IndexOptions.defaults().embedModel("bge-small").useLocalEmbed(true));` | Incremental repo & Markdown graph indexer |
     \\| Chat memory | `var chat = new LatticeChatMemory(db, "s1"); chat.addUserMessage("...", List.of("LatticeDB"), null); chat.recall("...");` | `chat.messages(limit, asOfMs)` runs `MATCH ... AS OF` |
     \\| CoW fork & CLI | `try (Database fork = db.fork()) { ... db.mergeFork(fork); }` / `LatticeCLI.run("info", "app.ltdb");` | Instant in-memory branch & embedded CLI |
@@ -540,7 +545,7 @@ pub const GO_MD =
     \\| Entity resolution | `res, err := tx.ResolveEntity(latticedb.ResolveEntityOptions{Label: "Entity", Name: "Postgre-SQL"})` | Returns `ResolveEntityResult` (`NodeID`, `Created`, `MatchKind`) |
     \\| Cypher & filtered search | `res, err := db.Query("MATCH (n:Note) WHERE n.k = $k RETURN n.body AS b", map[string]latticedb.Value{"k": "v"})`<br>`db.VectorSearchFiltered("", "", qVec, 10, 64, "tenant", "acme")`<br>`db.FTSSearchFiltered("Note", "body", "graph", 10, "tenant", "acme")` | `res.Rows` is `[]map[string]latticedb.Value` (`nil` when no params) |
     \\| Local GGUF embed | `vec, err := latticeembedding.Native("text", "bge-small")`<br>`scores, err := latticeembedding.NativeRerank("query", docs, "ms-marco-minilm")` | Also `db.AutoEmbed(latticedb.AutoEmbedderOptions{...})` |
-    \\| GraphRAG context | `ctx, err := db.RetrieveContext(latticedb.ContextOptions{Query: "...", UseLocalEmbed: true, EmbedModel: "bge-small", FilterProperty: "tenant", FilterValue: "acme", MaxHops: 2, MaxTokens: 1500})` | `ctx.Text`, `ctx.Nodes`, `ctx.Edges` |
+    \\| GraphRAG & hierarchy | `db.RefreshHierarchy(&latticedb.HierarchyOptions{Levels: 2}); db.SetCommunitySummary(cid, "...")`<br>`ctx, err := db.RetrieveContext(latticedb.ContextOptions{Query: "...", UseLocalEmbed: true, EmbedModel: "bge-small", MaxHops: 2, MaxTokens: 1500})` | Blends Global `:Community` themes + Local PPR; also `db.SnapshotManifest()`, `db.SnapshotDiff(m)` |
     \\| Index & Chat | `stats, err := db.IndexDirectory("./docs", latticedb.IndexOptions{EmbedModel: "bge-small", UseLocalEmbed: true})`<br>`chat, err := latticedb.NewChatMemory(db, latticedb.ChatMemoryOptions{SessionID: "s1"})` | `chat.AddUserMessage`, `chat.Messages(limit)`, `chat.MessagesAsOf(asOfMS, limit)`, `chat.Recall` |
     \\| CoW fork & CLI | `fork, err := db.Fork()` -> `stats, err := db.MergeFork(fork)` / `latticedb.RunCLI("--version")` | Instant Copy-on-Write sandbox |
     \\
@@ -569,7 +574,7 @@ pub const SWIFT_MD =
     \\| Entity resolution | `let ent = try txn.resolveEntity(label: "Entity", name: "Postgre-SQL")` | `ent.nodeID`, `ent.created`, `ent.matchKind` |
     \\| Cypher & filtered search | `let rows = try db.query("MATCH (n:Note) WHERE n.embedding <=> $q < 0.4 RETURN n.body AS b", parameters: ["q": .vector(qVec)])`<br>`try db.vectorSearchFiltered(queryVector: qVec, filterProperty: "tenant", filterValue: "acme")`<br>`try db.ftsSearchFiltered(label: "Note", property: "body", query: "graph", filterProperty: "tenant", filterValue: "acme")` | `for row in rows { row["b"]?.stringValue }` |
     \\| Local GGUF embed | `let local = try LocalEmbedder(model: "bge-small")`<br>`let auto = try AutoEmbedder(database: db, label: "Note", sourceProperties: ["title", "body"], localEmbedder: local)`<br>`try auto.syncOnce()` | Accelerated via Apple `Accelerate` AMX + `Metal` GPU |
-    \\| GraphRAG context | `let ctx = try db.retrieveContext(options: ContextOptions(query: "...", useLocalEmbed: true, embedModel: "bge-small", maxHops: 2, maxTokens: 1500, filterProperty: "tenant", filterValue: "acme"))` | `ctx.text`, `ctx.nodes`, `ctx.edges` |
+    \\| GraphRAG & hierarchy | `try db.refreshHierarchy(options: HierarchyOptions(levels: 2)); try db.setCommunitySummary(communityNodeID: cid, summary: "...")`<br>`let ctx = try db.retrieveContext(options: ContextOptions(query: "...", useLocalEmbed: true, embedModel: "bge-small", maxHops: 2, maxTokens: 1500))` | Blends Global `:Community` themes + Local PPR; also `try db.snapshotManifest()`, `try db.snapshotDiff(baseManifest: m)` |
     \\| Index & Chat | `let st = try db.indexDirectory("./docs", options: IndexOptions(embedModel: "bge-small", useLocalEmbed: true))`<br>`let chat = try LatticeChatMemory(database: db, sessionID: "s1")` | `chat.addUserMessage`, `chat.messages(asOfMilliseconds:)`, `chat.recall` |
     \\| CoW fork & merge | `let fork = try db.fork(); defer { try? fork.close() }; let diff = try fork.diff(from: db); try db.mergeFork(fork)` | Instant Copy-on-Write sandbox |
     \\

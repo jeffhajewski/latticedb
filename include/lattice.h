@@ -2355,6 +2355,124 @@ lattice_error lattice_index_directory(
 );
 
 /*
+ * Incremental multi-level Leiden community hierarchy materialization (Global GraphRAG)
+ */
+
+typedef struct {
+    size_t struct_size;             /* 0 or sizeof(lattice_hierarchy_options) */
+    uint8_t levels;                 /* 0 = default 2 (valid range: 1..4) */
+    double base_resolution;         /* 0.0 = default 1.0 */
+    double resolution_scale;        /* 0.0 = default 0.35 */
+    const char* label;              /* NULL = all non-Community labels */
+    const char* relationship_type;  /* NULL = all relationship types */
+    uint32_t summary_max_entities;  /* 0 = default 8 */
+    bool disable_incremental;       /* false = skip unchanged communities via __lattice_changes */
+} lattice_hierarchy_options;
+
+typedef struct {
+    uint32_t levels_built;
+    uint32_t communities_created;
+    uint32_t communities_updated;
+    uint32_t communities_unchanged;
+    uint32_t communities_removed;
+    double modularity;
+} lattice_hierarchy_stats;
+
+/* Materialize or incrementally refresh the multi-level `:Community` hierarchy.
+ * Unchanged communities keep custom summaries and `dirty = false`; retrieveContext
+ * automatically blends Global `:Community` themes with Local PPR neighborhoods. */
+lattice_error lattice_refresh_hierarchy(
+    lattice_database* db,
+    const lattice_hierarchy_options* options,
+    lattice_hierarchy_stats* stats_out
+);
+
+/* Attach a custom (e.g. LLM-generated) thematic summary to a `:Community` node,
+ * clearing `dirty = false` and stamping `summarized_at`. */
+lattice_error lattice_set_community_summary(
+    lattice_database* db,
+    lattice_node_id community_node_id,
+    const char* summary,
+    size_t summary_len
+);
+
+lattice_error lattice_set_community_summary_txn(
+    lattice_txn* txn,
+    lattice_node_id community_node_id,
+    const char* summary,
+    size_t summary_len
+);
+
+/*
+ * Incremental encrypted (`LENC` zero-knowledge) & plaintext (`.ltdb`) snapshot deltas
+ *
+ * All `uint8_t**` output buffers are owned by the caller and must be released
+ * with `lattice_free_bytes(ptr, len)`.
+ */
+
+typedef struct {
+    bool is_encrypted;
+    bool is_bootstrap;
+    uint32_t header_size;
+    uint32_t block_size;
+    uint32_t base_blocks;
+    uint32_t target_blocks;
+    uint32_t changed_blocks;
+    uint32_t unchanged_blocks;
+    uint8_t db_id[16];
+    uint64_t delta_bytes;
+    uint64_t target_file_bytes;
+    uint32_t expected_target_crc32c;
+    uint32_t delta_crc32c;
+    double savings_ratio;
+} lattice_snapshot_delta_info;
+
+lattice_error lattice_database_snapshot_manifest(
+    lattice_database* db,
+    uint8_t** manifest_out,
+    size_t* manifest_len_out
+);
+
+lattice_error lattice_database_snapshot_diff(
+    lattice_database* db,
+    const uint8_t* base_manifest,
+    size_t base_manifest_len,
+    uint8_t** delta_out,
+    size_t* delta_len_out
+);
+
+lattice_error lattice_snapshot_manifest_bytes(
+    const uint8_t* db_bytes,
+    size_t db_len,
+    uint8_t** manifest_out,
+    size_t* manifest_len_out
+);
+
+lattice_error lattice_snapshot_diff_bytes(
+    const uint8_t* base_manifest,
+    size_t base_manifest_len,
+    const uint8_t* target_bytes,
+    size_t target_len,
+    uint8_t** delta_out,
+    size_t* delta_len_out
+);
+
+lattice_error lattice_snapshot_apply_bytes(
+    const uint8_t* base_bytes,
+    size_t base_len,
+    const uint8_t* delta_bytes,
+    size_t delta_len,
+    uint8_t** target_out,
+    size_t* target_len_out
+);
+
+lattice_error lattice_snapshot_inspect_delta(
+    const uint8_t* delta_bytes,
+    size_t delta_len,
+    lattice_snapshot_delta_info* info_out
+);
+
+/*
  * Query cache operations
  */
 

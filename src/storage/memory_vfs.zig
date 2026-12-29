@@ -261,6 +261,8 @@ pub const SharedCowFile = struct {
         .lock = cowLock,
         .tryLock = cowTryLock,
         .unlock = cowUnlock,
+        .tryLockCheckpoint = cowTryLockCheckpoint,
+        .unlockCheckpoint = cowUnlockCheckpoint,
     };
 
     fn cowRead(ptr: *anyopaque, offset: u64, buf: []u8) VfsError!usize {
@@ -351,6 +353,22 @@ pub const SharedCowFile = struct {
         const maybe_f = self.underlying;
         self.mutex.unlock();
         if (maybe_f) |f| f.unlock();
+    }
+
+    fn cowTryLockCheckpoint(ptr: *anyopaque) VfsError!bool {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const f = self.underlying orelse return VfsError.IoError;
+        return f.tryLockCheckpoint();
+    }
+
+    fn cowUnlockCheckpoint(ptr: *anyopaque) void {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        self.mutex.lock();
+        const maybe_f = self.underlying;
+        self.mutex.unlock();
+        if (maybe_f) |f| f.unlockCheckpoint();
     }
 };
 

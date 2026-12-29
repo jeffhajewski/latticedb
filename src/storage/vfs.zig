@@ -34,11 +34,23 @@ pub const OpenFlags = struct {
     truncate: bool = false,
 };
 
-/// Lock mode for file locking.
+/// Lock mode for database file locking.
+///
+/// On POSIX, locking is split across two independent byte slots on the main
+/// database file so a single writer and multiple snapshot readers can run
+/// concurrently across processes:
+/// - Byte 0 (`[0, 1)`): exclusive writer slot (`.writer`).
+/// - Byte 1 (`[1, 2)`): main-file image / checkpoint slot (`.shared` for
+///   readers, exclusive via `tryLockCheckpoint` during main-file flushes and
+///   WAL truncation).
+/// - `.exclusive` locks both slots (`[0, 2)`), excluding writers and readers
+///   alike (for operations such as atomic file replacement).
 pub const LockMode = enum {
-    /// Shared lock - multiple readers allowed
+    /// Shared reader lock - multiple readers allowed alongside one writer
     shared,
-    /// Exclusive lock - single writer
+    /// Single-writer lock - excludes other writers, allows concurrent readers
+    writer,
+    /// Whole-database exclusive lock - excludes both writers and readers
     exclusive,
 };
 
@@ -66,6 +78,12 @@ pub const File = struct {
         tryLock: *const fn (ptr: *anyopaque, mode: LockMode) VfsError!bool,
         /// Release file lock.
         unlock: *const fn (ptr: *anyopaque) void,
+        /// Acquire exclusive checkpoint / main-file flush lock (Byte 1 on POSIX)
+        /// without blocking. Returns false if any reader holds a shared snapshot lock.
+        tryLockCheckpoint: ?*const fn (ptr: *anyopaque) VfsError!bool = null,
+        /// Release the checkpoint / main-file flush lock while keeping any
+        /// writer lock (Byte 0) held.
+        unlockCheckpoint: ?*const fn (ptr: *anyopaque) void = null,
     };
 
     /// Read bytes from file at offset.
@@ -115,6 +133,19 @@ pub const File = struct {
     pub fn unlock(self: File) void {
         return self.vtable.unlock(self.ptr);
     }
+
+    /// Acquire exclusive checkpoint / main-file flush lock if no reader holds
+    /// the main-file snapshot lock. Backends without byte-range locks return true.
+    pub fn tryLockCheckpoint(self: File) VfsError!bool {
+        if (self.vtable.tryLockCheckpoint) |fn_ptr| return fn_ptr(self.ptr);
+        return true;
+    }
+
+    /// Release exclusive checkpoint / main-file flush lock while keeping any
+    /// writer lock held.
+    pub fn unlockCheckpoint(self: File) void {
+        if (self.vtable.unlockCheckpoint) |fn_ptr| fn_ptr(self.ptr);
+    }
 };
 
 /// Abstract virtual file system.
@@ -134,6 +165,10 @@ pub const Vfs = struct {
         /// this returns. Best effort, and optional: a backend with no
         /// directories to sync leaves it null.
         syncParentDir: ?*const fn (ptr: *anyopaque, path: []const u8) void = null,
+        /// Query a file's size by path without opening and closing a file
+        /// descriptor (important on POSIX where `close(fd)` drops `fcntl` locks
+        /// for the inode). Optional; falls back to `open` + `size` + `close`.
+        fileSize: ?*const fn (ptr: *anyopaque, path: []const u8) VfsError!u64 = null,
     };
 
     /// Open a file with the given flags.
@@ -160,11 +195,189 @@ pub const Vfs = struct {
     pub fn syncParentDir(self: Vfs, path: []const u8) void {
         if (self.vtable.syncParentDir) |sync_dir| sync_dir(self.ptr, path);
     }
+
+    /// Return a file's size in bytes, or 0 if it does not exist or cannot be read.
+    pub fn fileSizeOrZero(self: Vfs, path: []const u8) u64 {
+        if (self.vtable.fileSize) |size_fn| {
+            return size_fn(self.ptr, path) catch 0;
+        }
+        if (!self.exists(path)) return 0;
+        const f = self.open(path, .{ .read = true }) catch return 0;
+        defer f.close();
+        return f.size() catch 0;
+    }
 };
 
 // ============================================================================
 // POSIX Implementation
 // ============================================================================
+
+const is_posix_locking = builtin.os.tag != .windows and builtin.os.tag != .wasi;
+
+/// Identifies an OS file across hardlinks, symlinks, and relative/absolute paths.
+const InodeKey = struct {
+    dev: u64,
+    ino: u64,
+};
+
+const DeferredFd = struct {
+    handle: compat.fs.File,
+    writable: bool,
+};
+
+/// Process-wide per-inode lock state and delayed-close fd list.
+///
+/// POSIX `fcntl(F_SETLK)` record locks belong to `(pid, inode)` rather than an
+/// open file description:
+/// 1. A second `fcntl` call in the same process succeeds instead of reporting
+///    a conflict with the first handle.
+/// 2. Closing *any* file descriptor to that inode in the same process drops
+///    *all* `fcntl` locks the process holds on that inode!
+///
+/// Just like SQLite's `unixInodeInfo`, we coordinate in-process handle locks
+/// here before calling `fcntl`, and defer `close(fd)` onto `deferred_fds`
+/// (reusing matching fds on subsequent opens) until the last lock on `(dev, ino)`
+/// in this process is released.
+const InodeEntry = struct {
+    writer_held: bool = false,
+    checkpoint_writer_held: bool = false,
+    reader_count: u32 = 0,
+    deferred_fds: std.ArrayListUnmanaged(DeferredFd) = .empty,
+
+    fn hasAnyLock(self: *const InodeEntry) bool {
+        return self.writer_held or self.checkpoint_writer_held or self.reader_count > 0;
+    }
+};
+
+const InodeTable = struct {
+    mutex: compat.Mutex = .{},
+    entries: std.AutoHashMapUnmanaged(InodeKey, InodeEntry) = .empty,
+
+    const backing_allocator = std.heap.page_allocator;
+
+    fn popDeferredFdLocked(self: *InodeTable, key: InodeKey, writable: bool) ?compat.fs.File {
+        const entry = self.entries.getPtr(key) orelse return null;
+        var i: usize = entry.deferred_fds.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (entry.deferred_fds.items[i].writable == writable) {
+                const popped = entry.deferred_fds.swapRemove(i);
+                return popped.handle;
+            }
+        }
+        return null;
+    }
+
+    fn cleanupIfUnlockedLocked(self: *InodeTable, key: InodeKey) void {
+        const entry = self.entries.getPtr(key) orelse return;
+        if (entry.hasAnyLock()) return;
+
+        for (entry.deferred_fds.items) |dfd| {
+            dfd.handle.close();
+        }
+        entry.deferred_fds.deinit(backing_allocator);
+        _ = self.entries.remove(key);
+        if (self.entries.count() == 0) {
+            self.entries.deinit(backing_allocator);
+            self.entries = .empty;
+        }
+    }
+};
+
+var global_inode_table: InodeTable = .{};
+
+fn getFdInodeKey(fd: std.posix.fd_t) VfsError!InodeKey {
+    if (comptime !is_posix_locking) unreachable;
+    if (comptime builtin.os.tag == .linux) {
+        var stx = std.mem.zeroes(std.os.linux.Statx);
+        const mask: std.os.linux.STATX = .{ .INO = true };
+        while (true) {
+            const rc = std.os.linux.statx(fd, "", std.os.linux.AT.EMPTY_PATH, mask, &stx);
+            switch (std.os.linux.errno(rc)) {
+                .SUCCESS => {
+                    const dev = (@as(u64, stx.dev_major) << 32) | @as(u64, stx.dev_minor);
+                    return .{ .dev = dev, .ino = stx.ino };
+                },
+                .INTR => continue,
+                else => return VfsError.IoError,
+            }
+        }
+    } else {
+        var st = std.mem.zeroes(std.c.Stat);
+        while (true) {
+            const rc = std.c.fstat(fd, &st);
+            switch (std.c.errno(rc)) {
+                .SUCCESS => {
+                    const dev: u64 = @bitCast(@as(i64, @intCast(st.dev)));
+                    const ino: u64 = @intCast(st.ino);
+                    return .{ .dev = dev, .ino = ino };
+                },
+                .INTR => continue,
+                else => return VfsError.IoError,
+            }
+        }
+    }
+}
+
+fn getPathInodeKey(path: []const u8) ?InodeKey {
+    if (comptime !is_posix_locking) return null;
+    var buf: [std.fs.max_path_bytes:0]u8 = undefined;
+    if (path.len == 0 or path.len >= buf.len) return null;
+    @memcpy(buf[0..path.len], path);
+    buf[path.len] = 0;
+    const zpath = buf[0..path.len :0];
+
+    if (comptime builtin.os.tag == .linux) {
+        var stx = std.mem.zeroes(std.os.linux.Statx);
+        const mask: std.os.linux.STATX = .{ .INO = true };
+        while (true) {
+            const rc = std.os.linux.statx(std.os.linux.AT.FDCWD, zpath, 0, mask, &stx);
+            switch (std.os.linux.errno(rc)) {
+                .SUCCESS => {
+                    const dev = (@as(u64, stx.dev_major) << 32) | @as(u64, stx.dev_minor);
+                    return .{ .dev = dev, .ino = stx.ino };
+                },
+                .INTR => continue,
+                else => return null,
+            }
+        }
+    } else {
+        var st = std.mem.zeroes(std.c.Stat);
+        while (true) {
+            const rc = std.c.fstatat(std.c.AT.FDCWD, zpath.ptr, &st, 0);
+            switch (std.c.errno(rc)) {
+                .SUCCESS => {
+                    const dev: u64 = @bitCast(@as(i64, @intCast(st.dev)));
+                    const ino: u64 = @intCast(st.ino);
+                    return .{ .dev = dev, .ino = ino };
+                },
+                .INTR => continue,
+                else => return null,
+            }
+        }
+    }
+}
+
+fn posixFcntlLock(fd: std.posix.fd_t, start: i64, len: i64, lock_type: i16, wait: bool) VfsError!bool {
+    if (comptime !is_posix_locking) unreachable;
+    var fl = std.mem.zeroes(std.c.Flock);
+    fl.type = @intCast(lock_type);
+    fl.whence = @intCast(std.c.SEEK.SET);
+    fl.start = @intCast(start);
+    fl.len = @intCast(len);
+    const cmd: c_int = if (wait) std.c.F.SETLKW else std.c.F.SETLK;
+    while (true) {
+        const rc = std.c.fcntl(fd, cmd, &fl);
+        switch (std.c.errno(rc)) {
+            .SUCCESS => return true,
+            .INTR => continue,
+            .ACCES, .AGAIN => return false,
+            // Filesystems without POSIX record locking behave like unlocked FS.
+            .NOLCK, .OPNOTSUPP, .NOSYS, .INVAL => return true,
+            else => return VfsError.Unexpected,
+        }
+    }
+}
 
 /// POSIX-based VFS implementation.
 pub const PosixVfs = struct {
@@ -193,11 +406,24 @@ pub const PosixVfs = struct {
         .delete = vfsDelete,
         .exists = vfsExists,
         .syncParentDir = vfsSyncParentDir,
+        .fileSize = vfsFileSize,
     };
 
     fn vfsSyncParentDir(ptr: *anyopaque, path: []const u8) void {
         _ = ptr;
         syncParentDir(path);
+    }
+
+    fn vfsFileSize(ptr: *anyopaque, path: []const u8) VfsError!u64 {
+        _ = ptr;
+        const st = compat.fs.cwd().statFile(path) catch |err| {
+            return switch (err) {
+                error.FileNotFound => VfsError.FileNotFound,
+                error.AccessDenied => VfsError.PermissionDenied,
+                else => VfsError.IoError,
+            };
+        };
+        return @intCast(st.size);
     }
 
     fn vfsOpen(ptr: *anyopaque, path: []const u8, flags: OpenFlags) VfsError!File {
@@ -217,8 +443,46 @@ pub const PosixVfs = struct {
 
     /// Open a file.
     pub fn openFile(self: *Self, path: []const u8, flags: OpenFlags) VfsError!File {
+        var pre_inode: ?InodeKey = null;
+        if (comptime is_posix_locking) {
+            if (!flags.truncate and !flags.exclusive) {
+                if (getPathInodeKey(path)) |key| {
+                    pre_inode = key;
+                    global_inode_table.mutex.lock();
+                    const reused = global_inode_table.popDeferredFdLocked(key, flags.write);
+                    global_inode_table.mutex.unlock();
+                    if (reused) |reused_handle| {
+                        const file = self.allocator.create(PosixFile) catch {
+                            global_inode_table.mutex.lock();
+                            if (global_inode_table.entries.getPtr(key)) |entry| {
+                                if (entry.hasAnyLock()) {
+                                    entry.deferred_fds.append(InodeTable.backing_allocator, .{
+                                        .handle = reused_handle,
+                                        .writable = flags.write,
+                                    }) catch reused_handle.close();
+                                    global_inode_table.mutex.unlock();
+                                    return VfsError.Unexpected;
+                                }
+                            }
+                            global_inode_table.mutex.unlock();
+                            reused_handle.close();
+                            return VfsError.Unexpected;
+                        };
+                        file.* = .{
+                            .handle = reused_handle,
+                            .allocator = self.allocator,
+                            .writable = flags.write,
+                            .full_fsync = self.full_fsync,
+                            .inode_key = key,
+                        };
+                        return file.file();
+                    }
+                }
+            }
+        }
+
         const cwd = compat.fs.cwd();
-        const should_open_existing = flags.create and !flags.truncate and !flags.exclusive and self.fileExists(path);
+        const should_open_existing = flags.create and !flags.truncate and !flags.exclusive and (pre_inode != null or self.fileExists(path));
         const file_handle = if (should_open_existing)
             cwd.openFile(path, .{
                 .mode = if (flags.read and flags.write) .read_write else if (flags.write) .write_only else .read_only,
@@ -244,7 +508,10 @@ pub const PosixVfs = struct {
             };
         };
 
-        const file = self.allocator.create(PosixFile) catch return VfsError.Unexpected;
+        const file = self.allocator.create(PosixFile) catch {
+            PosixFile.closeRawHandle(opened, flags.write, null);
+            return VfsError.Unexpected;
+        };
         file.* = .{
             .handle = opened,
             .allocator = self.allocator,
@@ -300,6 +567,10 @@ pub const PosixFile = struct {
     allocator: Allocator,
     writable: bool,
     full_fsync: bool = false,
+    inode_key: ?InodeKey = null,
+    held_writer: bool = false,
+    held_reader: bool = false,
+    held_checkpoint: bool = false,
 
     const Self = @This();
 
@@ -321,6 +592,8 @@ pub const PosixFile = struct {
         .lock = fileLock,
         .tryLock = fileTryLock,
         .unlock = fileUnlock,
+        .tryLockCheckpoint = fileTryLockCheckpoint,
+        .unlockCheckpoint = fileUnlockCheckpoint,
     };
 
     fn fileRead(ptr: *anyopaque, offset: u64, buf: []u8) VfsError!usize {
@@ -366,6 +639,16 @@ pub const PosixFile = struct {
     fn fileUnlock(ptr: *anyopaque) void {
         const self: *Self = @ptrCast(@alignCast(ptr));
         self.unlockFile();
+    }
+
+    fn fileTryLockCheckpoint(ptr: *anyopaque) VfsError!bool {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        return self.tryLockCheckpointFile();
+    }
+
+    fn fileUnlockCheckpoint(ptr: *anyopaque) void {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        self.unlockCheckpointFile();
     }
 
     /// Read from file at offset.
@@ -436,43 +719,309 @@ pub const PosixFile = struct {
         return @intCast(stat.size);
     }
 
+    fn ensureInodeKey(self: *Self) VfsError!InodeKey {
+        if (self.inode_key) |k| return k;
+        const k = try getFdInodeKey(self.handle.handle());
+        self.inode_key = k;
+        return k;
+    }
+
+    fn closeRawHandle(handle: compat.fs.File, writable: bool, known_key: ?InodeKey) void {
+        if (comptime is_posix_locking) {
+            const maybe_key = known_key orelse (getFdInodeKey(handle.handle()) catch null);
+            if (maybe_key) |key| {
+                global_inode_table.mutex.lock();
+                if (global_inode_table.entries.getPtr(key)) |entry| {
+                    if (entry.hasAnyLock()) {
+                        entry.deferred_fds.append(InodeTable.backing_allocator, .{
+                            .handle = handle,
+                            .writable = writable,
+                        }) catch {
+                            global_inode_table.mutex.unlock();
+                            handle.close();
+                            return;
+                        };
+                        global_inode_table.mutex.unlock();
+                        return;
+                    }
+                }
+                global_inode_table.cleanupIfUnlockedLocked(key);
+                global_inode_table.mutex.unlock();
+            }
+        }
+        handle.close();
+    }
+
     /// Close file.
     pub fn closeFile(self: *Self) void {
-        self.handle.close();
+        self.unlockFile();
+        closeRawHandle(self.handle, self.writable, self.inode_key);
         self.allocator.destroy(self);
     }
 
-    /// Lock file.
+    /// Lock file (blocking).
     pub fn lockFile(self: *Self, mode: LockMode) VfsError!void {
-        self.handle.lock(switch (mode) {
-            .shared => .shared,
-            .exclusive => .exclusive,
-        }) catch |err| {
-            return switch (err) {
-                else => VfsError.Unexpected,
-            };
-        };
+        if (comptime !is_posix_locking) {
+            self.handle.lock(switch (mode) {
+                .shared => .shared,
+                .writer, .exclusive => .exclusive,
+            }) catch return VfsError.Unexpected;
+            return;
+        }
+
+        while (true) {
+            if (try self.tryLockPosixOnce(mode, false)) return;
+            compat.sleep(1 * std.time.ns_per_ms);
+        }
     }
 
     /// Take the file lock if it is free.
     pub fn tryLockFile(self: *Self, mode: LockMode) VfsError!bool {
-        return self.handle.tryLock(switch (mode) {
-            .shared => .shared,
-            .exclusive => .exclusive,
-        }) catch |err| {
-            return switch (err) {
-                // A filesystem with no locking cannot report a conflict, so
-                // there is nothing to report one about. Saying the lock was
-                // taken is the honest answer: nothing is holding it.
-                error.FileLocksUnsupported => true,
-                else => VfsError.Unexpected,
+        if (comptime !is_posix_locking) {
+            return self.handle.tryLock(switch (mode) {
+                .shared => .shared,
+                .writer, .exclusive => .exclusive,
+            }) catch |err| {
+                return switch (err) {
+                    error.FileLocksUnsupported => true,
+                    else => VfsError.Unexpected,
+                };
             };
-        };
+        }
+
+        // For `.shared` (reader opening Byte 1), another OS process may hold
+        // Byte 1 `F_WRLCK` for a few milliseconds while flushing a checkpoint.
+        // Retry briefly ONLY when blocked by another process (never when blocked
+        // in-process by e.g. `closeKeepingLock`).
+        if (mode == .shared) {
+            const max_retries: u32 = 50;
+            var attempt: u32 = 0;
+            while (true) : (attempt += 1) {
+                var blocked_in_process = false;
+                if (try self.tryLockPosixDetail(mode, false, &blocked_in_process)) return true;
+                if (blocked_in_process or attempt >= max_retries) return false;
+                compat.sleep(1 * std.time.ns_per_ms);
+            }
+        }
+
+        return self.tryLockPosixOnce(mode, false);
     }
 
-    /// Unlock file.
+    fn tryLockPosixOnce(self: *Self, mode: LockMode, wait_kernel: bool) VfsError!bool {
+        var blocked_in_process = false;
+        return self.tryLockPosixDetail(mode, wait_kernel, &blocked_in_process);
+    }
+
+    fn tryLockPosixDetail(self: *Self, mode: LockMode, wait_kernel: bool, blocked_in_process: *bool) VfsError!bool {
+        const key = try self.ensureInodeKey();
+        const fd = self.handle.handle();
+
+        global_inode_table.mutex.lock();
+        defer global_inode_table.mutex.unlock();
+
+        const gop = global_inode_table.entries.getOrPut(InodeTable.backing_allocator, key) catch return VfsError.Unexpected;
+        if (!gop.found_existing) {
+            gop.value_ptr.* = .{};
+        }
+        const entry = gop.value_ptr;
+
+        switch (mode) {
+            .shared => {
+                if (self.held_reader) return true;
+                if (entry.checkpoint_writer_held) {
+                    blocked_in_process.* = true;
+                    global_inode_table.cleanupIfUnlockedLocked(key);
+                    return false;
+                }
+                if (entry.reader_count == 0) {
+                    const ok = posixFcntlLock(fd, 1, 1, std.c.F.RDLCK, wait_kernel) catch |err| {
+                        global_inode_table.cleanupIfUnlockedLocked(key);
+                        return err;
+                    };
+                    if (!ok) {
+                        global_inode_table.cleanupIfUnlockedLocked(key);
+                        return false;
+                    }
+                }
+                entry.reader_count += 1;
+                self.held_reader = true;
+                return true;
+            },
+            .writer => {
+                if (!self.writable) {
+                    global_inode_table.cleanupIfUnlockedLocked(key);
+                    return VfsError.NotOpenForWriting;
+                }
+                if (self.held_writer) return true;
+                if (entry.writer_held) {
+                    blocked_in_process.* = true;
+                    global_inode_table.cleanupIfUnlockedLocked(key);
+                    return false;
+                }
+                const ok = posixFcntlLock(fd, 0, 1, std.c.F.WRLCK, wait_kernel) catch |err| {
+                    global_inode_table.cleanupIfUnlockedLocked(key);
+                    return err;
+                };
+                if (!ok) {
+                    global_inode_table.cleanupIfUnlockedLocked(key);
+                    return false;
+                }
+                entry.writer_held = true;
+                self.held_writer = true;
+                return true;
+            },
+            .exclusive => {
+                if (!self.writable) {
+                    global_inode_table.cleanupIfUnlockedLocked(key);
+                    return VfsError.NotOpenForWriting;
+                }
+                const own_readers: u32 = if (self.held_reader) 1 else 0;
+                if ((!self.held_writer and entry.writer_held) or
+                    (!self.held_checkpoint and (entry.checkpoint_writer_held or entry.reader_count > own_readers)))
+                {
+                    blocked_in_process.* = true;
+                    global_inode_table.cleanupIfUnlockedLocked(key);
+                    return false;
+                }
+                var acquired_b0 = false;
+                if (!self.held_writer) {
+                    const ok0 = posixFcntlLock(fd, 0, 1, std.c.F.WRLCK, wait_kernel) catch |err| {
+                        global_inode_table.cleanupIfUnlockedLocked(key);
+                        return err;
+                    };
+                    if (!ok0) {
+                        global_inode_table.cleanupIfUnlockedLocked(key);
+                        return false;
+                    }
+                    acquired_b0 = true;
+                }
+                if (!self.held_checkpoint) {
+                    const ok1 = posixFcntlLock(fd, 1, 1, std.c.F.WRLCK, wait_kernel) catch |err| {
+                        if (acquired_b0) _ = posixFcntlLock(fd, 0, 1, std.c.F.UNLCK, false) catch {};
+                        global_inode_table.cleanupIfUnlockedLocked(key);
+                        return err;
+                    };
+                    if (!ok1) {
+                        if (acquired_b0) _ = posixFcntlLock(fd, 0, 1, std.c.F.UNLCK, false) catch {};
+                        global_inode_table.cleanupIfUnlockedLocked(key);
+                        return false;
+                    }
+                }
+                if (self.held_reader) {
+                    self.held_reader = false;
+                    entry.reader_count -= 1;
+                }
+                entry.writer_held = true;
+                self.held_writer = true;
+                entry.checkpoint_writer_held = true;
+                self.held_checkpoint = true;
+                return true;
+            },
+        }
+    }
+
+    /// Acquire exclusive lock on Byte 1 (checkpoint / main-file flush slot) without blocking.
+    pub fn tryLockCheckpointFile(self: *Self) VfsError!bool {
+        if (comptime !is_posix_locking) return true;
+        if (!self.writable) return VfsError.NotOpenForWriting;
+        if (self.held_checkpoint) return true;
+
+        const key = try self.ensureInodeKey();
+        const fd = self.handle.handle();
+
+        global_inode_table.mutex.lock();
+        defer global_inode_table.mutex.unlock();
+
+        const gop = global_inode_table.entries.getOrPut(InodeTable.backing_allocator, key) catch return VfsError.Unexpected;
+        if (!gop.found_existing) {
+            gop.value_ptr.* = .{};
+        }
+        const entry = gop.value_ptr;
+
+        if (entry.checkpoint_writer_held or entry.reader_count > 0) {
+            global_inode_table.cleanupIfUnlockedLocked(key);
+            return false;
+        }
+
+        const ok = posixFcntlLock(fd, 1, 1, std.c.F.WRLCK, false) catch |err| {
+            global_inode_table.cleanupIfUnlockedLocked(key);
+            return err;
+        };
+        if (!ok) {
+            global_inode_table.cleanupIfUnlockedLocked(key);
+            return false;
+        }
+
+        entry.checkpoint_writer_held = true;
+        self.held_checkpoint = true;
+        return true;
+    }
+
+    /// Release exclusive lock on Byte 1 while keeping Byte 0 writer lock intact.
+    pub fn unlockCheckpointFile(self: *Self) void {
+        if (comptime !is_posix_locking) return;
+        if (!self.held_checkpoint) return;
+
+        const key = self.inode_key orelse return;
+        const fd = self.handle.handle();
+
+        global_inode_table.mutex.lock();
+        defer global_inode_table.mutex.unlock();
+
+        self.held_checkpoint = false;
+        if (global_inode_table.entries.getPtr(key)) |entry| {
+            entry.checkpoint_writer_held = false;
+            if (entry.reader_count == 0) {
+                _ = posixFcntlLock(fd, 1, 1, std.c.F.UNLCK, false) catch {};
+            } else {
+                _ = posixFcntlLock(fd, 1, 1, std.c.F.RDLCK, false) catch {};
+            }
+            global_inode_table.cleanupIfUnlockedLocked(key);
+        }
+    }
+
+    /// Unlock file (all slots held by this handle).
     pub fn unlockFile(self: *Self) void {
-        self.handle.unlock();
+        if (comptime !is_posix_locking) {
+            self.handle.unlock();
+            return;
+        }
+        if (!self.held_writer and !self.held_reader and !self.held_checkpoint) return;
+
+        const key = self.inode_key orelse return;
+        const fd = self.handle.handle();
+
+        global_inode_table.mutex.lock();
+        defer global_inode_table.mutex.unlock();
+
+        if (global_inode_table.entries.getPtr(key)) |entry| {
+            if (self.held_checkpoint) {
+                self.held_checkpoint = false;
+                entry.checkpoint_writer_held = false;
+                if (entry.reader_count == 0) {
+                    _ = posixFcntlLock(fd, 1, 1, std.c.F.UNLCK, false) catch {};
+                } else {
+                    _ = posixFcntlLock(fd, 1, 1, std.c.F.RDLCK, false) catch {};
+                }
+            }
+            if (self.held_reader) {
+                self.held_reader = false;
+                entry.reader_count -= 1;
+                if (entry.reader_count == 0 and !entry.checkpoint_writer_held) {
+                    _ = posixFcntlLock(fd, 1, 1, std.c.F.UNLCK, false) catch {};
+                }
+            }
+            if (self.held_writer) {
+                self.held_writer = false;
+                entry.writer_held = false;
+                _ = posixFcntlLock(fd, 0, 1, std.c.F.UNLCK, false) catch {};
+            }
+            global_inode_table.cleanupIfUnlockedLocked(key);
+        } else {
+            self.held_writer = false;
+            self.held_reader = false;
+            self.held_checkpoint = false;
+        }
     }
 };
 
@@ -639,4 +1188,73 @@ test "file not found" {
 
     const result = vfs_instance.open("/tmp/nonexistent_file_12345.db", .{ .read = true });
     try std.testing.expectError(VfsError.FileNotFound, result);
+}
+
+test "two-slot locks allow concurrent readers alongside one writer and coordinate checkpoint slot" {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    var posix_vfs = PosixVfs.init(allocator);
+    const vfs_instance = posix_vfs.vfs();
+
+    const path = "/tmp/lattice_vfs_test_twoslot_locks.db";
+    vfs_instance.delete(path) catch {};
+    defer vfs_instance.delete(path) catch {};
+
+    const writer1 = try vfs_instance.open(path, .{ .read = true, .write = true, .create = true });
+    defer writer1.close();
+    try writer1.write(0, "ab");
+    try std.testing.expect(try writer1.tryLock(.writer));
+
+    // A second writer is refused, and closing its rejected handle must NOT drop writer1's lock.
+    {
+        const writer2 = try vfs_instance.open(path, .{ .read = true, .write = true });
+        try std.testing.expect(!(try writer2.tryLock(.writer)));
+        writer2.close();
+    }
+    {
+        const writer3 = try vfs_instance.open(path, .{ .read = true, .write = true });
+        defer writer3.close();
+        try std.testing.expect(!(try writer3.tryLock(.writer)));
+    }
+
+    // Multiple readers can acquire shared snapshot locks while writer1 holds `.writer`.
+    const reader1 = try vfs_instance.open(path, .{ .read = true });
+    var reader1_open = true;
+    defer if (reader1_open) reader1.close();
+    try std.testing.expect(try reader1.tryLock(.shared));
+
+    const reader2 = try vfs_instance.open(path, .{ .read = true });
+    var reader2_open = true;
+    defer if (reader2_open) reader2.close();
+    try std.testing.expect(try reader2.tryLock(.shared));
+
+    // While any reader holds `.shared`, writer1 cannot acquire the checkpoint slot.
+    try std.testing.expect(!(try writer1.tryLockCheckpoint()));
+
+    reader1.unlock();
+    reader1.close();
+    reader1_open = false;
+    // reader2 still holds `.shared`, so checkpoint slot stays busy.
+    try std.testing.expect(!(try writer1.tryLockCheckpoint()));
+
+    reader2.unlock();
+    reader2.close();
+    reader2_open = false;
+
+    // Once all readers close, writer1 can lock and unlock the checkpoint slot.
+    try std.testing.expect(try writer1.tryLockCheckpoint());
+    {
+        const blocked_reader = try vfs_instance.open(path, .{ .read = true });
+        defer blocked_reader.close();
+        try std.testing.expect(!(try blocked_reader.tryLock(.shared)));
+    }
+    writer1.unlockCheckpoint();
+
+    // After unlocking checkpoint slot, readers are admitted again while writer1 still holds `.writer`.
+    {
+        const reader3 = try vfs_instance.open(path, .{ .read = true });
+        defer reader3.close();
+        try std.testing.expect(try reader3.tryLock(.shared));
+    }
 }

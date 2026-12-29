@@ -127,6 +127,10 @@ pub const BufferPool = struct {
     /// raised by `unpinPage` in between, so it can run low if a caller sets
     /// `dirty` by hand; it only decides when to flush early.
     dirty_count: usize = 0,
+    /// Monotonic counter of page dirtying events since the last flush or
+    /// `abandonDirty`. Used by `Database` to distinguish pages whose changes
+    /// are already durable in the WAL from unlogged direct mutations.
+    dirty_mutations: u64 = 0,
     /// Most recent pool frame loaded via `fetchPageCold`, recycled first by
     /// subsequent cold reads so one-off rescoring reads do not sweep the Clock
     /// hand across hot working-set frames.
@@ -446,6 +450,7 @@ pub const BufferPool = struct {
 
         if (dirty.items.len == 0 and !self.pm.hasPendingChanges()) {
             self.dirty_count = 0;
+            self.dirty_mutations = 0;
             self.mutex.lock();
             self.all_frames_dirty = false;
             self.mutex.unlock();
@@ -462,6 +467,7 @@ pub const BufferPool = struct {
 
         for (dirty.items) |frame| frame.dirty = false;
         self.dirty_count = 0;
+        self.dirty_mutations = 0;
         self.pm.completeFlush();
         // Only now, with every latch released, may frames be given back.
         self.releaseIdleOverflow();
@@ -539,6 +545,7 @@ pub const BufferPool = struct {
             if (slot) |frame| frame.dirty = false;
         }
         self.dirty_count = 0;
+        self.dirty_mutations = 0;
         self.mutex.lock();
         self.all_frames_dirty = false;
         self.mutex.unlock();
@@ -671,6 +678,7 @@ pub const BufferPool = struct {
     }
 
     fn markDirty(self: *Self, frame: *BufferFrame) void {
+        self.dirty_mutations +%= 1;
         if (!frame.dirty) {
             frame.dirty = true;
             self.dirty_count += 1;

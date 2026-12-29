@@ -946,9 +946,7 @@ fn verifyCopy(src: *Database, dst: *Database, owners_before: []const u8, stats: 
 // ============================================================================
 
 fn fileSize(path: []const u8) u64 {
-    const file = compat.fs.cwd().openFile(path, .{}) catch return 0;
-    defer file.close();
-    const st = file.stat() catch return 0;
+    const st = compat.fs.cwd().statFile(path) catch return 0;
     return st.size;
 }
 

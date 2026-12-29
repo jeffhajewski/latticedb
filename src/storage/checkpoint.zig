@@ -109,6 +109,29 @@ pub const Checkpointer = struct {
 
         const start_time = @import("compat").nanoTimestamp();
 
+        // Coordinate with concurrent snapshot readers holding Byte 1 shared:
+        // passive checkpoints defer immediately when any reader holds the
+        // main-file snapshot; full/truncate checkpoints retry briefly and defer
+        // rather than overwriting `.ltdb` underneath an active reader.
+        const acquired_here = !self.pm.checkpoint_locked;
+        if (acquired_here) {
+            const wait_ms: u32 = if (mode == .passive) 0 else 50;
+            const acquired = self.pm.tryAcquireCheckpointLock(wait_ms) catch {
+                return CheckpointError.IoError;
+            };
+            if (!acquired) {
+                const skipped = CheckpointStats{
+                    .pages_flushed = 0,
+                    .duration_ns = @intCast(@max(0, @import("compat").nanoTimestamp() - start_time)),
+                    .checkpoint_lsn = self.wal.getCheckpointLsn(),
+                    .wal_truncated = false,
+                };
+                self.last_stats = skipped;
+                return skipped;
+            }
+        }
+        defer if (acquired_here) self.pm.releaseCheckpointLock();
+
         // Check passive pin contention before writing CHECKPOINT_BEGIN and syncing the WAL.
         if (mode == .passive and self.hasPinnedDirtyPage()) {
             const skipped = CheckpointStats{
@@ -570,4 +593,63 @@ test "checkpoint statistics" {
     // Stats should be available
     const stats = checkpointer.getLastStats();
     try std.testing.expect(stats != null);
+}
+
+test "checkpoint passive defers while concurrent reader holds snapshot lock" {
+    if (@import("builtin").os.tag == .windows or @import("builtin").os.tag == .wasi) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const vfs = @import("vfs.zig");
+    var posix_vfs = vfs.PosixVfs.init(allocator);
+    const vfs_impl = posix_vfs.vfs();
+
+    const db_path = "/tmp/lattice_checkpoint_reader_defer_test.db";
+    const wal_path = "/tmp/lattice_checkpoint_reader_defer_test.wal";
+
+    vfs_impl.delete(db_path) catch {};
+    vfs_impl.delete(wal_path) catch {};
+
+    var pm = try PageManager.init(allocator, vfs_impl, db_path, .{ .create = true });
+    defer {
+        pm.deinit();
+        vfs_impl.delete(db_path) catch {};
+    }
+
+    var bp = try BufferPool.init(allocator, &pm, 64 * 1024);
+    defer bp.deinit();
+
+    var uuid: [16]u8 = undefined;
+    @import("compat").randomBytes(&uuid);
+
+    var wal = try WalManager.init(allocator, vfs_impl, wal_path, uuid);
+    defer {
+        wal.deinit();
+        vfs_impl.delete(wal_path) catch {};
+    }
+
+    var checkpointer = Checkpointer.init(allocator, &bp, &pm, &wal);
+
+    const page1 = try pm.allocatePage();
+    const frame1 = try bp.fetchPage(page1, .exclusive);
+    frame1.dirty = true;
+    bp.unpinPage(frame1, true);
+
+    // Open a concurrent reader holding `.shared` on Byte 1.
+    var reader_pm = try PageManager.init(allocator, vfs_impl, db_path, .{ .read_only = true });
+    var reader_open = true;
+    defer if (reader_open) reader_pm.deinit();
+
+    const lsn_before = wal.getCheckpointLsn();
+    const deferred = try checkpointer.checkpoint(.passive);
+    try std.testing.expectEqual(@as(u32, 0), deferred.pages_flushed);
+    try std.testing.expect(!deferred.wal_truncated);
+    try std.testing.expectEqual(lsn_before, wal.getCheckpointLsn());
+
+    // Once the reader closes, passive checkpoint flushes the dirty page.
+    reader_pm.deinit();
+    reader_open = false;
+
+    const completed = try checkpointer.checkpoint(.passive);
+    try std.testing.expectEqual(@as(u32, 1), completed.pages_flushed);
+    try std.testing.expect(wal.getCheckpointLsn() > lsn_before);
 }

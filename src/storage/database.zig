@@ -194,8 +194,8 @@ pub const DatabaseError = error{
     /// full-text index that was never declared, or the vector index of a
     /// database created without one.
     MissingIndex,
-    /// Another process holds this database. A writer takes it exclusively and a
-    /// reader shares it, so a reader is refused while a writer has it open.
+    /// Another process holds a conflicting lock on this database (for example,
+    /// a second writer while a writer is already active).
     DatabaseLocked,
     /// `deleteNode` was asked to delete a node that still has relationships.
     /// `detachDeleteNode` deletes them with it.
@@ -580,16 +580,15 @@ pub const OpenOptions = struct {
     page_size: u32 = types.DEFAULT_PAGE_SIZE,
     /// Database configuration
     config: DatabaseConfig = .{},
-    /// Take a lock on the file so two processes cannot tread on each other.
+    /// Take a lock on the file so processes cannot corrupt each other.
     ///
-    /// A read-write handle takes the file exclusively; a read-only handle shares
-    /// it. Opening returns `DatabaseLocked` rather than waiting, because a caller
-    /// who cannot have the database wants to be told, not to hang.
+    /// On POSIX, a read-write handle locks the writer slot exclusively while
+    /// read-only handles share the snapshot slot, enabling concurrent readers
+    /// alongside a single active writer. Conflicting writers fail immediately
+    /// with `DatabaseLocked` rather than hanging.
     ///
-    /// Turn this off only where locking does not work, such as some network
-    /// filesystems. It does not enable concurrent access: this engine cannot
-    /// share a database between processes however the lock is set, so what
-    /// turning it off buys is the old behaviour of finding that out the hard way.
+    /// Turn this off only where file locking does not work, such as certain
+    /// network filesystems.
     lock: bool = true,
     /// Optional secret or passphrase for encrypted-at-rest database vaults
     /// (`EncryptedVfs`, XChaCha20-Poly1305 AEAD). When null or empty on native
@@ -1411,6 +1410,10 @@ pub const Database = struct {
     /// longer matches the log, so it refuses new transactions and stops
     /// writing checkpoints; reopening replays the log and puts things right.
     failed: bool = false,
+    /// Tracks `buffer_pool.dirty_mutations` produced exclusively by WAL-logged
+    /// transactions or WAL recovery so `sync()` and `close()` know when all
+    /// dirty pages in memory are already durable in `-wal`.
+    logged_dirty_mutations: u64 = 0,
     /// Test hook: fail the next commit after its commit record is durable,
     /// in place of applying it.
     fail_next_apply_for_testing: bool = false,
@@ -1509,6 +1512,24 @@ pub const Database = struct {
 
         const base = if (probe_enc) |*pe| pe.vfs() else raw_base;
 
+        // Acquire the shared snapshot lock (Byte 1 on POSIX) BEFORE checking
+        // `-journal` and `-wal` sizes so an active writer cannot checkpoint,
+        // flush `.ltdb`, or truncate `-wal` between `recoveryWorkSize` and open.
+        var guard_file: ?vfs_mod.File = null;
+        var guard_locked = false;
+        defer if (guard_file) |gf| {
+            if (guard_locked) gf.unlock();
+            gf.close();
+        };
+        if (options.lock and base.exists(path)) {
+            if (base.open(path, .{ .read = true })) |gf| {
+                guard_file = gf;
+                const acquired = gf.tryLock(.shared) catch return DatabaseError.IoError;
+                if (!acquired) return DatabaseError.DatabaseLocked;
+                guard_locked = true;
+            } else |_| {}
+        }
+
         const work = recoveryWorkSize(allocator, base, path, options.config.enable_wal) catch |err| return err;
         if (probe_enc) |*pe| {
             if (pe.hadAuthFailure()) return DatabaseError.InvalidDatabase;
@@ -1587,10 +1608,7 @@ pub const Database = struct {
     }
 
     fn fileSize(base: vfs_mod.Vfs, path: []const u8) u64 {
-        if (!base.exists(path)) return 0;
-        const file = base.open(path, .{ .read = true }) catch return 0;
-        defer file.close();
-        return file.size() catch 0;
+        return base.fileSizeOrZero(path);
     }
 
     fn storageVfs(self: *Self) vfs_mod.Vfs {
@@ -1647,6 +1665,7 @@ pub const Database = struct {
         // Read by the flush paths, which recovery reaches before the rest of
         // this handle is set up.
         self.failed = false;
+        self.logged_dirty_mutations = 0;
         // Only `deserialize` sets this, once its file has actually been opened.
         self.owns_backing_file = false;
         self.fork_horizon_node_id = null;
@@ -1717,6 +1736,7 @@ pub const Database = struct {
             .read_only = options.read_only,
             .page_size = options.page_size,
             .lock = options.lock,
+            .keep_checkpoint_lock_on_create = true,
             .new_file_id_keys = options.config.new_database_id_keys,
         }) catch |err| {
             return switch (err) {
@@ -1732,6 +1752,7 @@ pub const Database = struct {
             };
         };
         errdefer self.page_manager.deinit();
+        defer self.page_manager.releaseCheckpointLock();
         self.id_key_order = self.page_manager.getHeader().idKeyOrder();
 
         // 2b. The vector index, configured as the file records it. A file
@@ -2023,6 +2044,7 @@ pub const Database = struct {
         // Recover only after the vector index is available for logical redo.
         var recovered_max_txn_id: u64 = 0;
         if (self.wal) |*wal| {
+            const only_wal_dirty_before = (self.buffer_pool.dirty_mutations == self.logged_dirty_mutations);
             var rm = recovery_mod.RecoveryManager.initWithLogicalContext(allocator, .{
                 .node_store = &self.node_store,
                 .edge_store = &self.edge_store,
@@ -2050,10 +2072,21 @@ pub const Database = struct {
                 try self.rebuildPropertyIndexes();
                 try self.rebuildFtsIndexes();
                 try self.rebuildScopedVectorIndexes();
-                if (!added_vector_index) {
-                    try self.sync();
-                    self.page_manager.sync() catch return DatabaseError.IoError;
+                if (only_wal_dirty_before) {
+                    self.logged_dirty_mutations = self.buffer_pool.dirty_mutations;
                 }
+                if (!added_vector_index) {
+                    // Only flush immediately if no concurrent reader currently
+                    // holds a snapshot lock on `.ltdb`; otherwise the replayed
+                    // records remain safely durable in `-wal`.
+                    if (self.acquireMainFileWriteLock(0)) |locked_here| {
+                        defer if (locked_here) self.page_manager.releaseCheckpointLock();
+                        try self.flushPages();
+                        self.page_manager.sync() catch return DatabaseError.IoError;
+                    } else |_| {}
+                }
+            } else if (only_wal_dirty_before) {
+                self.logged_dirty_mutations = self.buffer_pool.dirty_mutations;
             }
         }
 
@@ -2062,6 +2095,8 @@ pub const Database = struct {
         // and resetting the WAL starts a fresh replication generation so any
         // follower captures a snapshot header with vectors enabled.
         if (added_vector_index) {
+            const locked_here = try self.acquireMainFileWriteLock(50);
+            defer if (locked_here) self.page_manager.releaseCheckpointLock();
             self.page_manager.advanceCheckpointSeq() catch return DatabaseError.IoError;
             try self.sync();
             self.page_manager.sync() catch return DatabaseError.IoError;
@@ -2093,6 +2128,7 @@ pub const Database = struct {
         self.setAutoCheckpoint(options.config.auto_checkpoint);
         self.active_writer_txn_id = null;
         self.failed = false;
+        self.logged_dirty_mutations = 0;
         self.fail_next_apply_for_testing = false;
         self.fail_apply_after_edge_keys_for_testing = null;
         self.fail_after_changefeed_staging_for_testing = false;
@@ -2115,9 +2151,23 @@ pub const Database = struct {
         // empty the log, so the next open does not replay it all again and a
         // torn frame at its tail does not sit in front of new ones. Best
         // effort: if it fails the log simply stays.
-        self.checkpointLeftoverLog();
+        self.checkpointLeftoverLog(0);
 
         return self;
+    }
+
+    fn allDirtyPagesInWal(self: *const Self) bool {
+        return self.wal != null and self.buffer_pool.dirty_mutations == self.logged_dirty_mutations;
+    }
+
+    /// Acquire the exclusive Byte 1 main-file flush lock if not already held
+    /// by this handle. Returns true when this call newly acquired it.
+    fn acquireMainFileWriteLock(self: *Self, max_wait_ms: u32) DatabaseError!bool {
+        if (self.read_only or !self.page_manager.holdsLock()) return false;
+        if (self.page_manager.checkpoint_locked) return false;
+        const acquired = self.page_manager.tryAcquireCheckpointLock(max_wait_ms) catch return DatabaseError.IoError;
+        if (!acquired) return DatabaseError.DatabaseLocked;
+        return true;
     }
 
     fn persistHnswIndex(self: *Self) DatabaseError!void {
@@ -2143,6 +2193,23 @@ pub const Database = struct {
         // hold part of one. The log has all of it; the file must not get
         // the trees.
         if (self.failed) return DatabaseError.IoError;
+
+        const wal_covers_dirty = self.allDirtyPagesInWal();
+        if (self.wal) |*wal| {
+            wal.sync() catch return DatabaseError.IoError;
+        }
+
+        const locked_here = self.acquireMainFileWriteLock(50) catch |err| switch (err) {
+            DatabaseError.DatabaseLocked => {
+                // Every committed change is already durable in the synced WAL;
+                // defer touching `.ltdb` while an external reader holds a snapshot.
+                if (wal_covers_dirty) return;
+                return DatabaseError.DatabaseLocked;
+            },
+            else => return err,
+        };
+        defer if (locked_here) self.page_manager.releaseCheckpointLock();
+
         try self.applyChangefeedRetentionWithoutLog();
         try self.flushPages();
     }
@@ -2170,6 +2237,7 @@ pub const Database = struct {
         self.buffer_pool.close() catch {
             return DatabaseError.IoError;
         };
+        self.logged_dirty_mutations = self.buffer_pool.dirty_mutations;
     }
 
     fn relieveBufferPressureHook(context: *anyopaque) void {
@@ -2188,7 +2256,10 @@ pub const Database = struct {
         if (self.read_only or self.failed) return;
         if (self.buffer_pool.dirtyCount() * 2 < self.buffer_pool.frame_count) return;
         if (self.buffer_pool.hasPinnedFrames()) return;
+        const locked_here = self.acquireMainFileWriteLock(0) catch return;
+        defer if (locked_here) self.page_manager.releaseCheckpointLock();
         self.flushForBufferPressure();
+        self.logged_dirty_mutations = self.buffer_pool.dirty_mutations;
     }
 
     /// The flush `relieveBufferPressure` does once it has decided to.
@@ -2265,7 +2336,8 @@ pub const Database = struct {
     pub fn checkpoint(self: *Self, mode: checkpoint_mod.CheckpointMode) DatabaseError!?checkpoint_mod.CheckpointStats {
         if (self.read_only) return null;
         const wal = if (self.wal) |*w| w else return null;
-        return try self.runCheckpoint(wal, mode);
+        const max_wait_ms: u32 = if (mode == .passive) 0 else 50;
+        return try self.runCheckpointWithWait(wal, mode, max_wait_ms);
     }
 
     /// Fold a log that holds work into the file and empty it, at open and at
@@ -2273,7 +2345,7 @@ pub const Database = struct {
     ///
     /// Skipped when automatic checkpoints are switched off: that setting
     /// means the caller decides when the log is truncated.
-    fn checkpointLeftoverLog(self: *Self) void {
+    fn checkpointLeftoverLog(self: *Self, max_wait_ms: u32) void {
         if (self.read_only) return;
         if (self.failed) return;
         if (self.config.auto_checkpoint == null) return;
@@ -2285,7 +2357,7 @@ pub const Database = struct {
         // leaves exactly such a log behind, so every pass would find the
         // counter moved by the pass before it and take another snapshot.
         if (wal.getCurrentLsn() <= wal.getCheckpointLsn()) return;
-        _ = self.runCheckpoint(wal, .truncate) catch {};
+        _ = self.runCheckpointWithWait(wal, .truncate, max_wait_ms) catch {};
     }
 
     /// The one place a checkpoint is run from, so that every checkpoint leaves
@@ -2299,10 +2371,11 @@ pub const Database = struct {
     /// process that died after that reopened onto the old roots with nothing
     /// to replay. Both are put in place here, and the checkpoint's flush
     /// writes them with the pages they describe.
-    fn runCheckpoint(
+    fn runCheckpointWithWait(
         self: *Self,
         wal: *WalManager,
         mode: checkpoint_mod.CheckpointMode,
+        max_wait_ms: u32,
     ) DatabaseError!checkpoint_mod.CheckpointStats {
         // The trees of a failed handle are missing a committed transaction
         // that only the log still holds.
@@ -2313,6 +2386,30 @@ pub const Database = struct {
         if (self.txn_manager) |*tm| {
             if (tm.hasLoggedActiveTxn()) return DatabaseError.TransactionConflict;
         }
+
+        const start_ns = @import("compat").nanoTimestamp();
+        const effective_wait_ms: u32 = if (mode == .passive) 0 else max_wait_ms;
+        if (mode != .passive) {
+            wal.sync() catch return DatabaseError.IoError;
+        }
+
+        // Acquire the Byte 1 main-file flush lock BEFORE writing CHECKPOINT_BEGIN,
+        // mutating changefeed retention, or advancing checkpoint_seq. When a
+        // concurrent reader holds Byte 1 shared, defer cleanly leaving all
+        // committed frames safely in `-wal`.
+        const locked_here = self.acquireMainFileWriteLock(effective_wait_ms) catch |err| switch (err) {
+            DatabaseError.DatabaseLocked => {
+                const elapsed_ns: u64 = @intCast(@max(0, @import("compat").nanoTimestamp() - start_ns));
+                return .{
+                    .pages_flushed = 0,
+                    .duration_ns = elapsed_ns,
+                    .checkpoint_lsn = wal.getCheckpointLsn(),
+                    .wal_truncated = false,
+                };
+            },
+            else => return err,
+        };
+        defer if (locked_here) self.page_manager.releaseCheckpointLock();
 
         // Retention drops old changefeed events here, a bounded number per
         // checkpoint, and this checkpoint's flush makes that durable.
@@ -2331,6 +2428,9 @@ pub const Database = struct {
         const stats = checkpointer.checkpoint(mode) catch {
             return DatabaseError.IoError;
         };
+        if (self.buffer_pool.dirtyCount() == 0 and !self.page_manager.hasPendingChanges()) {
+            self.logged_dirty_mutations = self.buffer_pool.dirty_mutations;
+        }
         _ = self.metrics.checkpoints_total.fetchAdd(1, .monotonic);
         _ = self.metrics.checkpoint_pages_flushed_total.fetchAdd(stats.pages_flushed, .monotonic);
         if (stats.wal_truncated) {
@@ -2371,7 +2471,7 @@ pub const Database = struct {
         // should not be retried on every single commit.
         self.last_auto_checkpoint_ns = now;
 
-        _ = self.runCheckpoint(wal, policy.mode) catch {};
+        _ = self.runCheckpointWithWait(wal, policy.mode, 0) catch {};
     }
 
     /// Fold everything pending into the database file, so that the bytes on disk
@@ -2388,12 +2488,33 @@ pub const Database = struct {
     /// Returns the number of pages flushed.
     fn quiesceForCopy(self: *Self) DatabaseError!u32 {
         if (self.read_only) return 0;
+        const hnsw_dirty = (if (self.hnsw_index) |h| h.dirty else false);
+        var scoped_dirty = false;
+        for (self.scoped_vector_indexes.items) |inst| {
+            if (inst.hnsw_index.dirty) {
+                scoped_dirty = true;
+                break;
+            }
+        }
+        const wal_has_uncheckpointed = if (self.wal) |*w|
+            w.header.frame_count > 0 and w.getCurrentLsn() > w.getCheckpointLsn()
+        else
+            false;
+        const needs_flush = hnsw_dirty or scoped_dirty or self.buffer_pool.dirtyCount() > 0 or
+            self.page_manager.hasPendingChanges() or wal_has_uncheckpointed;
+        if (!needs_flush) return 0;
+
+        const locked_here = try self.acquireMainFileWriteLock(50);
+        defer if (locked_here) self.page_manager.releaseCheckpointLock();
+
         try self.persistHnswIndex();
         self.saveTreeRoots() catch return DatabaseError.IoError;
         if (try self.checkpoint(.full)) |stats| {
             return stats.pages_flushed;
         }
-        return self.buffer_pool.flushAll() catch DatabaseError.IoError;
+        const flushed = self.buffer_pool.flushAll() catch return DatabaseError.IoError;
+        self.logged_dirty_mutations = self.buffer_pool.dirty_mutations;
+        return flushed;
     }
 
     pub const PreparedBackup = struct {
@@ -2921,6 +3042,8 @@ pub const Database = struct {
         }
         try self.persistHnswIndex();
         self.saveTreeRoots() catch return DatabaseError.IoError;
+        const locked_here = try self.acquireMainFileWriteLock(50);
+        defer if (locked_here) self.page_manager.releaseCheckpointLock();
         try self.checkpointWal(.truncate);
 
         return self.buffer_pool.truncateFreeTail() catch |err| switch (err) {
@@ -2952,15 +3075,28 @@ pub const Database = struct {
         if (self.failed) return DatabaseError.IoError;
         if (self.vfs != .posix or self.encrypted_vfs != null or isMemoryPath(self.path) or self.owns_backing_file) return DatabaseError.IoError;
         if (!self.page_manager.holdsLock()) return DatabaseError.IoError;
+        _ = try self.acquireMainFileWriteLock(50);
         return self.closeImpl(true).?;
     }
 
     fn closeImpl(self: *Self, keep_lock: bool) ?vfs_mod.File {
-        // Leave a file that opens without replaying anything. The C API has
-        // always done this in lattice_close; the Zig API and the CLI left
-        // the whole log for the next open to replay.
-        self.checkpointLeftoverLog();
-        self.applyChangefeedRetentionWithoutLog() catch {};
+        const wal_covers_dirty = self.allDirtyPagesInWal();
+        const can_flush_main_file = if (self.read_only or self.failed)
+            false
+        else blk: {
+            const wait_ms: u32 = if (wal_covers_dirty) 50 else 250;
+            break :blk self.page_manager.tryAcquireCheckpointLock(wait_ms) catch false;
+        };
+
+        // Leave a file that opens without replaying anything whenever no
+        // external snapshot reader holds Byte 1. If a long-lived reader still
+        // holds Byte 1, leave `.ltdb` and `-wal` intact underneath it: every
+        // committed transaction is already durable in `-wal`, which `wal.deinit`
+        // syncs below before closing.
+        if (can_flush_main_file) {
+            self.checkpointLeftoverLog(0);
+            self.applyChangefeedRetentionWithoutLog() catch {};
+        }
 
         // Reverse initialization order
 
@@ -2988,7 +3124,7 @@ pub const Database = struct {
         }
 
         // 8c. HNSW index
-        if (!self.read_only and !self.failed) {
+        if (!self.read_only and !self.failed and can_flush_main_file) {
             self.persistHnswIndex() catch {};
         }
         self.deinitScopedVectorIndexes();
@@ -3004,7 +3140,7 @@ pub const Database = struct {
         self.symbol_table.deinit();
 
         // 5. B+Trees - save root pages before closing (best effort)
-        if (!self.read_only and !self.failed) {
+        if (!self.read_only and !self.failed and can_flush_main_file) {
             self.saveTreeRoots() catch {};
         }
 
@@ -3014,10 +3150,16 @@ pub const Database = struct {
         }
 
         // 3. Buffer pool. Its last flush carries the roots saved above. A
-        //    failed handle writes nothing: what it holds is half a
-        //    transaction that the log will redo in full.
-        if (self.failed) self.buffer_pool.abandonDirty();
-        const final_flush_ok = if (self.buffer_pool.flushAll()) |_| true else |_| false;
+        //    failed handle (or one deferring to an active cross-process reader
+        //    snapshot) writes nothing to `.ltdb`: `-wal` holds every committed
+        //    transaction in full.
+        if (self.failed or (!self.read_only and !can_flush_main_file)) {
+            self.buffer_pool.abandonDirty();
+        }
+        const final_flush_ok = if (!self.read_only and !self.failed and can_flush_main_file)
+            if (self.buffer_pool.flushAll()) |_| true else |_| false
+        else
+            true;
         if (!final_flush_ok) self.buffer_pool.abandonDirty();
         self.buffer_pool.deinit();
 
@@ -3027,7 +3169,7 @@ pub const Database = struct {
         if (self.journal) |*journal| {
             const empty = (journal.file.size() catch 1) == 0;
             journal.deinit();
-            if (empty) {
+            if (empty and can_flush_main_file) {
                 if (std.fmt.allocPrint(self.allocator, "{s}-journal", .{self.path})) |journal_path| {
                     defer self.allocator.free(journal_path);
                     self.storageVfs().delete(journal_path) catch {};
@@ -3171,6 +3313,7 @@ pub const Database = struct {
             };
 
             if (has_changes) {
+                const only_wal_dirty_before = self.allDirtyPagesInWal();
                 const overlay = self.txn_overlays.getPtr(txn.id).?;
                 const applied = if (self.fail_next_apply_for_testing) blk: {
                     self.fail_next_apply_for_testing = false;
@@ -3181,6 +3324,9 @@ pub const Database = struct {
                     self.releaseTxnState(txn.id);
                     return DatabaseError.IoError;
                 };
+                if (only_wal_dirty_before) {
+                    self.logged_dirty_mutations = self.buffer_pool.dirty_mutations;
+                }
             }
 
             self.releaseTxnState(txn.id);
@@ -5562,6 +5708,8 @@ pub const Database = struct {
         if (self.read_only) return DatabaseError.ReadOnly;
         if (scope.len == 0 or property.len == 0) return DatabaseError.InvalidArgument;
         if (self.active_writer_txn_id != null) return DatabaseError.TransactionConflict;
+        const locked_here = try self.acquireMainFileWriteLock(50);
+        defer if (locked_here) self.page_manager.releaseCheckpointLock();
         try self.ensurePropertyIndexTreesForWrite();
         self.initializePropertyIndex();
 
@@ -5683,6 +5831,8 @@ pub const Database = struct {
         }
         if (stale.items.len == 0) return 0;
 
+        const locked_here = try self.acquireMainFileWriteLock(50);
+        defer if (locked_here) self.page_manager.releaseCheckpointLock();
         try self.closePropertyIndexesToOlderReaders();
         for (stale.items) |old| {
             var definition = old;
@@ -5708,6 +5858,8 @@ pub const Database = struct {
         if (self.active_writer_txn_id != null) return DatabaseError.TransactionConflict;
         const definition = try self.propertyIndexDefinition(kind, scope, property, false);
         var index = &(self.property_index orelse return DatabaseError.MissingIndex);
+        const locked_here = try self.acquireMainFileWriteLock(50);
+        defer if (locked_here) self.page_manager.releaseCheckpointLock();
         index.dropDefinition(definition) catch |err| return mapPropertyIndexError(err);
         // Durable for the same reason as a declaration: a drop the file never
         // saw would bring the index back after a crash.
@@ -5876,6 +6028,8 @@ pub const Database = struct {
         // Declaring an index that could not be maintained would leave a stale term
         // behind on the first update, which is worse than refusing here.
         if (self.fts_reverse_tree == null) return DatabaseError.InvalidArgument;
+        const locked_here = try self.acquireMainFileWriteLock(50);
+        defer if (locked_here) self.page_manager.releaseCheckpointLock();
         try self.ensurePropertyIndexTreesForWrite();
 
         const definition = try self.ftsDefinitionFor(kind, scope, property, true);
@@ -5932,6 +6086,8 @@ pub const Database = struct {
         if (self.active_writer_txn_id != null) return DatabaseError.TransactionConflict;
         const definition = try self.ftsDefinitionFor(kind, scope, property, false);
         var catalog = self.ftsCatalog() orelse return DatabaseError.MissingIndex;
+        const locked_here = try self.acquireMainFileWriteLock(50);
+        defer if (locked_here) self.page_manager.releaseCheckpointLock();
         catalog.drop(definition) catch |err| return mapFtsCatalogError(err);
         try self.clearFtsDefinition(definition);
         self.fts_declared = self.ftsDeclarationsExist();
@@ -7294,6 +7450,8 @@ pub const Database = struct {
         if (self.read_only) return DatabaseError.ReadOnly;
         if (self.failed) return DatabaseError.IoError;
         if (self.active_writer_txn_id != null) return DatabaseError.TransactionConflict;
+        const locked_here = try self.acquireMainFileWriteLock(50);
+        defer if (locked_here) self.page_manager.releaseCheckpointLock();
         const result = try self.applyChangefeedRetention(std.math.maxInt(u64));
         if (result.removed > 0) try self.sync();
         return result.removed;
@@ -10739,6 +10897,8 @@ pub const Database = struct {
             return DatabaseError.AlreadyExists;
         }
 
+        const locked_here = try self.acquireMainFileWriteLock(50);
+        defer if (locked_here) self.page_manager.releaseCheckpointLock();
         try self.ensurePropertyIndexTreesForWrite();
         const scope_id = self.symbol_table.intern(label) catch return DatabaseError.IoError;
         const property_id = self.symbol_table.intern(property) catch return DatabaseError.IoError;
@@ -10840,6 +11000,8 @@ pub const Database = struct {
         }
         const idx = found_idx orelse return DatabaseError.MissingIndex;
         var catalog = self.vectorCatalog() orelse return DatabaseError.MissingIndex;
+        const locked_here = try self.acquireMainFileWriteLock(50);
+        defer if (locked_here) self.page_manager.releaseCheckpointLock();
         catalog.drop(.node, scope_id, property_id) catch |err| return mapVectorCatalogError(err);
 
         const inst = self.scoped_vector_indexes.orderedRemove(idx);

@@ -304,6 +304,8 @@ pub const EncryptedFile = struct {
         .lock = fileLock,
         .tryLock = fileTryLock,
         .unlock = fileUnlock,
+        .tryLockCheckpoint = fileTryLockCheckpoint,
+        .unlockCheckpoint = fileUnlockCheckpoint,
     };
 
     fn loadAndVerifyHeaderLocked(self: *Self, phys_size: u64) VfsError!void {
@@ -717,6 +719,16 @@ pub const EncryptedFile = struct {
     fn fileUnlock(ptr: *anyopaque) void {
         const self: *Self = @ptrCast(@alignCast(ptr));
         self.inner.unlock();
+    }
+
+    fn fileTryLockCheckpoint(ptr: *anyopaque) VfsError!bool {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        return self.inner.tryLockCheckpoint();
+    }
+
+    fn fileUnlockCheckpoint(ptr: *anyopaque) void {
+        const self: *Self = @ptrCast(@alignCast(ptr));
+        self.inner.unlockCheckpoint();
     }
 };
 

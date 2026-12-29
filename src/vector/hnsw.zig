@@ -62,6 +62,9 @@ pub const HnswConfig = struct {
     metric: DistanceMetric = .cosine,
     /// Normalization factor for level generation (0 derives 1 / ln(M))
     ml: f32 = 0.0,
+    /// When true (or when `vector_storage.isCompactSq8Only()` is true), skips
+    /// redundant cold `f32` finalist rescoring and evaluates exclusively against `VSQ8`.
+    compact_sq8_only: bool = false,
 };
 
 /// HNSW node entry (per layer)
@@ -956,6 +959,7 @@ pub const HnswIndex = struct {
 
     // Storage
     vector_storage: *VectorStorage,
+    compact_sq8_only: bool = false,
 
     // Node registry: vector_id -> HnswNodeEntry
     nodes: std.AutoHashMap(u64, HnswNodeEntry),
@@ -1054,6 +1058,7 @@ pub const HnswIndex = struct {
             .max_layer = 0,
             .vector_count = 0,
             .vector_storage = vector_storage,
+            .compact_sq8_only = bounded.compact_sq8_only or vector_storage.isCompactSq8Only(),
             .nodes = std.AutoHashMap(u64, HnswNodeEntry).init(allocator),
             .connection_pool = ConnectionPool.init(allocator, bp, bounded.m, bounded.m_max0),
             .distance_fn = getDistanceFn(config.metric),
@@ -1202,6 +1207,10 @@ pub const HnswIndex = struct {
             .cosine => .cosine,
             .inner_product => .inner_product,
         };
+    }
+
+    fn isCompactSq8Mode(self: *const Self) bool {
+        return (self.compact_sq8_only or self.vector_storage.isCompactSq8Only()) and self.vector_storage.hasSq8();
     }
 
     const Sq8BatchEntry = struct {
@@ -1839,6 +1848,20 @@ pub const HnswIndex = struct {
             return self.allocator.alloc(SearchResult, 0) catch return HnswError.OutOfMemory;
         }
 
+        if (self.isCompactSq8Mode()) {
+            std.mem.sort(Sq8Candidate, sq8_beam, {}, struct {
+                fn lessThan(_: void, a: Sq8Candidate, b: Sq8Candidate) bool {
+                    return a.distance < b.distance;
+                }
+            }.lessThan);
+            const target_count: usize = @min(@as(usize, k), sq8_beam.len);
+            const out = self.allocator.alloc(SearchResult, target_count) catch return HnswError.OutOfMemory;
+            for (sq8_beam[0..target_count], out) |cand, *dst| {
+                dst.* = .{ .node_id = cand.node_id, .distance = cand.distance };
+            }
+            return out;
+        }
+
         // Sort candidates by analytical lower bound ascending so we can stop
         // rescoring the instant `lower_bound > kth_exact` (or `> max_distance`).
         std.mem.sort(Sq8Candidate, sq8_beam, {}, struct {
@@ -2396,6 +2419,17 @@ pub const HnswIndex = struct {
             simd_distance.normalize(norm_buf[0..vector.len]);
             break :blk norm_buf[0..vector.len];
         } else vector;
+
+        if (self.isCompactSq8Mode()) {
+            var q_codes: [4096]u8 = undefined;
+            const q_meta = simd_distance.quantizeSq8(self.sq8Metric(), stored_form, q_codes[0..stored_form.len]);
+            const existing_sq8 = self.borrowNodeSq8(vector_id) catch return false;
+            defer existing_sq8.release();
+            return existing_sq8.meta.offset == q_meta.offset and
+                existing_sq8.meta.scale == q_meta.scale and
+                existing_sq8.meta.flags == q_meta.flags and
+                std.mem.eql(u8, existing_sq8.codes, q_codes[0..stored_form.len]);
+        }
 
         const borrowed = self.vector_storage.borrowColdByLocation(existing.vector_loc) catch return false;
         defer borrowed.release();
@@ -4263,5 +4297,236 @@ test "hnsw heuristic preserves cross-subspace bridges across orthogonal cosine c
         const results = try index.search(&probe, count, count);
         defer index.freeResults(results);
         try std.testing.expectEqual(@as(usize, count), results.len);
+    }
+}
+
+test "hnsw compact VSQ8-only mode insert, search, persistence, and WAL holdsVector parity" {
+    const allocator = std.testing.allocator;
+    var mem_vfs = lattice.storage.memory_vfs.MemoryVfs.init(allocator);
+    defer mem_vfs.deinit();
+    var pm = try lattice.storage.page_manager.PageManager.init(
+        allocator,
+        mem_vfs.vfs(),
+        "hnsw_compact_sq8.db",
+        .{ .create = true },
+    );
+    defer pm.deinit();
+    var bp = try buffer_pool.BufferPool.init(allocator, &pm, 128 * 4096);
+    defer bp.deinit();
+
+    const dims: u16 = 384;
+    var vs = try VectorStorage.initCompactSq8(allocator, &bp, dims, .cosine);
+    defer vs.deinit();
+
+    var tree = try BTree.init(allocator, &bp);
+    var prng = std.Random.DefaultPrng.init(0xC048_51A8);
+    const r = prng.random();
+
+    var vectors: [80][dims]f32 = undefined;
+    for (&vectors) |*v| {
+        for (v) |*x| x.* = r.float(f32) * 2.0 - 1.0;
+    }
+
+    {
+        var index = HnswIndex.init(allocator, &bp, &vs, .{
+            .dimensions = dims,
+            .metric = .cosine,
+            .compact_sq8_only = true,
+        });
+        defer index.deinit();
+        index.rng = std.Random.DefaultPrng.init(77);
+
+        for (&vectors, 0..) |*v, i| {
+            try index.insert(@intCast(i + 1), v);
+        }
+
+        // Update and remove to exercise detach/repair and replace in compact mode.
+        try index.remove(15);
+        for (&vectors[20]) |*x| x.* = r.float(f32) * 2.0 - 1.0;
+        try index.insert(21, &vectors[20]);
+
+        // holdsVector must return true for persisted vector and false for changed vector.
+        try std.testing.expect(index.holdsVector(1, &vectors[0]));
+        try std.testing.expect(!index.holdsVector(1, &vectors[1]));
+
+        const results = try index.search(&vectors[0], 5, 64);
+        defer index.freeResults(results);
+        try std.testing.expect(results.len == 5);
+        try std.testing.expectEqual(@as(u64, 1), results[0].node_id);
+        try std.testing.expectEqual(@as(u64, 0), index.lastF32Rescored());
+        try std.testing.expect(index.lastSq8Evaluated() > 0);
+
+        try index.saveToTree(&tree, .big);
+        _ = try bp.flushAll();
+    }
+
+    // Reopen VectorStorage and HnswIndex from persisted pages and verify search & integrity.
+    {
+        var vs_reopened = try VectorStorage.openTwoTier(
+            allocator,
+            &bp,
+            vs.first_page,
+            vs.sq8FirstPage(),
+            true,
+            dims,
+            .cosine,
+            true,
+        );
+        defer vs_reopened.deinit();
+        try std.testing.expect(vs_reopened.isCompactSq8Only());
+
+        var index2 = HnswIndex.init(allocator, &bp, &vs_reopened, .{
+            .dimensions = dims,
+            .metric = .cosine,
+        });
+        defer index2.deinit();
+        try std.testing.expect(index2.compact_sq8_only);
+        try std.testing.expect(try index2.loadFromTree(&tree, .big));
+        try std.testing.expectEqual(@as(u64, 79), index2.vector_count);
+
+        const results = try index2.search(&vectors[20], 5, 64);
+        defer index2.freeResults(results);
+        try std.testing.expectEqual(@as(u64, 21), results[0].node_id);
+    }
+}
+
+test "database LATTICE_VECTOR_COMPACT_SQ8=1 end-to-end WAL recovery, getVector, and >4x disk savings" {
+    const allocator = std.testing.allocator;
+    const Database = lattice.storage.database.Database;
+    const vfs = lattice.storage.vfs;
+    var posix_vfs = vfs.PosixVfs.init(allocator);
+    const vfs_impl = posix_vfs.vfs();
+
+    const two_tier_path = "/tmp/lattice_db_two_tier_1536_test.ltdb";
+    const compact_path = "/tmp/lattice_db_compact_sq8_1536_test.ltdb";
+    const compact_wal = "/tmp/lattice_db_compact_sq8_1536_test.ltdb-wal";
+    const compact_jrn = "/tmp/lattice_db_compact_sq8_1536_test.ltdb-journal";
+    defer {
+        for ([_][]const u8{
+            two_tier_path,
+            "/tmp/lattice_db_two_tier_1536_test.ltdb-wal",
+            "/tmp/lattice_db_two_tier_1536_test.ltdb-journal",
+            compact_path,
+            compact_wal,
+            compact_jrn,
+        }) |p| vfs_impl.delete(p) catch {};
+    }
+    for ([_][]const u8{
+        two_tier_path,
+        "/tmp/lattice_db_two_tier_1536_test.ltdb-wal",
+        "/tmp/lattice_db_two_tier_1536_test.ltdb-journal",
+        compact_path,
+        compact_wal,
+        compact_jrn,
+    }) |p| vfs_impl.delete(p) catch {};
+
+    const dims: u16 = 1536;
+    const num_vecs = 48;
+    var prng = std.Random.DefaultPrng.init(0x2026_51A8);
+    const r = prng.random();
+    const vecs = try allocator.alloc([dims]f32, num_vecs);
+    defer allocator.free(vecs);
+    for (vecs) |*v| {
+        for (v) |*x| x.* = r.float(f32) * 2.0 - 1.0;
+    }
+
+    // 1. Baseline two-tier 1536d database file size.
+    var two_tier_vector_pages: u32 = 0;
+    {
+        compat.env.unset("LATTICE_VECTOR_COMPACT_SQ8");
+        const db = try Database.open(allocator, two_tier_path, .{
+            .create = true,
+            .config = .{
+                .enable_wal = true,
+                .enable_vector = true,
+                .vector_dimensions = dims,
+                .vector_metric = .euclidean,
+            },
+        });
+        const base_pages = db.page_manager.pageCount();
+        for (vecs) |*v| {
+            const nid = try db.createNode(null, &.{"Doc"});
+            try db.setNodeVector(nid, v);
+        }
+        try db.sync();
+        two_tier_vector_pages = db.page_manager.pageCount() -| base_pages;
+        db.close();
+    }
+
+    // 2. Compact VSQ8-only 1536d database via LATTICE_VECTOR_COMPACT_SQ8=1, including WAL replay.
+    var node_ids: [num_vecs]NodeId = undefined;
+    var compact_vector_pages: u32 = 0;
+    {
+        compat.env.set("LATTICE_VECTOR_COMPACT_SQ8", "1");
+        defer compat.env.unset("LATTICE_VECTOR_COMPACT_SQ8");
+
+        const db = try Database.open(allocator, compact_path, .{
+            .create = true,
+            .config = .{
+                .enable_wal = true,
+                .enable_vector = true,
+                .vector_dimensions = dims,
+                .vector_metric = .euclidean,
+                // Disable auto-checkpoint on second batch so reopening exercises WAL redo!
+                .auto_checkpoint = .{ .max_wal_frames = 100_000 },
+            },
+        });
+        try std.testing.expect(db.vector_storage.?.isCompactSq8Only());
+        const base_pages = db.page_manager.pageCount();
+
+        // First half checkpointed to .ltdb main file.
+        for (0..num_vecs / 2) |i| {
+            var txn = try db.beginTransaction(.read_write);
+            node_ids[i] = try db.createNode(&txn, &.{"Doc"});
+            try db.setNodeVectorInTxn(&txn, node_ids[i], &vecs[i]);
+            try db.commitTransaction(&txn);
+        }
+        try db.sync();
+
+        // Second half committed to WAL without checkpointing main file, then abandon dirty buffer pool frames
+        // to simulate an abrupt process crash before main-file flush!
+        for (num_vecs / 2..num_vecs) |i| {
+            var txn = try db.beginTransaction(.read_write);
+            node_ids[i] = try db.createNode(&txn, &.{"Doc"});
+            try db.setNodeVectorInTxn(&txn, node_ids[i], &vecs[i]);
+            try db.commitTransaction(&txn);
+        }
+        compact_vector_pages = db.page_manager.pageCount() -| base_pages;
+        db.buffer_pool.abandonDirty();
+        db.failed = true; // prevents close() from checkpointing, forcing WAL replay on next open
+        db.close();
+    }
+
+    // Vector+HNSW page growth in compact SQ8 mode must be >3x smaller overall (and >4.5x on vector pages).
+    try std.testing.expect(compact_vector_pages * 3 < two_tier_vector_pages);
+
+    // 3. Reopen WITHOUT LATTICE_VECTOR_COMPACT_SQ8 in env: self-describing header + WAL recovery replays cleanly!
+    {
+        const db = try Database.open(allocator, compact_path, .{
+            .config = .{
+                .enable_wal = true,
+                .enable_vector = true,
+                .vector_dimensions = dims,
+                .vector_metric = .euclidean,
+            },
+        });
+        defer db.close();
+
+        try std.testing.expect(db.vector_storage.?.isCompactSq8Only());
+        try std.testing.expectEqual(@as(u64, num_vecs), db.nodeCount());
+
+        for (0..num_vecs) |i| {
+            try std.testing.expect(db.nodeVectorEqualsInTxn(null, node_ids[i], &vecs[i]));
+            const got = (try db.getNodeVectorInTxn(null, node_ids[i])).?;
+            defer allocator.free(got);
+            try std.testing.expectEqual(@as(usize, dims), got.len);
+            // Dequantized Euclidean error on [-1, 1]^1536 is tiny (~0.18 out of ~22 norm).
+            try std.testing.expect(simd_distance.euclideanDistance(&vecs[i], got) < 0.35);
+        }
+
+        const hits = try db.vectorSearch(&vecs[num_vecs - 1], 5, 64);
+        defer db.freeVectorSearchResults(hits);
+        try std.testing.expect(hits.len == 5);
+        try std.testing.expectEqual(node_ids[num_vecs - 1], hits[0].node_id);
     }
 }

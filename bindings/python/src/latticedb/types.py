@@ -309,6 +309,30 @@ class EntityResolutionResult:
 
 
 @dataclass(frozen=True)
+class UpsertNodeResult:
+    """Result of O(1) keyed node upsert (:meth:`Transaction.upsert_node_by_key`)."""
+
+    node_id: int
+    created: bool
+
+
+@dataclass(frozen=True)
+class TemporalEdgeResult:
+    """Result of temporal edge assertion (:meth:`Transaction.assert_temporal_edge`)."""
+
+    edge_id: int
+    superseded_count: int
+
+
+@dataclass(frozen=True)
+class ForgetClosureStats:
+    """Summary statistics returned by :meth:`Transaction.forget_closure`."""
+
+    roots_processed: int
+    derived_affected: int
+
+
+@dataclass(frozen=True)
 class IndexStats:
     """Summary statistics returned by :meth:`Database.index_directory`."""
 

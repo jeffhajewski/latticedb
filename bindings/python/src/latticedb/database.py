@@ -67,13 +67,14 @@ from latticedb.types import (
     ChangefeedStatus,
     CheckpointStats,
     ContextResult,
+    FtsSearchResult,
     IndexStats,
     MergeStats,
     PprNode,
+    PropertyValue,
     QueryResult,
-    VectorSearchResult,
-    FtsSearchResult,
     StreamRecord,
+    VectorSearchResult,
 )
 
 
@@ -956,17 +957,25 @@ class Database:
         ef_search: int = 64,
         label: Optional[str] = None,
         prop: Optional[str] = None,
+        filter_property: Optional[str] = None,
+        filter_value: PropertyValue = None,
     ) -> List[VectorSearchResult]:
         """
         Search for similar vectors using HNSW index.
 
         When ``label`` and ``prop`` are provided, searches that declared scoped
         ``(label, prop)`` vector index. When omitted, searches the legacy global
-        ``embedding`` vector index.
+        ``embedding`` vector index. When ``filter_property`` is provided, pushes
+        ``filter_property == filter_value`` directly into the index search.
         """
         if self._handle is None:
             raise RuntimeError("Database is not open")
-        if (label is None) != (prop is None):
+        if filter_property is None and filter_value is not None:
+            raise ValueError("filter_property is required when filter_value is provided")
+        if filter_property is not None:
+            if label is None and prop is not None:
+                raise ValueError("label is required when prop is provided")
+        elif (label is None) != (prop is None):
             raise ValueError("label and prop must be provided together or both omitted")
 
         import numpy as np
@@ -982,7 +991,32 @@ class Database:
         lib = get_lib()
         result_ptr = c_void_p()
 
-        if label is not None and prop is not None:
+        if filter_property is not None:
+            if not getattr(lib, "_has_vector_search_filtered", False):
+                raise LatticeUnsupportedError(
+                    "the native library does not support filtered vector search",
+                    LATTICE_ERROR_UNSUPPORTED,
+                )
+            c_fval = LatticeValue()
+            _fref = python_to_value(filter_value, c_fval)
+            code = lib._lib.lattice_vector_search_filtered(
+                self._handle,
+                label.encode("utf-8") if label is not None else None,
+                prop.encode("utf-8") if prop is not None else None,
+                vector.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                len(vector),
+                k,
+                ef_search,
+                filter_property.encode("utf-8"),
+                byref(c_fval),
+                byref(result_ptr),
+            )
+            del _fref
+            if prop is None:
+                check_vector_error(code, "search vectors")
+            else:
+                check_error(code)
+        elif label is not None and prop is not None:
             if not getattr(lib, "_has_scoped_vector_index", False):
                 raise LatticeUnsupportedError(
                     "the native library does not support scoped vector indexes",
@@ -1032,6 +1066,28 @@ class Database:
             # Free the result handle
             if result_ptr.value:
                 lib._lib.lattice_vector_result_free(result_ptr)
+
+    def vector_search_filtered(
+        self,
+        vector: "NDArray[np.float32]",
+        filter_property: str,
+        filter_value: PropertyValue,
+        *,
+        k: int = 10,
+        ef_search: int = 64,
+        label: Optional[str] = None,
+        prop: Optional[str] = None,
+    ) -> List[VectorSearchResult]:
+        """Pre-filtered HNSW vector similarity search."""
+        return self.vector_search(
+            vector,
+            k=k,
+            ef_search=ef_search,
+            label=label,
+            prop=prop,
+            filter_property=filter_property,
+            filter_value=filter_value,
+        )
 
     def create_node_vector_index(
         self,
@@ -1187,6 +1243,8 @@ class Database:
         query: str,
         *,
         limit: int = 10,
+        filter_property: Optional[str] = None,
+        filter_value: PropertyValue = None,
     ) -> List[FtsSearchResult]:
         """
         Full-text search of one declared index, using BM25 scoring.
@@ -1196,6 +1254,8 @@ class Database:
             prop: Property whose index to search.
             query: Search query text.
             limit: Maximum number of results to return.
+            filter_property: Optional property name for pre-filtered TopK search.
+            filter_value: Value ``filter_property`` must equal when ``filter_property`` is set.
 
         Returns:
             List of search results with node IDs and BM25 scores, sorted by relevance.
@@ -1207,6 +1267,8 @@ class Database:
         """
         if self._handle is None:
             raise RuntimeError("Database is not open")
+        if filter_property is None and filter_value is not None:
+            raise ValueError("filter_property is required when filter_value is provided")
 
         lib = get_lib()
         result_ptr = c_void_p()
@@ -1215,15 +1277,35 @@ class Database:
         query_bytes = query.encode("utf-8")
 
         # Call the C API
-        code = lib._lib.lattice_fts_search(
-            self._handle,
-            label.encode("utf-8"),
-            prop.encode("utf-8"),
-            query_bytes,
-            len(query_bytes),
-            limit,
-            byref(result_ptr),
-        )
+        if filter_property is not None:
+            if not getattr(lib, "_has_fts_search_filtered", False):
+                raise LatticeUnsupportedError(
+                    "the native library does not support filtered FTS search",
+                    LATTICE_ERROR_UNSUPPORTED,
+                )
+            c_fval = LatticeValue()
+            _fref = python_to_value(filter_value, c_fval)
+            code = lib._lib.lattice_fts_search_filtered(
+                self._handle,
+                label.encode("utf-8"),
+                prop.encode("utf-8"),
+                query_bytes,
+                limit,
+                filter_property.encode("utf-8"),
+                byref(c_fval),
+                byref(result_ptr),
+            )
+            del _fref
+        else:
+            code = lib._lib.lattice_fts_search(
+                self._handle,
+                label.encode("utf-8"),
+                prop.encode("utf-8"),
+                query_bytes,
+                len(query_bytes),
+                limit,
+                byref(result_ptr),
+            )
         check_error(code)
 
         try:
@@ -1248,6 +1330,26 @@ class Database:
             # Free the result handle
             if result_ptr.value:
                 lib._lib.lattice_fts_result_free(result_ptr)
+
+    def fts_search_filtered(
+        self,
+        label: str,
+        prop: str,
+        query: str,
+        filter_property: str,
+        filter_value: PropertyValue,
+        *,
+        limit: int = 10,
+    ) -> List[FtsSearchResult]:
+        """Pre-filtered BM25 full-text search."""
+        return self.fts_search(
+            label,
+            prop,
+            query,
+            limit=limit,
+            filter_property=filter_property,
+            filter_value=filter_value,
+        )
 
     def fts_search_fuzzy(
         self,
@@ -1826,6 +1928,11 @@ class Database:
         use_local_rerank: bool = False,
         rerank_model: Optional[str] = None,
         rerank_property: Optional[str] = None,
+        window_start_ms: Optional[int] = None,
+        window_end_ms: Optional[int] = None,
+        window_strict: bool = False,
+        filter_property: Optional[str] = None,
+        filter_value: PropertyValue = None,
     ) -> ContextResult:
         """Retrieve token-budgeted GraphRAG context fusing BM25, HNSW vector search, and PPR."""
         if self._handle is None:
@@ -1859,6 +1966,11 @@ class Database:
             use_local_rerank=use_local_rerank,
             rerank_model=rerank_model,
             rerank_property=rerank_property,
+            window_start_ms=window_start_ms,
+            window_end_ms=window_end_ms,
+            window_strict=window_strict,
+            filter_property=filter_property,
+            filter_value=filter_value,
         )
 
     def index_directory(

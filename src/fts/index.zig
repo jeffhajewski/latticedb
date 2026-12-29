@@ -37,6 +37,7 @@ const TokenId = dictionary_mod.TokenId;
 const PostingStore = posting_mod.PostingStore;
 const PostingEntry = posting_mod.PostingEntry;
 const DocId = posting_mod.DocId;
+pub const Filter = lattice.vector.hnsw.Filter;
 const DocLengthStore = scorer_mod.DocLengthStore;
 const Bm25Scorer = scorer_mod.Bm25Scorer;
 const Bm25Config = scorer_mod.Bm25Config;
@@ -831,10 +832,19 @@ pub const FtsIndex = struct {
         query_text: []const u8,
         limit: u32,
     ) FtsError![]ScoredDoc {
+        return self.searchFiltered(query_text, limit, null);
+    }
+
+    pub fn searchFiltered(
+        self: *Self,
+        query_text: []const u8,
+        limit: u32,
+        filter: ?Filter,
+    ) FtsError![]ScoredDoc {
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
         const query = try self.parseQuery(arena_state.allocator(), query_text);
-        return self.searchQuery(query, limit);
+        return self.searchQueryFiltered(query, limit, filter);
     }
 
     /// Search for a single term
@@ -843,7 +853,7 @@ pub const FtsIndex = struct {
     /// sorted pass over the lengths tree, and keeps the best `limit` in a
     /// bounded heap. Ties keep posting order, as the stable sort this replaces
     /// did.
-    fn searchSingleTerm(self: *Self, term: []const u8, limit: u32) FtsError![]ScoredDoc {
+    fn searchSingleTerm(self: *Self, term: []const u8, limit: u32, filter: ?Filter) FtsError![]ScoredDoc {
         // Get dictionary entry
         const dict_entry = self.dictionary.get(term) catch {
             return FtsError.DictionaryError;
@@ -863,6 +873,9 @@ pub const FtsIndex = struct {
         defer top.deinit(self.allocator);
 
         for (list.postings.items(.doc_id), list.postings.items(.term_freq), list.lengths) |doc_id, term_freq, length| {
+            if (filter) |f| {
+                if (!f.allows(doc_id)) continue;
+            }
             // No length means the document was removed; it cannot be scored.
             const doc_length = length orelse continue;
             top.add(.{
@@ -929,7 +942,7 @@ pub const FtsIndex = struct {
 
     /// Search for multiple terms (AND semantics - documents must contain all terms)
     fn searchMultiTerm(self: *Self, terms: []const []const u8, limit: u32) FtsError![]ScoredDoc {
-        return self.searchMultiTermAnd(terms, limit);
+        return self.searchMultiTermAnd(terms, limit, null);
     }
 
     /// Multi-term AND search.
@@ -943,13 +956,13 @@ pub const FtsIndex = struct {
     /// them rather than only over lists written from now on. A merge that walks
     /// the lists in step (what 0.16.0 did, with skip pointers) drops any document stored behind
     /// its cursor.
-    fn searchMultiTermAnd(self: *Self, terms: []const []const u8, limit: u32) FtsError![]ScoredDoc {
+    fn searchMultiTermAnd(self: *Self, terms: []const []const u8, limit: u32, filter: ?Filter) FtsError![]ScoredDoc {
         if (terms.len == 0) {
             return &[_]ScoredDoc{};
         }
 
         if (terms.len == 1) {
-            return self.searchSingleTerm(terms[0], limit);
+            return self.searchSingleTerm(terms[0], limit, filter);
         }
 
         // Gather dictionary entries and sort by doc_freq (smallest first)
@@ -1009,6 +1022,9 @@ pub const FtsIndex = struct {
             defer driver_iter.deinit();
 
             while (driver_iter.next() catch return FtsError.PostingError) |entry| {
+                if (filter) |f| {
+                    if (!f.allows(entry.doc_id)) continue;
+                }
                 const slot = slot_by_doc.getOrPut(self.allocator, entry.doc_id) catch {
                     return FtsError.OutOfMemory;
                 };
@@ -1221,11 +1237,21 @@ pub const FtsIndex = struct {
         fuzzy_config: fuzzy_mod.FuzzyConfig,
         limit: u32,
     ) FtsError![]ScoredDoc {
+        return self.searchFuzzyFiltered(query_text, fuzzy_config, limit, null);
+    }
+
+    pub fn searchFuzzyFiltered(
+        self: *Self,
+        query_text: []const u8,
+        fuzzy_config: fuzzy_mod.FuzzyConfig,
+        limit: u32,
+        filter: ?Filter,
+    ) FtsError![]ScoredDoc {
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const query = try fuzzyQuery(arena, try self.parseQuery(arena, query_text), fuzzy_config);
-        return self.searchQuery(query, limit);
+        return self.searchQueryFiltered(query, limit, filter);
     }
 
     fn fuzzyQuery(arena: Allocator, query: query_mod.Query, config: fuzzy_mod.FuzzyConfig) FtsError!query_mod.Query {
@@ -1251,7 +1277,7 @@ pub const FtsIndex = struct {
             error.OutOfMemory => FtsError.OutOfMemory,
             error.InvalidQuery => FtsError.InvalidQuery,
         };
-        return self.searchQueryWith(query, limit, prefix_config.max_expansions);
+        return self.searchQueryWith(query, limit, prefix_config.max_expansions, null);
     }
 
     /// Add one dictionary term's BM25 score to every document in its postings.
@@ -1292,10 +1318,14 @@ pub const FtsIndex = struct {
     /// Answer a parsed query: every branch's matches, scored, the best
     /// `limit` of them highest first.
     pub fn searchQuery(self: *Self, query: query_mod.Query, limit: u32) FtsError![]ScoredDoc {
-        return self.searchQueryWith(query, limit, std.math.maxInt(u32));
+        return self.searchQueryWith(query, limit, std.math.maxInt(u32), null);
     }
 
-    fn searchQueryWith(self: *Self, query: query_mod.Query, limit: u32, max_prefix_expansions: u32) FtsError![]ScoredDoc {
+    pub fn searchQueryFiltered(self: *Self, query: query_mod.Query, limit: u32, filter: ?Filter) FtsError![]ScoredDoc {
+        return self.searchQueryWith(query, limit, std.math.maxInt(u32), filter);
+    }
+
+    fn searchQueryWith(self: *Self, query: query_mod.Query, limit: u32, max_prefix_expansions: u32, filter: ?Filter) FtsError![]ScoredDoc {
         if (query.branches.len == 0) return &[_]ScoredDoc{};
         if (query.hasPhrase() and !(try self.positionsStored())) return FtsError.PhraseNeedsPositions;
 
@@ -1309,7 +1339,7 @@ pub const FtsIndex = struct {
                 if (unit != .term) break false;
                 t.* = unit.term;
             } else true;
-            if (plain) return self.searchMultiTermAnd(terms, limit);
+            if (plain) return self.searchMultiTermAnd(terms, limit, filter);
         }
 
         var total = DocScores.init(self.allocator);
@@ -1319,6 +1349,9 @@ pub const FtsIndex = struct {
             defer scores.deinit();
             var it = scores.iterator();
             while (it.next()) |hit| {
+                if (filter) |f| {
+                    if (!f.allows(hit.key_ptr.*)) continue;
+                }
                 const slot = total.getOrPut(hit.key_ptr.*) catch return FtsError.OutOfMemory;
                 slot.value_ptr.* = if (slot.found_existing) slot.value_ptr.* + hit.value_ptr.* else hit.value_ptr.*;
             }
@@ -1347,7 +1380,7 @@ pub const FtsIndex = struct {
             if (unit == .term) terms.append(self.allocator, unit.term) catch return FtsError.OutOfMemory;
         }
         if (terms.items.len > 0) {
-            const found = try self.searchMultiTermAnd(terms.items, std.math.maxInt(u32));
+            const found = try self.searchMultiTermAnd(terms.items, std.math.maxInt(u32), null);
             defer self.freeResults(found);
             for (found) |doc| candidates.put(doc.doc_id, doc.score) catch return FtsError.OutOfMemory;
             seeded = true;

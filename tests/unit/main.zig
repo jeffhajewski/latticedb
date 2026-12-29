@@ -31,6 +31,7 @@ const lcf_c_api_changefeed_test = @import("lcf_c_api_changefeed_test.zig");
 const local_embed_test = @import("local_embed_test.zig");
 const indexer_test = @import("indexer_test.zig");
 const encrypted_vfs_test = @import("encrypted_vfs_test.zig");
+const temporal_memory_test = @import("temporal_memory_test.zig");
 
 // Re-export tests from all modules
 test {
@@ -77,6 +78,7 @@ test {
     _ = lattice.graph.node;
     _ = lattice.graph.edge;
     _ = lattice.graph.label_index;
+    _ = lattice.graph.temporal_memory;
 
     // Behavioral tests
     _ = btree_test;
@@ -102,6 +104,7 @@ test {
     _ = local_embed_test;
     _ = indexer_test;
     _ = encrypted_vfs_test;
+    _ = temporal_memory_test;
 }
 
 test "lattice version" {

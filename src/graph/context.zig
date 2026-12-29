@@ -26,6 +26,8 @@ const Transaction = lattice.transaction.manager.Transaction;
 const fts_catalog_mod = lattice.fts.catalog;
 const hash_embed_mod = lattice.vector.hash_embed;
 const model_registry_mod = lattice.vector.model_registry;
+const hnsw_mod = lattice.vector.hnsw;
+const symbols_mod = lattice.graph.symbols;
 
 pub const PprSeed = struct {
     node_id: NodeId,
@@ -49,6 +51,8 @@ pub const PprOptions = struct {
     active_only: bool = false,
     /// Point-in-time temporal filter: require `valid_from <= as_of_ms < valid_to`.
     as_of_ms: ?i64 = null,
+    /// Optional pre-filter restricting which nodes PPR may seed or traverse.
+    filter: ?hnsw_mod.Filter = null,
 };
 
 pub const PprNode = struct {
@@ -91,6 +95,16 @@ pub const ContextOptions = struct {
     importance_property: ?[]const u8 = null,
     /// Multiplier weight applied as `max(0.0, 1.0 + importance_weight * max(0.0, prop_value))`.
     importance_weight: f64 = 0.0,
+    /// Optional numeric temporal interval start in epoch ms (`-inf` when null).
+    window_start_ms: ?i64 = null,
+    /// Optional numeric temporal interval end in epoch ms (`+inf` when null).
+    window_end_ms: ?i64 = null,
+    /// Strictly restrict candidate seeds and PPR walk to nodes overlapping `[window_start_ms, window_end_ms]`.
+    window_strict: bool = false,
+    /// Optional node property name for pre-filtered multi-tenant / scoped retrieval.
+    filter_property: ?[]const u8 = null,
+    /// Required property value when `filter_property` is set.
+    filter_value: ?PropertyValue = null,
 };
 
 pub const ContextResult = struct {
@@ -237,6 +251,109 @@ fn writePropertyPromptSummary(w: *JsonBuf, val: PropertyValue) !void {
             try w.writeByte('}');
         },
     }
+}
+
+pub const WindowOverlapStatus = enum {
+    overlaps,
+    outside,
+    timeless,
+};
+
+pub const WindowOverlapCheck = struct {
+    status: WindowOverlapStatus,
+    anchor_ms: f64,
+};
+
+pub fn nodeIsTombstonedInTxn(
+    db: *Database,
+    txn: ?*Transaction,
+    node_id: NodeId,
+    deleted_sym_opt: ?symbols_mod.SymbolId,
+) bool {
+    const sym = deleted_sym_opt orelse return false;
+    var stack_buf: [64]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+    if (db.getNodePropertyByKeyInTxn(txn, node_id, sym, fba.allocator(), null)) |val_opt| {
+        if (val_opt) |val| {
+            return val == .bool_val and val.bool_val;
+        }
+    } else |_| {}
+    return false;
+}
+
+/// Checks numeric interval overlap of `node_id` against `[window_start_ms, window_end_ms]`
+/// (`-inf` when `window_start_ms == null`, `+inf` when `window_end_ms == null`):
+///   - If the node carries `valid_from` or `valid_to`, tests whether `[valid_from, valid_to)`
+///     overlaps `[window_start_ms, window_end_ms]`.
+///   - Otherwise checks whether its timestamp property (`recency_property`, `created_at`,
+///     `updated_at`, `timestamp`) lies in `[window_start_ms, window_end_ms]`.
+pub fn nodeWindowOverlapStatusInTxn(
+    db: *Database,
+    txn: ?*Transaction,
+    node_id: NodeId,
+    window_start_ms: ?i64,
+    window_end_ms: ?i64,
+    recency_property: ?[]const u8,
+) WindowOverlapCheck {
+    const vf_opt = readNodeNumericPropertyInTxn(db, txn, node_id, "valid_from");
+    const vt_opt = readNodeNumericPropertyInTxn(db, txn, node_id, "valid_to");
+
+    if (vf_opt != null or vt_opt != null) {
+        const anchor: f64 = if (vf_opt != null and vt_opt != null)
+            0.5 * (vf_opt.? + vt_opt.?)
+        else if (vf_opt) |vf|
+            vf
+        else
+            vt_opt.?;
+
+        if (window_end_ms) |end_ms| {
+            if (vf_opt) |vf| {
+                if (vf > @as(f64, @floatFromInt(end_ms))) {
+                    return .{ .status = .outside, .anchor_ms = anchor };
+                }
+            }
+        }
+        if (window_start_ms) |start_ms| {
+            if (vt_opt) |vt| {
+                if (vt <= @as(f64, @floatFromInt(start_ms))) {
+                    return .{ .status = .outside, .anchor_ms = anchor };
+                }
+            }
+        }
+        return .{ .status = .overlaps, .anchor_ms = anchor };
+    }
+
+    var ts_opt: ?f64 = null;
+    if (recency_property) |rp| {
+        if (rp.len > 0) {
+            ts_opt = readNodeNumericPropertyInTxn(db, txn, node_id, rp);
+        }
+    }
+    if (ts_opt == null) {
+        const fallbacks = [_][]const u8{ "created_at", "updated_at", "timestamp" };
+        for (fallbacks) |k| {
+            if (readNodeNumericPropertyInTxn(db, txn, node_id, k)) |ts| {
+                ts_opt = ts;
+                break;
+            }
+        }
+    }
+
+    if (ts_opt) |ts| {
+        if (window_start_ms) |start_ms| {
+            if (ts < @as(f64, @floatFromInt(start_ms))) {
+                return .{ .status = .outside, .anchor_ms = ts };
+            }
+        }
+        if (window_end_ms) |end_ms| {
+            if (ts > @as(f64, @floatFromInt(end_ms))) {
+                return .{ .status = .outside, .anchor_ms = ts };
+            }
+        }
+        return .{ .status = .overlaps, .anchor_ms = ts };
+    }
+
+    return .{ .status = .timeless, .anchor_ms = 0.0 };
 }
 
 pub fn nodePassesTemporalFilterInTxn(
@@ -393,12 +510,18 @@ pub fn personalizedPageRankInTxn(
     defer arena.deinit();
     const a = arena.allocator();
 
+    const deleted_sym: ?symbols_mod.SymbolId = db.symbol_table.lookup("deleted") catch null;
+
     var seed_set = std.AutoHashMap(NodeId, f64).init(a);
     var total_weight: f64 = 0.0;
     for (seeds) |s| {
         if (!std.math.isFinite(s.weight) or s.weight <= 0.0) continue;
         if (!(try db.nodeVisibleInTxn(txn, s.node_id))) continue;
+        if (nodeIsTombstonedInTxn(db, txn, s.node_id, deleted_sym)) continue;
         if (!nodePassesTemporalFilterInTxn(db, txn, s.node_id, options.active_only, options.as_of_ms)) continue;
+        if (options.filter) |f| {
+            if (!f.allows(s.node_id)) continue;
+        }
         const gop = seed_set.getOrPut(s.node_id) catch return DatabaseError.OutOfMemory;
         if (gop.found_existing) {
             gop.value_ptr.* += s.weight;
@@ -445,6 +568,8 @@ pub fn personalizedPageRankInTxn(
             nid: NodeId,
             active_filter: bool,
             as_of: ?i64,
+            del_sym: ?symbols_mod.SymbolId,
+            node_filter: ?hnsw_mod.Filter,
         ) DatabaseError![]NodeId {
             if (cache.get(nid)) |cached| return cached;
 
@@ -456,19 +581,27 @@ pub fn personalizedPageRankInTxn(
             var uniq = std.AutoHashMap(NodeId, void).init(arena_alloc);
             for (out_refs) |r| {
                 if (r.target == nid) continue;
+                if (nodeIsTombstonedInTxn(database, tx, r.target, del_sym)) continue;
                 if ((active_filter or as_of != null) and
                     !nodePassesTemporalFilterInTxn(database, tx, r.target, active_filter, as_of))
                 {
                     continue;
                 }
+                if (node_filter) |f| {
+                    if (!f.allows(r.target)) continue;
+                }
                 uniq.put(r.target, {}) catch return DatabaseError.OutOfMemory;
             }
             for (in_refs) |r| {
                 if (r.source == nid) continue;
+                if (nodeIsTombstonedInTxn(database, tx, r.source, del_sym)) continue;
                 if ((active_filter or as_of != null) and
                     !nodePassesTemporalFilterInTxn(database, tx, r.source, active_filter, as_of))
                 {
                     continue;
+                }
+                if (node_filter) |f| {
+                    if (!f.allows(r.source)) continue;
                 }
                 uniq.put(r.source, {}) catch return DatabaseError.OutOfMemory;
             }
@@ -507,7 +640,7 @@ pub fn personalizedPageRankInTxn(
             continue;
         }
 
-        const neighbors = try getNeighbors(a, db, txn, &adj_cache, u, options.active_only, options.as_of_ms);
+        const neighbors = try getNeighbors(a, db, txn, &adj_cache, u, options.active_only, options.as_of_ms, deleted_sym, options.filter);
         pushes += 1;
         if (neighbors.len == 0) {
             // Dangling node absorbs remaining walk mass.
@@ -571,7 +704,7 @@ pub fn personalizedPageRankInTxn(
         if (score <= 0.0) continue;
         const is_seed = seed_set.contains(nid);
         if (options.penalize_hubs and !is_seed) {
-            const neighbors = try getNeighbors(a, db, txn, &adj_cache, nid, options.active_only, options.as_of_ms);
+            const neighbors = try getNeighbors(a, db, txn, &adj_cache, nid, options.active_only, options.as_of_ms, deleted_sym, options.filter);
             const deg_f: f64 = @floatFromInt(neighbors.len);
             score = score / @log(std.math.e + deg_f);
         }
@@ -608,6 +741,12 @@ pub fn retrieveContextInTxn(
     txn: ?*Transaction,
     options: ContextOptions,
 ) DatabaseError!ContextResult {
+    if (options.window_start_ms != null and options.window_end_ms != null) {
+        if (options.window_start_ms.? > options.window_end_ms.?) {
+            return DatabaseError.InvalidArgument;
+        }
+    }
+
     const start_ns = @import("compat").nanoTimestamp();
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -616,6 +755,158 @@ pub fn retrieveContextInTxn(
     const max_nodes: u32 = if (options.max_nodes == 0) 25 else options.max_nodes;
     const max_tokens: u32 = if (options.max_tokens == 0) 2000 else options.max_tokens;
     const max_chars: usize = @as(usize, max_tokens) * 4;
+
+    const has_window = options.window_start_ms != null or options.window_end_ms != null;
+    const has_prop_filter = options.filter_property != null and
+        options.filter_property.?.len > 0 and
+        options.filter_value != null;
+    const deleted_sym: ?symbols_mod.SymbolId = db.symbol_table.lookup("deleted") catch null;
+
+    const ScopedAllowed = struct {
+        ids: []NodeId,
+        set: *const std.AutoHashMap(NodeId, void),
+
+        fn allowsFn(ctx: *const anyopaque, nid: NodeId) bool {
+            const s: *const std.AutoHashMap(NodeId, void) = @ptrCast(@alignCast(ctx));
+            return s.contains(nid);
+        }
+
+        fn asFilter(self: @This()) hnsw_mod.Filter {
+            return .{
+                .context = self.set,
+                .allowsFn = allowsFn,
+            };
+        }
+    };
+
+    const ContextEvalFilter = struct {
+        alloc: Allocator,
+        db: *Database,
+        txn: ?*Transaction,
+        opts: ContextOptions,
+        has_window: bool,
+        has_prop_filter: bool,
+        deleted_sym: ?symbols_mod.SymbolId,
+        memo: std.AutoHashMap(NodeId, bool),
+        scoped_cache: std.StringHashMap(ScopedAllowed),
+
+        fn passesNonPropertyChecks(self: *@This(), nid: NodeId) bool {
+            if (!(self.db.nodeVisibleInTxn(self.txn, nid) catch false)) return false;
+            if (nodeIsTombstonedInTxn(self.db, self.txn, nid, self.deleted_sym)) return false;
+            if (!nodePassesTemporalFilterInTxn(self.db, self.txn, nid, self.opts.active_only, self.opts.as_of_ms)) {
+                return false;
+            }
+            if (self.has_window and self.opts.window_strict) {
+                const wc = nodeWindowOverlapStatusInTxn(
+                    self.db,
+                    self.txn,
+                    nid,
+                    self.opts.window_start_ms,
+                    self.opts.window_end_ms,
+                    self.opts.recency_property,
+                );
+                if (wc.status != .overlaps) return false;
+            }
+            return true;
+        }
+
+        fn allows(self: *@This(), nid: NodeId) bool {
+            if (self.memo.get(nid)) |cached| return cached;
+            const ok = blk: {
+                if (!self.passesNonPropertyChecks(nid)) break :blk false;
+                if (self.has_prop_filter) {
+                    if (!self.db.nodeHasPropertyValueInTxn(
+                        self.txn,
+                        nid,
+                        self.opts.filter_property.?,
+                        self.opts.filter_value.?,
+                    )) {
+                        break :blk false;
+                    }
+                }
+                break :blk true;
+            };
+            self.memo.put(nid, ok) catch {};
+            return ok;
+        }
+
+        fn allowsCallback(ctx: *const anyopaque, nid: NodeId) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ctx)));
+            return self.allows(nid);
+        }
+
+        fn asFilter(self: *@This()) hnsw_mod.Filter {
+            return .{
+                .context = self,
+                .allowsFn = allowsCallback,
+            };
+        }
+
+        fn needsSearchPushdown(self: *const @This()) bool {
+            return self.has_prop_filter or
+                self.opts.active_only or
+                self.opts.as_of_ms != null or
+                (self.has_window and self.opts.window_strict) or
+                self.deleted_sym != null;
+        }
+
+        fn searchFilter(self: *@This()) ?hnsw_mod.Filter {
+            return if (self.needsSearchPushdown()) self.asFilter() else null;
+        }
+
+        fn getScopedAllowed(self: *@This(), label: []const u8) DatabaseError!?ScopedAllowed {
+            if (!self.has_prop_filter) return null;
+            const fval = self.opts.filter_value.?;
+            if (fval == .null_val) return null;
+            const fprop = self.opts.filter_property.?;
+
+            if (self.scoped_cache.get(label)) |cached| return cached;
+            if (!(self.db.hasNodePropertyIndex(label, fprop) catch false)) return null;
+
+            const raw_ids = try self.db.findNodesByLabelProperty(
+                self.txn,
+                label,
+                fprop,
+                fval,
+                std.math.maxInt(usize),
+            );
+            defer self.db.allocator.free(raw_ids);
+
+            const set_ptr = self.alloc.create(std.AutoHashMap(NodeId, void)) catch return DatabaseError.OutOfMemory;
+            set_ptr.* = std.AutoHashMap(NodeId, void).init(self.alloc);
+            var kept: std.ArrayList(NodeId) = .empty;
+
+            for (raw_ids) |nid| {
+                if (!self.passesNonPropertyChecks(nid)) {
+                    self.memo.put(nid, false) catch return DatabaseError.OutOfMemory;
+                    continue;
+                }
+                set_ptr.put(nid, {}) catch return DatabaseError.OutOfMemory;
+                kept.append(self.alloc, nid) catch return DatabaseError.OutOfMemory;
+                self.memo.put(nid, true) catch return DatabaseError.OutOfMemory;
+            }
+
+            const owned_label = self.alloc.dupe(u8, label) catch return DatabaseError.OutOfMemory;
+            const entry = ScopedAllowed{
+                .ids = kept.toOwnedSlice(self.alloc) catch return DatabaseError.OutOfMemory,
+                .set = set_ptr,
+            };
+            self.scoped_cache.put(owned_label, entry) catch return DatabaseError.OutOfMemory;
+            return entry;
+        }
+    };
+
+    var eval_filter = ContextEvalFilter{
+        .alloc = a,
+        .db = db,
+        .txn = txn,
+        .opts = options,
+        .has_window = has_window,
+        .has_prop_filter = has_prop_filter,
+        .deleted_sym = deleted_sym,
+        .memo = std.AutoHashMap(NodeId, bool).init(a),
+        .scoped_cache = std.StringHashMap(ScopedAllowed).init(a),
+    };
 
     var seed_weights = std.AutoHashMap(NodeId, f64).init(a);
     const addSeedWeight = struct {
@@ -631,33 +922,43 @@ pub fn retrieveContextInTxn(
 
     // 1. Explicit seed node IDs (highest prior)
     for (options.seed_node_ids, 0..) |nid, idx| {
-        if (!(try db.nodeVisibleInTxn(txn, nid))) continue;
-        if (!nodePassesTemporalFilterInTxn(db, txn, nid, options.active_only, options.as_of_ms)) continue;
+        if (!eval_filter.allows(nid)) continue;
         const rrf = 2.0 / @as(f64, @floatFromInt(10 + idx + 1));
         try addSeedWeight(&seed_weights, nid, rrf);
     }
 
-    // 2. BM25 + Fuzzy FTS seeds
+    // 2. BM25 + Fuzzy FTS seeds (with pre-filtered pushdown so multi-tenant queries never starve top-K)
     if (options.query_text) |q_text| {
         if (q_text.len > 0) {
             const fts_k: u32 = @max(@as(u32, 16), max_nodes * 2);
             if (options.fts_label != null and options.fts_property != null) {
-                if (db.ftsSearchIndexInTxn(txn, .node, options.fts_label.?, options.fts_property.?, q_text, fts_k)) |hits| {
-                    defer db.freeFtsSearchResults(hits);
-                    for (hits, 0..) |hit, rank| {
-                        if (!nodePassesTemporalFilterInTxn(db, txn, hit.doc_id, options.active_only, options.as_of_ms)) continue;
-                        try addSeedWeight(&seed_weights, hit.doc_id, 1.0 / @as(f64, @floatFromInt(60 + rank + 1)));
-                    }
-                } else |_| {}
+                const flbl = options.fts_label.?;
+                const fprop = options.fts_property.?;
+                const scoped_allowed = try eval_filter.getScopedAllowed(flbl);
+                const skip_empty = scoped_allowed != null and scoped_allowed.?.ids.len == 0;
+                const active_fts_filter: ?hnsw_mod.Filter = if (scoped_allowed) |sa|
+                    sa.asFilter()
+                else
+                    eval_filter.searchFilter();
 
-                if (seed_weights.count() < max_nodes / 2) {
-                    if (db.ftsSearchIndexFuzzy(txn, .node, options.fts_label.?, options.fts_property.?, q_text, fts_k, 0, 0)) |fhits| {
-                        defer db.freeFtsSearchResults(fhits);
-                        for (fhits, 0..) |hit, rank| {
-                            if (!nodePassesTemporalFilterInTxn(db, txn, hit.doc_id, options.active_only, options.as_of_ms)) continue;
-                            try addSeedWeight(&seed_weights, hit.doc_id, 0.7 / @as(f64, @floatFromInt(60 + rank + 1)));
+                if (!skip_empty) {
+                    if (db.ftsSearchIndexWhereInTxn(txn, .node, flbl, fprop, q_text, fts_k, active_fts_filter)) |hits| {
+                        defer db.freeFtsSearchResults(hits);
+                        for (hits, 0..) |hit, rank| {
+                            if (!eval_filter.allows(hit.doc_id)) continue;
+                            try addSeedWeight(&seed_weights, hit.doc_id, 1.0 / @as(f64, @floatFromInt(60 + rank + 1)));
                         }
                     } else |_| {}
+
+                    if (seed_weights.count() < max_nodes / 2) {
+                        if (db.ftsSearchIndexFuzzyWhereInTxn(txn, .node, flbl, fprop, q_text, fts_k, 0, 0, active_fts_filter)) |fhits| {
+                            defer db.freeFtsSearchResults(fhits);
+                            for (fhits, 0..) |hit, rank| {
+                                if (!eval_filter.allows(hit.doc_id)) continue;
+                                try addSeedWeight(&seed_weights, hit.doc_id, 0.7 / @as(f64, @floatFromInt(60 + rank + 1)));
+                            }
+                        } else |_| {}
+                    }
                 }
             } else if (db.property_index_catalog_tree) |*cat_tree| {
                 var catalog = fts_catalog_mod.FtsCatalog.init(cat_tree);
@@ -673,19 +974,26 @@ pub fn retrieveContextInTxn(
                         const prop_name = db.symbol_table.resolve(def.property_id) catch continue;
                         defer db.symbol_table.freeString(prop_name);
 
-                        if (db.ftsSearchIndexInTxn(txn, .node, scope_name, prop_name, q_text, fts_k)) |hits| {
+                        const scoped_allowed = try eval_filter.getScopedAllowed(scope_name);
+                        if (scoped_allowed != null and scoped_allowed.?.ids.len == 0) continue;
+                        const active_fts_filter: ?hnsw_mod.Filter = if (scoped_allowed) |sa|
+                            sa.asFilter()
+                        else
+                            eval_filter.searchFilter();
+
+                        if (db.ftsSearchIndexWhereInTxn(txn, .node, scope_name, prop_name, q_text, fts_k, active_fts_filter)) |hits| {
                             defer db.freeFtsSearchResults(hits);
                             for (hits, 0..) |hit, rank| {
-                                if (!nodePassesTemporalFilterInTxn(db, txn, hit.doc_id, options.active_only, options.as_of_ms)) continue;
+                                if (!eval_filter.allows(hit.doc_id)) continue;
                                 try addSeedWeight(&seed_weights, hit.doc_id, 1.0 / @as(f64, @floatFromInt(60 + rank + 1)));
                             }
                         } else |_| {}
 
                         if (seed_weights.count() == 0) {
-                            if (db.ftsSearchIndexFuzzy(txn, .node, scope_name, prop_name, q_text, fts_k, 0, 0)) |fhits| {
+                            if (db.ftsSearchIndexFuzzyWhereInTxn(txn, .node, scope_name, prop_name, q_text, fts_k, 0, 0, active_fts_filter)) |fhits| {
                                 defer db.freeFtsSearchResults(fhits);
                                 for (fhits, 0..) |hit, rank| {
-                                    if (!nodePassesTemporalFilterInTxn(db, txn, hit.doc_id, options.active_only, options.as_of_ms)) continue;
+                                    if (!eval_filter.allows(hit.doc_id)) continue;
                                     try addSeedWeight(&seed_weights, hit.doc_id, 0.7 / @as(f64, @floatFromInt(60 + rank + 1)));
                                 }
                             } else |_| {}
@@ -696,8 +1004,12 @@ pub fn retrieveContextInTxn(
         }
     }
 
-    // 3. HNSW Vector similarity seeds (scoped or global, with optional native local GGUF or hashEmbed fallback)
+    // 3. HNSW Vector similarity seeds (scoped or global, with pre-filtered pushdown)
     const vec_k: u32 = @max(@as(u32, 16), max_nodes * 2);
+    const filtered_ef: ?u16 = if (eval_filter.needsSearchPushdown())
+        @intCast(@min(@max(vec_k * 4, 256), std.math.maxInt(u16)))
+    else
+        null;
     var cached_local_vec: ?[]f32 = null;
     var tried_local_vec = false;
     const getLocalVec = struct {
@@ -721,9 +1033,11 @@ pub fn retrieveContextInTxn(
     }.get;
 
     if (options.vector_label != null and options.vector_property != null) {
-        var effective_vec: ?[]const f32 = options.query_vector;
-        if (effective_vec == null) {
-            if (db.findScopedVectorIndex(options.vector_label.?, options.vector_property.?)) |inst| {
+        const vlbl = options.vector_label.?;
+        const vprop = options.vector_property.?;
+        if (db.findScopedVectorIndex(vlbl, vprop)) |inst| {
+            var effective_vec: ?[]const f32 = options.query_vector;
+            if (effective_vec == null) {
                 if (getLocalVec(a, options, &cached_local_vec, &tried_local_vec)) |lv| {
                     if (lv.len == inst.definition.dimensions) effective_vec = lv;
                 }
@@ -737,15 +1051,24 @@ pub fn retrieveContextInTxn(
                     }
                 }
             }
-        }
-        if (effective_vec) |vec| {
-            if (db.scopedVectorSearchInTxn(txn, options.vector_label.?, options.vector_property.?, vec, vec_k, null)) |vhits| {
-                defer db.freeVectorSearchResults(vhits);
-                for (vhits, 0..) |hit, rank| {
-                    if (!nodePassesTemporalFilterInTxn(db, txn, hit.node_id, options.active_only, options.as_of_ms)) continue;
-                    try addSeedWeight(&seed_weights, hit.node_id, 1.0 / @as(f64, @floatFromInt(60 + rank + 1)));
+            if (effective_vec) |vec| {
+                const scoped_allowed = try eval_filter.getScopedAllowed(vlbl);
+                const maybe_hits: ?[]database_mod.VectorSearchResult = if (scoped_allowed) |sa|
+                    (if (sa.ids.len == 0)
+                        null
+                    else
+                        (db.scopedVectorSearchAmongBoundedInTxn(inst, txn, vec, vec_k, filtered_ef, sa.ids, sa.asFilter(), null) catch null))
+                else
+                    (db.scopedVectorSearchWhereExhaustiveInTxn(inst, txn, vec, vec_k, filtered_ef, eval_filter.searchFilter(), null) catch null);
+
+                if (maybe_hits) |vhits| {
+                    defer db.freeVectorSearchResults(vhits);
+                    for (vhits, 0..) |hit, rank| {
+                        if (!eval_filter.allows(hit.node_id)) continue;
+                        try addSeedWeight(&seed_weights, hit.node_id, 1.0 / @as(f64, @floatFromInt(60 + rank + 1)));
+                    }
                 }
-            } else |_| {}
+            }
         }
     } else {
         for (db.scoped_vector_indexes.items) |sv| {
@@ -776,13 +1099,22 @@ pub fn retrieveContextInTxn(
             }
 
             if (sv_vec) |vec| {
-                if (db.scopedVectorSearchInTxn(txn, scope_name, prop_name, vec, vec_k, null)) |vhits| {
+                const scoped_allowed = try eval_filter.getScopedAllowed(scope_name);
+                const maybe_hits: ?[]database_mod.VectorSearchResult = if (scoped_allowed) |sa|
+                    (if (sa.ids.len == 0)
+                        null
+                    else
+                        (db.scopedVectorSearchAmongBoundedInTxn(sv, txn, vec, vec_k, filtered_ef, sa.ids, sa.asFilter(), null) catch null))
+                else
+                    (db.scopedVectorSearchWhereExhaustiveInTxn(sv, txn, vec, vec_k, filtered_ef, eval_filter.searchFilter(), null) catch null);
+
+                if (maybe_hits) |vhits| {
                     defer db.freeVectorSearchResults(vhits);
                     for (vhits, 0..) |hit, rank| {
-                        if (!nodePassesTemporalFilterInTxn(db, txn, hit.node_id, options.active_only, options.as_of_ms)) continue;
+                        if (!eval_filter.allows(hit.node_id)) continue;
                         try addSeedWeight(&seed_weights, hit.node_id, 1.0 / @as(f64, @floatFromInt(60 + rank + 1)));
                     }
-                } else |_| {}
+                }
             }
         }
 
@@ -805,14 +1137,97 @@ pub fn retrieveContextInTxn(
                 }
             }
             if (global_vec) |vec| {
-                if (db.vectorSearchInTxn(txn, vec, vec_k, null)) |vhits| {
+                const scoped_global = if (options.vector_label) |vlbl|
+                    try eval_filter.getScopedAllowed(vlbl)
+                else
+                    null;
+                const maybe_hits: ?[]database_mod.VectorSearchResult = if (scoped_global) |sa|
+                    (if (sa.ids.len == 0)
+                        null
+                    else
+                        (db.vectorSearchAmongBoundedInTxn(txn, vec, vec_k, filtered_ef, sa.ids, sa.asFilter(), null) catch null))
+                else
+                    (db.vectorSearchWhereExhaustiveInTxn(txn, vec, vec_k, filtered_ef, eval_filter.searchFilter(), null) catch null);
+
+                if (maybe_hits) |vhits| {
                     defer db.freeVectorSearchResults(vhits);
                     for (vhits, 0..) |hit, rank| {
-                        if (!nodePassesTemporalFilterInTxn(db, txn, hit.node_id, options.active_only, options.as_of_ms)) continue;
+                        if (!eval_filter.allows(hit.node_id)) continue;
                         try addSeedWeight(&seed_weights, hit.node_id, 1.0 / @as(f64, @floatFromInt(60 + rank + 1)));
                     }
-                } else |_| {}
+                }
             }
+        }
+    }
+
+    // 3b. Numeric temporal window seeding when [window_start_ms, window_end_ms] is provided
+    //     (or when a half-bounded window is queried with no lexical/vector seeds).
+    const should_seed_window = (options.window_start_ms != null and options.window_end_ms != null) or
+        (has_window and seed_weights.count() == 0);
+    if (should_seed_window) {
+        const WindowCand = struct {
+            node_id: NodeId,
+            dist_from_mid: f64,
+        };
+        const mid_ms: f64 = if (options.window_start_ms != null and options.window_end_ms != null)
+            0.5 * (@as(f64, @floatFromInt(options.window_start_ms.?)) + @as(f64, @floatFromInt(options.window_end_ms.?)))
+        else if (options.window_start_ms) |ws|
+            @floatFromInt(ws)
+        else
+            @floatFromInt(options.window_end_ms.?);
+
+        var win_cands: std.ArrayList(WindowCand) = .empty;
+        const target_label: ?[]const u8 = options.fts_label orelse options.vector_label;
+        const collectWindowCand = struct {
+            fn check(
+                alloc: Allocator,
+                ef: *ContextEvalFilter,
+                list: *std.ArrayList(WindowCand),
+                nid: NodeId,
+                mid: f64,
+            ) DatabaseError!void {
+                if (!ef.allows(nid)) return;
+                const wc = nodeWindowOverlapStatusInTxn(
+                    ef.db,
+                    ef.txn,
+                    nid,
+                    ef.opts.window_start_ms,
+                    ef.opts.window_end_ms,
+                    ef.opts.recency_property,
+                );
+                if (wc.status == .overlaps) {
+                    list.append(alloc, .{
+                        .node_id = nid,
+                        .dist_from_mid = @abs(wc.anchor_ms - mid),
+                    }) catch return DatabaseError.OutOfMemory;
+                }
+            }
+        }.check;
+
+        if (target_label) |tlbl| {
+            if (try eval_filter.getScopedAllowed(tlbl)) |sa| {
+                for (sa.ids) |nid| try collectWindowCand(a, &eval_filter, &win_cands, nid, mid_ms);
+            } else if (db.getNodesByLabelInTxn(txn, tlbl)) |lbl_ids| {
+                defer db.allocator.free(lbl_ids);
+                const cap = @min(lbl_ids.len, 50_000);
+                for (lbl_ids[0..cap]) |nid| try collectWindowCand(a, &eval_filter, &win_cands, nid, mid_ms);
+            } else |_| {}
+        } else if (db.getAllNodeIdsInTxn(txn)) |all_ids| {
+            defer db.allocator.free(all_ids);
+            const cap = @min(all_ids.len, 50_000);
+            for (all_ids[0..cap]) |nid| try collectWindowCand(a, &eval_filter, &win_cands, nid, mid_ms);
+        } else |_| {}
+
+        std.mem.sort(WindowCand, win_cands.items, {}, struct {
+            fn asc(_: void, lhs: WindowCand, rhs: WindowCand) bool {
+                if (lhs.dist_from_mid != rhs.dist_from_mid) return lhs.dist_from_mid < rhs.dist_from_mid;
+                return lhs.node_id < rhs.node_id;
+            }
+        }.asc);
+
+        const win_take = @min(win_cands.items.len, @max(@as(usize, max_nodes) * 2, 32));
+        for (win_cands.items[0..win_take], 0..) |wc, rank| {
+            try addSeedWeight(&seed_weights, wc.node_id, 1.2 / @as(f64, @floatFromInt(60 + rank + 1)));
         }
     }
 
@@ -831,7 +1246,7 @@ pub fn retrieveContextInTxn(
     const has_rerank = (options.use_local_rerank or options.rerank_model != null) and
         options.query_text != null and
         options.query_text.?.len > 0;
-    const ppr_pool: u32 = if (has_recency or has_importance or has_rerank) max_nodes * 4 else max_nodes * 2;
+    const ppr_pool: u32 = if (has_window or has_recency or has_importance or has_rerank) max_nodes * 4 else max_nodes * 2;
 
     const ppr_ranked = try personalizedPageRankInTxn(a, db, txn, seeds_list.items, .{
         .damping = options.damping,
@@ -841,13 +1256,29 @@ pub fn retrieveContextInTxn(
         .penalize_hubs = options.penalize_hubs,
         .active_only = options.active_only,
         .as_of_ms = options.as_of_ms,
+        .filter = eval_filter.searchFilter(),
     });
 
-    if (has_recency or has_importance) {
+    if (has_window or has_recency or has_importance) {
         const ref_ms: i64 = options.reference_time_ms orelse options.as_of_ms orelse @import("compat").milliTimestamp();
         const half_life_f: f64 = if (has_recency) @floatFromInt(options.recency_half_life_ms) else 1.0;
 
         for (ppr_ranked) |*cand| {
+            if (has_window) {
+                const wc = nodeWindowOverlapStatusInTxn(
+                    db,
+                    txn,
+                    cand.node_id,
+                    options.window_start_ms,
+                    options.window_end_ms,
+                    options.recency_property,
+                );
+                switch (wc.status) {
+                    .overlaps => cand.score *= 2.5,
+                    .outside => cand.score *= 0.25,
+                    .timeless => {},
+                }
+            }
             if (has_recency) {
                 if (readNodeTimestampMsInTxn(db, txn, cand.node_id, options.recency_property)) |ts_ms| {
                     const age_ms: f64 = @max(@as(f64, 0.0), @as(f64, @floatFromInt(ref_ms)) - ts_ms);

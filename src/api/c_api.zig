@@ -37,6 +37,7 @@ const node_mod = lattice.graph.node;
 const context_mod = lattice.graph.context;
 const entity_resolution_mod = lattice.graph.entity_resolution;
 const indexer_mod = lattice.graph.indexer;
+const temporal_memory_mod = lattice.graph.temporal_memory;
 const changefeed_mod = lattice.stream.changefeed;
 const txn_mod = lattice.transaction.manager;
 const Transaction = txn_mod.Transaction;
@@ -547,6 +548,84 @@ pub const lattice_context_options_v3 = extern struct {
     use_local_rerank: bool = false,
     rerank_model: [*c]const u8 = null,
     rerank_property: [*c]const u8 = null,
+};
+
+/// Extended options for lattice_retrieve_context_v4
+pub const lattice_context_options_v4 = extern struct {
+    struct_size: usize = @sizeOf(lattice_context_options_v4),
+    query_text: [*c]const u8 = null,
+    query_text_len: usize = 0,
+    fts_label: [*c]const u8 = null,
+    fts_property: [*c]const u8 = null,
+    query_vector: [*c]const f32 = null,
+    query_vector_dims: u32 = 0,
+    vector_label: [*c]const u8 = null,
+    vector_property: [*c]const u8 = null,
+    seed_node_ids: [*c]const lattice_node_id = null,
+    seed_count: usize = 0,
+    damping: f64 = 0.85,
+    epsilon: f64 = 1e-4,
+    max_hops: u16 = 2,
+    max_nodes: u32 = 25,
+    max_tokens: u32 = 2000,
+    penalize_hubs: bool = true,
+    use_hash_embed: bool = false,
+    active_only: bool = false,
+    has_as_of_ms: bool = false,
+    as_of_ms: i64 = 0,
+    recency_half_life_ms: u64 = 0,
+    has_reference_time_ms: bool = false,
+    reference_time_ms: i64 = 0,
+    recency_property: [*c]const u8 = null,
+    importance_property: [*c]const u8 = null,
+    importance_weight: f64 = 0.0,
+    use_local_embed: bool = false,
+    embed_model: [*c]const u8 = null,
+    use_local_rerank: bool = false,
+    rerank_model: [*c]const u8 = null,
+    rerank_property: [*c]const u8 = null,
+    has_window_start: bool = false,
+    window_start_ms: i64 = 0,
+    has_window_end: bool = false,
+    window_end_ms: i64 = 0,
+    window_strict: bool = false,
+    filter_property: [*c]const u8 = null,
+    filter_value: lattice_value = std.mem.zeroes(lattice_value),
+};
+
+pub const lattice_temporal_edge_options = extern struct {
+    struct_size: usize = @sizeOf(lattice_temporal_edge_options),
+    source_id: lattice_node_id = 0,
+    target_id: lattice_node_id = 0,
+    edge_type: [*c]const u8 = null,
+    valid_from_ms: i64 = 0,
+    properties: [*c]const lattice_property_entry = null,
+    property_count: u32 = 0,
+    disable_supersede_active: bool = false,
+    disable_coalesce_same_target: bool = false,
+    valid_from_key: [*c]const u8 = null,
+    valid_to_key: [*c]const u8 = null,
+};
+
+pub const lattice_forget_mode = enum(c_int) {
+    hard_delete = 0,
+    tombstone = 1,
+};
+
+pub const lattice_forget_closure_options = extern struct {
+    struct_size: usize = @sizeOf(lattice_forget_closure_options),
+    mode: lattice_forget_mode = .tombstone,
+    child_edge_types: [*c]const [*c]const u8 = null,
+    child_edge_type_count: usize = 0,
+    use_custom_child_edge_types: bool = false,
+    provenance_edge_types: [*c]const [*c]const u8 = null,
+    provenance_edge_type_count: usize = 0,
+    use_custom_provenance_edge_types: bool = false,
+    preserve_property: [*c]const u8 = null,
+    remove_labels: [*c]const [*c]const u8 = null,
+    remove_label_count: usize = 0,
+    has_timestamp_ms: bool = false,
+    timestamp_ms: i64 = 0,
 };
 
 pub const lattice_entity_match_kind = enum(c_int) {
@@ -3885,6 +3964,38 @@ pub export fn lattice_node_remove_vector(
     return .ok;
 }
 
+/// O(1) zero-float-copy existence check for a node's vector (global or scoped).
+pub export fn lattice_node_has_vector(
+    txn: ?*lattice_txn,
+    node_id: lattice_node_id,
+    key: [*c]const u8,
+    has_vector_out: ?*bool,
+) lattice_error {
+    const out = has_vector_out orelse return .err_invalid_arg;
+    out.* = false;
+
+    const txn_handle = acquireTxn(txn) orelse return .err_invalid_arg;
+    defer releaseTxn(txn_handle);
+
+    const key_slice = cStrToSlice(key) orelse "";
+
+    var lock_mode: DbLockMode = undefined;
+    const active_txn_result = lockActiveTxnDbRead(txn_handle, &lock_mode);
+    if (active_txn_result != .ok) return active_txn_result;
+    defer unlockDb(txn_handle.db_handle, lock_mode);
+
+    const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
+    const has_vec = temporal_memory_mod.hasNodeVector(
+        txn_handle.db_handle.db,
+        txn_ptr,
+        node_id,
+        key_slice,
+    ) catch |err| return mapDatabaseError(err);
+
+    out.* = has_vec;
+    return .ok;
+}
+
 // ============================================================================
 // Batch Insert Operations
 // ============================================================================
@@ -4079,6 +4190,263 @@ pub export fn lattice_batch_insert_edges(
     ) catch |err| return mapDatabaseError(err);
 
     out_created.* = @intCast(created);
+    return .ok;
+}
+
+/// O(1) idempotent node create-or-update backed by a declared (label, key_property) PropertyIndex.
+pub export fn lattice_node_upsert_by_key(
+    txn: ?*lattice_txn,
+    label: [*c]const u8,
+    key_property: [*c]const u8,
+    key_value: ?*const lattice_value,
+    properties: [*c]const lattice_property_entry,
+    property_count: u32,
+    node_id_out: ?*lattice_node_id,
+    created_out: ?*bool,
+) lattice_error {
+    const out_id = node_id_out orelse return .err_invalid_arg;
+    out_id.* = 0;
+    if (created_out) |co| co.* = false;
+
+    const label_slice = cStrToSlice(label) orelse return .err_invalid_arg;
+    const key_prop_slice = cStrToSlice(key_property) orelse return .err_invalid_arg;
+    const kv_c = key_value orelse return .err_invalid_arg;
+    if (label_slice.len == 0 or key_prop_slice.len == 0) return .err_invalid_arg;
+    if (property_count > 0 and properties == null) return .err_invalid_arg;
+
+    const txn_handle = acquireTxn(txn) orelse return .err_invalid_arg;
+    defer releaseTxn(txn_handle);
+
+    var arena = std.heap.ArenaAllocator.init(global_allocator);
+    defer arena.deinit();
+    const temp_alloc = arena.allocator();
+
+    var owned_nested: std.ArrayListUnmanaged(PropertyValue) = .empty;
+    defer {
+        for (owned_nested.items) |*val| val.deinit(global_allocator);
+        owned_nested.deinit(global_allocator);
+    }
+
+    const key_ro = cValueToReadOnlyZigValue(kv_c, global_allocator) catch |err| return mapValueConversionError(err);
+    if (key_ro.owns_heap) {
+        owned_nested.append(global_allocator, key_ro.value) catch {
+            var cleanup = key_ro.value;
+            cleanup.deinit(global_allocator);
+            return .err_out_of_memory;
+        };
+    }
+
+    const zig_props: []temporal_memory_mod.KeyValue = if (property_count == 0)
+        &.{}
+    else blk: {
+        const buf = temp_alloc.alloc(temporal_memory_mod.KeyValue, property_count) catch return .err_out_of_memory;
+        for (properties[0..property_count], 0..) |c_prop, pi| {
+            const k_slice = cStrToSlice(c_prop.key) orelse return .err_invalid_arg;
+            if (k_slice.len == 0) return .err_invalid_arg;
+            const ro = cValueToReadOnlyZigValue(&c_prop.value, global_allocator) catch |err| return mapValueConversionError(err);
+            if (ro.owns_heap) {
+                owned_nested.append(global_allocator, ro.value) catch {
+                    var cleanup = ro.value;
+                    cleanup.deinit(global_allocator);
+                    return .err_out_of_memory;
+                };
+            }
+            buf[pi] = .{ .key = k_slice, .value = ro.value };
+        }
+        break :blk buf;
+    };
+
+    const active_txn_result = lockActiveTxnDb(txn_handle);
+    if (active_txn_result != .ok) return active_txn_result;
+    defer unlockTxnDb(txn_handle);
+
+    if (txn_handle.txn.mode == .read_only) return .err_read_only;
+
+    const res = temporal_memory_mod.upsertNodeByKey(
+        txn_handle.db_handle.db,
+        &txn_handle.txn,
+        label_slice,
+        key_prop_slice,
+        key_ro.value,
+        zig_props,
+    ) catch |err| return mapDatabaseError(err);
+
+    out_id.* = res.node_id;
+    if (created_out) |co| co.* = res.created;
+    return .ok;
+}
+
+/// SQL:2011-style functional temporal relationship assertion and supersession.
+pub export fn lattice_edge_assert_temporal(
+    txn: ?*lattice_txn,
+    options: ?*const lattice_temporal_edge_options,
+    edge_id_out: ?*lattice_edge_id,
+    superseded_count_out: ?*u32,
+) lattice_error {
+    const out_edge = edge_id_out orelse return .err_invalid_arg;
+    out_edge.* = 0;
+    if (superseded_count_out) |so| so.* = 0;
+
+    const opts_c = options orelse return .err_invalid_arg;
+    if (opts_c.struct_size != 0 and opts_c.struct_size < @sizeOf(lattice_temporal_edge_options)) {
+        return .err_invalid_arg;
+    }
+
+    const edge_type_slice = cStrToSlice(opts_c.edge_type) orelse return .err_invalid_arg;
+    if (edge_type_slice.len == 0) return .err_invalid_arg;
+    if (opts_c.property_count > 0 and opts_c.properties == null) return .err_invalid_arg;
+
+    const vf_key: []const u8 = if (cStrToSlice(opts_c.valid_from_key)) |s|
+        (if (s.len > 0) s else "valid_from")
+    else
+        "valid_from";
+    const vt_key: []const u8 = if (cStrToSlice(opts_c.valid_to_key)) |s|
+        (if (s.len > 0) s else "valid_to")
+    else
+        "valid_to";
+
+    const txn_handle = acquireTxn(txn) orelse return .err_invalid_arg;
+    defer releaseTxn(txn_handle);
+
+    var arena = std.heap.ArenaAllocator.init(global_allocator);
+    defer arena.deinit();
+    const temp_alloc = arena.allocator();
+
+    var owned_nested: std.ArrayListUnmanaged(PropertyValue) = .empty;
+    defer {
+        for (owned_nested.items) |*val| val.deinit(global_allocator);
+        owned_nested.deinit(global_allocator);
+    }
+
+    const zig_props: []temporal_memory_mod.KeyValue = if (opts_c.property_count == 0)
+        &.{}
+    else blk: {
+        const buf = temp_alloc.alloc(temporal_memory_mod.KeyValue, opts_c.property_count) catch return .err_out_of_memory;
+        for (opts_c.properties[0..opts_c.property_count], 0..) |c_prop, pi| {
+            const k_slice = cStrToSlice(c_prop.key) orelse return .err_invalid_arg;
+            if (k_slice.len == 0) return .err_invalid_arg;
+            const ro = cValueToReadOnlyZigValue(&c_prop.value, global_allocator) catch |err| return mapValueConversionError(err);
+            if (ro.owns_heap) {
+                owned_nested.append(global_allocator, ro.value) catch {
+                    var cleanup = ro.value;
+                    cleanup.deinit(global_allocator);
+                    return .err_out_of_memory;
+                };
+            }
+            buf[pi] = .{ .key = k_slice, .value = ro.value };
+        }
+        break :blk buf;
+    };
+
+    const active_txn_result = lockActiveTxnDb(txn_handle);
+    if (active_txn_result != .ok) return active_txn_result;
+    defer unlockTxnDb(txn_handle);
+
+    if (txn_handle.txn.mode == .read_only) return .err_read_only;
+
+    const res = temporal_memory_mod.assertTemporalEdge(txn_handle.db_handle.db, &txn_handle.txn, .{
+        .source_id = opts_c.source_id,
+        .target_id = opts_c.target_id,
+        .edge_type = edge_type_slice,
+        .valid_from_ms = opts_c.valid_from_ms,
+        .properties = zig_props,
+        .supersede_active = !opts_c.disable_supersede_active,
+        .coalesce_same_target = !opts_c.disable_coalesce_same_target,
+        .valid_from_key = vf_key,
+        .valid_to_key = vt_key,
+    }) catch |err| return mapDatabaseError(err);
+
+    out_edge.* = res.edge_id;
+    if (superseded_count_out) |so| so.* = res.superseded_count;
+    return .ok;
+}
+
+/// Transitive provenance cascade invalidation (.hard_delete or .tombstone).
+pub export fn lattice_forget_closure(
+    txn: ?*lattice_txn,
+    root_ids: [*c]const lattice_node_id,
+    root_count: usize,
+    options: ?*const lattice_forget_closure_options,
+    roots_processed_out: ?*u32,
+    derived_affected_out: ?*u32,
+) lattice_error {
+    if (roots_processed_out) |ro| ro.* = 0;
+    if (derived_affected_out) |do| do.* = 0;
+    if (root_count > 0 and root_ids == null) return .err_invalid_arg;
+
+    const txn_handle = acquireTxn(txn) orelse return .err_invalid_arg;
+    defer releaseTxn(txn_handle);
+
+    var arena = std.heap.ArenaAllocator.init(global_allocator);
+    defer arena.deinit();
+    const temp_alloc = arena.allocator();
+
+    var zig_opts = temporal_memory_mod.ForgetClosureOptions{};
+    if (options) |opts_c| {
+        if (opts_c.struct_size != 0 and opts_c.struct_size < @sizeOf(lattice_forget_closure_options)) {
+            return .err_invalid_arg;
+        }
+        zig_opts.mode = switch (opts_c.mode) {
+            .hard_delete => .hard_delete,
+            .tombstone => .tombstone,
+        };
+
+        if (opts_c.child_edge_type_count > 0) {
+            if (opts_c.child_edge_types == null) return .err_invalid_arg;
+            const list = temp_alloc.alloc([]const u8, opts_c.child_edge_type_count) catch return .err_out_of_memory;
+            for (opts_c.child_edge_types[0..opts_c.child_edge_type_count], 0..) |raw_et, idx| {
+                list[idx] = cStrToSlice(raw_et) orelse return .err_invalid_arg;
+            }
+            zig_opts.child_edge_types = list;
+        } else if (opts_c.use_custom_child_edge_types) {
+            zig_opts.child_edge_types = &.{};
+        }
+
+        if (opts_c.provenance_edge_type_count > 0) {
+            if (opts_c.provenance_edge_types == null) return .err_invalid_arg;
+            const list = temp_alloc.alloc([]const u8, opts_c.provenance_edge_type_count) catch return .err_out_of_memory;
+            for (opts_c.provenance_edge_types[0..opts_c.provenance_edge_type_count], 0..) |raw_et, idx| {
+                list[idx] = cStrToSlice(raw_et) orelse return .err_invalid_arg;
+            }
+            zig_opts.provenance_edge_types = list;
+        } else if (opts_c.use_custom_provenance_edge_types) {
+            zig_opts.provenance_edge_types = &.{};
+        }
+
+        if (cStrToSlice(opts_c.preserve_property)) |pp| {
+            if (pp.len > 0) zig_opts.preserve_property = pp;
+        }
+
+        if (opts_c.remove_label_count > 0) {
+            if (opts_c.remove_labels == null) return .err_invalid_arg;
+            const list = temp_alloc.alloc([]const u8, opts_c.remove_label_count) catch return .err_out_of_memory;
+            for (opts_c.remove_labels[0..opts_c.remove_label_count], 0..) |raw_lbl, idx| {
+                list[idx] = cStrToSlice(raw_lbl) orelse return .err_invalid_arg;
+            }
+            zig_opts.remove_labels = list;
+        }
+
+        if (opts_c.has_timestamp_ms) {
+            zig_opts.timestamp_ms = opts_c.timestamp_ms;
+        }
+    }
+
+    const active_txn_result = lockActiveTxnDb(txn_handle);
+    if (active_txn_result != .ok) return active_txn_result;
+    defer unlockTxnDb(txn_handle);
+
+    if (txn_handle.txn.mode == .read_only) return .err_read_only;
+
+    const roots_slice: []const lattice_node_id = if (root_count == 0) &.{} else root_ids[0..root_count];
+    const stats = temporal_memory_mod.forgetClosure(
+        txn_handle.db_handle.db,
+        &txn_handle.txn,
+        roots_slice,
+        zig_opts,
+    ) catch |err| return mapDatabaseError(err);
+
+    if (roots_processed_out) |ro| ro.* = stats.roots_processed;
+    if (derived_affected_out) |do| do.* = stats.derived_affected;
     return .ok;
 }
 
@@ -4347,6 +4715,143 @@ pub export fn lattice_vector_search_index_txn(
     return .ok;
 }
 
+pub export fn lattice_vector_search_filtered(
+    db: ?*lattice_database,
+    label: [*c]const u8,
+    vector_property: [*c]const u8,
+    vector: [*c]const f32,
+    dimensions: u32,
+    k: u32,
+    ef_search: u16,
+    filter_property: [*c]const u8,
+    filter_value: ?*const lattice_value,
+    result_out: ?*?*lattice_vector_result,
+) lattice_error {
+    const out = result_out orelse return .err_invalid_arg;
+    out.* = null;
+    const db_handle = acquireDb(db) orelse return .err_invalid_arg;
+    defer releaseDb(db_handle);
+
+    if (k == 0) return .err_invalid_arg;
+    const query_vector = cEmbeddingVectorToSlice(vector, dimensions) orelse return .err_invalid_arg;
+    const filter_prop_slice = cStrToSlice(filter_property) orelse return .err_invalid_arg;
+    if (filter_prop_slice.len == 0) return .err_invalid_arg;
+    const fval_c = filter_value orelse return .err_invalid_arg;
+
+    const ro = cValueToReadOnlyZigValue(fval_c, global_allocator) catch |err| return mapValueConversionError(err);
+    defer if (ro.owns_heap) {
+        var cleanup = ro.value;
+        cleanup.deinit(global_allocator);
+    };
+
+    const label_slice = cStrToSlice(label);
+    const vec_prop_slice = cStrToSlice(vector_property);
+    const ef = if (ef_search == 0) null else ef_search;
+
+    db_handle.rwlock.lockShared();
+    defer db_handle.rwlock.unlockShared();
+    const active = ensureActiveDbLocked(db_handle);
+    if (active != .ok) return active;
+
+    const results = db_handle.db.vectorSearchFilteredInTxn(
+        null,
+        label_slice,
+        vec_prop_slice,
+        query_vector,
+        k,
+        ef,
+        filter_prop_slice,
+        ro.value,
+    ) catch |err| return mapDatabaseError(err);
+
+    const result_handle = global_allocator.create(VectorResultHandle) catch {
+        global_allocator.free(results);
+        return .err_out_of_memory;
+    };
+    result_handle.* = VectorResultHandle{
+        .header = HandleHeader.init(.vector_result),
+        .results = results,
+        .count = results.len,
+    };
+    const register_result = registerHandle(VectorResultHandle, result_handle);
+    if (register_result != .ok) {
+        global_allocator.free(results);
+        global_allocator.destroy(result_handle);
+        return register_result;
+    }
+    out.* = toOpaque(lattice_vector_result, result_handle);
+    return .ok;
+}
+
+pub export fn lattice_vector_search_filtered_txn(
+    txn: ?*lattice_txn,
+    label: [*c]const u8,
+    vector_property: [*c]const u8,
+    vector: [*c]const f32,
+    dimensions: u32,
+    k: u32,
+    ef_search: u16,
+    filter_property: [*c]const u8,
+    filter_value: ?*const lattice_value,
+    result_out: ?*?*lattice_vector_result,
+) lattice_error {
+    const out = result_out orelse return .err_invalid_arg;
+    out.* = null;
+    const txn_handle = acquireTxn(txn) orelse return .err_invalid_arg;
+    defer releaseTxn(txn_handle);
+
+    if (k == 0) return .err_invalid_arg;
+    const query_vector = cEmbeddingVectorToSlice(vector, dimensions) orelse return .err_invalid_arg;
+    const filter_prop_slice = cStrToSlice(filter_property) orelse return .err_invalid_arg;
+    if (filter_prop_slice.len == 0) return .err_invalid_arg;
+    const fval_c = filter_value orelse return .err_invalid_arg;
+
+    const ro = cValueToReadOnlyZigValue(fval_c, global_allocator) catch |err| return mapValueConversionError(err);
+    defer if (ro.owns_heap) {
+        var cleanup = ro.value;
+        cleanup.deinit(global_allocator);
+    };
+
+    const label_slice = cStrToSlice(label);
+    const vec_prop_slice = cStrToSlice(vector_property);
+    const ef = if (ef_search == 0) null else ef_search;
+
+    var lock_mode: DbLockMode = undefined;
+    const active = lockActiveTxnDbRead(txn_handle, &lock_mode);
+    if (active != .ok) return active;
+    defer unlockDb(txn_handle.db_handle, lock_mode);
+
+    const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
+    const results = txn_handle.db_handle.db.vectorSearchFilteredInTxn(
+        txn_ptr,
+        label_slice,
+        vec_prop_slice,
+        query_vector,
+        k,
+        ef,
+        filter_prop_slice,
+        ro.value,
+    ) catch |err| return mapDatabaseError(err);
+
+    const result_handle = global_allocator.create(VectorResultHandle) catch {
+        global_allocator.free(results);
+        return .err_out_of_memory;
+    };
+    result_handle.* = VectorResultHandle{
+        .header = HandleHeader.init(.vector_result),
+        .results = results,
+        .count = results.len,
+    };
+    const register_result = registerHandle(VectorResultHandle, result_handle);
+    if (register_result != .ok) {
+        global_allocator.free(results);
+        global_allocator.destroy(result_handle);
+        return register_result;
+    }
+    out.* = toOpaque(lattice_vector_result, result_handle);
+    return .ok;
+}
+
 /// Get the number of results in a vector search result set.
 pub export fn lattice_vector_result_count(
     result: ?*lattice_vector_result,
@@ -4552,6 +5057,103 @@ pub export fn lattice_fts_search_fuzzy_txn(
     };
 
     return wrapFtsResults(txn_handle.db_handle, results, result_out);
+}
+
+pub export fn lattice_fts_search_filtered(
+    db: ?*lattice_database,
+    label: [*c]const u8,
+    property: [*c]const u8,
+    query_text: [*c]const u8,
+    limit: u32,
+    filter_property: [*c]const u8,
+    filter_value: ?*const lattice_value,
+    result_out: ?*?*lattice_fts_result,
+) lattice_error {
+    const out = result_out orelse return .err_invalid_arg;
+    out.* = null;
+    const db_handle = acquireDb(db) orelse return .err_invalid_arg;
+    defer releaseDb(db_handle);
+
+    const label_slice = cStrToSlice(label) orelse return .err_invalid_arg;
+    const property_slice = cStrToSlice(property) orelse return .err_invalid_arg;
+    const query_slice = cStrToSlice(query_text) orelse return .err_invalid_arg;
+    const filter_prop_slice = cStrToSlice(filter_property) orelse return .err_invalid_arg;
+    const fval_c = filter_value orelse return .err_invalid_arg;
+    if (label_slice.len == 0 or property_slice.len == 0 or query_slice.len == 0 or filter_prop_slice.len == 0 or limit == 0) {
+        return .err_invalid_arg;
+    }
+
+    const ro = cValueToReadOnlyZigValue(fval_c, global_allocator) catch |err| return mapValueConversionError(err);
+    defer if (ro.owns_heap) {
+        var cleanup = ro.value;
+        cleanup.deinit(global_allocator);
+    };
+
+    db_handle.rwlock.lockShared();
+    defer db_handle.rwlock.unlockShared();
+    const active = ensureActiveDbLocked(db_handle);
+    if (active != .ok) return active;
+
+    const results = db_handle.db.ftsSearchFilteredInTxn(
+        null,
+        label_slice,
+        property_slice,
+        query_slice,
+        limit,
+        filter_prop_slice,
+        ro.value,
+    ) catch |err| return mapDatabaseError(err);
+
+    return wrapFtsResults(db_handle, results, out);
+}
+
+pub export fn lattice_fts_search_filtered_txn(
+    txn: ?*lattice_txn,
+    label: [*c]const u8,
+    property: [*c]const u8,
+    query_text: [*c]const u8,
+    limit: u32,
+    filter_property: [*c]const u8,
+    filter_value: ?*const lattice_value,
+    result_out: ?*?*lattice_fts_result,
+) lattice_error {
+    const out = result_out orelse return .err_invalid_arg;
+    out.* = null;
+    const txn_handle = acquireTxn(txn) orelse return .err_invalid_arg;
+    defer releaseTxn(txn_handle);
+
+    const label_slice = cStrToSlice(label) orelse return .err_invalid_arg;
+    const property_slice = cStrToSlice(property) orelse return .err_invalid_arg;
+    const query_slice = cStrToSlice(query_text) orelse return .err_invalid_arg;
+    const filter_prop_slice = cStrToSlice(filter_property) orelse return .err_invalid_arg;
+    const fval_c = filter_value orelse return .err_invalid_arg;
+    if (label_slice.len == 0 or property_slice.len == 0 or query_slice.len == 0 or filter_prop_slice.len == 0 or limit == 0) {
+        return .err_invalid_arg;
+    }
+
+    const ro = cValueToReadOnlyZigValue(fval_c, global_allocator) catch |err| return mapValueConversionError(err);
+    defer if (ro.owns_heap) {
+        var cleanup = ro.value;
+        cleanup.deinit(global_allocator);
+    };
+
+    var lock_mode: DbLockMode = undefined;
+    const active = lockActiveTxnDbRead(txn_handle, &lock_mode);
+    if (active != .ok) return active;
+    defer unlockDb(txn_handle.db_handle, lock_mode);
+
+    const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
+    const results = txn_handle.db_handle.db.ftsSearchFilteredInTxn(
+        txn_ptr,
+        label_slice,
+        property_slice,
+        query_slice,
+        limit,
+        filter_prop_slice,
+        ro.value,
+    ) catch |err| return mapDatabaseError(err);
+
+    return wrapFtsResults(txn_handle.db_handle, results, out);
 }
 
 /// Hand a result set to the caller as a counted child handle.
@@ -6416,6 +7018,9 @@ fn runRetrieveContextV3Locked(
     opts_c: *const lattice_context_options_v3,
     result_out: *?*lattice_context_result,
 ) lattice_error {
+    if (opts_c.struct_size >= @sizeOf(lattice_context_options_v4)) {
+        return runRetrieveContextV4Locked(db, txn, @ptrCast(@alignCast(opts_c)), result_out);
+    }
     if (opts_c.struct_size != 0 and opts_c.struct_size < @sizeOf(lattice_context_options_v3)) {
         return .err_invalid_arg;
     }
@@ -6547,6 +7152,172 @@ pub export fn lattice_retrieve_context_txn_v3(
 
     const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
     return runRetrieveContextV3Locked(txn_handle.db_handle.db, txn_ptr, opts, out);
+}
+
+fn runRetrieveContextV4Locked(
+    db: *Database,
+    txn: ?*Transaction,
+    opts_c: *const lattice_context_options_v4,
+    result_out: *?*lattice_context_result,
+) lattice_error {
+    if (opts_c.struct_size != 0) {
+        if (opts_c.struct_size == @sizeOf(lattice_context_options_v2)) {
+            return runRetrieveContextV2Locked(db, txn, @ptrCast(@alignCast(opts_c)), result_out);
+        }
+        if (opts_c.struct_size == @sizeOf(lattice_context_options_v3)) {
+            return runRetrieveContextV3Locked(db, txn, @ptrCast(@alignCast(opts_c)), result_out);
+        }
+        if (opts_c.struct_size < @sizeOf(lattice_context_options_v4)) {
+            return .err_invalid_arg;
+        }
+    }
+    if (opts_c.query_text_len > 0 and opts_c.query_text == null) return .err_invalid_arg;
+    if (opts_c.query_vector_dims > 0 and opts_c.query_vector == null) return .err_invalid_arg;
+    if (opts_c.seed_count > 0 and opts_c.seed_node_ids == null) return .err_invalid_arg;
+
+    const query_text: ?[]const u8 = if (opts_c.query_text != null and opts_c.query_text_len > 0)
+        opts_c.query_text[0..opts_c.query_text_len]
+    else if (opts_c.query_text != null)
+        cStrToSlice(opts_c.query_text)
+    else
+        null;
+
+    const optNonEmpty = struct {
+        fn get(raw: [*c]const u8) ?[]const u8 {
+            const s = cStrToSlice(raw) orelse return null;
+            return if (s.len > 0) s else null;
+        }
+    }.get;
+
+    const query_vec: ?[]const f32 = if (opts_c.query_vector != null and opts_c.query_vector_dims > 0)
+        opts_c.query_vector[0..opts_c.query_vector_dims]
+    else
+        null;
+
+    const seeds_slice: []const lattice_node_id = if (opts_c.seed_node_ids != null and opts_c.seed_count > 0)
+        opts_c.seed_node_ids[0..opts_c.seed_count]
+    else
+        &.{};
+
+    const filter_prop = optNonEmpty(opts_c.filter_property);
+    var filter_ro: ?ReadOnlyZigValue = null;
+    defer if (filter_ro) |ro| {
+        if (ro.owns_heap) {
+            var cleanup = ro.value;
+            cleanup.deinit(global_allocator);
+        }
+    };
+    if (filter_prop != null) {
+        filter_ro = cValueToReadOnlyZigValue(&opts_c.filter_value, global_allocator) catch |err| {
+            return mapValueConversionError(err);
+        };
+    }
+
+    var ctx_res = context_mod.retrieveContextInTxn(global_allocator, db, txn, .{
+        .query_text = query_text,
+        .fts_label = optNonEmpty(opts_c.fts_label),
+        .fts_property = optNonEmpty(opts_c.fts_property),
+        .query_vector = query_vec,
+        .vector_label = optNonEmpty(opts_c.vector_label),
+        .vector_property = optNonEmpty(opts_c.vector_property),
+        .use_hash_embed = opts_c.use_hash_embed,
+        .use_local_embed = opts_c.use_local_embed,
+        .embed_model = optNonEmpty(opts_c.embed_model),
+        .use_local_rerank = opts_c.use_local_rerank,
+        .rerank_model = optNonEmpty(opts_c.rerank_model),
+        .rerank_property = optNonEmpty(opts_c.rerank_property),
+        .seed_node_ids = seeds_slice,
+        .damping = if (opts_c.damping == 0.0) 0.85 else opts_c.damping,
+        .epsilon = if (opts_c.epsilon == 0.0) 1e-4 else opts_c.epsilon,
+        .max_hops = if (opts_c.max_hops == 0) 2 else opts_c.max_hops,
+        .max_nodes = if (opts_c.max_nodes == 0) 25 else opts_c.max_nodes,
+        .max_tokens = if (opts_c.max_tokens == 0) 2000 else opts_c.max_tokens,
+        .penalize_hubs = opts_c.penalize_hubs,
+        .active_only = opts_c.active_only,
+        .as_of_ms = if (opts_c.has_as_of_ms) opts_c.as_of_ms else null,
+        .recency_half_life_ms = opts_c.recency_half_life_ms,
+        .reference_time_ms = if (opts_c.has_reference_time_ms) opts_c.reference_time_ms else null,
+        .recency_property = optNonEmpty(opts_c.recency_property),
+        .importance_property = optNonEmpty(opts_c.importance_property),
+        .importance_weight = opts_c.importance_weight,
+        .window_start_ms = if (opts_c.has_window_start) opts_c.window_start_ms else null,
+        .window_end_ms = if (opts_c.has_window_end) opts_c.window_end_ms else null,
+        .window_strict = opts_c.window_strict,
+        .filter_property = filter_prop,
+        .filter_value = if (filter_ro) |ro| ro.value else null,
+    }) catch |err| return mapDatabaseError(err);
+    errdefer ctx_res.deinit();
+
+    const text_z = global_allocator.dupeZ(u8, ctx_res.rendered_text) catch return .err_out_of_memory;
+    errdefer global_allocator.free(text_z);
+    const json_z = global_allocator.dupeZ(u8, ctx_res.json) catch return .err_out_of_memory;
+    errdefer global_allocator.free(json_z);
+
+    var edge_types_z = global_allocator.alloc([:0]u8, ctx_res.edges.len) catch return .err_out_of_memory;
+    var initialized: usize = 0;
+    errdefer {
+        for (edge_types_z[0..initialized]) |et| global_allocator.free(et);
+        global_allocator.free(edge_types_z);
+    }
+    for (ctx_res.edges, 0..) |e, idx| {
+        edge_types_z[idx] = global_allocator.dupeZ(u8, e.edge_type) catch return .err_out_of_memory;
+        initialized += 1;
+    }
+
+    const handle = global_allocator.create(ContextResultHandle) catch return .err_out_of_memory;
+    handle.* = .{
+        .header = HandleHeader.init(.context_result),
+        .result = ctx_res,
+        .edge_types_z = edge_types_z,
+        .text_z = text_z,
+        .json_z = json_z,
+    };
+    const reg = registerHandle(ContextResultHandle, handle);
+    if (reg != .ok) {
+        global_allocator.destroy(handle);
+        return reg;
+    }
+    result_out.* = toOpaque(lattice_context_result, handle);
+    return .ok;
+}
+
+pub export fn lattice_retrieve_context_v4(
+    db: ?*lattice_database,
+    options: ?*const lattice_context_options_v4,
+    result_out: ?*?*lattice_context_result,
+) lattice_error {
+    const out = result_out orelse return .err_invalid_arg;
+    out.* = null;
+    const opts = options orelse return .err_invalid_arg;
+    const db_handle = acquireDb(db) orelse return .err_invalid_arg;
+    defer releaseDb(db_handle);
+
+    db_handle.rwlock.lockShared();
+    defer db_handle.rwlock.unlockShared();
+    const active = ensureActiveDbLocked(db_handle);
+    if (active != .ok) return active;
+
+    return runRetrieveContextV4Locked(db_handle.db, null, opts, out);
+}
+
+pub export fn lattice_retrieve_context_txn_v4(
+    txn: ?*lattice_txn,
+    options: ?*const lattice_context_options_v4,
+    result_out: ?*?*lattice_context_result,
+) lattice_error {
+    const out = result_out orelse return .err_invalid_arg;
+    out.* = null;
+    const opts = options orelse return .err_invalid_arg;
+    const txn_handle = acquireTxn(txn) orelse return .err_invalid_arg;
+    defer releaseTxn(txn_handle);
+
+    var lock_mode: DbLockMode = undefined;
+    const active = lockActiveTxnDbRead(txn_handle, &lock_mode);
+    if (active != .ok) return active;
+    defer unlockDb(txn_handle.db_handle, lock_mode);
+
+    const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
+    return runRetrieveContextV4Locked(txn_handle.db_handle.db, txn_ptr, opts, out);
 }
 
 pub export fn lattice_resolve_entity(

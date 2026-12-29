@@ -125,6 +125,7 @@ pub const graph = struct {
     pub const diff = @import("graph/diff.zig");
     pub const entity_resolution = @import("graph/entity_resolution.zig");
     pub const indexer = @import("graph/indexer.zig");
+    pub const temporal_memory = @import("graph/temporal_memory.zig");
 };
 
 // Embedded CLI runner (also exported via lattice_cli_run for package CLIs; omitted on WASI reactor builds)
@@ -158,10 +159,18 @@ comptime {
     _ = &c_api.lattice_node_set_vector;
     _ = &c_api.lattice_node_get_vector;
     _ = &c_api.lattice_node_remove_vector;
+    _ = &c_api.lattice_node_has_vector;
     _ = &c_api.lattice_free_vector;
     _ = &c_api.lattice_batch_insert;
     _ = &c_api.lattice_batch_insert_nodes;
     _ = &c_api.lattice_batch_insert_edges;
+    _ = &c_api.lattice_node_upsert_by_key;
+    _ = &c_api.lattice_edge_assert_temporal;
+    _ = &c_api.lattice_forget_closure;
+    _ = &c_api.lattice_vector_search_filtered;
+    _ = &c_api.lattice_vector_search_filtered_txn;
+    _ = &c_api.lattice_fts_search_filtered;
+    _ = &c_api.lattice_fts_search_filtered_txn;
     _ = &c_api.lattice_edge_create;
     _ = &c_api.lattice_edge_delete;
     _ = &c_api.lattice_edge_set_property;
@@ -232,6 +241,8 @@ comptime {
     _ = &c_api.lattice_retrieve_context_txn_v2;
     _ = &c_api.lattice_retrieve_context_v3;
     _ = &c_api.lattice_retrieve_context_txn_v3;
+    _ = &c_api.lattice_retrieve_context_v4;
+    _ = &c_api.lattice_retrieve_context_txn_v4;
     _ = &c_api.lattice_resolve_entity;
     _ = &c_api.lattice_index_directory;
     _ = &c_api.lattice_context_result_node_count;

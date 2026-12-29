@@ -6219,12 +6219,25 @@ pub const Database = struct {
         query_text: []const u8,
         limit: u32,
     ) DatabaseError![]FtsSearchResult {
+        return self.ftsSearchIndexWhereInTxn(txn, kind, scope, property, query_text, limit, null);
+    }
+
+    pub fn ftsSearchIndexWhereInTxn(
+        self: *Self,
+        txn: ?*Transaction,
+        kind: FtsEntityKind,
+        scope: []const u8,
+        property: []const u8,
+        query_text: []const u8,
+        limit: u32,
+        filter: ?VectorFilter,
+    ) DatabaseError![]FtsSearchResult {
         const definition = try self.ftsDefinitionFor(kind, scope, property, false);
         var catalog = self.ftsCatalog() orelse return DatabaseError.MissingIndex;
         if (!(catalog.has(definition) catch |err| return mapFtsCatalogError(err))) {
             return DatabaseError.MissingIndex;
         }
-        return self.ftsSearchDefinitionInTxn(txn, definition, query_text, limit);
+        return self.ftsSearchDefinitionWhereInTxn(txn, definition, query_text, limit, filter);
     }
 
     /// Search one declared index, tolerating typos in the query.
@@ -6248,6 +6261,31 @@ pub const Database = struct {
         limit: u32,
         max_distance: u32,
         min_term_length: u32,
+    ) DatabaseError![]FtsSearchResult {
+        return self.ftsSearchIndexFuzzyWhereInTxn(
+            txn,
+            kind,
+            scope,
+            property,
+            query_text,
+            limit,
+            max_distance,
+            min_term_length,
+            null,
+        );
+    }
+
+    pub fn ftsSearchIndexFuzzyWhereInTxn(
+        self: *Self,
+        txn: ?*Transaction,
+        kind: FtsEntityKind,
+        scope: []const u8,
+        property: []const u8,
+        query_text: []const u8,
+        limit: u32,
+        max_distance: u32,
+        min_term_length: u32,
+        filter: ?VectorFilter,
     ) DatabaseError![]FtsSearchResult {
         const definition = try self.ftsDefinitionFor(kind, scope, property, false);
         var catalog = self.ftsCatalog() orelse return DatabaseError.MissingIndex;
@@ -6277,7 +6315,7 @@ pub const Database = struct {
             break :blk found;
         };
         const pending = overlay orelse {
-            return index.searchFuzzy(query_text, config, limit) catch |err| return mapFtsError(err);
+            return index.searchFuzzyFiltered(query_text, config, limit, filter) catch |err| return mapFtsError(err);
         };
 
         // Each pending entity can knock at most one indexed result out, so asking
@@ -6287,10 +6325,10 @@ pub const Database = struct {
             .node => pending.node_states.count(),
             .edge => pending.edge_states.count(),
         });
-        const base = index.searchFuzzy(query_text, config, limit +| extra) catch |err| return mapFtsError(err);
+        const base = index.searchFuzzyFiltered(query_text, config, limit +| extra, filter) catch |err| return mapFtsError(err);
         defer self.freeFtsSearchResults(base);
 
-        return self.mergePendingFts(definition, pending, base, query_text, config, limit);
+        return self.mergePendingFtsWhere(definition, pending, base, query_text, config, limit, filter);
     }
 
     /// Roughly how many entities a query would match in one declared index.
@@ -6330,6 +6368,17 @@ pub const Database = struct {
         query_text: []const u8,
         limit: u32,
     ) DatabaseError![]FtsSearchResult {
+        return self.ftsSearchDefinitionWhereInTxn(txn, definition, query_text, limit, null);
+    }
+
+    fn ftsSearchDefinitionWhereInTxn(
+        self: *Self,
+        txn: ?*Transaction,
+        definition: FtsDefinition,
+        query_text: []const u8,
+        limit: u32,
+        filter: ?VectorFilter,
+    ) DatabaseError![]FtsSearchResult {
         const start_ns = @import("compat").nanoTimestamp();
         defer {
             _ = self.metrics.fts_searches_total.fetchAdd(1, .monotonic);
@@ -6349,7 +6398,7 @@ pub const Database = struct {
 
         var index = self.ftsIndexFor(definition);
         if (overlay == null) {
-            return index.search(query_text, limit) catch |err| return mapFtsError(err);
+            return index.searchFiltered(query_text, limit, filter) catch |err| return mapFtsError(err);
         }
         const pending = overlay.?;
 
@@ -6359,10 +6408,10 @@ pub const Database = struct {
         });
         // Saturating: a caller wanting every match passes the largest u32 there
         // is, and asking for a few more than that wraps to nearly none.
-        const base_results = index.search(query_text, limit +| extra) catch |err| return mapFtsError(err);
+        const base_results = index.searchFiltered(query_text, limit +| extra, filter) catch |err| return mapFtsError(err);
         defer self.freeFtsSearchResults(base_results);
 
-        return self.mergePendingFts(definition, pending, base_results, query_text, null, limit);
+        return self.mergePendingFtsWhere(definition, pending, base_results, query_text, null, limit, filter);
     }
 
     /// Reconcile indexed results with what an open transaction has pending.
@@ -6380,6 +6429,19 @@ pub const Database = struct {
         fuzzy: ?fuzzy_mod.FuzzyConfig,
         limit: u32,
     ) DatabaseError![]FtsSearchResult {
+        return self.mergePendingFtsWhere(definition, pending, base, query_text, fuzzy, limit, null);
+    }
+
+    fn mergePendingFtsWhere(
+        self: *Self,
+        definition: FtsDefinition,
+        pending: *TxnOverlay,
+        base: []const FtsSearchResult,
+        query_text: []const u8,
+        fuzzy: ?fuzzy_mod.FuzzyConfig,
+        limit: u32,
+        filter: ?VectorFilter,
+    ) DatabaseError![]FtsSearchResult {
         var merged: std.ArrayListUnmanaged(FtsSearchResult) = .empty;
         errdefer merged.deinit(self.allocator);
 
@@ -6393,6 +6455,9 @@ pub const Database = struct {
 
         for (base) |result| {
             try seen.put(self.allocator, result.doc_id, {});
+            if (filter) |f| {
+                if (!f.allows(result.doc_id)) continue;
+            }
             if (try self.pendingFtsFor(definition, pending, result.doc_id, &matcher)) |staged| {
                 if (staged.score) |score| {
                     merged.append(self.allocator, .{ .doc_id = result.doc_id, .score = score }) catch {
@@ -6409,6 +6474,9 @@ pub const Database = struct {
                 var overlay_iter = pending.node_states.iterator();
                 while (overlay_iter.next()) |entry| {
                     if (seen.contains(entry.key_ptr.*)) continue;
+                    if (filter) |f| {
+                        if (!f.allows(entry.key_ptr.*)) continue;
+                    }
                     if (try self.pendingNodeFtsScore(definition, entry.value_ptr.*, &matcher)) |score| {
                         merged.append(self.allocator, .{ .doc_id = entry.key_ptr.*, .score = score }) catch {
                             return DatabaseError.OutOfMemory;
@@ -6420,6 +6488,9 @@ pub const Database = struct {
                 var overlay_iter = pending.edge_states.iterator();
                 while (overlay_iter.next()) |entry| {
                     if (seen.contains(entry.key_ptr.*)) continue;
+                    if (filter) |f| {
+                        if (!f.allows(entry.key_ptr.*)) continue;
+                    }
                     if (try self.pendingEdgeFtsScore(definition, entry.value_ptr.*, &matcher)) |score| {
                         merged.append(self.allocator, .{ .doc_id = entry.key_ptr.*, .score = score }) catch {
                             return DatabaseError.OutOfMemory;
@@ -7514,7 +7585,7 @@ pub const Database = struct {
         self.page_manager.sync() catch return DatabaseError.IoError;
     }
 
-    fn propertyValueEqual(a: PropertyValue, b: PropertyValue) bool {
+    pub fn propertyValueEqual(a: PropertyValue, b: PropertyValue) bool {
         return switch (a) {
             .null_val => b == .null_val,
             .bool_val => |v| b == .bool_val and b.bool_val == v,
@@ -11143,6 +11214,369 @@ pub const Database = struct {
             error.InvalidArgument => DatabaseError.InvalidArgument,
             else => DatabaseError.IoError,
         };
+    }
+
+    pub fn hasNodeVectorByKeyInTxn(
+        self: *Self,
+        txn: ?*Transaction,
+        node_id: NodeId,
+        key: ?[]const u8,
+    ) DatabaseError!bool {
+        if (!(try self.nodeExistsInTxn(txn, node_id))) return DatabaseError.NotFound;
+        const eff_key = if (key) |k| (if (k.len == 0) "embedding" else k) else "embedding";
+
+        if (std.mem.eql(u8, eff_key, "embedding") and self.hnsw_index != null) {
+            const has_global = blk: {
+                if (txn) |t| {
+                    if (self.getTxnOverlay(t)) |overlay| {
+                        if (overlay.vector_states.get(node_id)) |state| {
+                            break :blk switch (state) {
+                                .absent => false,
+                                .value => true,
+                            };
+                        }
+                    }
+                }
+                break :blk self.baseHasVector(node_id);
+            };
+            if (has_global) return true;
+        }
+
+        const inst = (try self.resolveScopedIndexForNodeKeyInTxn(txn, node_id, eff_key)) orelse return false;
+        if (txn) |t| {
+            if (self.getTxnOverlay(t)) |overlay| {
+                if (overlay.node_states.getPtr(node_id)) |state| {
+                    if (!state.exists) return DatabaseError.NotFound;
+                    if (extractStoredScopedVector(inst.definition.property_id, state.properties)) |vec| {
+                        return vec.len == inst.definition.dimensions;
+                    }
+                    return false;
+                }
+            }
+        }
+        return inst.hnsw_index.getNode(node_id) != null;
+    }
+
+    pub fn nodeHasPropertyValueInTxn(
+        self: *Self,
+        txn: ?*Transaction,
+        node_id: NodeId,
+        key: []const u8,
+        expected: PropertyValue,
+    ) bool {
+        if (key.len == 0) return false;
+        const key_sym: ?symbols_mod.SymbolId = self.symbol_table.lookup(key) catch null;
+        if (key_sym == null) {
+            return expected == .null_val and (self.nodeExistsInTxn(txn, node_id) catch false);
+        }
+        var stack_buf: [512]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+        if (self.getNodePropertyByKeyInTxn(txn, node_id, key_sym.?, fba.allocator(), null)) |val_opt| {
+            if (val_opt) |val| {
+                return propertyValueEqual(val, expected);
+            }
+            return expected == .null_val and (self.nodeExistsInTxn(txn, node_id) catch false);
+        } else |_| {
+            const val_opt = (self.getNodePropertyInTxn(txn, node_id, key) catch return false) orelse {
+                return expected == .null_val and (self.nodeExistsInTxn(txn, node_id) catch false);
+            };
+            defer {
+                var owned = val_opt;
+                owned.deinit(self.allocator);
+            }
+            return propertyValueEqual(val_opt, expected);
+        }
+    }
+
+    pub fn ftsSearchFilteredInTxn(
+        self: *Self,
+        txn: ?*Transaction,
+        label: []const u8,
+        fts_property: []const u8,
+        query_text: []const u8,
+        limit: u32,
+        filter_property: []const u8,
+        filter_value: PropertyValue,
+    ) DatabaseError![]FtsSearchResult {
+        if (label.len == 0 or fts_property.len == 0 or filter_property.len == 0) {
+            return DatabaseError.InvalidArgument;
+        }
+        if (filter_value != .null_val and (try self.hasNodePropertyIndex(label, filter_property))) {
+            const definition = try self.ftsDefinitionFor(.node, label, fts_property, false);
+            var catalog = self.ftsCatalog() orelse return DatabaseError.MissingIndex;
+            if (!(catalog.has(definition) catch |err| return mapFtsCatalogError(err))) {
+                return DatabaseError.MissingIndex;
+            }
+
+            const allowed_ids = try self.findNodesByLabelProperty(
+                txn,
+                label,
+                filter_property,
+                filter_value,
+                std.math.maxInt(usize),
+            );
+            defer self.allocator.free(allowed_ids);
+            if (allowed_ids.len == 0 or limit == 0) {
+                return self.allocator.alloc(FtsSearchResult, 0) catch return DatabaseError.OutOfMemory;
+            }
+
+            var set: std.AutoHashMapUnmanaged(NodeId, void) = .{};
+            defer set.deinit(self.allocator);
+            set.ensureTotalCapacity(self.allocator, @intCast(allowed_ids.len)) catch return DatabaseError.OutOfMemory;
+            for (allowed_ids) |id| set.putAssumeCapacity(id, {});
+
+            return self.ftsSearchDefinitionWhereInTxn(txn, definition, query_text, limit, .{
+                .context = &set,
+                .allowsFn = struct {
+                    fn allows(ctx: *const anyopaque, doc_id: NodeId) bool {
+                        const s: *const std.AutoHashMapUnmanaged(NodeId, void) = @ptrCast(@alignCast(ctx));
+                        return s.contains(doc_id);
+                    }
+                }.allows,
+            });
+        }
+
+        const PredCtx = struct {
+            db: *Self,
+            txn: ?*Transaction,
+            prop: []const u8,
+            val: PropertyValue,
+
+            fn allows(raw: *const anyopaque, doc_id: NodeId) bool {
+                const c: *const @This() = @ptrCast(@alignCast(raw));
+                return c.db.nodeHasPropertyValueInTxn(c.txn, doc_id, c.prop, c.val);
+            }
+        };
+        const pred = PredCtx{
+            .db = self,
+            .txn = txn,
+            .prop = filter_property,
+            .val = filter_value,
+        };
+        return self.ftsSearchIndexWhereInTxn(txn, .node, label, fts_property, query_text, limit, .{
+            .context = &pred,
+            .allowsFn = PredCtx.allows,
+        });
+    }
+
+    pub fn vectorSearchFilteredInTxn(
+        self: *Self,
+        txn: ?*Transaction,
+        label: ?[]const u8,
+        vector_property: ?[]const u8,
+        query_vector: []const f32,
+        k: u32,
+        ef_search: ?u16,
+        filter_property: []const u8,
+        filter_value: PropertyValue,
+    ) DatabaseError![]VectorSearchResult {
+        if (filter_property.len == 0) return DatabaseError.InvalidArgument;
+        const clean_label: ?[]const u8 = if (label) |l| (if (l.len > 0) l else null) else null;
+        const clean_vprop: ?[]const u8 = if (vector_property) |vp| (if (vp.len > 0) vp else null) else null;
+
+        if (clean_label == null and clean_vprop != null and !std.mem.eql(u8, clean_vprop.?, "embedding")) {
+            return DatabaseError.InvalidArgument;
+        }
+
+        if (clean_label) |lbl| {
+            var scoped_inst: ?*ScopedVectorIndex = null;
+            if (clean_vprop) |vprop| {
+                scoped_inst = self.findScopedVectorIndex(lbl, vprop) orelse blk: {
+                    if (std.mem.eql(u8, vprop, "embedding") and self.hnsw_index != null) break :blk null;
+                    return DatabaseError.MissingIndex;
+                };
+            }
+
+            if (filter_value != .null_val and (try self.hasNodePropertyIndex(lbl, filter_property))) {
+                const allowed_ids = try self.findNodesByLabelProperty(
+                    txn,
+                    lbl,
+                    filter_property,
+                    filter_value,
+                    std.math.maxInt(usize),
+                );
+                defer self.allocator.free(allowed_ids);
+
+                if (scoped_inst) |inst| {
+                    return self.scopedVectorSearchAmongBoundedInTxn(inst, txn, query_vector, k, ef_search, allowed_ids, null, null);
+                }
+                return self.vectorSearchAmongBoundedInTxn(txn, query_vector, k, ef_search, allowed_ids, null, null);
+            }
+
+            const ScopedPredCtx = struct {
+                db: *Self,
+                txn: ?*Transaction,
+                label_sym: ?symbols_mod.SymbolId,
+                require_label: bool,
+                prop: []const u8,
+                val: PropertyValue,
+
+                fn allows(raw: *const anyopaque, node_id: NodeId) bool {
+                    const c: *const @This() = @ptrCast(@alignCast(raw));
+                    if (c.require_label) {
+                        const lsym = c.label_sym orelse return false;
+                        var state = (c.db.readVisibleNodeState(c.txn, node_id) catch return false) orelse return false;
+                        defer state.deinit(c.db.allocator);
+                        if (!state.exists or !containsSymbolId(state.labels, lsym)) return false;
+                    }
+                    return c.db.nodeHasPropertyValueInTxn(c.txn, node_id, c.prop, c.val);
+                }
+            };
+
+            const label_sym: ?symbols_mod.SymbolId = self.symbol_table.lookup(lbl) catch null;
+            const pred = ScopedPredCtx{
+                .db = self,
+                .txn = txn,
+                .label_sym = label_sym,
+                .require_label = scoped_inst == null,
+                .prop = filter_property,
+                .val = filter_value,
+            };
+            const filter = VectorFilter{
+                .context = &pred,
+                .allowsFn = ScopedPredCtx.allows,
+            };
+            const eff_ef: ?u16 = if (ef_search) |ef| ef else @intCast(@min(@max(@as(u32, k) * 4, 256), std.math.maxInt(u16)));
+            if (scoped_inst) |inst| {
+                return self.scopedVectorSearchWhereExhaustiveInTxn(inst, txn, query_vector, k, eff_ef, filter, null);
+            }
+            return self.vectorSearchWhereExhaustiveInTxn(txn, query_vector, k, eff_ef, filter, null);
+        }
+
+        const GlobalPredCtx = struct {
+            db: *Self,
+            txn: ?*Transaction,
+            prop: []const u8,
+            val: PropertyValue,
+
+            fn allows(raw: *const anyopaque, node_id: NodeId) bool {
+                const c: *const @This() = @ptrCast(@alignCast(raw));
+                return c.db.nodeHasPropertyValueInTxn(c.txn, node_id, c.prop, c.val);
+            }
+        };
+        const pred = GlobalPredCtx{
+            .db = self,
+            .txn = txn,
+            .prop = filter_property,
+            .val = filter_value,
+        };
+        const eff_ef: ?u16 = if (ef_search) |ef| ef else @intCast(@min(@max(@as(u32, k) * 4, 256), std.math.maxInt(u16)));
+        return self.vectorSearchWhereExhaustiveInTxn(txn, query_vector, k, eff_ef, .{
+            .context = &pred,
+            .allowsFn = GlobalPredCtx.allows,
+        }, null);
+    }
+
+    pub fn vectorSearchWhereExhaustiveInTxn(
+        self: *Self,
+        txn: ?*Transaction,
+        query_vector: []const f32,
+        k: u32,
+        ef_search: ?u16,
+        filter: ?VectorFilter,
+        max_distance: ?f32,
+    ) DatabaseError![]VectorSearchResult {
+        const hits = try self.vectorSearchWhereBoundedInTxn(txn, query_vector, k, ef_search, filter, max_distance);
+        const f = filter orelse return hits;
+        if (hits.len >= k) return hits;
+
+        const hnsw = &(self.hnsw_index orelse return hits);
+        var allowed: std.ArrayListUnmanaged(NodeId) = .empty;
+        defer allowed.deinit(self.allocator);
+        var seen: std.AutoHashMapUnmanaged(NodeId, void) = .{};
+        defer seen.deinit(self.allocator);
+
+        var key_it = hnsw.nodes.keyIterator();
+        while (key_it.next()) |nid_ptr| {
+            const nid = nid_ptr.*;
+            seen.put(self.allocator, nid, {}) catch {
+                self.freeVectorSearchResults(hits);
+                return DatabaseError.OutOfMemory;
+            };
+            if (f.allows(nid)) {
+                allowed.append(self.allocator, nid) catch {
+                    self.freeVectorSearchResults(hits);
+                    return DatabaseError.OutOfMemory;
+                };
+            }
+        }
+        if (txn) |t| {
+            if (self.getTxnOverlay(t)) |overlay| {
+                var ov_it = overlay.vector_states.keyIterator();
+                while (ov_it.next()) |nid_ptr| {
+                    const nid = nid_ptr.*;
+                    const gop = seen.getOrPut(self.allocator, nid) catch {
+                        self.freeVectorSearchResults(hits);
+                        return DatabaseError.OutOfMemory;
+                    };
+                    if (!gop.found_existing and f.allows(nid)) {
+                        allowed.append(self.allocator, nid) catch {
+                            self.freeVectorSearchResults(hits);
+                            return DatabaseError.OutOfMemory;
+                        };
+                    }
+                }
+            }
+        }
+        if (allowed.items.len <= hits.len) return hits;
+        self.freeVectorSearchResults(hits);
+        return self.vectorSearchAmongBoundedInTxn(txn, query_vector, k, ef_search, allowed.items, f, max_distance);
+    }
+
+    pub fn scopedVectorSearchWhereExhaustiveInTxn(
+        self: *Self,
+        inst: *ScopedVectorIndex,
+        txn: ?*Transaction,
+        query_vector: []const f32,
+        k: u32,
+        ef_search: ?u16,
+        filter: ?VectorFilter,
+        max_distance: ?f32,
+    ) DatabaseError![]VectorSearchResult {
+        const hits = try self.scopedVectorSearchWhereBoundedInTxn(inst, txn, query_vector, k, ef_search, filter, max_distance);
+        const f = filter orelse return hits;
+        if (hits.len >= k) return hits;
+
+        var allowed: std.ArrayListUnmanaged(NodeId) = .empty;
+        defer allowed.deinit(self.allocator);
+        var seen: std.AutoHashMapUnmanaged(NodeId, void) = .{};
+        defer seen.deinit(self.allocator);
+
+        var key_it = inst.hnsw_index.nodes.keyIterator();
+        while (key_it.next()) |nid_ptr| {
+            const nid = nid_ptr.*;
+            seen.put(self.allocator, nid, {}) catch {
+                self.freeVectorSearchResults(hits);
+                return DatabaseError.OutOfMemory;
+            };
+            if (f.allows(nid)) {
+                allowed.append(self.allocator, nid) catch {
+                    self.freeVectorSearchResults(hits);
+                    return DatabaseError.OutOfMemory;
+                };
+            }
+        }
+        if (txn) |t| {
+            if (self.getTxnOverlay(t)) |overlay| {
+                var ov_it = overlay.node_states.keyIterator();
+                while (ov_it.next()) |nid_ptr| {
+                    const nid = nid_ptr.*;
+                    const gop = seen.getOrPut(self.allocator, nid) catch {
+                        self.freeVectorSearchResults(hits);
+                        return DatabaseError.OutOfMemory;
+                    };
+                    if (!gop.found_existing and f.allows(nid)) {
+                        allowed.append(self.allocator, nid) catch {
+                            self.freeVectorSearchResults(hits);
+                            return DatabaseError.OutOfMemory;
+                        };
+                    }
+                }
+            }
+        }
+        if (allowed.items.len <= hits.len) return hits;
+        self.freeVectorSearchResults(hits);
+        return self.scopedVectorSearchAmongBoundedInTxn(inst, txn, query_vector, k, ef_search, allowed.items, f, max_distance);
     }
 
     pub fn getNodeVectorByKeyInTxn(

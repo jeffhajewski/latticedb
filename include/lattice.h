@@ -1092,6 +1092,17 @@ lattice_error lattice_node_remove_vector(
     const char* key
 );
 
+/* O(1) zero-float-copy existence probe checking whether `node_id` currently
+ * holds a vector under `key` ("embedding", "" or NULL for the global vector
+ * index, or a declared scoped vector property name on `node_id`'s labels).
+ * Returns LATTICE_ERROR_NOT_FOUND if `node_id` does not exist in `txn`. */
+lattice_error lattice_node_has_vector(
+    lattice_txn* txn,
+    lattice_node_id node_id,
+    const char* key,
+    bool* has_vector_out
+);
+
 /*
  * Batch insert operations
  */
@@ -1169,6 +1180,94 @@ lattice_error lattice_batch_insert_edges(
 );
 
 /*
+ * O(1) keyed node upsert, SQL:2011 temporal relationship assertion, and
+ * transitive provenance closure invalidation
+ */
+
+/* O(1) idempotent node create-or-update using a required declared
+ * `(label, key_property)` equality index.
+ *   - If found: updates `properties` on the existing node (LATTICE_VALUE_NULL
+ *     removes a property) and sets `*created_out = false`.
+ *   - If not found: creates a node with `label`, sets `key_property = key_value`
+ *     and `properties`, and sets `*created_out = true`.
+ *   - If no `(label, key_property)` property index is declared, returns
+ *     LATTICE_ERROR_UNSUPPORTED rather than silently degrading to O(N) scans. */
+lattice_error lattice_node_upsert_by_key(
+    lattice_txn* txn,
+    const char* label,
+    const char* key_property,
+    const lattice_value* key_value,
+    const lattice_property_entry* properties,
+    uint32_t property_count,
+    lattice_node_id* node_id_out,
+    bool* created_out
+);
+
+/* Options for SQL:2011-style functional temporal relationship supersession.
+ * Set `struct_size = sizeof(lattice_temporal_edge_options)`.
+ * By default (`disable_supersede_active == false`), active outgoing edges of
+ * `edge_type` from `source_id` (`valid_to` absent/null or `> valid_from_ms`)
+ * have `valid_to` atomically closed to `valid_from_ms`. When
+ * `disable_coalesce_same_target == false` and an active edge to `target_id`
+ * already exists, updates its properties in place and returns its `edge_id`. */
+typedef struct {
+    size_t struct_size;
+    lattice_node_id source_id;
+    lattice_node_id target_id;
+    const char* edge_type;
+    int64_t valid_from_ms;
+    const lattice_property_entry* properties;
+    uint32_t property_count;
+    bool disable_supersede_active;
+    bool disable_coalesce_same_target;
+    const char* valid_from_key; /* NULL or "" = "valid_from" */
+    const char* valid_to_key;   /* NULL or "" = "valid_to" */
+} lattice_temporal_edge_options;
+
+lattice_error lattice_edge_assert_temporal(
+    lattice_txn* txn,
+    const lattice_temporal_edge_options* options,
+    lattice_edge_id* edge_id_out,
+    uint32_t* superseded_count_out
+);
+
+typedef enum {
+    LATTICE_FORGET_HARD_DELETE = 0,
+    LATTICE_FORGET_TOMBSTONE = 1
+} lattice_forget_mode;
+
+/* Options for transitive provenance cascade invalidation (`lattice_forget_closure`).
+ * Set `struct_size = sizeof(lattice_forget_closure_options)`.
+ * When `child_edge_types == NULL` and `!use_custom_child_edge_types`, follows
+ * outgoing `HAS_CHUNK` edges. When `provenance_edge_types == NULL` and
+ * `!use_custom_provenance_edge_types`, follows incoming `EVIDENCED_BY`,
+ * `DERIVED_FROM`, and `COMPILED_FROM` edges transitively. */
+typedef struct {
+    size_t struct_size;
+    lattice_forget_mode mode;
+    const char* const* child_edge_types;
+    size_t child_edge_type_count;
+    bool use_custom_child_edge_types;
+    const char* const* provenance_edge_types;
+    size_t provenance_edge_type_count;
+    bool use_custom_provenance_edge_types;
+    const char* preserve_property;
+    const char* const* remove_labels;
+    size_t remove_label_count;
+    bool has_timestamp_ms;
+    int64_t timestamp_ms;
+} lattice_forget_closure_options;
+
+lattice_error lattice_forget_closure(
+    lattice_txn* txn,
+    const lattice_node_id* root_ids,
+    size_t root_count,
+    const lattice_forget_closure_options* options,
+    uint32_t* roots_processed_out,
+    uint32_t* derived_affected_out
+);
+
+/*
  * Vector search operations
  *
  * Search for similar vectors using HNSW index:
@@ -1232,6 +1331,37 @@ lattice_error lattice_vector_search_index_txn(
     uint32_t dimensions,
     uint32_t k,
     uint16_t ef_search,
+    lattice_vector_result** result_out
+);
+
+/* Pre-filtered HNSW vector similarity search pushing `filter_property == filter_value`
+ * directly into the index search (using a declared `(label, filter_property)`
+ * equality index when available, or an inline HNSW beam predicate otherwise) so
+ * multi-tenant / scoped queries never suffer top-K post-filter starvation.
+ * Pass NULL for `label` and `vector_property` to search the global vector index. */
+lattice_error lattice_vector_search_filtered(
+    lattice_database* db,
+    const char* label,
+    const char* vector_property,
+    const float* vector,
+    uint32_t dimensions,
+    uint32_t k,
+    uint16_t ef_search,
+    const char* filter_property,
+    const lattice_value* filter_value,
+    lattice_vector_result** result_out
+);
+
+lattice_error lattice_vector_search_filtered_txn(
+    lattice_txn* txn,
+    const char* label,
+    const char* vector_property,
+    const float* vector,
+    uint32_t dimensions,
+    uint32_t k,
+    uint16_t ef_search,
+    const char* filter_property,
+    const lattice_value* filter_value,
     lattice_vector_result** result_out
 );
 
@@ -1347,6 +1477,31 @@ lattice_error lattice_fts_search_fuzzy_txn(
     uint32_t limit,
     uint32_t max_distance,
     uint32_t min_term_length,
+    lattice_fts_result** result_out
+);
+
+/* Pre-filtered BM25 full-text search pushing `filter_property == filter_value`
+ * directly into posting-list TopK evaluation (backed by `(label, filter_property)`
+ * PropertyIndex when declared) so multi-tenant queries never starve top-K. */
+lattice_error lattice_fts_search_filtered(
+    lattice_database* db,
+    const char* label,
+    const char* property,
+    const char* query,
+    uint32_t limit,
+    const char* filter_property,
+    const lattice_value* filter_value,
+    lattice_fts_result** result_out
+);
+
+lattice_error lattice_fts_search_filtered_txn(
+    lattice_txn* txn,
+    const char* label,
+    const char* property,
+    const char* query,
+    uint32_t limit,
+    const char* filter_property,
+    const lattice_value* filter_value,
     lattice_fts_result** result_out
 );
 
@@ -1939,6 +2094,52 @@ typedef struct {
     const char* rerank_property;
 } lattice_context_options_v3;
 
+/* Extended GraphRAG context retrieval options v4 adding numeric temporal
+ * interval overlap (`[window_start_ms, window_end_ms]`) and pre-filtered
+ * multi-tenant property pushdown (`filter_property`, `filter_value`). Set
+ * `struct_size = sizeof(lattice_context_options_v4)`. */
+typedef struct {
+    size_t struct_size;
+    const char* query_text;
+    size_t query_text_len;
+    const char* fts_label;
+    const char* fts_property;
+    const float* query_vector;
+    uint32_t query_vector_dims;
+    const char* vector_label;
+    const char* vector_property;
+    const lattice_node_id* seed_node_ids;
+    size_t seed_count;
+    double damping;
+    double epsilon;
+    uint16_t max_hops;
+    uint32_t max_nodes;
+    uint32_t max_tokens;
+    bool penalize_hubs;
+    bool use_hash_embed;
+    bool active_only;
+    bool has_as_of_ms;
+    int64_t as_of_ms;
+    uint64_t recency_half_life_ms;
+    bool has_reference_time_ms;
+    int64_t reference_time_ms;
+    const char* recency_property;
+    const char* importance_property;
+    double importance_weight;
+    bool use_local_embed;
+    const char* embed_model;
+    bool use_local_rerank;
+    const char* rerank_model;
+    const char* rerank_property;
+    bool has_window_start;
+    int64_t window_start_ms;
+    bool has_window_end;
+    int64_t window_end_ms;
+    bool window_strict;
+    const char* filter_property;
+    lattice_value filter_value;
+} lattice_context_options_v4;
+
 /* Forward-Push Local Personalized PageRank (Andersen-Chung-Lang) */
 lattice_error lattice_graph_ppr(
     lattice_database* db,
@@ -2013,6 +2214,18 @@ lattice_error lattice_retrieve_context_v3(
 lattice_error lattice_retrieve_context_txn_v3(
     lattice_txn* txn,
     const lattice_context_options_v3* options,
+    lattice_context_result** result_out
+);
+
+lattice_error lattice_retrieve_context_v4(
+    lattice_database* db,
+    const lattice_context_options_v4* options,
+    lattice_context_result** result_out
+);
+
+lattice_error lattice_retrieve_context_txn_v4(
+    lattice_txn* txn,
+    const lattice_context_options_v4* options,
     lattice_context_result** result_out
 );
 

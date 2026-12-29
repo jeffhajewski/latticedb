@@ -422,6 +422,87 @@ defineNamedType('lattice_edge_spec', () =>
   })
 );
 
+const LatticeContextOptionsV4 = defineNamedType(
+  'lattice_context_options_v4',
+  () => koffi.struct('lattice_context_options_v4', {
+    struct_size: 'uintptr_t',
+    query_text: 'const uint8_t*',
+    query_text_len: 'uintptr_t',
+    fts_label: 'const char*',
+    fts_property: 'const char*',
+    query_vector: 'const float*',
+    query_vector_dims: 'uint32',
+    vector_label: 'const char*',
+    vector_property: 'const char*',
+    seed_node_ids: 'const uint64_t*',
+    seed_count: 'uintptr_t',
+    damping: 'double',
+    epsilon: 'double',
+    max_hops: 'uint16',
+    max_nodes: 'uint32',
+    max_tokens: 'uint32',
+    penalize_hubs: 'bool',
+    use_hash_embed: 'bool',
+    active_only: 'bool',
+    has_as_of_ms: 'bool',
+    as_of_ms: 'int64',
+    recency_half_life_ms: 'uint64',
+    has_reference_time_ms: 'bool',
+    reference_time_ms: 'int64',
+    recency_property: 'const char*',
+    importance_property: 'const char*',
+    importance_weight: 'double',
+    use_local_embed: 'bool',
+    embed_model: 'const char*',
+    use_local_rerank: 'bool',
+    rerank_model: 'const char*',
+    rerank_property: 'const char*',
+    has_window_start: 'bool',
+    window_start_ms: 'int64',
+    has_window_end: 'bool',
+    window_end_ms: 'int64',
+    window_strict: 'bool',
+    filter_property: 'const char*',
+    filter_value: LatticeValue,
+  })
+);
+
+const LatticeTemporalEdgeOptions = defineNamedType(
+  'lattice_temporal_edge_options',
+  () => koffi.struct('lattice_temporal_edge_options', {
+    struct_size: 'uintptr_t',
+    source_id: 'uint64',
+    target_id: 'uint64',
+    edge_type: 'const char*',
+    valid_from_ms: 'int64',
+    properties: koffi.pointer(LatticePropertyEntry),
+    property_count: 'uint32',
+    disable_supersede_active: 'bool',
+    disable_coalesce_same_target: 'bool',
+    valid_from_key: 'const char*',
+    valid_to_key: 'const char*',
+  })
+);
+
+const LatticeForgetClosureOptions = defineNamedType(
+  'lattice_forget_closure_options',
+  () => koffi.struct('lattice_forget_closure_options', {
+    struct_size: 'uintptr_t',
+    mode: 'int',
+    child_edge_types: koffi.pointer('const char*'),
+    child_edge_type_count: 'uintptr_t',
+    use_custom_child_edge_types: 'bool',
+    provenance_edge_types: koffi.pointer('const char*'),
+    provenance_edge_type_count: 'uintptr_t',
+    use_custom_provenance_edge_types: 'bool',
+    preserve_property: 'const char*',
+    remove_labels: koffi.pointer('const char*'),
+    remove_label_count: 'uintptr_t',
+    has_timestamp_ms: 'bool',
+    timestamp_ms: 'int64',
+  })
+);
+
 export interface LatticeBindings {
   // Database operations
   lattice_open: (
@@ -734,6 +815,36 @@ export interface LatticeBindings {
   ) => number;
   lattice_free_vector?: (vector: unknown, dimensions: number) => void;
   lattice_node_remove_vector?: (txn: unknown, node_id: bigint, key: string) => number;
+  lattice_node_has_vector?: (
+    txn: unknown,
+    node_id: bigint,
+    key: string,
+    has_vector_out: Buffer
+  ) => number;
+  lattice_node_upsert_by_key?: (
+    txn: unknown,
+    label: string,
+    key_property: string,
+    key_value: unknown,
+    properties: unknown,
+    property_count: number,
+    node_id_out: Buffer,
+    created_out: Buffer
+  ) => number;
+  lattice_edge_assert_temporal?: (
+    txn: unknown,
+    options: unknown,
+    edge_id_out: Buffer,
+    superseded_count_out: Buffer
+  ) => number;
+  lattice_forget_closure?: (
+    txn: unknown,
+    root_ids: Buffer | null,
+    root_count: number,
+    options: unknown,
+    roots_processed_out: Buffer,
+    derived_affected_out: Buffer
+  ) => number;
   lattice_batch_insert: (
     txn: unknown,
     nodes: unknown,
@@ -813,6 +924,30 @@ export interface LatticeBindings {
     ef_search: number,
     result_out: unknown[]
   ) => number;
+  lattice_vector_search_filtered?: (
+    db: unknown,
+    label: string | null,
+    vector_property: string | null,
+    vector: Float32Array,
+    dimensions: number,
+    k: number,
+    ef_search: number,
+    filter_property: string,
+    filter_value: unknown,
+    result_out: unknown[]
+  ) => number;
+  lattice_vector_search_filtered_txn?: (
+    txn: unknown,
+    label: string | null,
+    vector_property: string | null,
+    vector: Float32Array,
+    dimensions: number,
+    k: number,
+    ef_search: number,
+    filter_property: string,
+    filter_value: unknown,
+    result_out: unknown[]
+  ) => number;
   lattice_vector_result_count: (result: unknown) => number;
   lattice_vector_result_get: (
     result: unknown,
@@ -861,6 +996,26 @@ export interface LatticeBindings {
     limit: number,
     max_distance: number,
     min_term_length: number,
+    result_out: unknown[]
+  ) => number;
+  lattice_fts_search_filtered?: (
+    db: unknown,
+    label: string,
+    property: string,
+    query: string,
+    limit: number,
+    filter_property: string,
+    filter_value: unknown,
+    result_out: unknown[]
+  ) => number;
+  lattice_fts_search_filtered_txn?: (
+    txn: unknown,
+    label: string,
+    property: string,
+    query: string,
+    limit: number,
+    filter_property: string,
+    filter_value: unknown,
     result_out: unknown[]
   ) => number;
   lattice_node_fts_index_create: (
@@ -1138,6 +1293,16 @@ export interface LatticeBindings {
     options: unknown,
     result_out: unknown[]
   ) => number;
+  lattice_retrieve_context_v4?: (
+    db: unknown,
+    options: unknown,
+    result_out: unknown[]
+  ) => number;
+  lattice_retrieve_context_txn_v4?: (
+    txn: unknown,
+    options: unknown,
+    result_out: unknown[]
+  ) => number;
   lattice_resolve_entity?: (
     txn: unknown,
     options: unknown,
@@ -1305,6 +1470,10 @@ function createBindings(): LatticeBindings {
   const ContextOptionsPtr = koffi.pointer(LatticeContextOptions);
   const ContextOptionsV2Ptr = koffi.pointer(LatticeContextOptionsV2);
   const ContextOptionsV3Ptr = koffi.pointer(LatticeContextOptionsV3);
+  const ContextOptionsV4Ptr = koffi.pointer(LatticeContextOptionsV4);
+  const PropertyEntryPtr = koffi.pointer(LatticePropertyEntry);
+  const TemporalEdgeOptionsPtr = koffi.pointer(LatticeTemporalEdgeOptions);
+  const ForgetClosureOptionsPtr = koffi.pointer(LatticeForgetClosureOptions);
   const ResolveEntityOptionsPtr = koffi.pointer(LatticeResolveEntityOptions);
   const ResolveEntityResultPtr = koffi.pointer(LatticeResolveEntityResult);
   const IndexOptionsPtr = koffi.pointer(LatticeIndexOptions);
@@ -1661,6 +1830,36 @@ function createBindings(): LatticeBindings {
       'uint64', // node_id
       'str', // key
     ]),
+    lattice_node_has_vector: tryOptionalFunc(lib, 'lattice_node_has_vector', 'int', [
+      TxnPtr,
+      'uint64',
+      'str',
+      koffi.out(koffi.pointer('bool')),
+    ]),
+    lattice_node_upsert_by_key: tryOptionalFunc(lib, 'lattice_node_upsert_by_key', 'int', [
+      TxnPtr,
+      'str',
+      'str',
+      ValuePtr,
+      PropertyEntryPtr,
+      'uint32',
+      koffi.out(koffi.pointer('uint64')),
+      koffi.out(koffi.pointer('bool')),
+    ]),
+    lattice_edge_assert_temporal: tryOptionalFunc(lib, 'lattice_edge_assert_temporal', 'int', [
+      TxnPtr,
+      TemporalEdgeOptionsPtr,
+      koffi.out(koffi.pointer('uint64')),
+      koffi.out(koffi.pointer('uint32')),
+    ]),
+    lattice_forget_closure: tryOptionalFunc(lib, 'lattice_forget_closure', 'int', [
+      TxnPtr,
+      'const uint64_t*',
+      'size_t',
+      ForgetClosureOptionsPtr,
+      koffi.out(koffi.pointer('uint32')),
+      koffi.out(koffi.pointer('uint32')),
+    ]),
     lattice_batch_insert: lib.func('lattice_batch_insert', 'int', [
       TxnPtr,
       NodeWithVectorPtr, // nodes array
@@ -1740,6 +1939,40 @@ function createBindings(): LatticeBindings {
       'uint16',
       koffi.out(VectorResultPtrPtr),
     ]),
+    lattice_vector_search_filtered: tryOptionalFunc(
+      lib,
+      'lattice_vector_search_filtered',
+      'int',
+      [
+        DatabasePtr,
+        'str',
+        'str',
+        koffi.pointer('float'),
+        'uint32',
+        'uint32',
+        'uint16',
+        'str',
+        ValuePtr,
+        koffi.out(VectorResultPtrPtr),
+      ]
+    ),
+    lattice_vector_search_filtered_txn: tryOptionalFunc(
+      lib,
+      'lattice_vector_search_filtered_txn',
+      'int',
+      [
+        TxnPtr,
+        'str',
+        'str',
+        koffi.pointer('float'),
+        'uint32',
+        'uint32',
+        'uint16',
+        'str',
+        ValuePtr,
+        koffi.out(VectorResultPtrPtr),
+      ]
+    ),
     lattice_vector_result_count: lib.func('lattice_vector_result_count', 'uint32', [
       VectorResultPtr,
     ]),
@@ -1794,6 +2027,31 @@ function createBindings(): LatticeBindings {
       'uint32', // min_term_length
       koffi.out(FtsResultPtrPtr), // result_out
     ]),
+    lattice_fts_search_filtered: tryOptionalFunc(lib, 'lattice_fts_search_filtered', 'int', [
+      DatabasePtr,
+      'str',
+      'str',
+      'str',
+      'uint32',
+      'str',
+      ValuePtr,
+      koffi.out(FtsResultPtrPtr),
+    ]),
+    lattice_fts_search_filtered_txn: tryOptionalFunc(
+      lib,
+      'lattice_fts_search_filtered_txn',
+      'int',
+      [
+        TxnPtr,
+        'str',
+        'str',
+        'str',
+        'uint32',
+        'str',
+        ValuePtr,
+        koffi.out(FtsResultPtrPtr),
+      ]
+    ),
     lattice_node_fts_index_create: lib.func('lattice_node_fts_index_create', 'int', [
       DatabasePtr,
       'str',
@@ -2112,6 +2370,17 @@ function createBindings(): LatticeBindings {
       'lattice_retrieve_context_txn_v3',
       'int',
       [TxnPtr, ContextOptionsV3Ptr, koffi.out(ContextResultPtrPtr)]
+    ),
+    lattice_retrieve_context_v4: tryOptionalFunc(lib, 'lattice_retrieve_context_v4', 'int', [
+      DatabasePtr,
+      ContextOptionsV4Ptr,
+      koffi.out(ContextResultPtrPtr),
+    ]),
+    lattice_retrieve_context_txn_v4: tryOptionalFunc(
+      lib,
+      'lattice_retrieve_context_txn_v4',
+      'int',
+      [TxnPtr, ContextOptionsV4Ptr, koffi.out(ContextResultPtrPtr)]
     ),
     lattice_resolve_entity: tryOptionalFunc(lib, 'lattice_resolve_entity', 'int', [
       TxnPtr,

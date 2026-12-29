@@ -92,6 +92,12 @@ export {
   EntityMatchKind,
   ResolveEntityOptions,
   ResolveEntityResult,
+  UpsertNodeResult,
+  AssertTemporalEdgeOptions,
+  TemporalEdgeResult,
+  ForgetMode,
+  ForgetClosureOptions,
+  ForgetClosureStats,
   IndexOptions,
   IndexStats,
 } from './types';

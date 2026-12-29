@@ -159,7 +159,7 @@ pub const QueryPlanner = struct {
     /// plan", which tells someone who mistyped a property name nothing at all.
     /// Written into a fixed buffer rather than allocated, because it has to
     /// outlive the arena the plan was built in without owning anything.
-    detail_buf: [640]u8 = undefined,
+    detail_buf: [1024]u8 = undefined,
     detail_len: usize = 0,
     edge_bindings: std.StringHashMap(EdgeBinding),
     hidden_binding_names: std.ArrayList([]u8),

@@ -717,6 +717,88 @@ class LatticeContextOptionsV3(Structure):
     ]
 
 
+LATTICE_FORGET_HARD_DELETE = 0
+LATTICE_FORGET_TOMBSTONE = 1
+
+
+class LatticeContextOptionsV4(Structure):
+    _fields_ = [
+        ("struct_size", c_size_t),
+        ("query_text", c_char_p),
+        ("query_text_len", c_size_t),
+        ("fts_label", c_char_p),
+        ("fts_property", c_char_p),
+        ("query_vector", POINTER(ctypes.c_float)),
+        ("query_vector_dims", c_uint32),
+        ("vector_label", c_char_p),
+        ("vector_property", c_char_p),
+        ("seed_node_ids", POINTER(LatticeNodeId)),
+        ("seed_count", c_size_t),
+        ("damping", c_double),
+        ("epsilon", c_double),
+        ("max_hops", c_uint16),
+        ("max_nodes", c_uint32),
+        ("max_tokens", c_uint32),
+        ("penalize_hubs", c_bool),
+        ("use_hash_embed", c_bool),
+        ("active_only", c_bool),
+        ("has_as_of_ms", c_bool),
+        ("as_of_ms", c_int64),
+        ("recency_half_life_ms", c_uint64),
+        ("has_reference_time_ms", c_bool),
+        ("reference_time_ms", c_int64),
+        ("recency_property", c_char_p),
+        ("importance_property", c_char_p),
+        ("importance_weight", c_double),
+        ("use_local_embed", c_bool),
+        ("embed_model", c_char_p),
+        ("use_local_rerank", c_bool),
+        ("rerank_model", c_char_p),
+        ("rerank_property", c_char_p),
+        ("has_window_start", c_bool),
+        ("window_start_ms", c_int64),
+        ("has_window_end", c_bool),
+        ("window_end_ms", c_int64),
+        ("window_strict", c_bool),
+        ("filter_property", c_char_p),
+        ("filter_value", LatticeValue),
+    ]
+
+
+class LatticeTemporalEdgeOptions(Structure):
+    _fields_ = [
+        ("struct_size", c_size_t),
+        ("source_id", LatticeNodeId),
+        ("target_id", LatticeNodeId),
+        ("edge_type", c_char_p),
+        ("valid_from_ms", c_int64),
+        ("properties", POINTER(LatticePropertyEntry)),
+        ("property_count", c_uint32),
+        ("disable_supersede_active", c_bool),
+        ("disable_coalesce_same_target", c_bool),
+        ("valid_from_key", c_char_p),
+        ("valid_to_key", c_char_p),
+    ]
+
+
+class LatticeForgetClosureOptions(Structure):
+    _fields_ = [
+        ("struct_size", c_size_t),
+        ("mode", c_int),
+        ("child_edge_types", POINTER(c_char_p)),
+        ("child_edge_type_count", c_size_t),
+        ("use_custom_child_edge_types", c_bool),
+        ("provenance_edge_types", POINTER(c_char_p)),
+        ("provenance_edge_type_count", c_size_t),
+        ("use_custom_provenance_edge_types", c_bool),
+        ("preserve_property", c_char_p),
+        ("remove_labels", POINTER(c_char_p)),
+        ("remove_label_count", c_size_t),
+        ("has_timestamp_ms", c_bool),
+        ("timestamp_ms", c_int64),
+    ]
+
+
 class LatticeResolveEntityOptions(Structure):
     _fields_ = [
         ("struct_size", c_size_t),
@@ -834,6 +916,13 @@ class LatticeLib:
         self._has_context_retrieval = hasattr(self._lib, "lattice_retrieve_context")
         self._has_context_retrieval_v2 = hasattr(self._lib, "lattice_retrieve_context_v2")
         self._has_context_retrieval_v3 = hasattr(self._lib, "lattice_retrieve_context_v3")
+        self._has_context_retrieval_v4 = hasattr(self._lib, "lattice_retrieve_context_v4")
+        self._has_node_has_vector = hasattr(self._lib, "lattice_node_has_vector")
+        self._has_node_upsert_by_key = hasattr(self._lib, "lattice_node_upsert_by_key")
+        self._has_edge_assert_temporal = hasattr(self._lib, "lattice_edge_assert_temporal")
+        self._has_forget_closure = hasattr(self._lib, "lattice_forget_closure")
+        self._has_vector_search_filtered = hasattr(self._lib, "lattice_vector_search_filtered")
+        self._has_fts_search_filtered = hasattr(self._lib, "lattice_fts_search_filtered")
         self._has_resolve_entity = hasattr(self._lib, "lattice_resolve_entity")
         self._has_batch_insert_nodes = hasattr(self._lib, "lattice_batch_insert_nodes")
         self._has_batch_insert_edges = hasattr(self._lib, "lattice_batch_insert_edges")
@@ -1324,6 +1413,48 @@ class LatticeLib:
         ]
         self._lib.lattice_node_remove_vector.restype = c_int
 
+        if self._has_node_has_vector:
+            self._lib.lattice_node_has_vector.argtypes = [
+                LatticeTxn,
+                LatticeNodeId,
+                c_char_p,
+                POINTER(c_bool),
+            ]
+            self._lib.lattice_node_has_vector.restype = c_int
+
+        if self._has_node_upsert_by_key:
+            self._lib.lattice_node_upsert_by_key.argtypes = [
+                LatticeTxn,
+                c_char_p,
+                c_char_p,
+                POINTER(LatticeValue),
+                POINTER(LatticePropertyEntry),
+                c_uint32,
+                POINTER(LatticeNodeId),
+                POINTER(c_bool),
+            ]
+            self._lib.lattice_node_upsert_by_key.restype = c_int
+
+        if self._has_edge_assert_temporal:
+            self._lib.lattice_edge_assert_temporal.argtypes = [
+                LatticeTxn,
+                POINTER(LatticeTemporalEdgeOptions),
+                POINTER(LatticeEdgeId),
+                POINTER(c_uint32),
+            ]
+            self._lib.lattice_edge_assert_temporal.restype = c_int
+
+        if self._has_forget_closure:
+            self._lib.lattice_forget_closure.argtypes = [
+                LatticeTxn,
+                POINTER(LatticeNodeId),
+                c_size_t,
+                POINTER(LatticeForgetClosureOptions),
+                POINTER(c_uint32),
+                POINTER(c_uint32),
+            ]
+            self._lib.lattice_forget_closure.restype = c_int
+
         # lattice_batch_insert
         self._lib.lattice_batch_insert.argtypes = [
             LatticeTxn,
@@ -1427,6 +1558,35 @@ class LatticeLib:
             ]
             self._lib.lattice_vector_search_index_txn.restype = c_int
 
+        if self._has_vector_search_filtered:
+            self._lib.lattice_vector_search_filtered.argtypes = [
+                LatticeDatabase,
+                c_char_p,
+                c_char_p,
+                POINTER(ctypes.c_float),
+                c_uint32,
+                c_uint32,
+                c_uint16,
+                c_char_p,
+                POINTER(LatticeValue),
+                POINTER(LatticeVectorResult),
+            ]
+            self._lib.lattice_vector_search_filtered.restype = c_int
+
+            self._lib.lattice_vector_search_filtered_txn.argtypes = [
+                LatticeTxn,
+                c_char_p,
+                c_char_p,
+                POINTER(ctypes.c_float),
+                c_uint32,
+                c_uint32,
+                c_uint16,
+                c_char_p,
+                POINTER(LatticeValue),
+                POINTER(LatticeVectorResult),
+            ]
+            self._lib.lattice_vector_search_filtered_txn.restype = c_int
+
         # lattice_vector_result_count
         self._lib.lattice_vector_result_count.argtypes = [LatticeVectorResult]
         self._lib.lattice_vector_result_count.restype = c_uint32
@@ -1495,6 +1655,31 @@ class LatticeLib:
             POINTER(LatticeFtsResult),
         ]
         self._lib.lattice_fts_search_fuzzy_txn.restype = c_int
+
+        if self._has_fts_search_filtered:
+            self._lib.lattice_fts_search_filtered.argtypes = [
+                LatticeDatabase,
+                c_char_p,
+                c_char_p,
+                c_char_p,
+                c_uint32,
+                c_char_p,
+                POINTER(LatticeValue),
+                POINTER(LatticeFtsResult),
+            ]
+            self._lib.lattice_fts_search_filtered.restype = c_int
+
+            self._lib.lattice_fts_search_filtered_txn.argtypes = [
+                LatticeTxn,
+                c_char_p,
+                c_char_p,
+                c_char_p,
+                c_uint32,
+                c_char_p,
+                POINTER(LatticeValue),
+                POINTER(LatticeFtsResult),
+            ]
+            self._lib.lattice_fts_search_filtered_txn.restype = c_int
 
         # lattice_node_fts_index_create
         self._lib.lattice_node_fts_index_create.argtypes = [
@@ -1969,6 +2154,21 @@ class LatticeLib:
                 POINTER(LatticeContextResult),
             ]
             self._lib.lattice_retrieve_context_txn_v3.restype = c_int
+
+        if self._has_context_retrieval_v4:
+            self._lib.lattice_retrieve_context_v4.argtypes = [
+                LatticeDatabase,
+                POINTER(LatticeContextOptionsV4),
+                POINTER(LatticeContextResult),
+            ]
+            self._lib.lattice_retrieve_context_v4.restype = c_int
+
+            self._lib.lattice_retrieve_context_txn_v4.argtypes = [
+                LatticeTxn,
+                POINTER(LatticeContextOptionsV4),
+                POINTER(LatticeContextResult),
+            ]
+            self._lib.lattice_retrieve_context_txn_v4.restype = c_int
 
         if self._has_resolve_entity:
             self._lib.lattice_resolve_entity.argtypes = [

@@ -537,11 +537,22 @@
     flex-shrink: 0;
   }
 
-  /* Floating Top-Right Layout & View Bar */
-  .canvas-top-right {
+  /* Floating Top-Right Stack (Layout + Analytics Lens + Overlay + Community Inspector) */
+  .canvas-top-right-stack {
     position: absolute;
     top: 12px;
     right: 12px;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 6px;
+    max-width: calc(100% - 24px);
+    pointer-events: none;
+    z-index: 5;
+  }
+
+  .canvas-top-right {
+    pointer-events: auto;
     display: flex;
     align-items: center;
     gap: 6px;
@@ -551,14 +562,48 @@
     border: 1px solid var(--line);
     border-radius: var(--radius-md);
     box-shadow: var(--shadow-float);
-    z-index: 4;
+  }
+
+  .canvas-lens-bar {
+    pointer-events: auto;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 6px;
+    background: var(--bg-glass);
+    backdrop-filter: blur(10px);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-float);
+    flex-wrap: wrap;
+  }
+
+  .lens-gamma-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 24px;
+    padding: 0 8px;
+    background: var(--bg-well);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    font-size: 11px;
+    color: var(--ink-secondary);
+  }
+
+  .lens-gamma-pill.hidden {
+    display: none;
+  }
+
+  .lens-gamma-pill input[type="range"] {
+    width: 66px;
+    accent-color: var(--accent);
+    cursor: pointer;
   }
 
   /* Active Overlay Pill Banner */
   .canvas-overlay-banner {
-    position: absolute;
-    top: 52px;
-    right: 12px;
+    pointer-events: auto;
     display: flex;
     align-items: center;
     gap: 8px;
@@ -569,11 +614,177 @@
     border-radius: var(--radius-md);
     box-shadow: var(--shadow-float);
     font-size: 11.5px;
-    z-index: 4;
   }
 
   .canvas-overlay-banner.hidden {
     display: none;
+  }
+
+  /* Collapsible Community & Centrality Inspector */
+  .community-inspector {
+    pointer-events: auto;
+    width: 274px;
+    background: var(--bg-glass);
+    backdrop-filter: blur(12px);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-float);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .community-inspector.hidden {
+    display: none;
+  }
+
+  .community-inspector.collapsed .comm-body {
+    display: none;
+  }
+
+  .comm-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 7px 10px;
+    background: var(--bg-well);
+    border-bottom: 1px solid var(--line);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .community-inspector.collapsed .comm-head {
+    border-bottom: none;
+  }
+
+  .comm-body {
+    max-height: 214px;
+    overflow-y: auto;
+    padding: 5px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .comm-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    padding: 5px 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid transparent;
+    background: transparent;
+    font-size: 11.5px;
+    text-align: left;
+    cursor: pointer;
+    transition: background 110ms ease, border-color 110ms ease;
+  }
+
+  .comm-row:hover {
+    background: var(--bg-hover);
+  }
+
+  .comm-row.focused {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    font-weight: 600;
+  }
+
+  /* Temporal AS OF Time-Travel Scrubber Dock */
+  .timetravel-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--ink-muted);
+    opacity: 0.45;
+    flex-shrink: 0;
+    transition: background 150ms ease, box-shadow 150ms ease, opacity 150ms ease;
+  }
+
+  .timetravel-dot.ready {
+    background: var(--ok);
+    opacity: 1;
+    box-shadow: 0 0 0 3px var(--ok-soft);
+  }
+
+  .timetravel-dot.active {
+    background: var(--accent);
+    opacity: 1;
+    box-shadow: 0 0 0 3px var(--accent-ring);
+  }
+
+  .timetravel-dock {
+    position: absolute;
+    bottom: 12px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: min(670px, calc(100% - 540px));
+    min-width: 440px;
+    background: var(--bg-glass);
+    backdrop-filter: blur(12px);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-float);
+    padding: 8px 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    z-index: 5;
+  }
+
+  @media (max-width: 1260px) {
+    .timetravel-dock {
+      bottom: 52px;
+      left: 12px;
+      right: 182px;
+      transform: none;
+      width: auto;
+      min-width: 0;
+    }
+  }
+
+  .timetravel-dock.hidden {
+    display: none;
+  }
+
+  .tt-top-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .tt-spark-wrap {
+    position: relative;
+    height: 30px;
+    border-radius: 4px;
+    background: var(--bg-ground);
+    border: 1px solid var(--line);
+    overflow: hidden;
+    cursor: ew-resize;
+  }
+
+  #timelineSparkCanvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  .tt-controls-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  #timelineSlider {
+    flex: 1;
+    accent-color: var(--accent);
+    cursor: pointer;
+    min-width: 90px;
   }
 
   /* Floating Bottom-Left Camera Controls */
@@ -862,7 +1073,7 @@
     color: var(--accent);
   }
 
-  /* ── Operator Pipeline (EXPLAIN / PROFILE) ──────────────────── */
+  /* ── Operator Pipeline & Visual PROFILE Waterfall ───────────── */
   .plan-pipeline {
     padding: 12px 16px;
     display: flex;
@@ -884,6 +1095,165 @@
   .plan-step.accent {
     border-left-color: var(--accent);
     background: var(--accent-soft);
+  }
+
+  .wf-container {
+    display: flex;
+    flex-direction: column;
+    min-height: 100%;
+  }
+
+  .wf-summary-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 7px 14px;
+    background: var(--bg-ground);
+    border-bottom: 1px solid var(--line);
+    font-size: 11.5px;
+    flex-wrap: wrap;
+  }
+
+  .wf-row {
+    display: grid;
+    grid-template-columns: minmax(210px, 1.55fr) 86px minmax(165px, 1.15fr);
+    align-items: center;
+    gap: 10px;
+    padding: 7px 14px;
+    border-bottom: 1px solid var(--line);
+    cursor: pointer;
+    transition: background 100ms ease;
+  }
+
+  .wf-row:hover {
+    background: var(--bg-ground);
+  }
+
+  .wf-row.selected {
+    background: var(--accent-soft);
+  }
+
+  .wf-op-cell {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .wf-tree-guide {
+    color: var(--ink-muted);
+    white-space: pre;
+    font-size: 11.5px;
+    user-select: none;
+  }
+
+  .wf-op-name {
+    font-weight: 700;
+    font-size: 12px;
+    color: var(--ink-primary);
+  }
+
+  .wf-op-details {
+    font-size: 11px;
+    color: var(--ink-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 340px;
+  }
+
+  .wf-pushdown-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    border: 1px solid var(--line-strong);
+    background: var(--bg-well);
+    color: var(--ink-secondary);
+    white-space: nowrap;
+  }
+
+  .wf-pushdown-pill.sq8 {
+    background: var(--ok-soft);
+    border-color: rgba(30, 126, 85, 0.36);
+    color: var(--ok);
+  }
+
+  .wf-pushdown-pill.hnsw,
+  .wf-pushdown-pill.bm25 {
+    background: var(--accent-soft);
+    border-color: rgba(74, 144, 217, 0.38);
+    color: var(--accent);
+  }
+
+  .wf-pushdown-pill.asof {
+    background: var(--warn-soft);
+    border-color: rgba(180, 105, 14, 0.38);
+    color: var(--warn);
+  }
+
+  .wf-rows-badge {
+    justify-self: end;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--bg-well);
+    border: 1px solid var(--line);
+    font-size: 11px;
+    color: var(--ink-secondary);
+    white-space: nowrap;
+  }
+
+  .wf-bar-cell {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .wf-bar-track {
+    flex: 1;
+    height: 14px;
+    background: var(--bg-well);
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    overflow: hidden;
+    position: relative;
+  }
+
+  .wf-bar-fill {
+    height: 100%;
+    border-radius: 3px;
+    transition: width 160ms ease;
+  }
+
+  .wf-bar-label {
+    width: 96px;
+    text-align: right;
+    font-size: 11px;
+    color: var(--ink-primary);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .wf-detail-drawer {
+    padding: 8px 18px 10px 32px;
+    background: var(--bg-ground);
+    border-bottom: 1px solid var(--line);
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+  }
+
+  .wf-detail-drawer.hidden {
+    display: none;
   }
 
   /* ── Slide-In Right Inspector Drawer ────────────────────────── */
@@ -1461,6 +1831,79 @@
     background: var(--danger);
     color: #FFFFFF;
   }
+
+  /* ── Encrypted Vault Badge & Centered Unlock Card ───────────── */
+  .vault-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8.5px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.025em;
+    border: 1px solid var(--line-strong);
+    background: var(--bg-well);
+    color: var(--ink-secondary);
+    white-space: nowrap;
+  }
+
+  .vault-badge.encrypted {
+    background: var(--ok-soft);
+    border-color: rgba(30, 126, 85, 0.30);
+    color: var(--ok);
+  }
+
+  .vault-badge.locked {
+    background: var(--warn-soft);
+    border-color: rgba(180, 105, 14, 0.38);
+    color: var(--warn);
+    cursor: pointer;
+  }
+
+  .vault-badge.hidden {
+    display: none;
+  }
+
+  .unlock-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(11, 16, 24, 0.60);
+    backdrop-filter: blur(8px);
+    display: grid;
+    place-items: center;
+    padding: 20px;
+    z-index: 70;
+  }
+
+  .unlock-backdrop.hidden {
+    display: none;
+  }
+
+  .unlock-card {
+    width: min(440px, 94vw);
+    background: var(--bg-panel);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-modal);
+    padding: 24px 26px;
+    display: flex;
+    flex-direction: column;
+    gap: 15px;
+  }
+
+  .unlock-icon-badge {
+    width: 38px;
+    height: 38px;
+    border-radius: 9px;
+    background: var(--accent-soft);
+    border: 1px solid var(--line-strong);
+    color: var(--accent);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
 </style>
 </head>
 <body>
@@ -1488,6 +1931,13 @@
       <span id="modeBadge" class="status-badge live">
         <span class="status-dot"></span>
         <span id="modeBadgeText">LIVE</span>
+      </span>
+      <span id="vaultBadge" class="vault-badge encrypted hidden" title="Authenticated XChaCha20-Poly1305 + HKDF-SHA256 block encryption">
+        <svg class="ico" style="width:12px;height:12px" viewBox="0 0 16 16">
+          <rect x="3.2" y="7.2" width="9.6" height="6.8" rx="1.6"/>
+          <path d="M5.2 7.2V5.1a2.8 2.8 0 0 1 5.6 0v2.1"/>
+        </svg>
+        <span id="vaultBadgeText" class="mono">XChaCha20-Poly1305 Encrypted</span>
       </span>
     </div>
 
@@ -1576,25 +2026,57 @@
             <div id="canvasLegend" style="display:contents"></div>
           </div>
 
-          <!-- Top-Right Layout & Render Controls -->
-          <div class="canvas-top-right">
-            <div class="seg-group" id="layoutSegGroup" title="Graph Layout Algorithm">
-              <button class="seg-btn active" data-layout="hierarchy">Hierarchy</button>
-              <button class="seg-btn" data-layout="force">Force</button>
-              <button class="seg-btn" data-layout="radial">Radial</button>
+          <!-- Top-Right Stack: Layout, Graph Analytics Lens, Active Overlay & Community Inspector -->
+          <div class="canvas-top-right-stack">
+            <div class="canvas-top-right">
+              <div class="seg-group" id="layoutSegGroup" title="Graph Layout Algorithm">
+                <button class="seg-btn active" data-layout="hierarchy">Hierarchy</button>
+                <button class="seg-btn" data-layout="force">Force</button>
+                <button class="seg-btn" data-layout="radial">Radial</button>
+              </div>
+              <div class="seg-group" id="styleSegGroup" title="Node Visual Representation">
+                <button class="seg-btn active" data-nstyle="cards">Cards</button>
+                <button class="seg-btn" data-nstyle="orbs">Orbs</button>
+              </div>
+              <button id="btnToggleEdgeLabels" class="btn btn-sm" style="height:24px;font-size:11px" title="Cycle relationship label density">
+                Edges: Smart
+              </button>
             </div>
-            <div class="seg-group" id="styleSegGroup" title="Node Visual Representation">
-              <button class="seg-btn active" data-nstyle="cards">Cards</button>
-              <button class="seg-btn" data-nstyle="orbs">Orbs</button>
-            </div>
-            <button id="btnToggleEdgeLabels" class="btn btn-sm" style="height:24px;font-size:11px" title="Cycle relationship label density">
-              Edges: Smart
-            </button>
-          </div>
 
-          <div id="overlayBanner" class="canvas-overlay-banner hidden">
-            <span id="overlayBannerText" class="mono">Overlay active</span>
-            <button id="btnClearOverlay" class="btn btn-sm" style="height:22px">Clear</button>
+            <!-- Studio 2.0 Graph Analytics Lens Bar -->
+            <div class="canvas-lens-bar" aria-label="Graph Analytics Lens">
+              <div class="seg-group" id="lensSegGroup" title="CSR Graph Analytics Lens">
+                <button class="seg-btn active" data-lens="default">Default</button>
+                <button class="seg-btn" data-lens="leiden">Communities (Leiden)</button>
+                <button class="seg-btn" data-lens="pagerank">Influence (PageRank)</button>
+                <button class="seg-btn" data-lens="wcc">Components (WCC)</button>
+              </div>
+              <div id="lensGammaPill" class="lens-gamma-pill hidden" title="Leiden modularity resolution parameter (γ)">
+                <span class="mono" style="font-weight:600">γ</span>
+                <input id="lensResolution" type="range" min="0.5" max="2.0" step="0.1" value="1.0" />
+                <span id="lensResolutionVal" class="mono" style="min-width:22px;text-align:right">1.0</span>
+              </div>
+            </div>
+
+            <div id="overlayBanner" class="canvas-overlay-banner hidden">
+              <span id="overlayBannerText" class="mono">Overlay active</span>
+              <button id="btnClearOverlay" class="btn btn-sm" style="height:22px">Clear</button>
+            </div>
+
+            <!-- Collapsible Community / Authority Inspector Card -->
+            <div id="communityInspectorCard" class="community-inspector hidden">
+              <div id="commInspectorHead" class="comm-head" title="Click to collapse / expand">
+                <div style="display:flex;flex-direction:column;gap:1px;min-width:0">
+                  <span id="commInspectorTitle" class="section-eyebrow" style="font-size:10px">Leiden Communities</span>
+                  <span id="commInspectorStats" class="mono" style="font-size:10.5px;color:var(--ink-secondary)">Q = 0.000 · 0.0 ms</span>
+                </div>
+                <div style="display:flex;align-items:center;gap:5px">
+                  <button id="btnResetCommFocus" class="btn btn-sm hidden" style="height:20px;padding:0 6px;font-size:10px" type="button">All</button>
+                  <span id="commCollapseChevron" class="mono" style="font-size:11px;color:var(--ink-muted)">▾</span>
+                </div>
+              </div>
+              <div id="commInspectorBody" class="comm-body"></div>
+            </div>
           </div>
 
           <div id="canvasEmpty" class="canvas-empty hidden">
@@ -1617,6 +2099,44 @@
             <button id="btnFitView" class="btn btn-sm" title="Fit Graph to Viewport">Fit View</button>
             <button id="btnRelayout" class="btn btn-sm" title="Re-run Layout Algorithm">Re-layout</button>
             <button id="btnReloadGraph" class="btn btn-sm" title="Reload Full Overview">Overview</button>
+            <button id="btnToggleTimeTravel" class="btn btn-sm" title="Toggle Temporal AS OF Time-Travel Scrubber">
+              <span id="timeTravelDot" class="timetravel-dot"></span>
+              <span>Time Travel</span>
+            </button>
+          </div>
+
+          <!-- Bottom-Center Temporal AS OF Time-Travel Scrubber -->
+          <div id="timeTravelDock" class="timetravel-dock hidden" aria-label="Temporal AS OF Time-Travel Scrubber">
+            <div class="tt-top-row">
+              <div style="display:flex;align-items:center;gap:8px;min-width:0">
+                <span class="section-eyebrow" style="font-size:10px">Time Travel (<span class="mono">AS OF</span>)</span>
+                <span id="ttTimestampLabel" class="mono" style="font-size:11.5px;font-weight:600;color:var(--accent)">LIVE (NOW)</span>
+                <span id="ttCountsBadge" class="mono" style="font-size:10.5px;color:var(--ink-secondary)"></span>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <label class="check-row" style="font-size:11px;gap:5px;color:var(--ink-secondary)" title="Render closed (valid_to <= as_of_ms) historical relationships as faint dashed lines">
+                  <input id="chkGhostSuperseded" type="checkbox" checked />
+                  <span>Ghost superseded edges</span>
+                </label>
+                <button id="btnCopyAsOfCypher" class="btn btn-sm" style="height:22px;padding:0 7px;font-size:10.5px" title="Copy temporal AS OF Cypher query for the active timestamp">
+                  Copy AS OF Cypher
+                </button>
+                <button id="btnCloseTimeTravel" class="btn btn-sm btn-icon" style="height:22px;width:22px" title="Hide Time-Travel Bar">&times;</button>
+              </div>
+            </div>
+
+            <div id="ttSparkWrap" class="tt-spark-wrap" title="Temporal activity histogram — click or drag to scrub AS OF timestamp">
+              <canvas id="timelineSparkCanvas"></canvas>
+            </div>
+
+            <div class="tt-controls-row">
+              <button id="btnTimelinePrev" class="btn btn-sm btn-icon" style="height:24px;width:26px;font-size:10.5px" title="Step to previous distinct timestamp">&#9664;&#124;</button>
+              <button id="btnTimelinePlay" class="btn btn-sm" style="height:24px;padding:0 8px;font-size:11px" title="Play / Pause temporal timelapse">Play</button>
+              <button id="btnTimelineSpeed" class="btn btn-sm mono" style="height:24px;padding:0 6px;font-size:10.5px" title="Toggle timelapse playback speed">1x</button>
+              <button id="btnTimelineNext" class="btn btn-sm btn-icon" style="height:24px;width:26px;font-size:10.5px" title="Step to next distinct timestamp">&#124;&#9654;</button>
+              <input id="timelineSlider" type="range" min="0" max="1000" step="1" value="1000" />
+              <button id="btnTimelineLive" class="btn btn-sm btn-primary" style="height:24px;padding:0 8px;font-size:10.5px" title="Return to latest live graph state">Live (Now)</button>
+            </div>
           </div>
 
           <!-- Bottom-Right Minimap Radar -->
@@ -1643,6 +2163,7 @@
                 <option value="MATCH (s) WITH collect(s)[0..2] AS seeds CALL algo.ppr(seeds, {maxHops: 2, maxResults: 15}) YIELD node, score, hop, isSeed RETURN node, score, hop, isSeed">Personalized PageRank Procedure (CALL algo.ppr)</option>
                 <option value="MATCH (a), (b) WHERE id(a) &lt;&gt; id(b) WITH a, b LIMIT 1 CALL algo.shortestPath(a, b) YIELD step, node, relationshipType RETURN step, node, relationshipType">Shortest Path Procedure (CALL algo.shortestPath)</option>
                 <option value="MATCH p = (a)-[*1..3]->(b) RETURN p LIMIT 25">Variable-Length Paths (1..3 Hops)</option>
+                <option value="MATCH (a)-[r]->(b) AS OF 1700000000000 RETURN a, r, b LIMIT 60">Temporal Point-in-Time Query (MATCH ... AS OF)</option>
               </select>
               <button id="btnToggleParams" class="btn btn-sm">$params</button>
             </div>
@@ -1673,7 +2194,7 @@
               <div class="results-header">
                 <div class="sub-tabs" id="resultViewTabs">
                   <button class="sub-tab active" data-rview="table">Records (<span id="resRowCount">0</span>)</button>
-                  <button class="sub-tab" data-rview="plan">Operator Plan</button>
+                  <button class="sub-tab" data-rview="plan">Execution Waterfall</button>
                   <button class="sub-tab" data-rview="json">Raw JSON</button>
                 </div>
                 <button id="btnProjectQueryGraph" class="btn btn-sm" title="Project returned entities onto the Graph Canvas">
@@ -2177,6 +2698,48 @@
     </div>
   </div>
 
+  <!-- ── Encrypted Vault Passphrase Unlock Modal ────────────────── -->
+  <div id="unlockModal" class="unlock-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="unlockModalTitle">
+    <div class="unlock-card">
+      <div style="display:flex;align-items:center;gap:12px">
+        <div class="unlock-icon-badge">
+          <svg class="ico" style="width:18px;height:18px" viewBox="0 0 16 16">
+            <rect x="3" y="7" width="10" height="7" rx="1.7"/>
+            <path d="M5 7V4.9a3 3 0 0 1 6 0V7"/>
+            <circle cx="8" cy="10.5" r="1"/>
+          </svg>
+        </div>
+        <div style="min-width:0">
+          <div class="section-eyebrow">Encrypted At-Rest Vault</div>
+          <h3 id="unlockModalTitle" style="font-size:17px;font-weight:700;letter-spacing:-0.02em">Unlock LatticeDB Vault</h3>
+        </div>
+      </div>
+
+      <p style="font-size:12.5px;color:var(--ink-secondary);line-height:1.5">
+        <span id="unlockVaultPath" class="mono" style="color:var(--ink-primary);font-weight:600">.ltdb</span> is protected with
+        <span class="mono">XChaCha20-Poly1305</span> authenticated block encryption and <span class="mono">HKDF-SHA256</span> key derivation.
+      </p>
+
+      <div class="field">
+        <label class="field-label" for="unlockKeyInput">
+          <span>Vault Passphrase / Encryption Key</span>
+          <span class="mono" style="color:var(--ink-muted)">LENC v1</span>
+        </label>
+        <div style="display:flex;gap:6px">
+          <input id="unlockKeyInput" type="password" class="input mono" style="flex:1;height:34px" placeholder="Enter passphrase..." autocomplete="current-password" />
+          <button id="btnToggleUnlockMask" type="button" class="btn" style="height:34px;padding:0 10px" title="Show / hide passphrase">Show</button>
+        </div>
+      </div>
+
+      <div id="unlockErrorBanner" class="error-banner mono" style="display:none;margin:0"></div>
+
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding-top:2px">
+        <span class="mono" style="font-size:10.5px;color:var(--ink-muted)">Key zeroed in memory after AEAD open</span>
+        <button id="btnSubmitUnlock" type="button" class="btn btn-primary" style="height:34px;padding:0 16px">Unlock Vault</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toastStack" class="toast-stack"></div>
 
 <script>
@@ -2191,6 +2754,22 @@
     { stroke: "#6E6ADE", lightFill: "#F6F6FF", lightBadge: "#E3E2FC", lightText: "#3C379E", darkFill: "#1B1B33", darkBadge: "#292850", darkText: "#A5B4FC" }, // Indigo Slate
     { stroke: "#189890", lightFill: "#F1FCFB", lightBadge: "#D3F5F2", lightText: "#115E59", darkFill: "#112828", darkBadge: "#183B3B", darkText: "#5EEAD4" }, // Verdigris Teal
     { stroke: "#D65174", lightFill: "#FFF5F7", lightBadge: "#FCE0E7", lightText: "#962042", darkFill: "#2C1620", darkBadge: "#421D2D", darkText: "#FDA4AF" }, // Rose Berry
+  ];
+
+  // Curated 12-color editorial palette for Leiden Communities & Connected Components (zero generic neon/AI gradients)
+  const COMMUNITY_THEMES = [
+    { stroke: "#3B82CE", lightFill: "#F2F8FF", lightBadge: "#DCEBFA", lightText: "#1C538E", darkFill: "#142235", darkBadge: "#1D3554", darkText: "#7CC0FF", lightHalo: "rgba(59, 130, 206, 0.08)", darkHalo: "rgba(85, 155, 227, 0.12)" }, // 01 Cobalt
+    { stroke: "#268E5B", lightFill: "#F1FBF6", lightBadge: "#D7F2E3", lightText: "#155D3A", darkFill: "#12281F", darkBadge: "#193B2D", darkText: "#6EE7A8", lightHalo: "rgba(38, 142, 91, 0.08)",  darkHalo: "rgba(56, 178, 123, 0.12)" }, // 02 Emerald Sage
+    { stroke: "#C97D22", lightFill: "#FFFBF2", lightBadge: "#FBEAC6", lightText: "#844D0B", darkFill: "#291F12", darkBadge: "#3D2D16", darkText: "#FCD34D", lightHalo: "rgba(201, 125, 34, 0.08)", darkHalo: "rgba(229, 154, 56, 0.12)" }, // 03 Warm Ochre
+    { stroke: "#178C85", lightFill: "#F0FBFB", lightBadge: "#D1F3F0", lightText: "#105955", darkFill: "#112727", darkBadge: "#183939", darkText: "#5EEAD4", lightHalo: "rgba(23, 140, 133, 0.08)", darkHalo: "rgba(45, 212, 191, 0.11)" }, // 04 Verdigris Teal
+    { stroke: "#C84B6E", lightFill: "#FFF5F7", lightBadge: "#FBDDE6", lightText: "#8E1E3E", darkFill: "#2B151F", darkBadge: "#401C2B", darkText: "#FDA4AF", lightHalo: "rgba(200, 75, 110, 0.08)", darkHalo: "rgba(244, 114, 150, 0.11)" }, // 05 Crimson Rose
+    { stroke: "#B85935", lightFill: "#FFF7F3", lightBadge: "#FADFD4", lightText: "#7F3418", darkFill: "#2A1813", darkBadge: "#3E221A", darkText: "#FDBA9C", lightHalo: "rgba(184, 89, 53, 0.08)",  darkHalo: "rgba(234, 124, 85, 0.11)" }, // 06 Terracotta
+    { stroke: "#2874A6", lightFill: "#F1F8FC", lightBadge: "#D7EAF6", lightText: "#184E73", darkFill: "#132230", darkBadge: "#1B3347", darkText: "#7DD3FC", lightHalo: "rgba(40, 116, 166, 0.08)", darkHalo: "rgba(56, 189, 248, 0.11)" }, // 07 Cerulean
+    { stroke: "#6B8E23", lightFill: "#F7FBF1", lightBadge: "#E4F0CF", lightText: "#455E12", darkFill: "#1E2613", darkBadge: "#2C381B", darkText: "#BEF264", lightHalo: "rgba(107, 142, 35, 0.08)", darkHalo: "rgba(163, 206, 70, 0.11)" }, // 08 Olive Moss
+    { stroke: "#9C6B30", lightFill: "#FCF8F2", lightBadge: "#EFE3D1", lightText: "#664319", darkFill: "#251D14", darkBadge: "#382B1D", darkText: "#E7C294", lightHalo: "rgba(156, 107, 48, 0.08)", darkHalo: "rgba(196, 146, 86, 0.11)" }, // 09 Copper Bronze
+    { stroke: "#526D82", lightFill: "#F4F7FA", lightBadge: "#DDE5EC", lightText: "#314554", darkFill: "#19222B", darkBadge: "#253340", darkText: "#CBD5E1", lightHalo: "rgba(82, 109, 130, 0.08)", darkHalo: "rgba(148, 163, 184, 0.11)" }, // 10 Slate Steel
+    { stroke: "#8F4A6E", lightFill: "#FBF5F8", lightBadge: "#F0DCE7", lightText: "#612A47", darkFill: "#261621", darkBadge: "#392031", darkText: "#F0ABCE", lightHalo: "rgba(143, 74, 110, 0.08)", darkHalo: "rgba(198, 118, 160, 0.11)" }, // 11 Mulberry Ink
+    { stroke: "#1E7898", lightFill: "#F1FAFC", lightBadge: "#D4EDF5", lightText: "#124E63", darkFill: "#11242D", darkBadge: "#183644", darkText: "#67E8F9", lightHalo: "rgba(30, 120, 152, 0.08)", darkHalo: "rgba(34, 211, 238, 0.11)" }, // 12 Steel Cyan
   ];
 
   // Deterministic semantic mapping so known architectural labels get signature colors
@@ -2241,8 +2820,38 @@
     simAlpha: 0,
 
     lastQueryResult: null,
+    lastProfileResult: null,
+    wfTimeMode: "inclusive", // "inclusive" | "self"
+    wfExpandedIdx: null,
     activeResultView: "table",
     lastContextResult: null,
+
+    // Encrypted Vault status
+    encrypted: false,
+    locked: false,
+    vaultPath: ":memory:",
+    bootCompleted: false,
+
+    // Studio 2.0 CSR Graph Analytics Lens
+    analyticsLens: "default", // "default" | "leiden" | "pagerank" | "wcc"
+    lensResolution: 1.0,
+    analyticsData: null,
+    communityByNode: new Map(), // nodeId -> communityId
+    pagerankByNode: new Map(),  // nodeId -> score
+    pagerankRankByNode: new Map(), // nodeId -> rank (1-based)
+    pagerankMin: 0,
+    pagerankMax: 1,
+    focusedCommunityId: null,
+
+    // Studio 2.0 Temporal AS OF Time-Travel Scrubber
+    timeline: null,
+    timeTravelOpen: false,
+    asOfMs: null,
+    ghostSupersededEdges: true,
+    ttPlaying: false,
+    ttSpeed: 1,
+    ttLastFrameTs: 0,
+    ttSyncTimer: null,
 
     streamPaused: false,
     streamEvents: [],
@@ -2293,12 +2902,46 @@
     }
     const res = await fetch(path, init);
     const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+    if (res.status === 423) {
+      state.locked = true;
+      state.encrypted = true;
+      if (data.path) state.vaultPath = data.path;
+      updateVaultBadge(true, true, state.vaultPath);
+      openUnlockModal(state.vaultPath);
+      const err = new Error(data.error || "Database vault is locked");
+      err.payload = data;
+      err.isLocked = true;
+      throw err;
+    }
     if (!res.ok) {
       const err = new Error(data.error || `Request failed (${res.status})`);
       err.payload = data;
+      err.status = res.status;
       throw err;
     }
     return data;
+  }
+
+  function communityPalette(commId) {
+    const idx = Math.abs(Number(commId || 0)) % COMMUNITY_THEMES.length;
+    return COMMUNITY_THEMES[idx];
+  }
+
+  function activeNodeTheme(n) {
+    if ((state.analyticsLens === "leiden" || state.analyticsLens === "wcc") && state.communityByNode.has(n.id)) {
+      return communityPalette(state.communityByNode.get(n.id));
+    }
+    const primaryLabel = (n.labels && n.labels[0]) || "Node";
+    return themeForLabel(primaryLabel);
+  }
+
+  function pageRankNorm(n) {
+    if (state.analyticsLens !== "pagerank" || !state.pagerankByNode.has(n.id)) return 0;
+    const score = Math.max(0, state.pagerankByNode.get(n.id) || 0);
+    const sMin = Math.sqrt(Math.max(0, state.pagerankMin));
+    const sMax = Math.sqrt(Math.max(0, state.pagerankMax));
+    if (sMax - sMin < 1e-9) return 0.5;
+    return Math.max(0, Math.min(1, (Math.sqrt(score) - sMin) / (sMax - sMin)));
   }
 
   function themeForLabel(label) {
@@ -2405,6 +3048,104 @@
     btn.addEventListener("click", () => switchWorkspace(btn.dataset.ws));
   });
 
+  // ── Encrypted Vault Badge & Live Unlock Modal ──────────────────
+  function updateVaultBadge(encrypted, locked, pathStr) {
+    const badge = $("vaultBadge");
+    if (!badge) return;
+    if (!encrypted && !locked) {
+      badge.classList.add("hidden");
+      return;
+    }
+    badge.classList.remove("hidden");
+    if (locked) {
+      badge.className = "vault-badge locked";
+      $("vaultBadgeText").textContent = "Vault Locked · Unlock";
+      badge.title = `Encrypted vault (${pathStr || state.vaultPath}) is locked — click to enter passphrase`;
+    } else {
+      badge.className = "vault-badge encrypted";
+      $("vaultBadgeText").textContent = "XChaCha20-Poly1305 Encrypted";
+      badge.title = "Authenticated block encryption active (XChaCha20-Poly1305 AEAD + HKDF-SHA256)";
+    }
+  }
+
+  $("vaultBadge").addEventListener("click", () => {
+    if (state.locked) openUnlockModal(state.vaultPath);
+  });
+
+  function openUnlockModal(pathStr) {
+    const baseName = (pathStr || state.vaultPath || ".ltdb").split("/").pop() || pathStr || ".ltdb";
+    $("unlockVaultPath").textContent = baseName;
+    $("unlockVaultPath").title = pathStr || state.vaultPath || "";
+    $("dbPathBadge").textContent = baseName;
+    $("unlockErrorBanner").style.display = "none";
+    $("unlockModal").classList.remove("hidden");
+    setTimeout(() => $("unlockKeyInput")?.focus(), 30);
+  }
+
+  function closeUnlockModal() {
+    $("unlockKeyInput").value = "";
+    $("unlockErrorBanner").style.display = "none";
+    $("unlockModal").classList.add("hidden");
+  }
+
+  $("btnToggleUnlockMask").addEventListener("click", () => {
+    const inp = $("unlockKeyInput");
+    const showing = inp.type === "text";
+    inp.type = showing ? "password" : "text";
+    $("btnToggleUnlockMask").textContent = showing ? "Show" : "Hide";
+  });
+
+  async function submitVaultUnlock() {
+    const inp = $("unlockKeyInput");
+    const passphrase = inp.value;
+    if (!passphrase) {
+      $("unlockErrorBanner").textContent = "Enter a non-empty vault passphrase.";
+      $("unlockErrorBanner").style.display = "block";
+      inp.focus();
+      return;
+    }
+    const btn = $("btnSubmitUnlock");
+    btn.disabled = true;
+    btn.textContent = "Verifying AEAD...";
+    $("unlockErrorBanner").style.display = "none";
+    try {
+      const res = await fetch("/api/unlock", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Accept": "application/json" },
+        body: JSON.stringify({ encryption_key: passphrase }),
+      });
+      const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+      if (!res.ok) {
+        $("unlockErrorBanner").textContent = data.error || `Unlock failed (${res.status})`;
+        $("unlockErrorBanner").style.display = "block";
+        inp.select();
+        return;
+      }
+      inp.value = "";
+      state.locked = false;
+      state.encrypted = Boolean(data.encrypted ?? true);
+      state.readOnly = Boolean(data.read_only ?? state.readOnly);
+      updateVaultBadge(state.encrypted, false, state.vaultPath);
+      closeUnlockModal();
+      toast("Unlocked XChaCha20-Poly1305 encrypted vault");
+      await finishStudioBoot();
+    } catch (err) {
+      $("unlockErrorBanner").textContent = err.message || "Failed to contact Studio server";
+      $("unlockErrorBanner").style.display = "block";
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Unlock Vault";
+    }
+  }
+
+  $("btnSubmitUnlock").addEventListener("click", submitVaultUnlock);
+  $("unlockKeyInput").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      submitVaultUnlock();
+    }
+  });
+
   // ── Top Telemetry & Engine Specs ───────────────────────────────
   async function refreshInfoAndEngine() {
     try {
@@ -2412,6 +3153,9 @@
       state.info = info;
       state.schema = schema;
       state.readOnly = Boolean(info.read_only);
+      state.encrypted = Boolean(info.encrypted || info.is_encrypted);
+      state.locked = Boolean(info.locked);
+      state.vaultPath = info.path || state.vaultPath;
 
       const baseName = (info.path || ":memory:").split("/").pop() || info.path;
       $("dbPathBadge").textContent = baseName;
@@ -2420,6 +3164,7 @@
       const badge = $("modeBadge");
       badge.className = "status-badge " + (state.readOnly ? "ro" : "live");
       $("modeBadgeText").textContent = state.readOnly ? "READ-ONLY" : "LIVE · RW";
+      updateVaultBadge(state.encrypted, state.locked, info.path);
 
       document.querySelectorAll(".write-only").forEach((el) => {
         el.disabled = state.readOnly;
@@ -2438,7 +3183,7 @@
       renderLegendPills(schema);
       renderEngineSpecs(info);
     } catch (err) {
-      toast(err.message, true);
+      if (!err.isLocked) toast(err.message, true);
     }
   }
 
@@ -2504,6 +3249,7 @@
     const cf = info.changefeed || {};
     const cells = [
       ["Database File", info.path || ":memory:"],
+      ["Encryption", info.encrypted ? `${info.cipher || "XChaCha20-Poly1305"} (AEAD at-rest)` : "Plaintext VFS"],
       ["Engine Version", `v${info.version} (format v${info.format_version})`],
       ["File Size", `${formatBytes(info.file_bytes)} (${info.page_count} × ${info.page_size}B)`],
       ["ID Key Order", `${info.id_key_order} (min reader v${info.min_reader_version})`],
@@ -2546,6 +3292,7 @@
       miniCanvas.height = Math.round(mRect.height * dpr);
       miniCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
+    renderTimelineSparkline();
   }
   window.addEventListener("resize", resizeCanvas);
 
@@ -2567,7 +3314,179 @@
   }
 
   function orbRadius(n) {
+    if (state.analyticsLens === "pagerank" && state.pagerankByNode.has(n.id)) {
+      return 13 + pageRankNorm(n) * 23;
+    }
     return Math.min(28, 15 + Math.sqrt(n.degree || 0) * 2.6);
+  }
+
+  // ── Temporal AS OF Evaluation & Convex Hull Geometry Helpers ───
+  function parsePropTimestampMs(val) {
+    if (val === null || val === undefined) return null;
+    if (typeof val === "number" && Number.isFinite(val)) return Math.trunc(val);
+    if (typeof val === "string") {
+      const s = val.trim();
+      if (!s) return null;
+      if (/^[+-]?\d+$/.test(s)) return parseInt(s, 10);
+      const parsed = Date.parse(s);
+      return Number.isFinite(parsed) ? parsed : null;
+    }
+    return null;
+  }
+
+  function evaluateEntityTemporal(props, asOfMs) {
+    if (asOfMs === null || asOfMs === undefined || !Number.isFinite(asOfMs)) {
+      return { state: "active", active: true, superseded: false };
+    }
+    const p = props || {};
+    const vf = parsePropTimestampMs(p.valid_from);
+    const vt = parsePropTimestampMs(p.valid_to);
+    const ca = parsePropTimestampMs(p.created_at);
+    const ts = parsePropTimestampMs(p.timestamp);
+
+    if (vf !== null || vt !== null) {
+      if (vf !== null && vf > asOfMs) return { state: "future", active: false, superseded: false };
+      if (vt !== null && vt <= asOfMs) return { state: "superseded", active: false, superseded: true };
+      return { state: "active", active: true, superseded: false };
+    }
+    const anchor = ca !== null ? ca : ts;
+    if (anchor !== null && anchor > asOfMs) {
+      return { state: "future", active: false, superseded: false };
+    }
+    return { state: "active", active: true, superseded: false };
+  }
+
+  function convexHull2D(points) {
+    if (points.length <= 2) return points.slice();
+    const pts = points.slice().sort((a, b) => (a.x - b.x) || (a.y - b.y));
+    const cross = (o, a, b) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+    const lower = [];
+    for (const p of pts) {
+      while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) {
+        lower.pop();
+      }
+      lower.push(p);
+    }
+    const upper = [];
+    for (let i = pts.length - 1; i >= 0; i--) {
+      const p = pts[i];
+      while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) {
+        upper.pop();
+      }
+      upper.push(p);
+    }
+    lower.pop();
+    upper.pop();
+    return lower.concat(upper);
+  }
+
+  function traceSmoothClosedHull(g, hull) {
+    const m = hull.length;
+    if (m < 3) return;
+    g.beginPath();
+    const mid0x = (hull[m - 1].x + hull[0].x) * 0.5;
+    const mid0y = (hull[m - 1].y + hull[0].y) * 0.5;
+    g.moveTo(mid0x, mid0y);
+    for (let i = 0; i < m; i++) {
+      const curr = hull[i];
+      const next = hull[(i + 1) % m];
+      const midX = (curr.x + next.x) * 0.5;
+      const midY = (curr.y + next.y) * 0.5;
+      g.quadraticCurveTo(curr.x, curr.y, midX, midY);
+    }
+    g.closePath();
+  }
+
+  function drawCommunityHalos(g, dark) {
+    if (state.analyticsLens !== "leiden" && state.analyticsLens !== "wcc") return;
+    if (state.communityByNode.size === 0) return;
+
+    const groups = new Map();
+    for (const n of state.nodes.values()) {
+      const cid = state.communityByNode.get(n.id);
+      if (cid === undefined) continue;
+      if (state.asOfMs !== null) {
+        const tStatus = evaluateEntityTemporal(n.properties, state.asOfMs);
+        if (tStatus.state === "future") continue;
+        if (tStatus.state === "superseded" && !state.ghostSupersededEdges) continue;
+      }
+      if (!groups.has(cid)) groups.set(cid, []);
+      groups.get(cid).push(n);
+    }
+
+    const useCards = state.nodeStyle === "cards" && state.camZoom >= 0.34;
+    const sortedCids = Array.from(groups.keys()).sort((a, b) => a - b);
+
+    for (const cid of sortedCids) {
+      const members = groups.get(cid);
+      if (!members || members.length === 0) continue;
+      const pal = communityPalette(cid);
+      const isFocused = state.focusedCommunityId === cid;
+      const isDimmed = state.focusedCommunityId !== null && !isFocused;
+
+      const pts = [];
+      let topX = members[0].x;
+      let topY = Infinity;
+
+      for (const n of members) {
+        if (useCards) {
+          const px = CARD_W / 2 + 20;
+          const py = CARD_H / 2 + 18;
+          pts.push(
+            { x: n.x - px, y: n.y - py + 8 },
+            { x: n.x - px + 8, y: n.y - py },
+            { x: n.x + px - 8, y: n.y - py },
+            { x: n.x + px, y: n.y - py + 8 },
+            { x: n.x + px, y: n.y + py - 8 },
+            { x: n.x + px - 8, y: n.y + py },
+            { x: n.x - px + 8, y: n.y + py },
+            { x: n.x - px, y: n.y + py - 8 },
+          );
+          if (n.y - py < topY) { topY = n.y - py; topX = n.x; }
+        } else {
+          const r = orbRadius(n) + 22;
+          for (let k = 0; k < 10; k++) {
+            const ang = (k / 10) * Math.PI * 2;
+            pts.push({ x: n.x + Math.cos(ang) * r, y: n.y + Math.sin(ang) * r });
+          }
+          if (n.y - r < topY) { topY = n.y - r; topX = n.x; }
+        }
+      }
+
+      const hull = convexHull2D(pts);
+      if (hull.length < 3) continue;
+
+      g.save();
+      traceSmoothClosedHull(g, hull);
+      g.fillStyle = dark ? pal.darkHalo : pal.lightHalo;
+      g.globalAlpha = isDimmed ? 0.28 : (isFocused ? 1.55 : 1.0);
+      g.fill();
+
+      g.strokeStyle = pal.stroke;
+      g.lineWidth = (isFocused ? 2.0 : 1.15) / Math.max(0.55, state.camZoom);
+      g.globalAlpha = isDimmed ? 0.10 : (isFocused ? 0.55 : 0.26);
+      g.setLineDash([6 / Math.max(0.55, state.camZoom), 5 / Math.max(0.55, state.camZoom)]);
+      g.stroke();
+      g.setLineDash([]);
+
+      if (state.camZoom >= 0.42 && (!isDimmed || isFocused) && members.length >= 2) {
+        const tag = `${state.analyticsLens === "wcc" ? "WCC" : "C"}#${cid + 1} · ${members.length}`;
+        g.font = '600 9.5px "SF Mono", "Geist Mono", ui-monospace, monospace';
+        const tw = g.measureText(tag).width + 10;
+        g.globalAlpha = isFocused ? 0.96 : 0.78;
+        roundRectPath(g, topX - tw / 2, topY - 8, tw, 15, 7.5);
+        g.fillStyle = dark ? pal.darkBadge : pal.lightBadge;
+        g.fill();
+        g.strokeStyle = pal.stroke;
+        g.lineWidth = 0.9;
+        g.stroke();
+        g.fillStyle = dark ? pal.darkText : pal.lightText;
+        g.textAlign = "center";
+        g.textBaseline = "middle";
+        g.fillText(tag, topX, topY - 0.5);
+      }
+      g.restore();
+    }
   }
 
   function setGraphData(nodesArr, edgesArr, merge = false) {
@@ -3110,6 +4029,8 @@
       return;
     }
 
+    stepTimelinePlayback(now);
+
     ctx.save();
     ctx.translate(canvasW / 2, canvasH / 2);
     ctx.scale(state.camZoom, state.camZoom);
@@ -3129,6 +4050,9 @@
       }
       ctx.restore();
     }
+
+    // Studio 2.0 Leiden / WCC convex-hull cluster halos behind edges and nodes
+    drawCommunityHalos(ctx, dark);
 
     // Active focus/highlight sets
     const focusId = state.hoveredNodeId ?? null;
@@ -3169,15 +4093,39 @@
       const t = state.nodes.get(e.target);
       if (!s || !t || s.id === t.id) continue;
 
+      let edgeGhostSuperseded = false;
+      let edgeTemporalHighlighted = false;
+      if (state.asOfMs !== null && !e.isSimLink) {
+        const sTemp = evaluateEntityTemporal(s.properties, state.asOfMs);
+        const tTemp = evaluateEntityTemporal(t.properties, state.asOfMs);
+        if (sTemp.state === "future" || tTemp.state === "future") continue;
+        if (!state.ghostSupersededEdges && (sTemp.state === "superseded" || tTemp.state === "superseded")) continue;
+
+        const eTemp = evaluateEntityTemporal(e.properties, state.asOfMs);
+        if (eTemp.state === "future") continue;
+        if (eTemp.state === "superseded" || sTemp.state === "superseded" || tTemp.state === "superseded") {
+          if (!state.ghostSupersededEdges) continue;
+          edgeGhostSuperseded = true;
+        } else {
+          const ep = e.properties || {};
+          if (ep.valid_from !== undefined || ep.valid_to !== undefined) {
+            edgeTemporalHighlighted = true;
+          }
+        }
+      }
+
       const inOverlay = state.overlay ? state.overlay.edgeSet.has(e.id) : false;
       const touchesSelected = state.selectedNodeId !== null && (e.source === state.selectedNodeId || e.target === state.selectedNodeId);
       const touchesHover = focusId !== null && (e.source === focusId || e.target === focusId);
-      const activeEdge = inOverlay || e.isSimLink || touchesSelected || touchesHover;
+      const activeEdge = !edgeGhostSuperseded && (inOverlay || e.isSimLink || touchesSelected || touchesHover || edgeTemporalHighlighted);
 
       const dimmedByOverlay = state.overlay && !inOverlay && !e.isSimLink;
       const dimmedByHover = focusNeighbors && !touchesHover;
       const dimmedBySearch = searchMatches && !(searchMatches.has(s.id) || searchMatches.has(t.id));
-      const isDimmed = dimmedByOverlay || dimmedByHover || dimmedBySearch;
+      const dimmedByComm = (state.analyticsLens === "leiden" || state.analyticsLens === "wcc") &&
+        state.focusedCommunityId !== null &&
+        !(state.communityByNode.get(s.id) === state.focusedCommunityId && state.communityByNode.get(t.id) === state.focusedCommunityId);
+      const isDimmed = dimmedByOverlay || dimmedByHover || dimmedBySearch || dimmedByComm;
 
       const key = e.source < e.target ? `${e.source}:${e.target}` : `${e.target}:${e.source}`;
       const totalParallel = pairCounts.get(key) || 1;
@@ -3239,15 +4187,23 @@
         endTanY = p3.y - ctrlY;
       }
 
-      ctx.strokeStyle = activeEdge ? colAccent : (isDimmed ? colEdgeDim : colEdge);
-      ctx.lineWidth = activeEdge ? 2.0 : 1.25;
-      if (e.isSimLink) ctx.setLineDash([5, 4]);
-      else ctx.setLineDash([]);
+      ctx.save();
+      if (edgeGhostSuperseded) {
+        ctx.globalAlpha = isDimmed ? 0.12 : 0.28;
+        ctx.strokeStyle = colSecondary;
+        ctx.lineWidth = 1.15;
+        ctx.setLineDash([5, 4]);
+      } else {
+        ctx.strokeStyle = activeEdge ? colAccent : (isDimmed ? colEdgeDim : colEdge);
+        ctx.lineWidth = activeEdge ? 2.0 : 1.25;
+        if (e.isSimLink) ctx.setLineDash([5, 4]);
+        else ctx.setLineDash([]);
+      }
       ctx.stroke();
       ctx.setLineDash([]);
 
       // Source port micro-dot
-      if (!isDimmed) {
+      if (!isDimmed && !edgeGhostSuperseded) {
         ctx.fillStyle = activeEdge ? colAccent : colEdge;
         ctx.beginPath();
         ctx.arc(p0.x, p0.y, activeEdge ? 2.4 : 1.7, 0, Math.PI * 2);
@@ -3257,7 +4213,7 @@
       // Crisp tapered arrowhead at target perimeter
       const angle = Math.atan2(endTanY, endTanX);
       const arrowLen = activeEdge ? 8.0 : 6.8;
-      ctx.fillStyle = activeEdge ? colAccent : (isDimmed ? colEdgeDim : colEdge);
+      ctx.fillStyle = edgeGhostSuperseded ? colSecondary : (activeEdge ? colAccent : (isDimmed ? colEdgeDim : colEdge));
       ctx.beginPath();
       ctx.moveTo(p3.x, p3.y);
       ctx.lineTo(p3.x - arrowLen * Math.cos(angle - 0.38), p3.y - arrowLen * Math.sin(angle - 0.38));
@@ -3265,6 +4221,7 @@
       ctx.lineTo(p3.x - arrowLen * Math.cos(angle + 0.38), p3.y - arrowLen * Math.sin(angle + 0.38));
       ctx.closePath();
       ctx.fill();
+      ctx.restore();
 
       // Constant-velocity arc-length parameterized Cobalt signal pulses
       if (activeEdge && !reduceMotion) {
@@ -3334,7 +4291,7 @@
         showLabel = activeEdge || (!isDimmed && state.camZoom >= 0.68 && screenDist >= 92);
       }
 
-      if (showLabel) {
+      if (showLabel && !edgeGhostSuperseded) {
         ctx.font = '600 9.5px "SF Mono", "Geist Mono", ui-monospace, monospace';
         const tw = ctx.measureText(e.type).width;
         const bw = tw + 11;
@@ -3371,37 +4328,56 @@
 
     // ── Draw Nodes (Architectural Cards or Constellation Orbs) ───
     for (const n of state.nodes.values()) {
+      let nodeGhostSuperseded = false;
+      if (state.asOfMs !== null) {
+        const nTemp = evaluateEntityTemporal(n.properties, state.asOfMs);
+        if (nTemp.state === "future") continue;
+        if (nTemp.state === "superseded") {
+          if (!state.ghostSupersededEdges) continue;
+          nodeGhostSuperseded = true;
+        }
+      }
+
       const inOverlay = state.overlay ? state.overlay.nodeSet.has(n.id) : true;
       const dimmedByOverlay = state.overlay && !inOverlay;
       const dimmedByHover = focusNeighbors && !focusNeighbors.has(n.id);
       const dimmedBySearch = searchMatches && !searchMatches.has(n.id);
-      const isDimmed = dimmedByOverlay || dimmedByHover || dimmedBySearch;
+      const commId = state.communityByNode.get(n.id);
+      const dimmedByComm = (state.analyticsLens === "leiden" || state.analyticsLens === "wcc") &&
+        state.focusedCommunityId !== null &&
+        commId !== state.focusedCommunityId;
+      const isDimmed = dimmedByOverlay || dimmedByHover || dimmedBySearch || dimmedByComm;
 
       const isSelected = state.selectedNodeId === n.id;
       const isHovered = state.hoveredNodeId === n.id;
       const isAnchor = state.shiftAnchorNodeId === n.id;
       const primaryLabel = (n.labels && n.labels[0]) || "Node";
-      const pal = themeForLabel(primaryLabel);
+      const pal = activeNodeTheme(n);
+      const prRank = state.analyticsLens === "pagerank" ? state.pagerankRankByNode.get(n.id) : null;
+      const isTopAuthority = prRank !== null && prRank !== undefined && prRank >= 1 && prRank <= 5;
+      const prNormVal = state.analyticsLens === "pagerank" ? pageRankNorm(n) : 0;
 
-      ctx.globalAlpha = isDimmed ? 0.22 : 1.0;
+      ctx.globalAlpha = isDimmed ? 0.20 : (nodeGhostSuperseded ? 0.34 : 1.0);
 
       if (state.nodeStyle === "cards" && state.camZoom >= 0.34) {
         const x = n.x - CARD_W / 2;
         const y = n.y - CARD_H / 2;
 
-        // PPR / Path / Selection outer glow ring
-        if ((state.overlay && inOverlay) || isSelected || isAnchor) {
+        // PPR / Path / Selection / Top-5 Authority outer glow ring
+        if ((state.overlay && inOverlay) || isSelected || isAnchor || isTopAuthority) {
           roundRectPath(ctx, x - 3.5, y - 3.5, CARD_W + 7, CARD_H + 7, 12.5);
-          ctx.fillStyle = dark ? "rgba(85, 155, 227, 0.16)" : "rgba(74, 144, 217, 0.15)";
+          ctx.fillStyle = isTopAuthority && !isSelected
+            ? (dark ? "rgba(229, 154, 56, 0.15)" : "rgba(201, 125, 34, 0.13)")
+            : (dark ? "rgba(85, 155, 227, 0.16)" : "rgba(74, 144, 217, 0.15)");
           ctx.fill();
-          ctx.strokeStyle = isAnchor ? colInk : colAccent;
+          ctx.strokeStyle = isAnchor ? colInk : (isTopAuthority && !isSelected ? "#C97D22" : colAccent);
           ctx.lineWidth = 1.8;
           ctx.stroke();
         }
 
         // Subtle card elevation shadow
         ctx.save();
-        if (!isDimmed) {
+        if (!isDimmed && !nodeGhostSuperseded) {
           ctx.shadowColor = dark ? "rgba(0, 0, 0, 0.42)" : "rgba(19, 27, 38, 0.08)";
           ctx.shadowBlur = isHovered || isSelected ? 16 : 9;
           ctx.shadowOffsetY = isHovered || isSelected ? 4 : 2;
@@ -3411,21 +4387,29 @@
         ctx.fill();
         ctx.restore();
 
-        // Crisp card border
+        // Crisp card border (dashed when ghosted historical node)
         roundRectPath(ctx, x, y, CARD_W, CARD_H, 10);
         ctx.lineWidth = (isSelected || isHovered) ? 1.8 : 1.2;
         ctx.strokeStyle = (isSelected || isHovered) ? pal.stroke : (dark ? "rgba(148, 163, 184, 0.24)" : pal.stroke + "77");
+        if (nodeGhostSuperseded) ctx.setLineDash([4, 3]);
         ctx.stroke();
+        ctx.setLineDash([]);
 
-        // Left semantic accent stripe clipped cleanly inside rounded card
+        // Left semantic / community accent stripe + optional PageRank bottom authority bar
         ctx.save();
         roundRectPath(ctx, x, y, CARD_W, CARD_H, 10);
         ctx.clip();
         ctx.fillStyle = pal.stroke;
         ctx.fillRect(x, y, 4.5, CARD_H);
+        if (state.analyticsLens === "pagerank" && state.pagerankByNode.has(n.id)) {
+          ctx.fillStyle = isTopAuthority ? "#C97D22" : colAccent;
+          ctx.globalAlpha = 0.72;
+          ctx.fillRect(x + 4.5, y + CARD_H - 3.2, Math.max(8, (CARD_W - 4.5) * prNormVal), 3.2);
+          ctx.globalAlpha = isDimmed ? 0.20 : 1.0;
+        }
         ctx.restore();
 
-        // Top micro-row: (:Label) badge + #id / hop tag
+        // Top micro-row: (:Label) badge + #id / hop / community / authority tag
         const badgeText = `:${primaryLabel}`;
         ctx.font = '600 9.5px "SF Mono", "Geist Mono", ui-monospace, monospace';
         const badgeW = ctx.measureText(badgeText).width + 10;
@@ -3438,13 +4422,37 @@
         ctx.textBaseline = "middle";
         ctx.fillText(badgeText, x + 17, y + 15.5);
 
-        const rightMeta = (state.overlay && inOverlay && n.hop !== undefined)
-          ? (n.hop === 0 ? "SEED" : `HOP ${n.hop}`)
-          : `#${n.id}`;
-        ctx.font = '500 9.5px "SF Mono", "Geist Mono", ui-monospace, monospace';
-        ctx.fillStyle = (state.overlay && inOverlay && n.hop !== undefined) ? colAccent : colMuted;
-        ctx.textAlign = "right";
-        ctx.fillText(rightMeta, x + CARD_W - 10, y + 15.5);
+        if (isTopAuthority) {
+          const authTxt = `★ #${prRank}`;
+          ctx.font = '700 9.5px "SF Mono", "Geist Mono", ui-monospace, monospace';
+          const aw = ctx.measureText(authTxt).width + 10;
+          roundRectPath(ctx, x + CARD_W - aw - 8, y + 8, aw, 15, 4);
+          ctx.fillStyle = dark ? "#3D2D16" : "#FBEAC6";
+          ctx.fill();
+          ctx.strokeStyle = "#C97D22";
+          ctx.lineWidth = 0.9;
+          ctx.stroke();
+          ctx.fillStyle = dark ? "#FCD34D" : "#844D0B";
+          ctx.textAlign = "center";
+          ctx.fillText(authTxt, x + CARD_W - aw / 2 - 8, y + 15.5);
+        } else {
+          let rightMeta = `#${n.id}`;
+          let rightColor = colMuted;
+          if (state.overlay && inOverlay && n.hop !== undefined) {
+            rightMeta = n.hop === 0 ? "SEED" : `HOP ${n.hop}`;
+            rightColor = colAccent;
+          } else if ((state.analyticsLens === "leiden" || state.analyticsLens === "wcc") && commId !== undefined) {
+            rightMeta = `${state.analyticsLens === "wcc" ? "W" : "C"}#${commId + 1} · #${n.id}`;
+            rightColor = dark ? pal.darkText : pal.lightText;
+          } else if (state.analyticsLens === "pagerank" && prRank) {
+            rightMeta = `PR #${prRank}`;
+            rightColor = colSecondary;
+          }
+          ctx.font = '500 9.5px "SF Mono", "Geist Mono", ui-monospace, monospace';
+          ctx.fillStyle = rightColor;
+          ctx.textAlign = "right";
+          ctx.fillText(rightMeta, x + CARD_W - 10, y + 15.5);
+        }
 
         // Primary Title
         ctx.font = '600 12.5px "Geist", "Inter", -apple-system, sans-serif';
@@ -3457,19 +4465,24 @@
         if (state.camZoom >= 0.56) {
           ctx.font = '400 10.5px "SF Mono", "Geist Mono", ui-monospace, monospace';
           ctx.fillStyle = colSecondary;
-          const subStr = truncateText(ctx, nodeSubtitle(n), CARD_W - 24);
+          const subRaw = state.analyticsLens === "pagerank" && state.pagerankByNode.has(n.id)
+            ? `pr: ${state.pagerankByNode.get(n.id).toFixed(4)} · ${nodeSubtitle(n)}`
+            : nodeSubtitle(n);
+          const subStr = truncateText(ctx, subRaw, CARD_W - 24);
           ctx.fillText(subStr, x + 12, y + 54);
         }
       } else {
-        // Constellation Orbs mode (inspired by latticedb.org og-card.svg)
+        // Constellation Orbs mode (with dynamic PageRank scaling & Top-5 authority badge)
         const r = orbRadius(n);
 
-        if ((state.overlay && inOverlay) || isSelected || isAnchor) {
+        if ((state.overlay && inOverlay) || isSelected || isAnchor || isTopAuthority) {
           ctx.beginPath();
           ctx.arc(n.x, n.y, r + 6, 0, Math.PI * 2);
-          ctx.fillStyle = dark ? "rgba(85, 155, 227, 0.22)" : "rgba(74, 144, 217, 0.20)";
+          ctx.fillStyle = isTopAuthority && !isSelected
+            ? (dark ? "rgba(229, 154, 56, 0.22)" : "rgba(201, 125, 34, 0.18)")
+            : (dark ? "rgba(85, 155, 227, 0.22)" : "rgba(74, 144, 217, 0.20)");
           ctx.fill();
-          ctx.strokeStyle = isAnchor ? colInk : colAccent;
+          ctx.strokeStyle = isAnchor ? colInk : (isTopAuthority && !isSelected ? "#C97D22" : colAccent);
           ctx.lineWidth = 1.8;
           ctx.stroke();
         }
@@ -3480,16 +4493,34 @@
         ctx.fill();
         ctx.lineWidth = 2;
         ctx.strokeStyle = colPanel;
+        if (nodeGhostSuperseded) ctx.setLineDash([4, 3]);
         ctx.stroke();
+        ctx.setLineDash([]);
 
-        // Crisp ID or Initial inside orb
+        // Crisp ID inside orb
         ctx.font = '600 10px "SF Mono", "Geist Mono", monospace';
         ctx.fillStyle = "#FFFFFF";
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
         ctx.fillText(`#${n.id}`, n.x, n.y + 0.5);
 
-        if (state.camZoom >= 0.36 || isSelected || isHovered) {
+        if (isTopAuthority) {
+          const authTxt = `★${prRank}`;
+          ctx.font = '700 9px "SF Mono", "Geist Mono", monospace';
+          const aw = ctx.measureText(authTxt).width + 8;
+          const bx = n.x + r * 0.65 - aw / 2;
+          const by = n.y - r * 0.85 - 7;
+          roundRectPath(ctx, bx, by, aw, 14, 7);
+          ctx.fillStyle = dark ? "#3D2D16" : "#FBEAC6";
+          ctx.fill();
+          ctx.strokeStyle = "#C97D22";
+          ctx.lineWidth = 1;
+          ctx.stroke();
+          ctx.fillStyle = dark ? "#FCD34D" : "#844D0B";
+          ctx.fillText(authTxt, bx + aw / 2, by + 7.5);
+        }
+
+        if (state.camZoom >= 0.36 || isSelected || isHovered || isTopAuthority) {
           const cap = truncateText(ctx, nodeTitle(n), 150);
           ctx.font = '600 11.5px "Geist", "Inter", -apple-system, sans-serif';
           const tw = ctx.measureText(cap).width;
@@ -3550,8 +4581,12 @@
 
     // Mini nodes
     for (const n of state.nodes.values()) {
+      if (state.asOfMs !== null) {
+        const nt = evaluateEntityTemporal(n.properties, state.asOfMs);
+        if (nt.state === "future" || (!state.ghostSupersededEdges && nt.state === "superseded")) continue;
+      }
       const p = toMini(n.x, n.y);
-      miniCtx.fillStyle = labelColor(n.labels && n.labels[0]);
+      miniCtx.fillStyle = activeNodeTheme(n).stroke;
       if (state.nodeStyle === "cards") {
         miniCtx.fillRect(p.x - 3, p.y - 1.6, 6, 3.2);
       } else {
@@ -3603,6 +4638,11 @@
     // Iterate in reverse draw order so topmost card wins
     for (let i = arr.length - 1; i >= 0; i--) {
       const n = arr[i];
+      if (state.asOfMs !== null) {
+        const nt = evaluateEntityTemporal(n.properties, state.asOfMs);
+        if (nt.state === "future") continue;
+        if (!state.ghostSupersededEdges && nt.state === "superseded") continue;
+      }
       if (state.nodeStyle === "cards" && state.camZoom >= 0.34) {
         if (Math.abs(w.x - n.x) <= CARD_W / 2 && Math.abs(w.y - n.y) <= CARD_H / 2) {
           return n;
@@ -3790,12 +4830,583 @@
       if (params.label) qs.set("label", params.label);
       qs.set("hops", params.hops || 1);
       qs.set("limit", params.limit || 120);
+      const effAsOf = params.as_of_ms !== undefined ? params.as_of_ms : state.asOfMs;
+      if (effAsOf !== null && effAsOf !== undefined) {
+        qs.set("as_of_ms", String(Math.trunc(effAsOf)));
+      }
       const data = await api(`/api/subgraph?${qs.toString()}`);
       setGraphData(data.nodes || [], data.edges || [], Boolean(params.merge));
+      if (state.analyticsLens !== "default") {
+        runAnalyticsLens(state.analyticsLens);
+      }
+      updateTimeTravelStatusText();
     } catch (err) {
-      toast(err.message, true);
+      if (!err.isLocked) toast(err.message, true);
     }
   }
+
+  // ════════════════════════════════════════════════════════════════
+  // STUDIO 2.0: GRAPH ANALYTICS LENS (LEIDEN · PAGERANK · WCC)
+  // ════════════════════════════════════════════════════════════════
+  let lensGammaDebounce = null;
+
+  async function setAnalyticsLens(lens) {
+    state.analyticsLens = lens;
+    state.focusedCommunityId = null;
+    document.querySelectorAll("#lensSegGroup .seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.lens === lens);
+    });
+    $("lensGammaPill").classList.toggle("hidden", lens !== "leiden");
+    $("btnResetCommFocus").classList.add("hidden");
+
+    if (lens === "default") {
+      state.analyticsData = null;
+      state.communityByNode.clear();
+      state.pagerankByNode.clear();
+      state.pagerankRankByNode.clear();
+      $("communityInspectorCard").classList.add("hidden");
+      return;
+    }
+
+    await runAnalyticsLens(lens);
+  }
+
+  async function runAnalyticsLens(lens) {
+    if (!lens || lens === "default") return;
+    try {
+      const body = {
+        algorithm: lens,
+        resolution: state.lensResolution,
+        damping: 0.85,
+        label: state.activeLabelFilter || null,
+      };
+      const res = await api("/api/analytics", { method: "POST", body });
+      if (state.analyticsLens !== lens) return;
+      state.analyticsData = res;
+      state.communityByNode.clear();
+      state.pagerankByNode.clear();
+      state.pagerankRankByNode.clear();
+
+      if (lens === "leiden" || lens === "wcc") {
+        (res.assignments || []).forEach((a) => {
+          state.communityByNode.set(Number(a.node_id), Number(a.community_id));
+        });
+      } else if (lens === "pagerank") {
+        const scores = res.scores || [];
+        let minS = Infinity, maxS = 0;
+        scores.forEach((s) => {
+          const nid = Number(s.node_id);
+          const sc = Number(s.score || 0);
+          state.pagerankByNode.set(nid, sc);
+          state.pagerankRankByNode.set(nid, Number(s.rank));
+          if (sc < minS) minS = sc;
+          if (sc > maxS) maxS = sc;
+        });
+        state.pagerankMin = Number.isFinite(minS) ? minS : 0;
+        state.pagerankMax = maxS > 0 ? maxS : 1;
+      }
+
+      renderCommunityInspector(res, lens);
+    } catch (err) {
+      if (!err.isLocked) toast(err.message, true);
+    }
+  }
+
+  function renderCommunityInspector(res, lens) {
+    const card = $("communityInspectorCard");
+    const body = $("commInspectorBody");
+    if (!res || lens === "default") {
+      card.classList.add("hidden");
+      return;
+    }
+    card.classList.remove("hidden");
+    const elapsedMs = (Number(res.elapsed_us || 0) / 1000).toFixed(2);
+
+    if (lens === "leiden" || lens === "wcc") {
+      const isLeiden = lens === "leiden";
+      $("commInspectorTitle").textContent = isLeiden ? `Leiden Communities (γ=${state.lensResolution.toFixed(1)})` : "Connected Components (WCC)";
+      const count = Number(res.community_count ?? res.component_count ?? 0);
+      $("commInspectorStats").textContent = isLeiden
+        ? `Q = ${Number(res.modularity || 0).toFixed(3)} · ${count} comm · ${elapsedMs} ms`
+        : `${count} components · ${elapsedMs} ms`;
+
+      const groups = new Map();
+      for (const a of (res.assignments || [])) {
+        const cid = Number(a.community_id);
+        if (!groups.has(cid)) {
+          groups.set(cid, { cid, totalSize: Number(a.community_size || 0), inView: 0, sampleNodeId: Number(a.node_id) });
+        }
+        if (state.nodes.has(Number(a.node_id))) {
+          const entry = groups.get(cid);
+          entry.inView += 1;
+          entry.sampleNodeId = Number(a.node_id);
+        }
+      }
+
+      const sorted = Array.from(groups.values()).sort((a, b) => (b.totalSize - a.totalSize) || (a.cid - b.cid));
+      if (sorted.length === 0) {
+        body.innerHTML = `<div style="padding:8px;color:var(--ink-muted);font-size:11.5px">No communities in active graph.</div>`;
+        return;
+      }
+      const maxSize = Math.max(1, sorted[0].totalSize);
+      body.innerHTML = sorted.slice(0, 24).map((g) => {
+        const pal = communityPalette(g.cid);
+        const focused = state.focusedCommunityId === g.cid;
+        const barW = Math.max(8, Math.round((g.totalSize / maxSize) * 48));
+        const labelPrefix = isLeiden ? "Community" : "Component";
+        return `<button type="button" class="comm-row ${focused ? "focused" : ""}" data-comm-id="${g.cid}">
+          <span style="display:inline-flex;align-items:center;gap:7px;min-width:0;overflow:hidden">
+            <span class="legend-swatch" style="background:${pal.stroke}"></span>
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${labelPrefix} #${g.cid + 1}</span>
+          </span>
+          <span class="mono" style="display:inline-flex;align-items:center;gap:6px;color:var(--ink-secondary);font-size:11px;flex-shrink:0">
+            <span>${g.totalSize} node${g.totalSize === 1 ? "" : "s"}</span>
+            <span style="width:48px;height:5px;border-radius:3px;background:var(--bg-well);overflow:hidden;display:inline-block">
+              <span style="display:block;height:100%;width:${barW}px;background:${pal.stroke}"></span>
+            </span>
+          </span>
+        </button>`;
+      }).join("");
+
+      body.querySelectorAll("[data-comm-id]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const cid = Number(btn.dataset.commId);
+          state.focusedCommunityId = state.focusedCommunityId === cid ? null : cid;
+          $("btnResetCommFocus").classList.toggle("hidden", state.focusedCommunityId === null);
+          renderCommunityInspector(state.analyticsData, state.analyticsLens);
+          if (state.focusedCommunityId !== null) {
+            // Pan camera smoothly to community centroid if visible on canvas
+            let sx = 0, sy = 0, cnt = 0;
+            for (const n of state.nodes.values()) {
+              if (state.communityByNode.get(n.id) === cid) {
+                sx += n.x; sy += n.y; cnt += 1;
+              }
+            }
+            if (cnt > 0) {
+              state.targetCamX = sx / cnt;
+              state.targetCamY = sy / cnt;
+              state.targetCamZoom = state.camZoom;
+              state.camAnimating = true;
+            }
+          }
+        });
+      });
+      return;
+    }
+
+    if (lens === "pagerank") {
+      $("commInspectorTitle").textContent = "Top Authority Nodes (PageRank)";
+      $("commInspectorStats").textContent = `d = ${Number(res.damping || 0.85).toFixed(2)} · ${elapsedMs} ms`;
+      const top = (res.scores || []).slice(0, 8);
+      if (top.length === 0) {
+        body.innerHTML = `<div style="padding:8px;color:var(--ink-muted);font-size:11.5px">No nodes scored.</div>`;
+        return;
+      }
+      body.innerHTML = top.map((s) => {
+        const nid = Number(s.node_id);
+        const cn = state.nodes.get(nid);
+        const title = cn ? nodeTitle(cn) : `Node #${nid}`;
+        const rank = Number(s.rank);
+        const star = rank <= 5 ? `★ #${rank}` : `#${rank}`;
+        return `<button type="button" class="comm-row" data-pr-node="${nid}">
+          <span style="display:inline-flex;align-items:center;gap:6px;min-width:0;overflow:hidden">
+            <span class="mono" style="font-size:10.5px;font-weight:700;color:${rank <= 5 ? "#C97D22" : "var(--ink-muted)"};min-width:30px">${star}</span>
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(title)}</span>
+          </span>
+          <span class="mono" style="font-size:11px;color:var(--ink-secondary);flex-shrink:0">${Number(s.score).toFixed(4)}</span>
+        </button>`;
+      }).join("");
+
+      body.querySelectorAll("[data-pr-node]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const nid = Number(btn.dataset.prNode);
+          if (!state.nodes.has(nid)) {
+            await loadSubgraph({ node_id: nid, hops: 1, merge: true });
+          }
+          const target = state.nodes.get(nid);
+          if (target) {
+            state.targetCamX = target.x;
+            state.targetCamY = target.y;
+            state.targetCamZoom = Math.max(state.camZoom, 0.85);
+            state.camAnimating = true;
+          }
+          inspectNode(nid);
+        });
+      });
+    }
+  }
+
+  document.querySelectorAll("#lensSegGroup .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => setAnalyticsLens(btn.dataset.lens));
+  });
+
+  $("lensResolution").addEventListener("input", (ev) => {
+    const val = parseFloat(ev.target.value) || 1.0;
+    state.lensResolution = val;
+    $("lensResolutionVal").textContent = val.toFixed(1);
+    if (lensGammaDebounce) clearTimeout(lensGammaDebounce);
+    lensGammaDebounce = setTimeout(() => {
+      if (state.analyticsLens === "leiden") runAnalyticsLens("leiden");
+    }, 90);
+  });
+
+  $("commInspectorHead").addEventListener("click", (ev) => {
+    if (ev.target && ev.target.id === "btnResetCommFocus") return;
+    const card = $("communityInspectorCard");
+    const collapsed = card.classList.toggle("collapsed");
+    $("commCollapseChevron").textContent = collapsed ? "▸" : "▾";
+  });
+
+  $("btnResetCommFocus").addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    state.focusedCommunityId = null;
+    $("btnResetCommFocus").classList.add("hidden");
+    if (state.analyticsData) renderCommunityInspector(state.analyticsData, state.analyticsLens);
+  });
+
+  // ════════════════════════════════════════════════════════════════
+  // STUDIO 2.0: TEMPORAL AS OF TIME-TRAVEL SCRUBBER
+  // ════════════════════════════════════════════════════════════════
+  function formatAsOfDisplay(ms) {
+    if (ms === null || ms === undefined || !Number.isFinite(ms)) return "LIVE (NOW)";
+    // Render human-readable UTC ISO timestamp for realistic calendar epoch ms (>= year 1995), else raw ms
+    if (ms >= 788918400000 && ms <= 4102444800000) {
+      return new Date(ms).toISOString().replace(".000Z", "Z");
+    }
+    return `t = ${Math.trunc(ms).toLocaleString()} ms`;
+  }
+
+  function formatAsOfCypherLiteral(ms) {
+    if (ms >= 788918400000 && ms <= 4102444800000) {
+      return `'${new Date(ms).toISOString()}'`;
+    }
+    return String(Math.trunc(ms));
+  }
+
+  async function refreshTimeline() {
+    try {
+      const tl = await api("/api/timeline");
+      state.timeline = tl;
+      const dot = $("timeTravelDot");
+      if (tl && tl.has_temporal_data) {
+        dot.classList.toggle("ready", state.asOfMs === null);
+        dot.classList.toggle("active", state.asOfMs !== null);
+      } else {
+        dot.classList.remove("ready", "active");
+      }
+      updateTimeTravelStatusText();
+      renderTimelineSparkline();
+    } catch (_) {}
+  }
+
+  function updateTimeTravelStatusText() {
+    const dot = $("timeTravelDot");
+    const hasTemp = Boolean(state.timeline && state.timeline.has_temporal_data);
+    if (dot) {
+      dot.classList.toggle("active", state.asOfMs !== null);
+      dot.classList.toggle("ready", state.asOfMs === null && hasTemp);
+    }
+
+    if (state.asOfMs === null) {
+      $("ttTimestampLabel").textContent = "LIVE (NOW)";
+      if (hasTemp) {
+        $("ttCountsBadge").textContent =
+          `${state.timeline.active_edges || 0} active · ${state.timeline.historical_edges || 0} historical edges`;
+      } else {
+        $("ttCountsBadge").textContent = "No valid_from / valid_to properties detected";
+      }
+      $("timelineSlider").value = "1000";
+      return;
+    }
+
+    $("ttTimestampLabel").textContent = `AS OF ${formatAsOfDisplay(state.asOfMs)}`;
+    let activeEdges = 0, supersededEdges = 0, activeNodes = 0;
+    for (const n of state.nodes.values()) {
+      if (evaluateEntityTemporal(n.properties, state.asOfMs).active) activeNodes++;
+    }
+    for (const e of state.edges.values()) {
+      if (e.isSimLink) continue;
+      const et = evaluateEntityTemporal(e.properties, state.asOfMs);
+      if (et.active) activeEdges++;
+      else if (et.superseded) supersededEdges++;
+    }
+    $("ttCountsBadge").textContent = `${activeNodes} nodes · ${activeEdges} active · ${supersededEdges} superseded`;
+
+    if (hasTemp && state.timeline.max_ms > state.timeline.min_ms) {
+      const ratio = (state.asOfMs - state.timeline.min_ms) / (state.timeline.max_ms - state.timeline.min_ms);
+      $("timelineSlider").value = String(Math.round(Math.max(0, Math.min(1, ratio)) * 1000));
+    }
+  }
+
+  function setAsOfTimestamp(ms, syncBackend = false) {
+    if (ms === null || ms === undefined || !Number.isFinite(ms)) {
+      state.asOfMs = null;
+      stopTimelinePlayback();
+    } else {
+      state.asOfMs = Math.trunc(ms);
+    }
+    updateTimeTravelStatusText();
+    renderTimelineSparkline();
+
+    if (state.ttSyncTimer) clearTimeout(state.ttSyncTimer);
+    if (syncBackend) {
+      state.ttSyncTimer = setTimeout(() => {
+        if (!state.ttPlaying && state.asOfMs !== null) {
+          api(`/api/subgraph?limit=120&hops=1${state.activeLabelFilter ? "&label=" + encodeURIComponent(state.activeLabelFilter) : ""}&as_of_ms=${state.asOfMs}`).catch(() => {});
+        }
+      }, 200);
+    }
+  }
+
+  function renderTimelineSparkline() {
+    const c = $("timelineSparkCanvas");
+    if (!c) return;
+    const w = c.clientWidth || 560;
+    const h = c.clientHeight || 30;
+    if (w <= 0 || h <= 0) return;
+    const dpr = window.devicePixelRatio || 1;
+    c.width = Math.round(w * dpr);
+    c.height = Math.round(h * dpr);
+    const g = c.getContext("2d");
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, w, h);
+
+    const styles = getComputedStyle(document.documentElement);
+    const colAccent = styles.getPropertyValue("--accent").trim() || "#3B82CE";
+    const colMuted = styles.getPropertyValue("--ink-muted").trim() || "#7C8FA4";
+    const tl = state.timeline;
+
+    if (!tl || !tl.has_temporal_data || !tl.buckets || tl.buckets.length === 0) {
+      g.fillStyle = colMuted;
+      g.font = '500 10.5px "SF Mono", "Geist Mono", monospace';
+      g.textAlign = "center";
+      g.textBaseline = "middle";
+      g.fillText("Add valid_from / valid_to / created_at properties to scrub graph history", w / 2, h / 2);
+      return;
+    }
+
+    const buckets = tl.buckets;
+    let maxEvents = 1;
+    let maxActive = 1;
+    for (const b of buckets) {
+      if ((b.events || 0) > maxEvents) maxEvents = b.events;
+      if ((b.active_nodes || 0) > maxActive) maxActive = b.active_nodes;
+    }
+
+    const padX = 4;
+    const usableW = Math.max(10, w - padX * 2);
+    const bw = usableW / buckets.length;
+
+    // Histogram bars (events per bucket)
+    for (let i = 0; i < buckets.length; i++) {
+      const b = buckets[i];
+      const bh = Math.max(2, ((b.events || 0) / maxEvents) * (h - 8));
+      const x = padX + i * bw + 1;
+      const y = h - 3 - bh;
+      const beforePlayhead = state.asOfMs === null || b.start_ms <= state.asOfMs;
+      g.fillStyle = colAccent;
+      g.globalAlpha = beforePlayhead ? 0.34 : 0.12;
+      g.fillRect(x, y, Math.max(1.5, bw - 2), bh);
+    }
+    g.globalAlpha = 1.0;
+
+    // Active-nodes sparkline curve
+    if (buckets.length > 1) {
+      g.beginPath();
+      for (let i = 0; i < buckets.length; i++) {
+        const x = padX + (i + 0.5) * bw;
+        const y = h - 4 - ((buckets[i].active_nodes || 0) / maxActive) * (h - 10);
+        if (i === 0) g.moveTo(x, y);
+        else g.lineTo(x, y);
+      }
+      g.strokeStyle = "#268E5B";
+      g.lineWidth = 1.35;
+      g.globalAlpha = 0.85;
+      g.stroke();
+      g.globalAlpha = 1.0;
+    }
+
+    // Playhead cursor hairline
+    const span = Math.max(1, tl.max_ms - tl.min_ms);
+    const curMs = state.asOfMs !== null ? state.asOfMs : tl.max_ms;
+    const ratio = Math.max(0, Math.min(1, (curMs - tl.min_ms) / span));
+    const px = padX + ratio * usableW;
+
+    g.strokeStyle = state.asOfMs !== null ? colAccent : colMuted;
+    g.lineWidth = 1.8;
+    g.beginPath();
+    g.moveTo(px, 0);
+    g.lineTo(px, h);
+    g.stroke();
+
+    g.fillStyle = state.asOfMs !== null ? colAccent : colMuted;
+    g.beginPath();
+    g.arc(px, 5, 3.2, 0, Math.PI * 2);
+    g.fill();
+  }
+
+  function stopTimelinePlayback() {
+    state.ttPlaying = false;
+    state.ttLastFrameTs = 0;
+    const btn = $("btnTimelinePlay");
+    if (btn) btn.textContent = "Play";
+  }
+
+  function stepTimelinePlayback(now) {
+    if (!state.ttPlaying) return;
+    const tl = state.timeline;
+    if (!tl || !tl.has_temporal_data) {
+      stopTimelinePlayback();
+      return;
+    }
+    if (state.ttLastFrameTs === 0) {
+      state.ttLastFrameTs = now;
+      return;
+    }
+    const dtSec = Math.min(0.1, Math.max(0, (now - state.ttLastFrameTs) / 1000));
+    state.ttLastFrameTs = now;
+
+    const minMs = tl.min_ms;
+    const maxMs = tl.max_ms;
+    if (maxMs <= minMs) {
+      setAsOfTimestamp(minMs, false);
+      stopTimelinePlayback();
+      return;
+    }
+    const sweepDurationSec = 7.5 / state.ttSpeed;
+    const deltaMs = ((maxMs - minMs) / sweepDurationSec) * dtSec;
+    const base = state.asOfMs !== null ? state.asOfMs : minMs;
+    const nextMs = base + deltaMs;
+    if (nextMs >= maxMs) {
+      setAsOfTimestamp(maxMs, true);
+      stopTimelinePlayback();
+    } else {
+      setAsOfTimestamp(nextMs, false);
+    }
+  }
+
+  $("btnToggleTimeTravel").addEventListener("click", async () => {
+    state.timeTravelOpen = !state.timeTravelOpen;
+    $("timeTravelDock").classList.toggle("hidden", !state.timeTravelOpen);
+    if (state.timeTravelOpen) {
+      await refreshTimeline();
+      setTimeout(renderTimelineSparkline, 15);
+    } else {
+      stopTimelinePlayback();
+    }
+  });
+
+  $("btnCloseTimeTravel").addEventListener("click", () => {
+    state.timeTravelOpen = false;
+    stopTimelinePlayback();
+    $("timeTravelDock").classList.add("hidden");
+  });
+
+  $("chkGhostSuperseded").addEventListener("change", (ev) => {
+    state.ghostSupersededEdges = ev.target.checked;
+  });
+
+  $("timelineSlider").addEventListener("input", (ev) => {
+    stopTimelinePlayback();
+    const tl = state.timeline;
+    if (!tl || !tl.has_temporal_data) return;
+    const frac = Number(ev.target.value) / 1000;
+    const ms = tl.min_ms + frac * (tl.max_ms - tl.min_ms);
+    setAsOfTimestamp(ms, true);
+  });
+
+  let scrubbingSpark = false;
+  function scrubFromSparkEvent(ev) {
+    const tl = state.timeline;
+    if (!tl || !tl.has_temporal_data) return;
+    const rect = $("ttSparkWrap").getBoundingClientRect();
+    const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left - 4) / Math.max(10, rect.width - 8)));
+    stopTimelinePlayback();
+    setAsOfTimestamp(tl.min_ms + frac * (tl.max_ms - tl.min_ms), true);
+  }
+  $("ttSparkWrap").addEventListener("mousedown", (ev) => {
+    scrubbingSpark = true;
+    scrubFromSparkEvent(ev);
+  });
+  window.addEventListener("mousemove", (ev) => {
+    if (scrubbingSpark) scrubFromSparkEvent(ev);
+  });
+  window.addEventListener("mouseup", () => { scrubbingSpark = false; });
+
+  $("btnTimelinePrev").addEventListener("click", () => {
+    stopTimelinePlayback();
+    const pts = (state.timeline && state.timeline.distinct_points) || [];
+    if (pts.length === 0) return;
+    if (state.asOfMs === null) {
+      setAsOfTimestamp(pts[pts.length - 1], true);
+      return;
+    }
+    for (let i = pts.length - 1; i >= 0; i--) {
+      if (pts[i] < state.asOfMs) {
+        setAsOfTimestamp(pts[i], true);
+        return;
+      }
+    }
+    setAsOfTimestamp(pts[0], true);
+  });
+
+  $("btnTimelineNext").addEventListener("click", () => {
+    stopTimelinePlayback();
+    const pts = (state.timeline && state.timeline.distinct_points) || [];
+    if (pts.length === 0) return;
+    if (state.asOfMs === null) {
+      setAsOfTimestamp(pts[0], true);
+      return;
+    }
+    for (let i = 0; i < pts.length; i++) {
+      if (pts[i] > state.asOfMs) {
+        setAsOfTimestamp(pts[i], true);
+        return;
+      }
+    }
+    setAsOfTimestamp(pts[pts.length - 1], true);
+  });
+
+  $("btnTimelinePlay").addEventListener("click", () => {
+    const tl = state.timeline;
+    if (!tl || !tl.has_temporal_data) {
+      toast("No temporal properties (valid_from / valid_to / created_at) found in graph");
+      return;
+    }
+    if (state.ttPlaying) {
+      stopTimelinePlayback();
+      return;
+    }
+    if (state.asOfMs === null || state.asOfMs >= tl.max_ms) {
+      setAsOfTimestamp(tl.min_ms, false);
+    }
+    state.ttPlaying = true;
+    state.ttLastFrameTs = 0;
+    $("btnTimelinePlay").textContent = "Pause";
+  });
+
+  $("btnTimelineSpeed").addEventListener("click", () => {
+    state.ttSpeed = state.ttSpeed === 1 ? 2 : 1;
+    $("btnTimelineSpeed").textContent = `${state.ttSpeed}x`;
+  });
+
+  $("btnTimelineLive").addEventListener("click", () => {
+    setAsOfTimestamp(null, false);
+  });
+
+  $("btnCopyAsOfCypher").addEventListener("click", async () => {
+    const ts = state.asOfMs !== null
+      ? state.asOfMs
+      : ((state.timeline && state.timeline.max_ms) ?? Date.now());
+    const lit = formatAsOfCypherLiteral(ts);
+    const lblClause = state.activeLabelFilter ? `:${state.activeLabelFilter}` : "";
+    const cypher = `MATCH (n${lblClause})-[r]->(m) AS OF ${lit} RETURN n, r, m LIMIT 80`;
+    try {
+      await navigator.clipboard.writeText(cypher);
+    } catch (_) {}
+    $("cypherInput").value = cypher;
+    toast(`Copied & loaded AS OF ${lit} Cypher query`);
+  });
 
   async function expandNodeNeighborhood(nodeId) {
     try {
@@ -3805,7 +5416,7 @@
       const added = state.nodes.size - beforeCount;
       toast(`Expanded #${nodeId}: +${added} neighbor nodes`);
     } catch (err) {
-      toast(err.message, true);
+      if (!err.isLocked) toast(err.message, true);
     }
   }
 
@@ -3837,7 +5448,7 @@
       $("overlayBannerText").textContent = `Shortest Path #${src} → #${nodeId} · ${res.hops} hops (${res.duration_us} µs)`;
       $("overlayBanner").classList.remove("hidden");
     } catch (err) {
-      toast(err.message, true);
+      if (!err.isLocked) toast(err.message, true);
     }
   }
 
@@ -4142,7 +5753,7 @@
       await inspectNode(body.id);
       await refreshInfoAndEngine();
     } catch (err) {
-      toast(err.message, true);
+      if (!err.isLocked) toast(err.message, true);
     }
   }
 
@@ -4241,6 +5852,7 @@
       $("queryTimingBadge").textContent = `${Number(res.duration_us || 0).toLocaleString()} µs · ${res.row_count} rows`;
 
       if (mode === "explain" || mode === "profile" || /^(EXPLAIN|PROFILE)\b/i.test(cypher)) {
+        state.lastProfileResult = buildWaterfallFromQueryResult(res, cypher);
         setActiveResultView("plan");
       } else if (state.activeResultView === "plan") {
         setActiveResultView("table");
@@ -4251,12 +5863,17 @@
       if (res.graph && ((res.graph.nodes && res.graph.nodes.length > 0) || res.mutated)) {
         if (res.graph.nodes.length > 0) {
           setGraphData(res.graph.nodes, res.graph.edges || [], false);
+          if (state.analyticsLens !== "default") runAnalyticsLens(state.analyticsLens);
         } else if (res.mutated) {
           await loadSubgraph({});
         }
       }
-      if (res.mutated) await refreshInfoAndEngine();
+      if (res.mutated) {
+        await refreshInfoAndEngine();
+        await refreshTimeline();
+      }
     } catch (err) {
+      if (err.isLocked) return;
       const p = err.payload || {};
       const loc = p.line ? ` (line ${p.line}, col ${p.column || 1})` : "";
       $("queryTimingBadge").textContent = "Error";
@@ -4268,9 +5885,128 @@
     }
   }
 
+  async function executeProfile(explainOnly = false) {
+    const rawCypher = $("cypherInput").value.trim();
+    if (!rawCypher) return;
+    let params = {};
+    const rawParams = $("cypherParams").value.trim();
+    if (rawParams && rawParams !== "{}") {
+      try {
+        params = JSON.parse(rawParams);
+      } catch (e) {
+        toast("Invalid JSON in $params: " + e.message, true);
+        return;
+      }
+    }
+
+    const clean = rawCypher.replace(/^\s*(EXPLAIN|PROFILE)\s+/i, "");
+    const query = explainOnly ? `EXPLAIN ${clean}` : clean;
+    $("queryTimingBadge").textContent = explainOnly ? "Explaining..." : "Profiling...";
+    try {
+      const prof = await api("/api/profile", {
+        method: "POST",
+        body: { query, params },
+      });
+      state.lastProfileResult = prof;
+      state.wfExpandedIdx = null;
+      const opsCount = (prof.operators || []).length;
+      $("queryTimingBadge").textContent = explainOnly
+        ? `Explain · ${opsCount} operators`
+        : `Profile · ${Number(prof.total_elapsed_us || 0).toLocaleString()} µs · ${opsCount} ops`;
+      setActiveResultView("plan");
+      if (prof.mutated) {
+        await refreshInfoAndEngine();
+        await refreshTimeline();
+      }
+    } catch (err) {
+      if (err.isLocked) return;
+      const p = err.payload || {};
+      const loc = p.line ? ` (line ${p.line}, col ${p.column || 1})` : "";
+      $("queryTimingBadge").textContent = "Error";
+      $("resultsBody").innerHTML = `
+        <div class="error-banner mono">
+          <strong>${escapeHtml(p.stage || "Profile Error")}${escapeHtml(loc)}:</strong> ${escapeHtml(err.message)}
+        </div>
+      `;
+    }
+  }
+
+  function buildWaterfallFromQueryResult(res, cypher) {
+    const trows = res.table_rows || [];
+    const cols = res.columns || [];
+    const isProfile = cols.includes("elapsed_us") || /^\s*PROFILE\b/i.test(cypher);
+    const depthLast = new Map();
+    const ops = trows.map((r, idx) => {
+      const raw = String(r[0] ?? "Operator");
+      const details = String(r[1] ?? "");
+      const rowsVal = r.length > 2 ? Number(r[2] || 0) : 0;
+      const elapsed = r.length > 3 ? Number(r[3] || 0) : 0;
+      const lead = (raw.match(/^ */) || [""])[0].length;
+      const depth = Math.floor(lead / 2);
+      let cleanOp = raw.slice(lead);
+      let branch = null;
+      for (const pfx of ["outer: ", "inner: ", "body: ", "subquery: ", "branch: "]) {
+        if (cleanOp.startsWith(pfx)) {
+          branch = pfx.slice(0, -2);
+          cleanOp = cleanOp.slice(pfx.length);
+          break;
+        }
+      }
+      const parentIdx = depth > 0 && depthLast.has(depth - 1) ? depthLast.get(depth - 1) : null;
+      depthLast.set(depth, idx);
+
+      const badges = [];
+      if (/SQ8|sq8_eval=/i.test(details)) badges.push("VSQ8 -> f32");
+      if (/HNSW label pushdown/i.test(details)) badges.push("HNSW Pushdown");
+      else if (/VectorSearch/i.test(cleanOp)) badges.push("HNSW");
+      if (/Fts/i.test(cleanOp)) badges.push("BM25");
+      if (/Index/i.test(cleanOp) && !/Fts/i.test(cleanOp)) badges.push("B+Tree Index");
+      if (/TemporalAsOf/i.test(cleanOp) || /AS OF/i.test(details)) badges.push("AS OF");
+
+      return {
+        index: idx,
+        parent_index: parentIdx,
+        depth,
+        branch,
+        operator: cleanOp,
+        operator_raw: raw,
+        details,
+        rows: rowsVal,
+        elapsed_us: elapsed,
+        children_us: 0,
+        self_elapsed_us: elapsed,
+        pct_of_total: 0,
+        self_pct_of_total: 0,
+        badges,
+      };
+    });
+
+    let maxUs = 0;
+    for (const o of ops) {
+      if (o.elapsed_us > maxUs) maxUs = o.elapsed_us;
+      if (o.parent_index !== null && ops[o.parent_index]) {
+        ops[o.parent_index].children_us += o.elapsed_us;
+      }
+    }
+    const totalUs = maxUs > 0 ? maxUs : Number(res.duration_us || 0);
+    const denom = Math.max(1, totalUs);
+    for (const o of ops) {
+      o.self_elapsed_us = Math.max(0, o.elapsed_us - o.children_us);
+      o.pct_of_total = totalUs > 0 ? Math.min(100, (o.elapsed_us / denom) * 100) : (o.index === 0 && isProfile ? 100 : 0);
+      o.self_pct_of_total = totalUs > 0 ? Math.min(100, (o.self_elapsed_us / denom) * 100) : 0;
+    }
+    return {
+      mode: isProfile ? "profile" : "explain",
+      total_elapsed_us: totalUs,
+      wall_elapsed_us: Number(res.duration_us || totalUs),
+      operator_count: ops.length,
+      operators: ops,
+    };
+  }
+
   $("btnRunQuery").addEventListener("click", () => executeCypher("run"));
-  $("btnExplain").addEventListener("click", () => executeCypher("explain"));
-  $("btnProfile").addEventListener("click", () => executeCypher("profile"));
+  $("btnExplain").addEventListener("click", () => executeProfile(true));
+  $("btnProfile").addEventListener("click", () => executeProfile(false));
   $("cypherInput").addEventListener("keydown", (ev) => {
     if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
       ev.preventDefault();
@@ -4316,32 +6052,146 @@
     return `<span class="mono">${escapeHtml(String(val))}</span>`;
   }
 
-  function renderQueryResult() {
-    const body = $("resultsBody");
-    const res = state.lastQueryResult;
-    if (!res) return;
-
-    if (state.activeResultView === "json") {
-      body.innerHTML = `<pre class="prompt-preview mono">${escapeHtml(JSON.stringify(res, null, 2))}</pre>`;
+  function renderProfileWaterfall(body) {
+    const prof = state.lastProfileResult;
+    if (!prof || !prof.operators || prof.operators.length === 0) {
+      body.innerHTML = `<div style="padding:16px 18px;color:var(--ink-muted)">
+        Click <strong>Profile</strong> or <strong>Explain</strong> in the Cypher bar above to inspect the physical operator waterfall, microsecond timings, row cardinalities, and <span class="mono">VSQ8 → f32</span> / <span class="mono">BM25</span> index pushdowns.
+      </div>`;
       return;
     }
 
-    if (state.activeResultView === "plan") {
-      const cols = res.columns || [];
-      const trows = res.table_rows || [];
-      if (trows.length === 0) {
-        body.innerHTML = `<div style="padding:16px;color:var(--ink-muted)">Click <strong>Explain</strong> or <strong>Profile</strong> to inspect the physical operator pipeline.</div>`;
-        return;
+    const isExplain = prof.mode === "explain";
+    const ops = prof.operators;
+    const totalUs = Number(prof.total_elapsed_us || 0);
+    const useSelf = !isExplain && state.wfTimeMode === "self";
+    let peakRows = 0;
+    let pushdownCount = 0;
+    for (const o of ops) {
+      if ((o.rows || 0) > peakRows) peakRows = o.rows;
+      pushdownCount += (o.badges || []).length;
+    }
+
+    const renderPushdownPill = (b) => {
+      let cls = "";
+      let label = b;
+      if (/VSQ8/i.test(b)) { cls = "sq8"; label = "VSQ8 → f32"; }
+      else if (/HNSW/i.test(b)) { cls = "hnsw"; }
+      else if (/BM25/i.test(b)) { cls = "bm25"; }
+      else if (/AS OF/i.test(b)) { cls = "asof"; }
+      else if (/Index|Cutoff/i.test(b)) { cls = "hnsw"; }
+      return `<span class="wf-pushdown-pill ${cls} mono">${escapeHtml(label)}</span>`;
+    };
+
+    const rowsHtml = ops.map((o, idx) => {
+      const depth = Number(o.depth || 0);
+      let treePrefix = "";
+      if (depth > 0) {
+        treePrefix = "  ".repeat(Math.max(0, depth - 1)) + "└─ ";
       }
-      const stepsHtml = trows.map((r, i) => {
-        const text = r.map((c, ci) => `${cols[ci] ? cols[ci] + ": " : ""}${typeof c === "object" ? JSON.stringify(c) : c}`).join("  ·  ");
-        const isScanOrSearch = /Vector|Fts|Index|Filter|Expand/i.test(text);
-        return `<div class="plan-step ${isScanOrSearch ? "accent" : ""} mono">
-          <span>${escapeHtml(text)}</span>
-          <span style="color:var(--ink-muted);font-size:10.5px">step ${i + 1}</span>
-        </div>`;
-      }).join("");
-      body.innerHTML = `<div class="plan-pipeline">${stepsHtml}</div>`;
+      const us = useSelf ? Number(o.self_elapsed_us || 0) : Number(o.elapsed_us || 0);
+      const pct = useSelf ? Number(o.self_pct_of_total || 0) : Number(o.pct_of_total || 0);
+      const barWidth = isExplain ? 0 : (pct > 0 ? Math.max(2.5, Math.min(100, pct)) : 0);
+      const barColor = pct >= 75 ? "#C85A32" : (pct >= 40 ? "#C97D22" : "var(--accent)");
+      const badgesHtml = (o.badges || []).map(renderPushdownPill).join("");
+      const branchHtml = o.branch
+        ? `<span class="kbd-hint mono" style="font-size:9.5px">${escapeHtml(o.branch)}</span>`
+        : "";
+      const sq8Match = (o.details || "").match(/\[sq8_eval=(\d+),\s*f32_rescored=(\d+)\]/);
+      const sq8StatsPill = sq8Match
+        ? `<span class="wf-pushdown-pill sq8 mono" title="Two-tier quantized SQ8 scan candidates vs exact f32 rescored vectors">SQ8:${sq8Match[1]} → f32:${sq8Match[2]}</span>`
+        : "";
+      const cleanDetails = (o.details || "").replace(/\s*\[sq8_eval=\d+,\s*f32_rescored=\d+\]/, "");
+      const expanded = state.wfExpandedIdx === idx;
+
+      return `
+        <div class="wf-row ${expanded ? "selected" : ""}" data-wf-idx="${idx}">
+          <div class="wf-op-cell">
+            <span class="wf-tree-guide mono">${escapeHtml(treePrefix)}</span>
+            ${branchHtml}
+            <span class="wf-op-name mono">${escapeHtml(o.operator)}</span>
+            ${badgesHtml}
+            ${sq8StatsPill}
+            ${cleanDetails ? `<span class="wf-op-details mono" title="${escapeHtml(cleanDetails)}">${escapeHtml(cleanDetails)}</span>` : ""}
+          </div>
+          <span class="wf-rows-badge mono">${isExplain ? "plan" : `${Number(o.rows || 0).toLocaleString()} rows`}</span>
+          <div class="wf-bar-cell">
+            <div class="wf-bar-track">
+              <div class="wf-bar-fill" style="width:${barWidth.toFixed(1)}%;background:${barColor}"></div>
+            </div>
+            <span class="wf-bar-label mono">${isExplain ? `depth ${depth}` : `${formatMicros(us)} · ${pct.toFixed(0)}%`}</span>
+          </div>
+        </div>
+        <div class="wf-detail-drawer mono ${expanded ? "" : "hidden"}">
+          <span><strong>Operator:</strong> ${escapeHtml(o.operator)} (depth ${depth})</span>
+          ${isExplain ? "" : `<span><strong>Inclusive:</strong> ${formatMicros(o.elapsed_us)} (${Number(o.pct_of_total || 0).toFixed(1)}%)</span>`}
+          ${isExplain ? "" : `<span><strong>Self:</strong> ${formatMicros(o.self_elapsed_us)} (${Number(o.self_pct_of_total || 0).toFixed(1)}%)</span>`}
+          ${isExplain ? "" : `<span><strong>Output Rows:</strong> ${Number(o.rows || 0).toLocaleString()}</span>`}
+          ${o.details ? `<span><strong>Details:</strong> ${escapeHtml(o.details)}</span>` : ""}
+        </div>
+      `;
+    }).join("");
+
+    body.innerHTML = `
+      <div class="wf-container">
+        <div class="wf-summary-bar">
+          <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap" class="mono">
+            <span><strong>${isExplain ? "EXPLAIN PLAN" : "EXECUTION WATERFALL"}</strong></span>
+            ${isExplain ? "" : `<span>Total: <strong style="color:var(--accent)">${formatMicros(totalUs)}</strong></span>`}
+            <span>${ops.length} operators</span>
+            ${isExplain ? "" : `<span>Peak: ${peakRows.toLocaleString()} rows</span>`}
+            ${pushdownCount > 0 ? `<span style="color:var(--ok)">${pushdownCount} index pushdown${pushdownCount === 1 ? "" : "s"}</span>` : ""}
+          </div>
+          ${isExplain ? "" : `
+            <div class="seg-group" id="wfModeSeg">
+              <button type="button" class="seg-btn ${state.wfTimeMode === "inclusive" ? "active" : ""}" data-wfmode="inclusive">Inclusive µs</button>
+              <button type="button" class="seg-btn ${state.wfTimeMode === "self" ? "active" : ""}" data-wfmode="self">Self Hotspot µs</button>
+            </div>
+          `}
+        </div>
+        <div>${rowsHtml}</div>
+      </div>
+    `;
+
+    body.querySelectorAll("#wfModeSeg .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.wfTimeMode = btn.dataset.wfmode;
+        renderProfileWaterfall(body);
+      });
+    });
+
+    body.querySelectorAll("[data-wf-idx]").forEach((rowEl) => {
+      rowEl.addEventListener("click", () => {
+        const idx = Number(rowEl.dataset.wfIdx);
+        state.wfExpandedIdx = state.wfExpandedIdx === idx ? null : idx;
+        renderProfileWaterfall(body);
+      });
+    });
+  }
+
+  function renderQueryResult() {
+    const body = $("resultsBody");
+    if (state.activeResultView === "plan") {
+      if (!state.lastProfileResult && state.lastQueryResult) {
+        const cols = state.lastQueryResult.columns || [];
+        if (cols[0] === "operator") {
+          state.lastProfileResult = buildWaterfallFromQueryResult(state.lastQueryResult, $("cypherInput").value);
+        }
+      }
+      renderProfileWaterfall(body);
+      return;
+    }
+
+    const res = state.lastQueryResult;
+    if (!res) {
+      if (state.activeResultView === "json" && state.lastProfileResult) {
+        body.innerHTML = `<pre class="prompt-preview mono">${escapeHtml(JSON.stringify(state.lastProfileResult, null, 2))}</pre>`;
+      }
+      return;
+    }
+
+    if (state.activeResultView === "json") {
+      body.innerHTML = `<pre class="prompt-preview mono">${escapeHtml(JSON.stringify(res, null, 2))}</pre>`;
       return;
     }
 
@@ -4423,7 +6273,7 @@
       state.lastContextResult = res;
       renderContextLabResult(res, maxTokens);
     } catch (err) {
-      toast(err.message, true);
+      if (!err.isLocked) toast(err.message, true);
     }
   });
 
@@ -4637,7 +6487,7 @@
       toast(`Declared ${kind} index on :${label}(${property})`);
       await refreshSchemaView();
     } catch (err) {
-      toast(err.message, true);
+      if (!err.isLocked) toast(err.message, true);
     }
   });
 
@@ -4683,7 +6533,7 @@
         });
       });
     } catch (err) {
-      toast(err.message, true);
+      if (!err.isLocked) toast(err.message, true);
     }
   });
 
@@ -5133,7 +6983,7 @@
       await refreshMetricsView();
       toast("Reset engine metrics counters & histograms");
     } catch (err) {
-      toast(err.message, true);
+      if (!err.isLocked) toast(err.message, true);
     }
   });
 
@@ -5147,7 +6997,7 @@
       await refreshMetricsView();
       toast(`Slow-query recorder threshold set to ${threshold_us.toLocaleString()} µs`);
     } catch (err) {
-      toast(err.message, true);
+      if (!err.isLocked) toast(err.message, true);
     }
   });
 
@@ -5157,7 +7007,7 @@
       await refreshMetricsView();
       toast("Cleared slow-query flight recorder");
     } catch (err) {
-      toast(err.message, true);
+      if (!err.isLocked) toast(err.message, true);
     }
   });
 
@@ -5238,7 +7088,7 @@
       inspectNode(res.node.id);
       toast(`Created node #${res.node.id}`);
     } catch (err) {
-      toast(err.message, true);
+      if (!err.isLocked) toast(err.message, true);
     }
   });
 
@@ -5267,7 +7117,7 @@
       await loadSubgraph({});
       toast("Seeded sample knowledge graph");
     } catch (err) {
-      toast(err.message, true);
+      if (!err.isLocked) toast(err.message, true);
     }
   });
 
@@ -5305,6 +7155,12 @@
       { title: "Workspace 2 · Context Lab (GraphRAG & PPR)", cat: "Navigation", run: () => switchWorkspace("context") },
       { title: "Workspace 3 · Schema & Secondary Indexes", cat: "Navigation", run: () => switchWorkspace("schema") },
       { title: "Workspace 4 · Observability, Streams & Engine", cat: "Navigation", run: () => switchWorkspace("engine") },
+      { title: "Analytics Lens · Communities (Leiden)", cat: "Analytics Lens", run: () => { switchWorkspace("graph"); setAnalyticsLens("leiden"); } },
+      { title: "Analytics Lens · Influence (PageRank)", cat: "Analytics Lens", run: () => { switchWorkspace("graph"); setAnalyticsLens("pagerank"); } },
+      { title: "Analytics Lens · Connected Components (WCC)", cat: "Analytics Lens", run: () => { switchWorkspace("graph"); setAnalyticsLens("wcc"); } },
+      { title: "Analytics Lens · Reset to Default", cat: "Analytics Lens", run: () => { switchWorkspace("graph"); setAnalyticsLens("default"); } },
+      { title: "Toggle Temporal AS OF Time-Travel Scrubber", cat: "Temporal", run: () => { switchWorkspace("graph"); $("btnToggleTimeTravel").click(); } },
+      { title: "Profile Active Cypher Query (Execution Waterfall)", cat: "Profiler", run: () => { switchWorkspace("graph"); $("queryDock").classList.remove("collapsed"); executeProfile(false); } },
       { title: "Inspect Prometheus / OpenMetrics Scrape Output (/metrics)", cat: "Observability", run: async () => { switchWorkspace("engine"); $("promPreviewCard").style.display = "flex"; await refreshPrometheusPreview(); } },
       { title: "Capture Every Query in Flight Recorder (0 µs Threshold)", cat: "Observability", run: async () => { await api("/api/metrics", { method: "POST", body: { action: "set_slow_threshold_us", threshold_us: 0 } }); switchWorkspace("engine"); toast("Flight recorder capturing all queries (0 µs)"); } },
       { title: "Layout · Layered Topological Hierarchy", cat: "Graph Layout", run: () => document.querySelector('[data-layout="hierarchy"]').click() },
@@ -5414,15 +7270,43 @@
   });
 
   // ── Bootstrap ──────────────────────────────────────────────────
+  async function finishStudioBoot() {
+    await refreshInfoAndEngine();
+    await Promise.all([refreshMetricsView(), refreshTimeline()]);
+    await loadSubgraph({});
+    if (!state.bootCompleted) {
+      state.bootCompleted = true;
+      initChangefeedStream();
+      startObservabilityPolling();
+    } else if (!state.eventSource) {
+      initChangefeedStream();
+    }
+  }
+
   (async function boot() {
     resizeCanvas();
     requestAnimationFrame(renderCanvas);
     $("cypherInput").value = "MATCH (n) OPTIONAL MATCH (n)-[r]->(m) RETURN n, r, m LIMIT 60";
-    await refreshInfoAndEngine();
-    await refreshMetricsView();
-    await loadSubgraph({});
-    initChangefeedStream();
-    startObservabilityPolling();
+    try {
+      const status = await fetch("/api/status", { headers: { "Accept": "application/json" } })
+        .then((r) => r.json())
+        .catch(() => null);
+      if (status) {
+        state.encrypted = Boolean(status.encrypted || status.is_encrypted);
+        state.locked = Boolean(status.locked);
+        state.readOnly = Boolean(status.read_only);
+        state.vaultPath = status.path || state.vaultPath;
+        const baseName = (status.path || ":memory:").split("/").pop() || status.path || ":memory:";
+        $("dbPathBadge").textContent = baseName;
+        $("dbPathBadge").title = status.path || ":memory:";
+        updateVaultBadge(state.encrypted, state.locked, status.path);
+        if (state.locked) {
+          openUnlockModal(status.path);
+          return;
+        }
+      }
+    } catch (_) {}
+    await finishStudioBoot();
   })();
 })();
 </script>

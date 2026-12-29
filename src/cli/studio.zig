@@ -21,6 +21,15 @@ const NodeId = lattice.core.types.NodeId;
 const EdgeId = lattice.core.types.EdgeId;
 const ResultValue = lattice.storage.database.ResultValue;
 const context_mod = lattice.graph.context;
+const analytics_mod = lattice.graph.analytics;
+const filter_ops = lattice.query.operators.filter;
+const parser_mod = lattice.query.parser;
+const encrypted_vfs_mod = lattice.storage.encrypted_vfs;
+const PosixVfs = lattice.storage.vfs.PosixVfs;
+const Vfs = lattice.storage.vfs.Vfs;
+const RecordCache = lattice.graph.node.RecordCache;
+const SymbolId = lattice.graph.symbols.SymbolId;
+const SymbolError = lattice.graph.symbols.SymbolError;
 
 const studio_html = @embedFile("studio_ui.html");
 const max_http_body_bytes: usize = 16 * 1024 * 1024;
@@ -36,9 +45,13 @@ pub const StudioOptions = struct {
 
 pub const StudioState = struct {
     allocator: Allocator,
-    db: *Database,
+    db: ?*Database = null,
     db_path: []const u8,
     read_only: bool,
+    is_encrypted: bool = false,
+    locked: bool = false,
+    owned_encrypted_db: ?*Database = null,
+    backing_vfs: ?Vfs = null,
     embed_model: ?[]const u8 = null,
     owned_rwlock: compat.RwLock = .{},
     external_rwlock: ?*compat.RwLock = null,
@@ -46,13 +59,60 @@ pub const StudioState = struct {
     active_connections: std.atomic.Value(usize) = .init(0),
     close_after_request: bool = false,
 
-    pub fn init(allocator: Allocator, db: *Database, db_path: []const u8, read_only: bool) StudioState {
+    pub fn init(allocator: Allocator, db: ?*Database, db_path: []const u8, read_only: bool) StudioState {
+        if (db) |d| {
+            return .{
+                .allocator = allocator,
+                .db = d,
+                .db_path = db_path,
+                .read_only = read_only or d.isReadOnly(),
+                .is_encrypted = d.encryptionKey() != null,
+                .locked = false,
+            };
+        }
+        var posix = PosixVfs.init(allocator);
         return .{
             .allocator = allocator,
-            .db = db,
+            .db = null,
             .db_path = db_path,
-            .read_only = read_only or db.isReadOnly(),
+            .read_only = read_only,
+            .is_encrypted = vfsHasEncryptedMagic(posix.vfs(), db_path),
+            .locked = true,
         };
+    }
+
+    pub fn initLocked(allocator: Allocator, db_path: []const u8, read_only: bool) StudioState {
+        var posix = PosixVfs.init(allocator);
+        const has_magic = vfsHasEncryptedMagic(posix.vfs(), db_path);
+        return .{
+            .allocator = allocator,
+            .db = null,
+            .db_path = db_path,
+            .read_only = read_only,
+            .is_encrypted = has_magic or !std.mem.eql(u8, db_path, ":memory:"),
+            .locked = true,
+        };
+    }
+
+    pub fn initLockedWithVfs(allocator: Allocator, db_path: []const u8, read_only: bool, vfs: Vfs) StudioState {
+        const has_magic = vfsHasEncryptedMagic(vfs, db_path);
+        return .{
+            .allocator = allocator,
+            .db = null,
+            .db_path = db_path,
+            .read_only = read_only,
+            .is_encrypted = has_magic or !std.mem.eql(u8, db_path, ":memory:"),
+            .locked = true,
+            .backing_vfs = vfs,
+        };
+    }
+
+    pub fn deinit(self: *StudioState) void {
+        if (self.owned_encrypted_db) |owned| {
+            owned.close();
+            self.owned_encrypted_db = null;
+            self.db = null;
+        }
     }
 
     pub inline fn lockShared(self: *StudioState) void {
@@ -72,6 +132,16 @@ pub const StudioState = struct {
     }
 };
 
+fn vfsHasEncryptedMagic(vfs: Vfs, path: []const u8) bool {
+    if (path.len == 0 or std.mem.eql(u8, path, ":memory:")) return false;
+    if (!vfs.exists(path)) return false;
+    const f = vfs.open(path, .{ .read = true }) catch return false;
+    defer f.close();
+    var hdr: [4]u8 = undefined;
+    const n = f.read(0, &hdr) catch return false;
+    return n == 4 and encrypted_vfs_mod.hasEncryptedMagic(&hdr);
+}
+
 pub const HttpResponse = struct {
     status_code: u16 = 200,
     status_text: []const u8 = "OK",
@@ -88,7 +158,7 @@ const ConnectionArgs = struct {
 pub fn serve(
     io: std.Io,
     allocator: Allocator,
-    db: *Database,
+    db: ?*Database,
     stdout: anytype,
     stderr: anytype,
     options: StudioOptions,
@@ -106,17 +176,22 @@ pub fn serve(
     defer server.deinit(io);
 
     const bound_port = server.socket.address.getPort();
-    var state = StudioState.init(allocator, db, options.db_path, options.read_only);
+    var state = if (db) |d|
+        StudioState.init(allocator, d, options.db_path, options.read_only)
+    else
+        StudioState.initLocked(allocator, options.db_path, options.read_only);
+    defer state.deinit();
     state.embed_model = options.embed_model;
 
     var url_buf: [256]u8 = undefined;
     const display_host = if (std.mem.indexOfScalar(u8, host_ip, ':') != null) "localhost" else host_ip;
     const url = try std.fmt.bufPrint(&url_buf, "http://{s}:{d}", .{ display_host, bound_port });
 
-    try stdout.print("Lattice Studio listening on {s} ({s}{s})\n", .{
+    try stdout.print("Lattice Studio listening on {s} ({s}{s}{s})\n", .{
         url,
         options.db_path,
         if (state.read_only) ", read-only" else "",
+        if (state.locked) ", locked vault" else "",
     });
     flushIfSupported(stdout);
 
@@ -251,6 +326,7 @@ pub const BackgroundStudio = struct {
         }
 
         self.state.lockExclusive();
+        self.state.deinit();
         self.state.unlockExclusive();
 
         self.server.deinit(self.io);
@@ -446,6 +522,21 @@ fn handleConnection(io: std.Io, state: *StudioState, stream: std.Io.net.Stream) 
 
         const path_only = splitPathAndQuery(target).path;
         if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path_only, "/api/events")) {
+            const is_locked = blk: {
+                state.lockShared();
+                defer state.unlockShared();
+                break :blk state.locked or state.db == null;
+            };
+            if (is_locked) {
+                const locked_resp = jsonLockedError(req_alloc, state) catch HttpResponse{
+                    .status_code = 423,
+                    .status_text = "Locked",
+                    .body = "{\"error\":\"Database vault is locked\",\"encrypted\":true,\"locked\":true}",
+                };
+                writeHttpResponse(out, locked_resp, close_conn) catch return;
+                if (close_conn) return;
+                continue;
+            }
             serveSseEvents(req_alloc, state, out, splitPathAndQuery(target).query);
             return;
         }
@@ -527,7 +618,10 @@ fn serveSseEvents(
             state.lockShared();
             defer state.unlockShared();
 
-            if (state.db.readChanges(cursor, 64, 0)) |*batch_val| {
+            const db = state.db orelse return;
+            if (state.locked) return;
+
+            if (db.readChanges(cursor, 64, 0)) |*batch_val| {
                 var batch = batch_val.*;
                 defer batch.deinit();
 
@@ -542,7 +636,7 @@ fn serveSseEvents(
                 }
             } else |err| switch (err) {
                 DatabaseError.ChangesTrimmed => {
-                    const status = state.db.changefeedStatus() catch null;
+                    const status = db.changefeedStatus() catch null;
                     if (status) |st| {
                         cursor = if (st.oldest_sequence) |oldest| oldest -| 1 else st.last_sequence;
                     }
@@ -608,10 +702,17 @@ pub fn handleHttpRequest(
                 .body = studio_html,
             };
         }
+        if (std.mem.eql(u8, path, "/api/status") or std.mem.eql(u8, path, "/api/meta")) {
+            return try handleGetStatus(allocator, state);
+        }
+        if (std.mem.eql(u8, path, "/api/models")) {
+            return try handleGetModels(allocator, state);
+        }
         if (std.mem.eql(u8, path, "/metrics")) {
             state.lockShared();
             defer state.unlockShared();
-            const prom = try state.db.formatMetricsPrometheus(allocator);
+            if (state.locked or state.db == null) return jsonLockedError(allocator, state);
+            const prom = try state.db.?.formatMetricsPrometheus(allocator);
             return .{
                 .status_code = 200,
                 .status_text = "OK",
@@ -622,20 +723,25 @@ pub fn handleHttpRequest(
         if (std.mem.eql(u8, path, "/api/metrics")) {
             state.lockShared();
             defer state.unlockShared();
-            const json = try state.db.formatMetricsJson(allocator);
+            if (state.locked or state.db == null) return jsonLockedError(allocator, state);
+            const json = try state.db.?.formatMetricsJson(allocator);
             return .{ .body = json };
         }
-        if (std.mem.eql(u8, path, "/api/info")) {
+        if (std.mem.eql(u8, path, "/api/info") or std.mem.eql(u8, path, "/api/overview")) {
             return try handleGetInfo(allocator, state);
         }
         if (std.mem.eql(u8, path, "/api/schema")) {
             state.lockShared();
             defer state.unlockShared();
-            const json = try mcp.buildSchemaJson(allocator, state.db, state.read_only);
+            if (state.locked or state.db == null) return jsonLockedError(allocator, state);
+            const json = try mcp.buildSchemaJson(allocator, state.db.?, state.read_only);
             return .{ .body = json };
         }
-        if (std.mem.eql(u8, path, "/api/subgraph")) {
+        if (std.mem.eql(u8, path, "/api/subgraph") or std.mem.eql(u8, path, "/api/graph")) {
             return try handleGetSubgraph(allocator, state, query);
+        }
+        if (std.mem.eql(u8, path, "/api/timeline")) {
+            return try handleGetTimeline(allocator, state);
         }
         if (std.mem.eql(u8, path, "/api/node")) {
             return try handleGetNodeDetail(allocator, state, query);
@@ -643,21 +749,27 @@ pub fn handleHttpRequest(
         if (std.mem.eql(u8, path, "/api/changes")) {
             return try handleGetChanges(allocator, state, query);
         }
-        if (std.mem.eql(u8, path, "/api/models")) {
-            return try handleGetModels(allocator, state);
-        }
         return jsonError(allocator, 404, "Not Found", "Unknown GET endpoint");
     }
 
     if (std.mem.eql(u8, method, "POST")) {
+        if (std.mem.eql(u8, path, "/api/unlock")) {
+            return try handlePostUnlock(allocator, state, body);
+        }
+        if (std.mem.eql(u8, path, "/api/embed")) {
+            return try handlePostEmbed(allocator, state, body);
+        }
+        if (std.mem.eql(u8, path, "/api/analytics")) {
+            return try handlePostAnalytics(allocator, state, body);
+        }
+        if (std.mem.eql(u8, path, "/api/profile")) {
+            return try handlePostProfile(allocator, state, body);
+        }
         if (std.mem.eql(u8, path, "/api/query")) {
             return try handlePostQuery(allocator, state, body);
         }
         if (std.mem.eql(u8, path, "/api/context")) {
             return try handlePostContext(allocator, state, body);
-        }
-        if (std.mem.eql(u8, path, "/api/embed")) {
-            return try handlePostEmbed(allocator, state, body);
         }
         if (std.mem.eql(u8, path, "/api/shortest-path")) {
             return try handlePostShortestPath(allocator, state, body);
@@ -695,6 +807,176 @@ fn jsonError(allocator: Allocator, code: u16, status_text: []const u8, msg: []co
         .status_code = code,
         .status_text = status_text,
         .body = try out.toOwnedSlice(),
+    };
+}
+
+fn jsonLockedError(allocator: Allocator, state: *const StudioState) !HttpResponse {
+    var out = mcp.JsonBuf.init(allocator);
+    const w = &out;
+    try w.writeAll("{\"error\":\"Database vault is locked. Provide passphrase via POST /api/unlock.\",\"encrypted\":true,\"locked\":true,\"cipher\":\"XChaCha20-Poly1305\",\"path\":");
+    try mcp.writeJsonString(w, state.db_path);
+    try w.writeByte('}');
+    return .{
+        .status_code = 423,
+        .status_text = "Locked",
+        .body = try out.toOwnedSlice(),
+    };
+}
+
+fn handleGetStatus(allocator: Allocator, state: *StudioState) !HttpResponse {
+    state.lockShared();
+    defer state.unlockShared();
+
+    const encrypted = state.is_encrypted or (if (state.db) |d| d.encryptionKey() != null else false);
+    const is_locked = state.locked or state.db == null;
+
+    var out = mcp.JsonBuf.init(allocator);
+    const w = &out;
+    try w.writeAll("{\"version\":");
+    try mcp.writeJsonString(w, lattice.VERSION);
+    try w.writeAll(",\"path\":");
+    try mcp.writeJsonString(w, state.db_path);
+    try w.print(",\"read_only\":{},\"encrypted\":{},\"is_encrypted\":{},\"locked\":{}", .{
+        state.read_only,
+        encrypted,
+        encrypted,
+        is_locked,
+    });
+    if (encrypted) {
+        try w.writeAll(",\"cipher\":\"XChaCha20-Poly1305\",\"kdf\":\"HKDF-SHA256\"");
+    } else {
+        try w.writeAll(",\"cipher\":null,\"kdf\":null");
+    }
+    if (!is_locked) {
+        if (state.db) |db| {
+            try w.print(",\"node_count\":{d},\"edge_count\":{d}", .{ db.nodeCount(), db.edgeCount() });
+        }
+    }
+    try w.writeByte('}');
+    return .{ .body = try out.toOwnedSlice() };
+}
+
+fn handlePostUnlock(allocator: Allocator, state: *StudioState, body: []const u8) !HttpResponse {
+    // Parse from a mutable copy in a dedicated buffer so all transient key bytes are securely zeroed on exit.
+    const body_copy = try allocator.dupe(u8, body);
+    defer {
+        std.crypto.secureZero(u8, body_copy);
+        allocator.free(body_copy);
+    }
+
+    var key_arena = std.heap.ArenaAllocator.init(allocator);
+    defer key_arena.deinit();
+    const ka = key_arena.allocator();
+
+    const parsed = std.json.parseFromSlice(std.json.Value, ka, body_copy, .{}) catch {
+        return jsonError(allocator, 400, "Bad Request", "Invalid JSON body");
+    };
+    if (parsed.value != .object) return jsonError(allocator, 400, "Bad Request", "Body must be a JSON object");
+    const obj = parsed.value.object;
+    const key_val = obj.get("encryption_key") orelse obj.get("passphrase") orelse
+        return jsonError(allocator, 400, "Bad Request", "Missing non-empty string: encryption_key");
+    if (key_val != .string or key_val.string.len == 0) {
+        return jsonError(allocator, 400, "Bad Request", "encryption_key must be a non-empty string");
+    }
+
+    const key_buf = try allocator.dupe(u8, key_val.string);
+    defer {
+        std.crypto.secureZero(u8, key_buf);
+        allocator.free(key_buf);
+    }
+    // Zero the parsed string slice inside key_arena if it was heap-allocated rather than borrowed from body_copy.
+    if (@intFromPtr(key_val.string.ptr) < @intFromPtr(body_copy.ptr) or
+        @intFromPtr(key_val.string.ptr) >= @intFromPtr(body_copy.ptr) + body_copy.len)
+    {
+        std.crypto.secureZero(u8, @constCast(key_val.string));
+    }
+
+    state.lockExclusive();
+    defer state.unlockExclusive();
+
+    if (!state.locked and state.db != null) {
+        const db = state.db.?;
+        const encrypted = state.is_encrypted or db.encryptionKey() != null;
+        var out = mcp.JsonBuf.init(allocator);
+        try out.print(
+            "{{\"ok\":true,\"encrypted\":{},\"locked\":false,\"read_only\":{},\"node_count\":{d},\"edge_count\":{d}}}",
+            .{ encrypted, state.read_only, db.nodeCount(), db.edgeCount() },
+        );
+        return .{ .body = try out.toOwnedSlice() };
+    }
+
+    var posix = PosixVfs.init(state.allocator);
+    const probe_vfs = state.backing_vfs orelse posix.vfs();
+
+    if (state.db_path.len == 0 or std.mem.eql(u8, state.db_path, ":memory:")) {
+        return jsonError(allocator, 400, "Bad Request", "Cannot unlock an in-memory path without an LENC vault file");
+    }
+    if (!probe_vfs.exists(state.db_path)) {
+        return jsonError(allocator, 404, "Not Found", "Encrypted vault file not found");
+    }
+    if (!vfsHasEncryptedMagic(probe_vfs, state.db_path)) {
+        return jsonError(allocator, 400, "Bad Request", "Target file does not carry an LENC encrypted vault header");
+    }
+
+    var open_opts = lattice.storage.database.OpenOptions{
+        .create = false,
+        .read_only = state.read_only,
+        .encryption_key = key_buf,
+    };
+
+    const opened_db = blk: {
+        const first_try = if (state.backing_vfs) |ext_vfs|
+            Database.openWithVfs(state.allocator, state.db_path, open_opts, ext_vfs)
+        else
+            Database.open(state.allocator, state.db_path, open_opts);
+
+        if (first_try) |db_ptr| break :blk db_ptr else |err| {
+            if (!state.read_only and err == DatabaseError.NeedsNewerWriter) {
+                open_opts.read_only = true;
+                const ro_try = if (state.backing_vfs) |ext_vfs|
+                    Database.openWithVfs(state.allocator, state.db_path, open_opts, ext_vfs)
+                else
+                    Database.open(state.allocator, state.db_path, open_opts);
+                if (ro_try) |ro_db| break :blk ro_db else |ro_err| {
+                    return mapUnlockOpenError(allocator, ro_err);
+                }
+            }
+            return mapUnlockOpenError(allocator, err);
+        }
+    };
+
+    if (state.owned_encrypted_db) |prev| {
+        prev.close();
+    }
+    state.owned_encrypted_db = opened_db;
+    state.db = opened_db;
+    state.is_encrypted = true;
+    state.locked = false;
+    state.read_only = state.read_only or opened_db.isReadOnly();
+
+    var out = mcp.JsonBuf.init(allocator);
+    const w = &out;
+    try w.print(
+        "{{\"ok\":true,\"encrypted\":true,\"locked\":false,\"cipher\":\"XChaCha20-Poly1305\",\"read_only\":{},\"node_count\":{d},\"edge_count\":{d}}}",
+        .{ state.read_only, opened_db.nodeCount(), opened_db.edgeCount() },
+    );
+    return .{ .body = try out.toOwnedSlice() };
+}
+
+fn mapUnlockOpenError(allocator: Allocator, err: DatabaseError) !HttpResponse {
+    return switch (err) {
+        DatabaseError.InvalidDatabase, DatabaseError.InvalidArgument => blk: {
+            var out = mcp.JsonBuf.init(allocator);
+            try out.writeAll("{\"error\":\"Invalid encryption key: XChaCha20-Poly1305 AEAD header authentication failed\",\"encrypted\":true,\"locked\":true}");
+            break :blk .{
+                .status_code = 401,
+                .status_text = "Unauthorized",
+                .body = try out.toOwnedSlice(),
+            };
+        },
+        DatabaseError.FileNotFound => jsonError(allocator, 404, "Not Found", "Encrypted vault file not found"),
+        DatabaseError.DatabaseLocked => jsonError(allocator, 409, "Conflict", "Vault file is currently locked by another writer process"),
+        else => jsonError(allocator, 500, "Internal Server Error", @errorName(err)),
     };
 }
 
@@ -775,7 +1057,9 @@ fn handleGetInfo(allocator: Allocator, state: *StudioState) !HttpResponse {
     state.lockShared();
     defer state.unlockShared();
 
-    const db = state.db;
+    if (state.locked or state.db == null) return jsonLockedError(allocator, state);
+    const db = state.db.?;
+    const encrypted = state.is_encrypted or db.encryptionKey() != null;
     const hdr = db.page_manager.getHeader();
     const bp_stats = db.buffer_pool.getStats();
     const qc_stats = db.queryCacheStats();
@@ -792,9 +1076,17 @@ fn handleGetInfo(allocator: Allocator, state: *StudioState) !HttpResponse {
     try w.writeAll(",\"path\":");
     try mcp.writeJsonString(w, state.db_path);
     try w.print(
-        ",\"read_only\":{},\"node_count\":{d},\"edge_count\":{d},\"page_size\":{d},\"page_count\":{d},\"file_bytes\":{d},\"format_version\":{d},\"min_reader_version\":{d},\"id_key_order\":",
+        ",\"read_only\":{},\"encrypted\":{},\"is_encrypted\":{},\"locked\":false",
+        .{ state.read_only, encrypted, encrypted },
+    );
+    if (encrypted) {
+        try w.writeAll(",\"cipher\":\"XChaCha20-Poly1305\"");
+    } else {
+        try w.writeAll(",\"cipher\":null");
+    }
+    try w.print(
+        ",\"node_count\":{d},\"edge_count\":{d},\"page_size\":{d},\"page_count\":{d},\"file_bytes\":{d},\"format_version\":{d},\"min_reader_version\":{d},\"id_key_order\":",
         .{
-            state.read_only,
             db.nodeCount(),
             db.edgeCount(),
             db.page_manager.getPageSize(),
@@ -833,13 +1125,157 @@ fn handleGetInfo(allocator: Allocator, state: *StudioState) !HttpResponse {
     return .{ .body = try out.toOwnedSlice() };
 }
 
+const TemporalStatus = enum {
+    active,
+    superseded,
+    future,
+
+    fn isActive(self: TemporalStatus) bool {
+        return self == .active;
+    }
+
+    fn isSuperseded(self: TemporalStatus) bool {
+        return self == .superseded;
+    }
+
+    fn name(self: TemporalStatus) []const u8 {
+        return switch (self) {
+            .active => "active",
+            .superseded => "superseded",
+            .future => "future",
+        };
+    }
+};
+
+fn evaluatePropertyEntriesTemporalStatus(
+    props: []const Database.PropertyEntry,
+    as_of_ms: i64,
+) TemporalStatus {
+    var vf_ms: ?i64 = null;
+    var vt_ms: ?i64 = null;
+    var ca_ms: ?i64 = null;
+    var ts_ms: ?i64 = null;
+
+    for (props) |p| {
+        if (std.mem.eql(u8, p.key, "valid_from")) {
+            vf_ms = filter_ops.propertyToTimestampMs(p.value);
+        } else if (std.mem.eql(u8, p.key, "valid_to")) {
+            vt_ms = filter_ops.propertyToTimestampMs(p.value);
+        } else if (std.mem.eql(u8, p.key, "created_at")) {
+            ca_ms = filter_ops.propertyToTimestampMs(p.value);
+        } else if (std.mem.eql(u8, p.key, "timestamp")) {
+            ts_ms = filter_ops.propertyToTimestampMs(p.value);
+        }
+    }
+
+    if (vf_ms != null or vt_ms != null) {
+        if (vf_ms) |vf| {
+            if (vf > as_of_ms) return .future;
+        }
+        if (vt_ms) |vt| {
+            if (vt <= as_of_ms) return .superseded;
+        }
+        return .active;
+    }
+
+    if (ca_ms orelse ts_ms) |start| {
+        if (start > as_of_ms) return .future;
+    }
+    return .active;
+}
+
+fn writeHydratedNodeJsonWithAsOf(
+    writer: *mcp.JsonBuf,
+    db: *Database,
+    node_id: NodeId,
+    include_vectors: bool,
+    as_of_ms: ?i64,
+) !TemporalStatus {
+    if (as_of_ms == null) {
+        try mcp.writeHydratedNodeJson(writer, db, null, node_id, include_vectors);
+        return .active;
+    }
+    const labels = try db.getNodeLabelsInTxn(null, node_id);
+    defer {
+        for (labels) |lbl| db.allocator.free(lbl);
+        db.allocator.free(labels);
+    }
+    const props = try db.getNodePropertiesInTxn(null, node_id);
+    defer db.freePropertyEntries(props);
+
+    const status = evaluatePropertyEntriesTemporalStatus(props, as_of_ms.?);
+    try writer.print("{{\"_type\":\"node\",\"id\":{d},\"labels\":[", .{node_id});
+    for (labels, 0..) |lbl, i| {
+        if (i > 0) try writer.writeByte(',');
+        try mcp.writeJsonString(writer, lbl);
+    }
+    try writer.print(
+        "],\"temporal_active\":{},\"temporal_superseded\":{},\"temporal_state\":\"{s}\",\"properties\":{{",
+        .{ status.isActive(), status.isSuperseded(), status.name() },
+    );
+    for (props, 0..) |prop, i| {
+        if (i > 0) try writer.writeByte(',');
+        try mcp.writeJsonString(writer, prop.key);
+        try writer.writeByte(':');
+        try mcp.writePropertyValueJson(writer, prop.value, include_vectors);
+    }
+    try writer.writeAll("}}");
+    return status;
+}
+
+fn writeHydratedEdgeJsonWithAsOf(
+    writer: *mcp.JsonBuf,
+    db: *Database,
+    edge_id: EdgeId,
+    include_vectors: bool,
+    as_of_ms: ?i64,
+) !TemporalStatus {
+    if (as_of_ms == null) {
+        try mcp.writeHydratedEdgeJson(writer, db, null, edge_id, include_vectors);
+        return .active;
+    }
+    var edge_opt = try db.getEdgeInTxn(null, edge_id);
+    if (edge_opt) |*edge| {
+        defer edge.deinit(db.allocator);
+        const type_name = db.symbol_table.resolve(edge.edge_type) catch try db.allocator.dupe(u8, "UNKNOWN");
+        defer db.allocator.free(type_name);
+        const props = try db.getEdgePropertiesInTxn(null, edge_id);
+        defer db.freePropertyEntries(props);
+
+        const status = evaluatePropertyEntriesTemporalStatus(props, as_of_ms.?);
+        try writer.print(
+            "{{\"_type\":\"edge\",\"id\":{d},\"source\":{d},\"target\":{d},\"type\":",
+            .{ edge_id, edge.source, edge.target },
+        );
+        try mcp.writeJsonString(writer, type_name);
+        try writer.print(
+            ",\"temporal_active\":{},\"temporal_superseded\":{},\"temporal_state\":\"{s}\",\"properties\":{{",
+            .{ status.isActive(), status.isSuperseded(), status.name() },
+        );
+        for (props, 0..) |prop, i| {
+            if (i > 0) try writer.writeByte(',');
+            try mcp.writeJsonString(writer, prop.key);
+            try writer.writeByte(':');
+            try mcp.writePropertyValueJson(writer, prop.value, include_vectors);
+        }
+        try writer.writeAll("}}");
+        return status;
+    } else {
+        try writer.print("{{\"_type\":\"edge\",\"id\":{d},\"temporal_active\":false,\"temporal_superseded\":false,\"temporal_state\":\"superseded\"}}", .{edge_id});
+        return .superseded;
+    }
+}
+
 fn handleGetSubgraph(allocator: Allocator, state: *StudioState, query: []const u8) !HttpResponse {
     state.lockShared();
     defer state.unlockShared();
 
-    const db = state.db;
+    if (state.locked or state.db == null) return jsonLockedError(allocator, state);
+    const db = state.db.?;
     const node_id_opt = parseQueryU64(allocator, query, "node_id");
     const label_opt = try parseQueryString(allocator, query, "label");
+    const as_of_ms = parseQueryTimestampMs(allocator, query, "as_of_ms");
+    const active_only = parseQueryBool(allocator, query, "active_only") orelse false;
     const hops_raw = parseQueryU64(allocator, query, "hops") orelse 1;
     const hops: usize = @intCast(@min(hops_raw, 3));
     const limit_raw = parseQueryU64(allocator, query, "limit") orelse 120;
@@ -936,30 +1372,62 @@ fn handleGetSubgraph(allocator: Allocator, state: *StudioState, query: []const u
     var out = mcp.JsonBuf.init(allocator);
     const w = &out;
     try w.writeAll("{\"nodes\":[");
-    for (node_order.items, 0..) |nid, i| {
-        if (i > 0) try w.writeByte(',');
-        try mcp.writeHydratedNodeJson(w, db, null, nid, false);
+    var kept_nodes = std.AutoHashMap(NodeId, void).init(allocator);
+    var node_written: usize = 0;
+    var active_nodes_count: usize = 0;
+
+    for (node_order.items) |nid| {
+        if (active_only and as_of_ms != null) {
+            const props = db.getNodePropertiesInTxn(null, nid) catch continue;
+            defer db.freePropertyEntries(props);
+            if (!evaluatePropertyEntriesTemporalStatus(props, as_of_ms.?).isActive()) continue;
+        }
+        if (node_written > 0) try w.writeByte(',');
+        const st = try writeHydratedNodeJsonWithAsOf(w, db, nid, false, as_of_ms);
+        if (st.isActive()) active_nodes_count += 1;
+        try kept_nodes.put(nid, {});
+        node_written += 1;
     }
     try w.writeAll("],\"edges\":[");
 
     var seen_edges = std.AutoHashMap(EdgeId, void).init(allocator);
     var edge_written: usize = 0;
+    var active_edges_count: usize = 0;
+    var superseded_edges_count: usize = 0;
+
     for (node_order.items) |nid| {
+        if (!kept_nodes.contains(nid)) continue;
         const out_edges = db.getOutgoingEdgesInTxn(null, nid, 96) catch continue;
         defer db.freeEdgeInfos(out_edges);
         for (out_edges) |e| {
-            if (!node_depths.contains(e.target)) continue;
+            if (!kept_nodes.contains(e.target)) continue;
             if (seen_edges.contains(e.id)) continue;
+            if (active_only and as_of_ms != null) {
+                const eprops = db.getEdgePropertiesInTxn(null, e.id) catch continue;
+                defer db.freePropertyEntries(eprops);
+                if (!evaluatePropertyEntriesTemporalStatus(eprops, as_of_ms.?).isActive()) continue;
+            }
             try seen_edges.put(e.id, {});
             if (edge_written > 0) try w.writeByte(',');
-            try mcp.writeHydratedEdgeJson(w, db, null, e.id, false);
+            const est = try writeHydratedEdgeJsonWithAsOf(w, db, e.id, false, as_of_ms);
+            if (est.isActive()) active_edges_count += 1;
+            if (est.isSuperseded()) superseded_edges_count += 1;
             edge_written += 1;
             if (edge_written >= 800) break;
         }
         if (edge_written >= 800) break;
     }
 
-    try w.print("],\"truncated\":{}}}", .{truncated});
+    try w.print("],\"truncated\":{},\"as_of_ms\":", .{truncated});
+    if (as_of_ms) |ts| {
+        try w.print("{d}", .{ts});
+    } else {
+        try w.writeAll("null");
+    }
+    try w.print(
+        ",\"active_nodes\":{d},\"active_edges\":{d},\"superseded_edges\":{d}}}",
+        .{ active_nodes_count, active_edges_count, superseded_edges_count },
+    );
     return .{ .body = try out.toOwnedSlice() };
 }
 
@@ -974,7 +1442,8 @@ fn handleGetNodeDetail(allocator: Allocator, state: *StudioState, query: []const
     state.lockShared();
     defer state.unlockShared();
 
-    const db = state.db;
+    if (state.locked or state.db == null) return jsonLockedError(allocator, state);
+    const db = state.db.?;
     if (!(db.nodeExists(node_id) catch false)) {
         return jsonError(allocator, 404, "Not Found", "Node not found");
     }
@@ -1097,12 +1566,14 @@ fn handleGetChanges(allocator: Allocator, state: *StudioState, query: []const u8
     state.lockShared();
     defer state.unlockShared();
 
-    const feed = try state.db.changefeedStatus();
+    if (state.locked or state.db == null) return jsonLockedError(allocator, state);
+    const db = state.db.?;
+    const feed = try db.changefeedStatus();
     var out = mcp.JsonBuf.init(allocator);
     const w = &out;
     try w.print("{{\"last_sequence\":{d},\"events\":[", .{feed.last_sequence});
 
-    if (state.db.readChanges(after, limit, 0)) |*batch_val| {
+    if (db.readChanges(after, limit, 0)) |*batch_val| {
         var batch = batch_val.*;
         defer batch.deinit();
         for (batch.records, 0..) |rec, i| {
@@ -1119,6 +1590,670 @@ fn handleGetChanges(allocator: Allocator, state: *StudioState, query: []const u8
     return .{ .body = try out.toOwnedSlice() };
 }
 
+fn cypherStatementWrites(allocator: Allocator, cypher: []const u8) bool {
+    var parser = parser_mod.Parser.init(allocator, cypher);
+    defer parser.deinit();
+    const parse_result = parser.parse();
+    const parsed = parse_result.query orelse return false;
+    return parsed.writesData();
+}
+
+fn stripExplainOrProfilePrefix(cypher: []const u8) []const u8 {
+    var cur = std.mem.trimStart(u8, cypher, " \t\r\n");
+    if (startsWithWordIgnoreCase(cur, "EXPLAIN")) {
+        cur = std.mem.trimStart(u8, cur["EXPLAIN".len..], " \t\r\n");
+    } else if (startsWithWordIgnoreCase(cur, "PROFILE")) {
+        cur = std.mem.trimStart(u8, cur["PROFILE".len..], " \t\r\n");
+    }
+    return cur;
+}
+
+fn handleGetTimeline(allocator: Allocator, state: *StudioState) !HttpResponse {
+    state.lockShared();
+    defer state.unlockShared();
+
+    if (state.locked or state.db == null) return jsonLockedError(allocator, state);
+    const db = state.db.?;
+    const start_ns = compat.nanoTimestamp();
+
+    const lookupOpt = struct {
+        fn find(d: *Database, name: []const u8) ?SymbolId {
+            return d.symbol_table.lookup(name) catch |err| switch (err) {
+                SymbolError.NotFound => null,
+                else => null,
+            };
+        }
+    }.find;
+
+    const vf_sym = lookupOpt(db, "valid_from");
+    const vt_sym = lookupOpt(db, "valid_to");
+    const ca_sym = lookupOpt(db, "created_at");
+    const ua_sym = lookupOpt(db, "updated_at");
+    const ts_sym = lookupOpt(db, "timestamp");
+
+    if (vf_sym == null and vt_sym == null and ca_sym == null and ua_sym == null and ts_sym == null) {
+        const elapsed_us: u64 = @intCast(@max(@as(i128, 0), @divTrunc(compat.nanoTimestamp() - start_ns, 1000)));
+        var out = mcp.JsonBuf.init(allocator);
+        try out.print(
+            "{{\"has_temporal_data\":false,\"min_ms\":null,\"max_ms\":null,\"distinct_points\":[],\"buckets\":[],\"active_edges\":{d},\"historical_edges\":0,\"temporal_nodes\":0,\"temporal_edges\":0,\"elapsed_us\":{d}}}",
+            .{ db.edgeCount(), elapsed_us },
+        );
+        return .{ .body = try out.toOwnedSlice() };
+    }
+
+    const NodeSpan = struct {
+        start_ms: ?i64,
+        end_ms: ?i64,
+    };
+
+    var event_points: std.ArrayList(i64) = .empty;
+    var node_spans: std.ArrayList(NodeSpan) = .empty;
+
+    const max_node_scan: usize = 25_000;
+    const max_edge_scan: usize = 25_000;
+    var temporal_nodes: usize = 0;
+    var temporal_edges: usize = 0;
+    var active_edges: usize = 0;
+    var historical_edges: usize = 0;
+
+    // 1. Bounded Node Temporal Scan
+    if (db.getAllNodeIdsInTxn(null)) |all_nids| {
+        defer db.allocator.free(all_nids);
+        const take_nodes = @min(all_nids.len, max_node_scan);
+        var node_cache = RecordCache{};
+        for (all_nids[0..take_nodes]) |nid| {
+            const readKey = struct {
+                fn get(d: *Database, id: NodeId, sym_opt: ?SymbolId, alloc: Allocator, cache: *RecordCache) ?i64 {
+                    const sym = sym_opt orelse return null;
+                    const prop_opt = (d.getNodePropertyByKeyInTxn(null, id, sym, alloc, cache) catch null) orelse return null;
+                    return filter_ops.propertyToTimestampMs(prop_opt);
+                }
+            }.get;
+
+            const vf = readKey(db, nid, vf_sym, allocator, &node_cache);
+            const vt = readKey(db, nid, vt_sym, allocator, &node_cache);
+            const ca = readKey(db, nid, ca_sym, allocator, &node_cache);
+            const ua = readKey(db, nid, ua_sym, allocator, &node_cache);
+            const ts = readKey(db, nid, ts_sym, allocator, &node_cache);
+
+            if (vf != null or vt != null or ca != null or ua != null or ts != null) {
+                temporal_nodes += 1;
+                if (vf) |v| try event_points.append(allocator, v);
+                if (vt) |v| try event_points.append(allocator, v);
+                if (ca) |v| try event_points.append(allocator, v);
+                if (ua) |v| try event_points.append(allocator, v);
+                if (ts) |v| try event_points.append(allocator, v);
+                try node_spans.append(allocator, .{
+                    .start_ms = vf orelse ca orelse ts orelse ua,
+                    .end_ms = vt,
+                });
+            }
+        }
+    } else |_| {}
+
+    // 2. Bounded Edge Temporal Scan
+    if (db.scanEdgeRefsInTxn(null, null)) |all_erefs| {
+        defer db.allocator.free(all_erefs);
+        const take_edges = @min(all_erefs.len, max_edge_scan);
+        var edge_cache = RecordCache{};
+        for (all_erefs[0..take_edges]) |eref| {
+            const readEdgeKey = struct {
+                fn get(d: *Database, eid: EdgeId, sym_opt: ?SymbolId, alloc: Allocator, cache: *RecordCache) ?i64 {
+                    const sym = sym_opt orelse return null;
+                    const prop_opt = (d.getEdgePropertyByKeyInTxn(null, eid, sym, alloc, cache) catch null) orelse return null;
+                    return filter_ops.propertyToTimestampMs(prop_opt);
+                }
+            }.get;
+
+            const vf = readEdgeKey(db, eref.id, vf_sym, allocator, &edge_cache);
+            const vt = readEdgeKey(db, eref.id, vt_sym, allocator, &edge_cache);
+            const ca = readEdgeKey(db, eref.id, ca_sym, allocator, &edge_cache);
+            const ua = readEdgeKey(db, eref.id, ua_sym, allocator, &edge_cache);
+            const ts = readEdgeKey(db, eref.id, ts_sym, allocator, &edge_cache);
+
+            if (vt != null) {
+                historical_edges += 1;
+            } else {
+                active_edges += 1;
+            }
+
+            if (vf != null or vt != null or ca != null or ua != null or ts != null) {
+                temporal_edges += 1;
+                if (vf) |v| try event_points.append(allocator, v);
+                if (vt) |v| try event_points.append(allocator, v);
+                if (ca) |v| try event_points.append(allocator, v);
+                if (ua) |v| try event_points.append(allocator, v);
+                if (ts) |v| try event_points.append(allocator, v);
+            }
+        }
+    } else |_| {}
+
+    const elapsed_us: u64 = @intCast(@max(@as(i128, 0), @divTrunc(compat.nanoTimestamp() - start_ns, 1000)));
+    if (event_points.items.len == 0) {
+        var out = mcp.JsonBuf.init(allocator);
+        try out.print(
+            "{{\"has_temporal_data\":false,\"min_ms\":null,\"max_ms\":null,\"distinct_points\":[],\"buckets\":[],\"active_edges\":{d},\"historical_edges\":{d},\"temporal_nodes\":0,\"temporal_edges\":0,\"elapsed_us\":{d}}}",
+            .{ active_edges, historical_edges, elapsed_us },
+        );
+        return .{ .body = try out.toOwnedSlice() };
+    }
+
+    std.mem.sort(i64, event_points.items, {}, std.sort.asc(i64));
+    const min_ms = event_points.items[0];
+    const max_ms = event_points.items[event_points.items.len - 1];
+
+    // Deduplicate sorted points and downsample up to 128 key timestamps
+    var unique_points: std.ArrayList(i64) = .empty;
+    for (event_points.items) |pt| {
+        if (unique_points.items.len == 0 or unique_points.items[unique_points.items.len - 1] != pt) {
+            try unique_points.append(allocator, pt);
+        }
+    }
+
+    const max_distinct: usize = 128;
+    var distinct_out: std.ArrayList(i64) = .empty;
+    if (unique_points.items.len <= max_distinct) {
+        try distinct_out.appendSlice(allocator, unique_points.items);
+    } else {
+        for (0..max_distinct) |i| {
+            const idx = (i * (unique_points.items.len - 1)) / (max_distinct - 1);
+            try distinct_out.append(allocator, unique_points.items[idx]);
+        }
+    }
+
+    // Build 24 histogram buckets across [min_ms, max_ms]
+    const span_i128: i128 = @as(i128, max_ms) - @as(i128, min_ms);
+    const num_buckets: usize = if (span_i128 <= 0) 1 else @min(@as(usize, 24), @max(@as(usize, 8), unique_points.items.len));
+
+    var out = mcp.JsonBuf.init(allocator);
+    const w = &out;
+    try w.print(
+        "{{\"has_temporal_data\":true,\"min_ms\":{d},\"max_ms\":{d},\"distinct_points\":[",
+        .{ min_ms, max_ms },
+    );
+    for (distinct_out.items, 0..) |pt, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.print("{d}", .{pt});
+    }
+    try w.writeAll("],\"buckets\":[");
+
+    for (0..num_buckets) |b_idx| {
+        const b_start: i64 = if (num_buckets == 1)
+            min_ms
+        else
+            @intCast(@as(i128, min_ms) + @divTrunc(span_i128 * @as(i128, @intCast(b_idx)), @as(i128, @intCast(num_buckets))));
+        const b_end: i64 = if (num_buckets == 1 or b_idx + 1 == num_buckets)
+            max_ms
+        else
+            @intCast(@as(i128, min_ms) + @divTrunc(span_i128 * @as(i128, @intCast(b_idx + 1)), @as(i128, @intCast(num_buckets))));
+
+        var events_in_bucket: usize = 0;
+        for (event_points.items) |pt| {
+            const in_b = if (b_idx + 1 == num_buckets)
+                (pt >= b_start and pt <= b_end)
+            else
+                (pt >= b_start and pt < b_end);
+            if (in_b) events_in_bucket += 1;
+        }
+
+        var active_nodes_in_bucket: usize = 0;
+        for (node_spans.items) |sp| {
+            const s = sp.start_ms orelse min_ms;
+            if (s > b_end) continue;
+            if (sp.end_ms) |e_ms| {
+                if (e_ms <= b_start and b_start < b_end) continue;
+                if (b_start == b_end and e_ms <= b_start) continue;
+            }
+            active_nodes_in_bucket += 1;
+        }
+
+        if (b_idx > 0) try w.writeByte(',');
+        try w.print(
+            "{{\"start_ms\":{d},\"end_ms\":{d},\"active_nodes\":{d},\"events\":{d}}}",
+            .{ b_start, b_end, active_nodes_in_bucket, events_in_bucket },
+        );
+    }
+
+    try w.print(
+        "],\"active_edges\":{d},\"historical_edges\":{d},\"temporal_nodes\":{d},\"temporal_edges\":{d},\"elapsed_us\":{d}}}",
+        .{ active_edges, historical_edges, temporal_nodes, temporal_edges, elapsed_us },
+    );
+    return .{ .body = try out.toOwnedSlice() };
+}
+
+fn handlePostAnalytics(allocator: Allocator, state: *StudioState, body: []const u8) !HttpResponse {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
+        return jsonError(allocator, 400, "Bad Request", "Invalid JSON body");
+    };
+    if (parsed.value != .object) return jsonError(allocator, 400, "Bad Request", "Body must be a JSON object");
+    const obj = parsed.value.object;
+
+    const alg_raw = optNonEmptyString(obj, "algorithm") orelse "leiden";
+    const label_opt = optNonEmptyString(obj, "label");
+    const rel_opt = optNonEmptyString(obj, "relationship_type");
+    const resolution: f64 = if (obj.get("resolution")) |v| (jsonToF64(v) orelse 1.0) else 1.0;
+    const damping: f64 = if (obj.get("damping")) |v| (jsonToF64(v) orelse 0.85) else 0.85;
+    const max_results: u32 = @intCast(@max(
+        @as(i64, 1),
+        @min(if (obj.get("max_results")) |v| (jsonToI64(v) orelse 50_000) else 50_000, 200_000),
+    ));
+
+    state.lockShared();
+    defer state.unlockShared();
+
+    if (state.locked or state.db == null) return jsonLockedError(allocator, state);
+    const db = state.db.?;
+
+    var out = mcp.JsonBuf.init(allocator);
+    const w = &out;
+
+    if (std.ascii.eqlIgnoreCase(alg_raw, "leiden") or std.ascii.eqlIgnoreCase(alg_raw, "louvain")) {
+        if (!std.math.isFinite(resolution) or resolution <= 0.0 or resolution > 20.0) {
+            return jsonError(allocator, 400, "Bad Request", "resolution must be a finite number in (0, 20]");
+        }
+        const max_iters: u32 = @intCast(@max(
+            @as(i64, 1),
+            @min(if (obj.get("max_iterations")) |v| (jsonToI64(v) orelse 20) else 20, 200),
+        ));
+        const max_levels: u32 = @intCast(@max(
+            @as(i64, 1),
+            @min(if (obj.get("max_levels")) |v| (jsonToI64(v) orelse 4) else 4, 10),
+        ));
+        const is_leiden = std.ascii.eqlIgnoreCase(alg_raw, "leiden");
+        const start_ns = compat.nanoTimestamp();
+        var res = (if (is_leiden)
+            analytics_mod.leiden(allocator, db, .{
+                .resolution = resolution,
+                .max_iterations = max_iters,
+                .max_levels = max_levels,
+                .label = label_opt,
+                .relationship_type = rel_opt,
+            })
+        else
+            analytics_mod.louvain(allocator, db, .{
+                .resolution = resolution,
+                .max_iterations = max_iters,
+                .max_levels = max_levels,
+                .label = label_opt,
+                .relationship_type = rel_opt,
+            })) catch |err| {
+            return jsonError(allocator, 400, "Bad Request", @errorName(err));
+        };
+        defer res.deinit();
+        const elapsed_us: u64 = @intCast(@max(@as(i128, 0), @divTrunc(compat.nanoTimestamp() - start_ns, 1000)));
+        const safe_modularity = if (std.math.isFinite(res.modularity)) res.modularity else 0.0;
+
+        try w.print(
+            "{{\"algorithm\":\"{s}\",\"elapsed_us\":{d},\"resolution\":{d:.4},\"modularity\":{d:.6},\"community_count\":{d},\"node_count\":{d},\"assignments\":[",
+            .{ if (is_leiden) "leiden" else "louvain", elapsed_us, resolution, safe_modularity, res.community_count, res.entries.len },
+        );
+        for (res.entries, 0..) |e, i| {
+            if (i > 0) try w.writeByte(',');
+            try w.print(
+                "{{\"node_id\":{d},\"community_id\":{d},\"community_size\":{d}}}",
+                .{ e.node_id, e.community_id, e.community_size },
+            );
+        }
+        try w.writeAll("]}");
+        return .{ .body = try out.toOwnedSlice() };
+    }
+
+    if (std.ascii.eqlIgnoreCase(alg_raw, "pagerank")) {
+        if (!std.math.isFinite(damping) or damping <= 0.0 or damping >= 1.0) {
+            return jsonError(allocator, 400, "Bad Request", "damping must be a finite number in (0, 1)");
+        }
+        const max_iters: u32 = @intCast(@max(
+            @as(i64, 1),
+            @min(if (obj.get("max_iterations")) |v| (jsonToI64(v) orelse 30) else 30, 250),
+        ));
+        const start_ns = compat.nanoTimestamp();
+        const scores = analytics_mod.pageRank(allocator, db, .{
+            .damping = damping,
+            .max_iterations = max_iters,
+            .max_results = max_results,
+            .label = label_opt,
+            .relationship_type = rel_opt,
+        }) catch |err| {
+            return jsonError(allocator, 400, "Bad Request", @errorName(err));
+        };
+        defer allocator.free(scores);
+        const elapsed_us: u64 = @intCast(@max(@as(i128, 0), @divTrunc(compat.nanoTimestamp() - start_ns, 1000)));
+
+        const max_score: f64 = if (scores.len > 0 and std.math.isFinite(scores[0].score)) scores[0].score else 0.0;
+        const min_score: f64 = if (scores.len > 0 and std.math.isFinite(scores[scores.len - 1].score)) scores[scores.len - 1].score else 0.0;
+
+        try w.print(
+            "{{\"algorithm\":\"pagerank\",\"elapsed_us\":{d},\"damping\":{d:.4},\"node_count\":{d},\"max_score\":{d:.8},\"min_score\":{d:.8},\"scores\":[",
+            .{ elapsed_us, damping, scores.len, max_score, min_score },
+        );
+        for (scores, 0..) |s, i| {
+            if (i > 0) try w.writeByte(',');
+            const safe_s = if (std.math.isFinite(s.score)) s.score else 0.0;
+            try w.print(
+                "{{\"node_id\":{d},\"score\":{d:.8},\"rank\":{d}}}",
+                .{ s.node_id, safe_s, s.rank },
+            );
+        }
+        try w.writeAll("]}");
+        return .{ .body = try out.toOwnedSlice() };
+    }
+
+    if (std.ascii.eqlIgnoreCase(alg_raw, "wcc") or std.ascii.eqlIgnoreCase(alg_raw, "weakly_connected_components")) {
+        const start_ns = compat.nanoTimestamp();
+        const comps = analytics_mod.wcc(allocator, db, .{
+            .label = label_opt,
+            .relationship_type = rel_opt,
+        }) catch |err| {
+            return jsonError(allocator, 400, "Bad Request", @errorName(err));
+        };
+        defer allocator.free(comps);
+        const elapsed_us: u64 = @intCast(@max(@as(i128, 0), @divTrunc(compat.nanoTimestamp() - start_ns, 1000)));
+
+        var comp_count: u64 = 0;
+        for (comps) |c| {
+            if (c.component_id + 1 > comp_count) comp_count = c.component_id + 1;
+        }
+
+        try w.print(
+            "{{\"algorithm\":\"wcc\",\"elapsed_us\":{d},\"component_count\":{d},\"community_count\":{d},\"node_count\":{d},\"components\":[",
+            .{ elapsed_us, comp_count, comp_count, comps.len },
+        );
+        for (comps, 0..) |c, i| {
+            if (i > 0) try w.writeByte(',');
+            try w.print(
+                "{{\"node_id\":{d},\"component_id\":{d},\"component_size\":{d}}}",
+                .{ c.node_id, c.component_id, c.component_size },
+            );
+        }
+        try w.writeAll("],\"assignments\":[");
+        for (comps, 0..) |c, i| {
+            if (i > 0) try w.writeByte(',');
+            try w.print(
+                "{{\"node_id\":{d},\"community_id\":{d},\"community_size\":{d}}}",
+                .{ c.node_id, c.component_id, c.component_size },
+            );
+        }
+        try w.writeAll("]}");
+        return .{ .body = try out.toOwnedSlice() };
+    }
+
+    if (std.ascii.eqlIgnoreCase(alg_raw, "degree") or std.ascii.eqlIgnoreCase(alg_raw, "degree_centrality")) {
+        const dir_str = optNonEmptyString(obj, "direction") orelse "both";
+        const dir: analytics_mod.Direction = if (std.ascii.eqlIgnoreCase(dir_str, "outgoing"))
+            .outgoing
+        else if (std.ascii.eqlIgnoreCase(dir_str, "incoming"))
+            .incoming
+        else
+            .both;
+
+        const start_ns = compat.nanoTimestamp();
+        const degs = analytics_mod.degree(allocator, db, .{
+            .max_results = max_results,
+            .direction = dir,
+            .label = label_opt,
+            .relationship_type = rel_opt,
+        }) catch |err| {
+            return jsonError(allocator, 400, "Bad Request", @errorName(err));
+        };
+        defer allocator.free(degs);
+        const elapsed_us: u64 = @intCast(@max(@as(i128, 0), @divTrunc(compat.nanoTimestamp() - start_ns, 1000)));
+
+        try w.print(
+            "{{\"algorithm\":\"degree\",\"elapsed_us\":{d},\"direction\":\"{s}\",\"node_count\":{d},\"scores\":[",
+            .{ elapsed_us, @tagName(dir), degs.len },
+        );
+        for (degs, 0..) |d, i| {
+            if (i > 0) try w.writeByte(',');
+            try w.print(
+                "{{\"node_id\":{d},\"in_degree\":{d},\"out_degree\":{d},\"degree\":{d},\"rank\":{d}}}",
+                .{ d.node_id, d.in_degree, d.out_degree, d.degree, i + 1 },
+            );
+        }
+        try w.writeAll("]}");
+        return .{ .body = try out.toOwnedSlice() };
+    }
+
+    return jsonError(allocator, 400, "Bad Request", "Unsupported algorithm. Expected: leiden, louvain, pagerank, wcc, or degree");
+}
+
+fn handlePostProfile(allocator: Allocator, state: *StudioState, body: []const u8) !HttpResponse {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
+        return jsonError(allocator, 400, "Bad Request", "Invalid JSON body");
+    };
+    if (parsed.value != .object) return jsonError(allocator, 400, "Bad Request", "Body must be a JSON object");
+    const obj = parsed.value.object;
+
+    const query_val = obj.get("query") orelse obj.get("cypher") orelse
+        return jsonError(allocator, 400, "Bad Request", "Missing query string");
+    if (query_val != .string or std.mem.trim(u8, query_val.string, " \t\r\n").len == 0) {
+        return jsonError(allocator, 400, "Bad Request", "query must be a non-empty string");
+    }
+    const raw_query = query_val.string;
+    const is_explain = startsWithWordIgnoreCase(raw_query, "EXPLAIN");
+    const effective_cypher = if (!is_explain and !startsWithWordIgnoreCase(raw_query, "PROFILE"))
+        try std.fmt.allocPrint(allocator, "PROFILE {s}", .{raw_query})
+    else
+        raw_query;
+
+    const inner_cypher = stripExplainOrProfilePrefix(raw_query);
+    const will_write = !is_explain and cypherStatementWrites(allocator, inner_cypher);
+    if (state.read_only and will_write) {
+        return jsonError(allocator, 403, "Forbidden", "Mutating Cypher queries cannot be profiled in --read-only mode");
+    }
+
+    var param_map = std.StringHashMap(PropertyValue).init(allocator);
+    defer {
+        var it = param_map.iterator();
+        while (it.next()) |kv| {
+            var v = kv.value_ptr.*;
+            v.deinit(allocator);
+        }
+        param_map.deinit();
+    }
+
+    if (obj.get("params")) |p_val| {
+        if (p_val == .object) {
+            var pit = p_val.object.iterator();
+            while (pit.next()) |entry| {
+                const pv = try mcp.jsonToPropertyValue(allocator, entry.value_ptr.*);
+                try param_map.put(entry.key_ptr.*, pv);
+            }
+        }
+    }
+
+    if (will_write) state.lockExclusive() else state.lockShared();
+    defer if (will_write) state.unlockExclusive() else state.unlockShared();
+
+    if (state.locked or state.db == null) return jsonLockedError(allocator, state);
+    const db = state.db.?;
+
+    const start_ns = compat.nanoTimestamp();
+    var detailed = (if (param_map.count() > 0)
+        db.queryWithParamsDetailed(effective_cypher, &param_map)
+    else
+        db.queryDetailed(effective_cypher)) catch |err| {
+        return jsonError(allocator, 400, "Bad Request", @errorName(err));
+    };
+    defer detailed.deinit();
+    const wall_elapsed_us: u64 = @intCast(@max(@as(i128, 0), @divTrunc(compat.nanoTimestamp() - start_ns, 1000)));
+
+    switch (detailed) {
+        .failure => |failure| {
+            var err_out = mcp.JsonBuf.init(allocator);
+            const ew = &err_out;
+            try ew.writeAll("{\"error\":");
+            try mcp.writeJsonString(ew, failure.message);
+            try ew.print(",\"stage\":\"{s}\"", .{@tagName(failure.stage)});
+            if (failure.code) |code| {
+                if (code.len > 0) {
+                    try ew.writeAll(",\"code\":");
+                    try mcp.writeJsonString(ew, code);
+                }
+            }
+            if (failure.location) |loc| {
+                try ew.print(",\"line\":{d},\"column\":{d}", .{ loc.line, loc.column });
+            }
+            try ew.writeByte('}');
+            return .{
+                .status_code = 400,
+                .status_text = "Bad Request",
+                .body = try err_out.toOwnedSlice(),
+            };
+        },
+        .success => |result| {
+            const RawOpRow = struct {
+                raw_label: []const u8,
+                clean_op: []const u8,
+                branch: ?[]const u8,
+                details: []const u8,
+                depth: usize,
+                parent_idx: ?usize,
+                rows: u64,
+                elapsed_us: u64,
+                children_elapsed_us: u64 = 0,
+            };
+
+            const count = result.rows.len;
+            const op_rows = try allocator.alloc(RawOpRow, count);
+            var depth_last_idx = std.AutoHashMap(usize, usize).init(allocator);
+            var max_op_elapsed_us: u64 = 0;
+
+            for (result.rows, 0..) |row, idx| {
+                const raw_label = if (row.values.len > 0 and row.values[0] == .string_val) row.values[0].string_val else "Operator";
+                const details = if (row.values.len > 1 and row.values[1] == .string_val) row.values[1].string_val else "";
+                const rows_val: u64 = if (row.values.len > 2 and row.values[2] == .int_val and row.values[2].int_val > 0)
+                    @intCast(row.values[2].int_val)
+                else
+                    0;
+                const elapsed_val: u64 = if (row.values.len > 3 and row.values[3] == .int_val and row.values[3].int_val > 0)
+                    @intCast(row.values[3].int_val)
+                else
+                    0;
+
+                var lead_spaces: usize = 0;
+                while (lead_spaces < raw_label.len and raw_label[lead_spaces] == ' ') : (lead_spaces += 1) {}
+                const depth = lead_spaces / 2;
+                const after_indent = raw_label[lead_spaces..];
+
+                var branch: ?[]const u8 = null;
+                var clean_op = after_indent;
+                const prefixes = [_][]const u8{ "outer: ", "inner: ", "body: ", "subquery: ", "branch: " };
+                for (prefixes) |pfx| {
+                    if (std.mem.startsWith(u8, after_indent, pfx)) {
+                        branch = pfx[0 .. pfx.len - 2];
+                        clean_op = after_indent[pfx.len..];
+                        break;
+                    }
+                }
+
+                const parent_idx: ?usize = if (depth > 0) depth_last_idx.get(depth - 1) else null;
+                try depth_last_idx.put(depth, idx);
+
+                if (elapsed_val > max_op_elapsed_us) max_op_elapsed_us = elapsed_val;
+                op_rows[idx] = .{
+                    .raw_label = raw_label,
+                    .clean_op = clean_op,
+                    .branch = branch,
+                    .details = details,
+                    .depth = depth,
+                    .parent_idx = parent_idx,
+                    .rows = rows_val,
+                    .elapsed_us = elapsed_val,
+                };
+            }
+
+            for (op_rows) |r| {
+                if (r.parent_idx) |pidx| {
+                    op_rows[pidx].children_elapsed_us +|= r.elapsed_us;
+                }
+            }
+
+            const total_elapsed_us: u64 = if (max_op_elapsed_us > 0) max_op_elapsed_us else wall_elapsed_us;
+            const denom_f: f64 = if (total_elapsed_us > 0) @floatFromInt(total_elapsed_us) else 1.0;
+
+            var out = mcp.JsonBuf.init(allocator);
+            const w = &out;
+            try w.print(
+                "{{\"mode\":\"{s}\",\"total_elapsed_us\":{d},\"wall_elapsed_us\":{d},\"mutated\":{},\"operator_count\":{d},\"query\":",
+                .{ if (is_explain) "explain" else "profile", total_elapsed_us, wall_elapsed_us, will_write, count },
+            );
+            try mcp.writeJsonString(w, inner_cypher);
+            try w.writeAll(",\"operators\":[");
+
+            for (op_rows, 0..) |r, idx| {
+                if (idx > 0) try w.writeByte(',');
+                const self_us: u64 = if (r.elapsed_us > r.children_elapsed_us) r.elapsed_us - r.children_elapsed_us else 0;
+                const pct: f64 = if (total_elapsed_us > 0)
+                    @min(100.0, (@as(f64, @floatFromInt(r.elapsed_us)) / denom_f) * 100.0)
+                else if (idx == 0 and !is_explain)
+                    100.0
+                else
+                    0.0;
+                const self_pct: f64 = if (total_elapsed_us > 0)
+                    @min(100.0, (@as(f64, @floatFromInt(self_us)) / denom_f) * 100.0)
+                else
+                    0.0;
+
+                try w.print("{{\"index\":{d},\"parent_index\":", .{idx});
+                if (r.parent_idx) |pidx| {
+                    try w.print("{d}", .{pidx});
+                } else {
+                    try w.writeAll("null");
+                }
+                try w.print(",\"depth\":{d},\"branch\":", .{r.depth});
+                if (r.branch) |b| {
+                    try mcp.writeJsonString(w, b);
+                } else {
+                    try w.writeAll("null");
+                }
+                try w.writeAll(",\"operator\":");
+                try mcp.writeJsonString(w, r.clean_op);
+                try w.writeAll(",\"operator_raw\":");
+                try mcp.writeJsonString(w, r.raw_label);
+                try w.writeAll(",\"details\":");
+                try mcp.writeJsonString(w, r.details);
+                try w.print(
+                    ",\"rows\":{d},\"elapsed_us\":{d},\"self_elapsed_us\":{d},\"pct_of_total\":{d:.2},\"self_pct_of_total\":{d:.2},\"badges\":[",
+                    .{ r.rows, r.elapsed_us, self_us, pct, self_pct },
+                );
+
+                var badge_count: usize = 0;
+                const emitBadge = struct {
+                    fn add(writer: *mcp.JsonBuf, cnt: *usize, label: []const u8) !void {
+                        if (cnt.* > 0) try writer.writeByte(',');
+                        try mcp.writeJsonString(writer, label);
+                        cnt.* += 1;
+                    }
+                }.add;
+
+                if (std.mem.indexOf(u8, r.details, "SQ8") != null or std.mem.indexOf(u8, r.details, "sq8_eval=") != null) {
+                    try emitBadge(w, &badge_count, "VSQ8 -> f32");
+                }
+                if (std.mem.indexOf(u8, r.details, "HNSW label pushdown") != null) {
+                    try emitBadge(w, &badge_count, "HNSW Pushdown");
+                } else if (std.mem.indexOf(u8, r.clean_op, "VectorSearch") != null) {
+                    try emitBadge(w, &badge_count, "HNSW");
+                }
+                if (std.mem.indexOf(u8, r.clean_op, "Fts") != null) {
+                    try emitBadge(w, &badge_count, "BM25");
+                }
+                if (std.mem.indexOf(u8, r.clean_op, "Index") != null and std.mem.indexOf(u8, r.clean_op, "Fts") == null) {
+                    try emitBadge(w, &badge_count, "B+Tree Index");
+                } else if (std.mem.eql(u8, r.clean_op, "OrderedCutoff")) {
+                    try emitBadge(w, &badge_count, "Ordered Cutoff");
+                }
+                if (std.mem.indexOf(u8, r.clean_op, "TemporalAsOf") != null or std.mem.indexOf(u8, r.details, "AS OF") != null) {
+                    try emitBadge(w, &badge_count, "AS OF");
+                }
+
+                try w.writeAll("]}");
+            }
+
+            try w.writeAll("]}");
+            return .{ .body = try out.toOwnedSlice() };
+        },
+    }
+}
 fn startsWithWordIgnoreCase(text: []const u8, word: []const u8) bool {
     const trimmed = std.mem.trimStart(u8, text, " \t\r\n");
     if (trimmed.len < word.len) return false;
@@ -1191,6 +2326,10 @@ fn handlePostQuery(allocator: Allocator, state: *StudioState, body: []const u8) 
     const raw_cypher = cypher_val.string;
     const mode = if (obj.get("mode")) |m| (if (m == .string) m.string else "run") else "run";
     const include_vectors = if (obj.get("include_vectors")) |iv| (iv == .bool and iv.bool) else false;
+    const as_of_ms: ?i64 = if (obj.get("as_of_ms")) |av| switch (av) {
+        .string => |s| filter_ops.parseIso8601Ms(s) orelse (std.fmt.parseInt(i64, s, 10) catch null),
+        else => jsonToI64(av),
+    } else null;
 
     const effective_cypher = if (std.mem.eql(u8, mode, "explain") and
         !startsWithWordIgnoreCase(raw_cypher, "EXPLAIN") and
@@ -1204,7 +2343,13 @@ fn handlePostQuery(allocator: Allocator, state: *StudioState, body: []const u8) 
         raw_cypher;
 
     const is_explain_only = startsWithWordIgnoreCase(effective_cypher, "EXPLAIN");
-    const will_write = !is_explain_only and state.db.queryWrites(raw_cypher);
+    const will_write = !is_explain_only and cypherStatementWrites(allocator, stripExplainOrProfilePrefix(raw_cypher));
+
+    if (will_write) state.lockExclusive() else state.lockShared();
+    defer if (will_write) state.unlockExclusive() else state.unlockShared();
+
+    if (state.locked or state.db == null) return jsonLockedError(allocator, state);
+    const db = state.db.?;
 
     if (state.read_only and will_write) {
         return jsonError(allocator, 403, "Forbidden", "Mutating Cypher queries are disabled in --read-only mode");
@@ -1230,14 +2375,11 @@ fn handlePostQuery(allocator: Allocator, state: *StudioState, body: []const u8) 
         }
     }
 
-    if (will_write) state.lockExclusive() else state.lockShared();
-    defer if (will_write) state.unlockExclusive() else state.unlockShared();
-
     const start_ns = compat.nanoTimestamp();
     var detailed = (if (param_map.count() > 0)
-        state.db.queryWithParamsDetailed(effective_cypher, &param_map)
+        db.queryWithParamsDetailed(effective_cypher, &param_map)
     else
-        state.db.queryDetailed(effective_cypher)) catch |err| {
+        db.queryDetailed(effective_cypher)) catch |err| {
         return jsonError(allocator, 400, "Bad Request", @errorName(err));
     };
     defer detailed.deinit();
@@ -1288,8 +2430,8 @@ fn handlePostQuery(allocator: Allocator, state: *StudioState, body: []const u8) 
                     try mcp.writeJsonString(w, col);
                     try w.writeByte(':');
                     if (c_idx < row.values.len) {
-                        try mcp.writeResultValueJson(w, state.db, null, row.values[c_idx], include_vectors);
-                        try collectResultGraphEntities(allocator, state.db, row.values[c_idx], &node_set, &node_list, &edge_set, &edge_list);
+                        try mcp.writeResultValueJson(w, db, null, row.values[c_idx], include_vectors);
+                        try collectResultGraphEntities(allocator, db, row.values[c_idx], &node_set, &node_list, &edge_set, &edge_list);
                     } else {
                         try w.writeAll("null");
                     }
@@ -1303,7 +2445,7 @@ fn handlePostQuery(allocator: Allocator, state: *StudioState, body: []const u8) 
                 for (0..result.columns.len) |c_idx| {
                     if (c_idx > 0) try w.writeByte(',');
                     if (c_idx < row.values.len) {
-                        try mcp.writeResultValueJson(w, state.db, null, row.values[c_idx], include_vectors);
+                        try mcp.writeResultValueJson(w, db, null, row.values[c_idx], include_vectors);
                     } else {
                         try w.writeAll("null");
                     }
@@ -1314,8 +2456,8 @@ fn handlePostQuery(allocator: Allocator, state: *StudioState, body: []const u8) 
             // Include induced connecting edges among returned nodes for rich canvas projection
             for (node_list.items) |nid| {
                 if (edge_list.items.len >= 600) break;
-                const out_edges = state.db.getOutgoingEdgesInTxn(null, nid, 48) catch continue;
-                defer state.db.freeEdgeInfos(out_edges);
+                const out_edges = db.getOutgoingEdgesInTxn(null, nid, 48) catch continue;
+                defer db.freeEdgeInfos(out_edges);
                 for (out_edges) |e| {
                     if (!node_set.contains(e.target)) continue;
                     if (edge_set.contains(e.id)) continue;
@@ -1331,12 +2473,12 @@ fn handlePostQuery(allocator: Allocator, state: *StudioState, body: []const u8) 
             );
             for (node_list.items, 0..) |nid, i| {
                 if (i > 0) try w.writeByte(',');
-                try mcp.writeHydratedNodeJson(w, state.db, null, nid, false);
+                _ = try writeHydratedNodeJsonWithAsOf(w, db, nid, false, as_of_ms);
             }
             try w.writeAll("],\"edges\":[");
             for (edge_list.items, 0..) |eid, i| {
                 if (i > 0) try w.writeByte(',');
-                try mcp.writeHydratedEdgeJson(w, state.db, null, eid, false);
+                _ = try writeHydratedEdgeJsonWithAsOf(w, db, eid, false, as_of_ms);
             }
             try w.writeAll("]}}");
 
@@ -1396,7 +2538,10 @@ fn handlePostContext(allocator: Allocator, state: *StudioState, body: []const u8
         .max_tokens = @intCast(@max(@as(i64, 32), @min(if (obj.get("max_tokens")) |v| (jsonToI64(v) orelse 2000) else 2000, 128000))),
         .penalize_hubs = if (obj.get("penalize_hubs")) |v| (if (v == .bool) v.bool else true) else true,
         .active_only = if (obj.get("active_only")) |v| (v == .bool and v.bool) else false,
-        .as_of_ms = if (obj.get("as_of_ms")) |v| jsonToI64(v) else null,
+        .as_of_ms = if (obj.get("as_of_ms")) |v| switch (v) {
+            .string => |s| filter_ops.parseIso8601Ms(s) orelse (std.fmt.parseInt(i64, s, 10) catch null),
+            else => jsonToI64(v),
+        } else null,
         .recency_half_life_ms = if (obj.get("recency_half_life_ms")) |v| blk: {
             const hl = jsonToI64(v) orelse 0;
             break :blk if (hl > 0) @intCast(hl) else 0;
@@ -1410,8 +2555,11 @@ fn handlePostContext(allocator: Allocator, state: *StudioState, body: []const u8
     state.lockShared();
     defer state.unlockShared();
 
+    if (state.locked or state.db == null) return jsonLockedError(allocator, state);
+    const db = state.db.?;
+
     const start_ns = compat.nanoTimestamp();
-    var ctx_res = state.db.retrieveContext(allocator, opts) catch |err| {
+    var ctx_res = db.retrieveContext(allocator, opts) catch |err| {
         return jsonError(allocator, 400, "Bad Request", @errorName(err));
     };
     defer ctx_res.deinit();
@@ -1420,21 +2568,27 @@ fn handlePostContext(allocator: Allocator, state: *StudioState, body: []const u8
     var out = mcp.JsonBuf.init(allocator);
     const w = &out;
     try w.print(
-        "{{\"duration_us\":{d},\"estimated_tokens\":{d},\"truncated\":{},\"rendered_text\":",
+        "{{\"duration_us\":{d},\"estimated_tokens\":{d},\"truncated\":{},\"as_of_ms\":",
         .{ duration_us, ctx_res.estimated_tokens, ctx_res.truncated },
     );
+    if (opts.as_of_ms) |ts| {
+        try w.print("{d}", .{ts});
+    } else {
+        try w.writeAll("null");
+    }
+    try w.writeAll(",\"rendered_text\":");
     try mcp.writeJsonString(w, ctx_res.rendered_text);
     try w.writeAll(",\"nodes\":[");
     for (ctx_res.nodes, 0..) |pn, i| {
         if (i > 0) try w.writeByte(',');
         try w.print("{{\"score\":{d:.6},\"hop\":{d},\"is_seed\":{},\"node\":", .{ pn.score, pn.hop, pn.is_seed });
-        try mcp.writeHydratedNodeJson(w, state.db, null, pn.node_id, false);
+        _ = try writeHydratedNodeJsonWithAsOf(w, db, pn.node_id, false, opts.as_of_ms);
         try w.writeByte('}');
     }
     try w.writeAll("],\"edges\":[");
     for (ctx_res.edges, 0..) |e, i| {
         if (i > 0) try w.writeByte(',');
-        try mcp.writeHydratedEdgeJson(w, state.db, null, e.id, false);
+        _ = try writeHydratedEdgeJsonWithAsOf(w, db, e.id, false, opts.as_of_ms);
     }
     try w.writeAll("]}");
 
@@ -1462,7 +2616,8 @@ fn handlePostShortestPath(allocator: Allocator, state: *StudioState, body: []con
     state.lockShared();
     defer state.unlockShared();
 
-    const db = state.db;
+    if (state.locked or state.db == null) return jsonLockedError(allocator, state);
+    const db = state.db.?;
     const start_ns = compat.nanoTimestamp();
 
     if (!(db.nodeExists(source_id) catch false) or !(db.nodeExists(target_id) catch false)) {
@@ -1583,7 +2738,8 @@ fn handlePostSimilar(allocator: Allocator, state: *StudioState, body: []const u8
     state.lockShared();
     defer state.unlockShared();
 
-    const db = state.db;
+    if (state.locked or state.db == null) return jsonLockedError(allocator, state);
+    const db = state.db.?;
     const start_ns = compat.nanoTimestamp();
     var out = mcp.JsonBuf.init(allocator);
     const w = &out;
@@ -1720,6 +2876,10 @@ fn handlePostSimilar(allocator: Allocator, state: *StudioState, body: []const u8
 }
 
 fn handlePostNode(allocator: Allocator, state: *StudioState, body: []const u8) !HttpResponse {
+    state.lockExclusive();
+    defer state.unlockExclusive();
+
+    if (state.locked or state.db == null) return jsonLockedError(allocator, state);
     if (state.read_only) {
         return jsonError(allocator, 403, "Forbidden", "Node mutations are disabled in --read-only mode");
     }
@@ -1731,10 +2891,7 @@ fn handlePostNode(allocator: Allocator, state: *StudioState, body: []const u8) !
     const obj = parsed.value.object;
     const action = optNonEmptyString(obj, "action") orelse "create";
 
-    state.lockExclusive();
-    defer state.unlockExclusive();
-
-    const db = state.db;
+    const db = state.db.?;
 
     if (std.mem.eql(u8, action, "create")) {
         var labels: std.ArrayList([]const u8) = .empty;
@@ -1863,6 +3020,10 @@ fn handlePostNode(allocator: Allocator, state: *StudioState, body: []const u8) !
 }
 
 fn handlePostEdge(allocator: Allocator, state: *StudioState, body: []const u8) !HttpResponse {
+    state.lockExclusive();
+    defer state.unlockExclusive();
+
+    if (state.locked or state.db == null) return jsonLockedError(allocator, state);
     if (state.read_only) {
         return jsonError(allocator, 403, "Forbidden", "Relationship mutations are disabled in --read-only mode");
     }
@@ -1874,10 +3035,7 @@ fn handlePostEdge(allocator: Allocator, state: *StudioState, body: []const u8) !
     const obj = parsed.value.object;
     const action = optNonEmptyString(obj, "action") orelse "create";
 
-    state.lockExclusive();
-    defer state.unlockExclusive();
-
-    const db = state.db;
+    const db = state.db.?;
 
     if (std.mem.eql(u8, action, "create")) {
         const src_i64 = (if (obj.get("source_id")) |v| jsonToI64(v) else null) orelse
@@ -1941,6 +3099,10 @@ fn handlePostEdge(allocator: Allocator, state: *StudioState, body: []const u8) !
 }
 
 fn handlePostIndex(allocator: Allocator, state: *StudioState, body: []const u8) !HttpResponse {
+    state.lockExclusive();
+    defer state.unlockExclusive();
+
+    if (state.locked or state.db == null) return jsonLockedError(allocator, state);
     if (state.read_only) {
         return jsonError(allocator, 403, "Forbidden", "Index DDL is disabled in --read-only mode");
     }
@@ -1956,10 +3118,7 @@ fn handlePostIndex(allocator: Allocator, state: *StudioState, body: []const u8) 
     const label = optNonEmptyString(obj, "label") orelse return jsonError(allocator, 400, "Bad Request", "Missing label");
     const property = optNonEmptyString(obj, "property") orelse return jsonError(allocator, 400, "Bad Request", "Missing property");
 
-    state.lockExclusive();
-    defer state.unlockExclusive();
-
-    const db = state.db;
+    const db = state.db.?;
 
     if (std.mem.eql(u8, action, "create")) {
         if (std.mem.eql(u8, kind, "property")) {
@@ -2012,19 +3171,22 @@ fn handlePostMaintenance(allocator: Allocator, state: *StudioState, body: []cons
     if (std.mem.eql(u8, action, "clear_cache")) {
         state.lockExclusive();
         defer state.unlockExclusive();
-        state.db.clearQueryCache();
+        if (state.locked or state.db == null) return jsonLockedError(allocator, state);
+        state.db.?.clearQueryCache();
         return .{ .body = "{\"ok\":true,\"action\":\"clear_cache\"}" };
-    }
-
-    if (state.read_only) {
-        return jsonError(allocator, 403, "Forbidden", "Storage maintenance operations require writable mode");
     }
 
     state.lockExclusive();
     defer state.unlockExclusive();
 
+    if (state.locked or state.db == null) return jsonLockedError(allocator, state);
+    if (state.read_only) {
+        return jsonError(allocator, 403, "Forbidden", "Storage maintenance operations require writable mode");
+    }
+    const db = state.db.?;
+
     if (std.mem.eql(u8, action, "checkpoint")) {
-        const stats_opt = state.db.checkpoint(.truncate) catch |err| return jsonError(allocator, 400, "Bad Request", @errorName(err));
+        const stats_opt = db.checkpoint(.truncate) catch |err| return jsonError(allocator, 400, "Bad Request", @errorName(err));
         var out = mcp.JsonBuf.init(allocator);
         if (stats_opt) |s| {
             try out.print(
@@ -2038,7 +3200,7 @@ fn handlePostMaintenance(allocator: Allocator, state: *StudioState, body: []cons
     }
 
     if (std.mem.eql(u8, action, "trim_changefeed")) {
-        const removed = state.db.trimChangefeed() catch |err| return jsonError(allocator, 400, "Bad Request", @errorName(err));
+        const removed = db.trimChangefeed() catch |err| return jsonError(allocator, 400, "Bad Request", @errorName(err));
         var out = mcp.JsonBuf.init(allocator);
         try out.print("{{\"ok\":true,\"removed\":{d}}}", .{removed});
         return .{ .body = try out.toOwnedSlice() };
@@ -2046,7 +3208,7 @@ fn handlePostMaintenance(allocator: Allocator, state: *StudioState, body: []cons
 
     if (std.mem.eql(u8, action, "backup")) {
         const dest = optNonEmptyString(obj, "path") orelse return jsonError(allocator, 400, "Bad Request", "Missing backup destination path");
-        const stats = state.db.backup(dest) catch |err| return jsonError(allocator, 400, "Bad Request", @errorName(err));
+        const stats = db.backup(dest) catch |err| return jsonError(allocator, 400, "Bad Request", @errorName(err));
         var out = mcp.JsonBuf.init(allocator);
         try out.print(
             "{{\"ok\":true,\"bytes_copied\":{d},\"pages_copied\":{d},\"pages_flushed\":{d},\"duration_ns\":{d}}}",
@@ -2069,12 +3231,15 @@ fn handlePostMetrics(allocator: Allocator, state: *StudioState, body: []const u8
     state.lockShared();
     defer state.unlockShared();
 
+    if (state.locked or state.db == null) return jsonLockedError(allocator, state);
+    const db = state.db.?;
+
     if (std.mem.eql(u8, action, "reset")) {
-        state.db.resetMetrics();
+        db.resetMetrics();
         return .{ .body = "{\"ok\":true,\"action\":\"reset\"}" };
     }
     if (std.mem.eql(u8, action, "clear_slow_queries")) {
-        state.db.clearSlowQueries();
+        db.clearSlowQueries();
         return .{ .body = "{\"ok\":true,\"action\":\"clear_slow_queries\"}" };
     }
     if (std.mem.eql(u8, action, "set_slow_threshold_us")) {
@@ -2082,7 +3247,7 @@ fn handlePostMetrics(allocator: Allocator, state: *StudioState, body: []const u8
         const raw_i64 = jsonToI64(val) orelse return jsonError(allocator, 400, "Bad Request", "threshold_us must be a non-negative integer");
         if (raw_i64 < 0) return jsonError(allocator, 400, "Bad Request", "threshold_us must not be negative");
         const threshold_us: u64 = @intCast(raw_i64);
-        state.db.setSlowQueryThresholdUs(threshold_us);
+        db.setSlowQueryThresholdUs(threshold_us);
         var out = mcp.JsonBuf.init(allocator);
         try out.print("{{\"ok\":true,\"action\":\"set_slow_threshold_us\",\"threshold_us\":{d}}}", .{threshold_us});
         return .{ .body = try out.toOwnedSlice() };
@@ -2098,6 +3263,21 @@ fn handlePostMetrics(allocator: Allocator, state: *StudioState, body: []const u8
 fn parseQueryU64(allocator: Allocator, query: []const u8, key: []const u8) ?u64 {
     const val = (parseQueryString(allocator, query, key) catch null) orelse return null;
     return std.fmt.parseInt(u64, val, 10) catch null;
+}
+
+fn parseQueryTimestampMs(allocator: Allocator, query: []const u8, key: []const u8) ?i64 {
+    const val = (parseQueryString(allocator, query, key) catch null) orelse return null;
+    const trimmed = std.mem.trim(u8, val, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    return std.fmt.parseInt(i64, trimmed, 10) catch filter_ops.parseIso8601Ms(trimmed);
+}
+
+fn parseQueryBool(allocator: Allocator, query: []const u8, key: []const u8) ?bool {
+    const val = (parseQueryString(allocator, query, key) catch null) orelse return null;
+    const trimmed = std.mem.trim(u8, val, " \t\r\n");
+    if (std.mem.eql(u8, trimmed, "1") or std.ascii.eqlIgnoreCase(trimmed, "true")) return true;
+    if (std.mem.eql(u8, trimmed, "0") or std.ascii.eqlIgnoreCase(trimmed, "false")) return false;
+    return null;
 }
 
 fn parseQueryString(allocator: Allocator, query: []const u8, key: []const u8) !?[]u8 {
@@ -2298,4 +3478,389 @@ test "studio router: serves UI, CRUD, Cypher subgraph projection, shortest path,
 
     const ro_cypher = try handleHttpRequest(a, &ro_state, "POST", "/api/query", "{\"cypher\":\"CREATE (x:Blocked)\"}");
     try std.testing.expectEqual(@as(u16, 403), ro_cypher.status_code);
+}
+
+test "studio 2.0: graph analytics endpoints (leiden, louvain, pagerank, wcc, degree)" {
+    const allocator = std.testing.allocator;
+    const db = try Database.open(allocator, ":memory:", .{ .create = true });
+    defer db.close();
+
+    var state = StudioState.init(allocator, db, ":memory:", false);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Build two dense 3-node cliques connected by a weak bridge, with hub citations into node 1
+    var id: usize = 1;
+    while (id <= 6) : (id += 1) {
+        const body = try std.fmt.allocPrint(
+            a,
+            "{{\"action\":\"create\",\"labels\":[\"Paper\"],\"properties\":{{\"title\":\"P{d}\"}}}}",
+            .{id},
+        );
+        const r = try handleHttpRequest(a, &state, "POST", "/api/node", body);
+        try std.testing.expectEqual(@as(u16, 200), r.status_code);
+    }
+
+    const edges = [_][2]u64{
+        // Clique A (1, 2, 3) symmetric K3
+        .{ 1, 2 }, .{ 2, 1 }, .{ 2, 3 }, .{ 3, 2 }, .{ 1, 3 }, .{ 3, 1 },
+        // Clique B (4, 5, 6) symmetric K3
+        .{ 4, 5 }, .{ 5, 4 }, .{ 5, 6 }, .{ 6, 5 }, .{ 4, 6 }, .{ 6, 4 },
+        // Single directed bridge from Clique B into authority hub node 1
+        .{ 4, 1 },
+    };
+    for (edges) |pair| {
+        const body = try std.fmt.allocPrint(
+            a,
+            "{{\"action\":\"create\",\"source_id\":{d},\"target_id\":{d},\"type\":\"CITES\"}}",
+            .{ pair[0], pair[1] },
+        );
+        const r = try handleHttpRequest(a, &state, "POST", "/api/edge", body);
+        try std.testing.expectEqual(@as(u16, 200), r.status_code);
+    }
+
+    // 1. Leiden communities
+    const leiden_resp = try handleHttpRequest(
+        a,
+        &state,
+        "POST",
+        "/api/analytics",
+        "{\"algorithm\":\"leiden\",\"resolution\":1.0}",
+    );
+    try std.testing.expectEqual(@as(u16, 200), leiden_resp.status_code);
+    const leiden_json = try std.json.parseFromSlice(std.json.Value, a, leiden_resp.body, .{});
+    const leiden_obj = leiden_json.value.object;
+    try std.testing.expectEqualStrings("leiden", leiden_obj.get("algorithm").?.string);
+    try std.testing.expect(leiden_obj.get("community_count").?.integer >= 2);
+    try std.testing.expect(jsonToF64(leiden_obj.get("modularity").?).? > 0.0);
+    try std.testing.expectEqual(@as(usize, 6), leiden_obj.get("assignments").?.array.items.len);
+    const first_assign = leiden_obj.get("assignments").?.array.items[0].object;
+    try std.testing.expect(first_assign.get("node_id") != null);
+    try std.testing.expect(first_assign.get("community_id") != null);
+    try std.testing.expect(first_assign.get("community_size").?.integer >= 2);
+
+    // 2. Louvain communities
+    const louvain_resp = try handleHttpRequest(
+        a,
+        &state,
+        "POST",
+        "/api/analytics",
+        "{\"algorithm\":\"louvain\",\"resolution\":1.0}",
+    );
+    try std.testing.expectEqual(@as(u16, 200), louvain_resp.status_code);
+    const louvain_json = try std.json.parseFromSlice(std.json.Value, a, louvain_resp.body, .{});
+    try std.testing.expect(louvain_json.value.object.get("community_count").?.integer >= 2);
+
+    // 3. PageRank scores & ranking
+    const pr_resp = try handleHttpRequest(
+        a,
+        &state,
+        "POST",
+        "/api/analytics",
+        "{\"algorithm\":\"pagerank\",\"damping\":0.85}",
+    );
+    try std.testing.expectEqual(@as(u16, 200), pr_resp.status_code);
+    const pr_json = try std.json.parseFromSlice(std.json.Value, a, pr_resp.body, .{});
+    const pr_scores = pr_json.value.object.get("scores").?.array.items;
+    try std.testing.expectEqual(@as(usize, 6), pr_scores.len);
+    try std.testing.expectEqual(@as(i64, 1), pr_scores[0].object.get("rank").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), pr_scores[0].object.get("node_id").?.integer);
+    try std.testing.expect(jsonToF64(pr_scores[0].object.get("score").?).? > jsonToF64(pr_scores[5].object.get("score").?).?);
+
+    // 4. Weakly connected components (WCC) & Degree centrality
+    const wcc_resp = try handleHttpRequest(a, &state, "POST", "/api/analytics", "{\"algorithm\":\"wcc\"}");
+    try std.testing.expectEqual(@as(u16, 200), wcc_resp.status_code);
+    const wcc_json = try std.json.parseFromSlice(std.json.Value, a, wcc_resp.body, .{});
+    try std.testing.expectEqual(@as(i64, 1), wcc_json.value.object.get("component_count").?.integer);
+
+    const deg_resp = try handleHttpRequest(a, &state, "POST", "/api/analytics", "{\"algorithm\":\"degree\"}");
+    try std.testing.expectEqual(@as(u16, 200), deg_resp.status_code);
+    const deg_json = try std.json.parseFromSlice(std.json.Value, a, deg_resp.body, .{});
+    try std.testing.expectEqual(@as(usize, 6), deg_json.value.object.get("scores").?.array.items.len);
+
+    // 5. Unknown algorithm returns 400
+    const bad_resp = try handleHttpRequest(a, &state, "POST", "/api/analytics", "{\"algorithm\":\"unknown\"}");
+    try std.testing.expectEqual(@as(u16, 400), bad_resp.status_code);
+}
+
+test "studio 2.0: temporal timeline scan and AS OF graph annotations" {
+    const allocator = std.testing.allocator;
+    const db = try Database.open(allocator, ":memory:", .{ .create = true });
+    defer db.close();
+
+    var state = StudioState.init(allocator, db, ":memory:", false);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Empty graph reports has_temporal_data: false
+    const empty_tl = try handleHttpRequest(a, &state, "GET", "/api/timeline", "");
+    try std.testing.expectEqual(@as(u16, 200), empty_tl.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, empty_tl.body, "\"has_temporal_data\":false") != null);
+
+    // Populate bitemporal employment history:
+    // Alice (valid_from: 1000) -> WORKS_AT -> Acme (1000..2000, superseded)
+    // Alice (valid_from: 1000) -> WORKS_AT -> BetaCorp (2000..open, active)
+    _ = try handleHttpRequest(
+        a,
+        &state,
+        "POST",
+        "/api/node",
+        "{\"action\":\"create\",\"labels\":[\"Person\"],\"properties\":{\"name\":\"Alice\",\"valid_from\":1000}}",
+    );
+    _ = try handleHttpRequest(
+        a,
+        &state,
+        "POST",
+        "/api/node",
+        "{\"action\":\"create\",\"labels\":[\"Company\"],\"properties\":{\"name\":\"Acme\",\"valid_from\":1000}}",
+    );
+    _ = try handleHttpRequest(
+        a,
+        &state,
+        "POST",
+        "/api/node",
+        "{\"action\":\"create\",\"labels\":[\"Company\"],\"properties\":{\"name\":\"BetaCorp\",\"valid_from\":2000}}",
+    );
+    _ = try handleHttpRequest(
+        a,
+        &state,
+        "POST",
+        "/api/edge",
+        "{\"action\":\"create\",\"source_id\":1,\"target_id\":2,\"type\":\"WORKS_AT\",\"properties\":{\"valid_from\":1000,\"valid_to\":2000}}",
+    );
+    _ = try handleHttpRequest(
+        a,
+        &state,
+        "POST",
+        "/api/edge",
+        "{\"action\":\"create\",\"source_id\":1,\"target_id\":3,\"type\":\"WORKS_AT\",\"properties\":{\"valid_from\":2000}}",
+    );
+
+    const tl_resp = try handleHttpRequest(a, &state, "GET", "/api/timeline", "");
+    try std.testing.expectEqual(@as(u16, 200), tl_resp.status_code);
+    const tl_json = try std.json.parseFromSlice(std.json.Value, a, tl_resp.body, .{});
+    const tl_obj = tl_json.value.object;
+    try std.testing.expectEqual(true, tl_obj.get("has_temporal_data").?.bool);
+    try std.testing.expectEqual(@as(i64, 1000), tl_obj.get("min_ms").?.integer);
+    try std.testing.expectEqual(@as(i64, 2000), tl_obj.get("max_ms").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), tl_obj.get("active_edges").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), tl_obj.get("historical_edges").?.integer);
+    try std.testing.expect(tl_obj.get("distinct_points").?.array.items.len >= 2);
+    try std.testing.expect(tl_obj.get("buckets").?.array.items.len >= 1);
+
+    // Subgraph at t = 1500: edge 1->2 is active, edge 1->3 is future
+    const g1500_resp = try handleHttpRequest(a, &state, "GET", "/api/graph?as_of_ms=1500", "");
+    try std.testing.expectEqual(@as(u16, 200), g1500_resp.status_code);
+    const g1500 = (try std.json.parseFromSlice(std.json.Value, a, g1500_resp.body, .{})).value.object;
+    try std.testing.expectEqual(@as(i64, 1500), g1500.get("as_of_ms").?.integer);
+    var saw_active_12 = false;
+    var saw_future_13 = false;
+    for (g1500.get("edges").?.array.items) |ev| {
+        const eo = ev.object;
+        if (eo.get("target").?.integer == 2) {
+            try std.testing.expectEqual(true, eo.get("temporal_active").?.bool);
+            try std.testing.expectEqual(false, eo.get("temporal_superseded").?.bool);
+            saw_active_12 = true;
+        } else if (eo.get("target").?.integer == 3) {
+            try std.testing.expectEqual(false, eo.get("temporal_active").?.bool);
+            try std.testing.expectEqualStrings("future", eo.get("temporal_state").?.string);
+            saw_future_13 = true;
+        }
+    }
+    try std.testing.expect(saw_active_12 and saw_future_13);
+
+    // Subgraph at t = 2500: edge 1->2 is superseded (ghosted), edge 1->3 is active
+    const g2500_resp = try handleHttpRequest(a, &state, "GET", "/api/subgraph?as_of_ms=2500", "");
+    try std.testing.expectEqual(@as(u16, 200), g2500_resp.status_code);
+    const g2500 = (try std.json.parseFromSlice(std.json.Value, a, g2500_resp.body, .{})).value.object;
+    var saw_superseded_12 = false;
+    var saw_active_13 = false;
+    for (g2500.get("edges").?.array.items) |ev| {
+        const eo = ev.object;
+        if (eo.get("target").?.integer == 2) {
+            try std.testing.expectEqual(false, eo.get("temporal_active").?.bool);
+            try std.testing.expectEqual(true, eo.get("temporal_superseded").?.bool);
+            try std.testing.expectEqualStrings("superseded", eo.get("temporal_state").?.string);
+            saw_superseded_12 = true;
+        } else if (eo.get("target").?.integer == 3) {
+            try std.testing.expectEqual(true, eo.get("temporal_active").?.bool);
+            try std.testing.expectEqual(false, eo.get("temporal_superseded").?.bool);
+            saw_active_13 = true;
+        }
+    }
+    try std.testing.expect(saw_superseded_12 and saw_active_13);
+
+    // Subgraph with active_only=true filters out superseded edges
+    const active_only_resp = try handleHttpRequest(a, &state, "GET", "/api/graph?as_of_ms=2500&active_only=true", "");
+    try std.testing.expectEqual(@as(u16, 200), active_only_resp.status_code);
+    const ao_edges = (try std.json.parseFromSlice(std.json.Value, a, active_only_resp.body, .{})).value.object.get("edges").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), ao_edges.len);
+    try std.testing.expectEqual(@as(i64, 3), ao_edges[0].object.get("target").?.integer);
+}
+
+test "studio 2.0: visual PROFILE waterfall endpoint returns structured operator timings" {
+    const allocator = std.testing.allocator;
+    const db = try Database.open(allocator, ":memory:", .{ .create = true });
+    defer db.close();
+
+    var state = StudioState.init(allocator, db, ":memory:", false);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    _ = try handleHttpRequest(
+        a,
+        &state,
+        "POST",
+        "/api/node",
+        "{\"action\":\"create\",\"labels\":[\"Doc\"],\"properties\":{\"title\":\"Alpha\",\"body\":\"Quantized HNSW vector search\"}}",
+    );
+    _ = try handleHttpRequest(
+        a,
+        &state,
+        "POST",
+        "/api/node",
+        "{\"action\":\"create\",\"labels\":[\"Doc\"],\"properties\":{\"title\":\"Beta\",\"body\":\"Leiden community modularity\"}}",
+    );
+    _ = try handleHttpRequest(
+        a,
+        &state,
+        "POST",
+        "/api/index",
+        "{\"action\":\"create\",\"kind\":\"fts\",\"label\":\"Doc\",\"property\":\"body\"}",
+    );
+
+    const prof_resp = try handleHttpRequest(
+        a,
+        &state,
+        "POST",
+        "/api/profile",
+        "{\"query\":\"MATCH (d:Doc) WHERE d.title = $title RETURN d.title\",\"params\":{\"title\":\"Alpha\"}}",
+    );
+    try std.testing.expectEqual(@as(u16, 200), prof_resp.status_code);
+    const prof_json = try std.json.parseFromSlice(std.json.Value, a, prof_resp.body, .{});
+    const prof_obj = prof_json.value.object;
+    try std.testing.expect(prof_obj.get("total_elapsed_us").?.integer >= 0);
+    const ops = prof_obj.get("operators").?.array.items;
+    try std.testing.expect(ops.len >= 2);
+    for (ops) |op_val| {
+        const op = op_val.object;
+        try std.testing.expect(op.get("operator").?.string.len > 0);
+        try std.testing.expect(op.get("rows").?.integer >= 0);
+        try std.testing.expect(op.get("elapsed_us").?.integer >= 0);
+        try std.testing.expect(jsonToF64(op.get("pct_of_total").?).? >= 0.0);
+    }
+
+    // Read-only guard rejects mutating PROFILE execution
+    var ro_state = StudioState.init(allocator, db, ":memory:", true);
+    const ro_prof = try handleHttpRequest(
+        a,
+        &ro_state,
+        "POST",
+        "/api/profile",
+        "{\"query\":\"CREATE (x:Blocked) RETURN x\"}",
+    );
+    try std.testing.expectEqual(@as(u16, 403), ro_prof.status_code);
+}
+
+test "studio 2.0: encrypted LENC vault returns 423 when locked, 401 on bad key, and unlocks live via POST /api/unlock" {
+    const allocator = std.testing.allocator;
+    var mem_vfs = lattice.storage.memory_vfs.MemoryVfs.init(allocator);
+    defer mem_vfs.deinit();
+
+    // 1. Provision an XChaCha20-Poly1305 encrypted LENC vault file inside MemoryVfs
+    {
+        const setup_db = try Database.openWithVfs(
+            allocator,
+            "vault.ltdb",
+            .{ .create = true, .encryption_key = "correct-horse-battery-staple" },
+            mem_vfs.vfs(),
+        );
+        defer setup_db.close();
+
+        var qr = try setup_db.query("CREATE (v:VaultSecret {code: 'omega-42'}) RETURN v");
+        qr.deinit();
+    }
+
+    // 2. Boot StudioState in locked vault mode backed by MemoryVfs
+    var state = StudioState.initLockedWithVfs(allocator, "vault.ltdb", false, mem_vfs.vfs());
+    defer state.deinit();
+    try std.testing.expect(state.is_encrypted);
+    try std.testing.expect(state.locked);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // UI shell and /api/status + /api/meta remain accessible while locked
+    const ui_resp = try handleHttpRequest(a, &state, "GET", "/", "");
+    try std.testing.expectEqual(@as(u16, 200), ui_resp.status_code);
+
+    const status_resp = try handleHttpRequest(a, &state, "GET", "/api/meta", "");
+    try std.testing.expectEqual(@as(u16, 200), status_resp.status_code);
+    const status_obj = (try std.json.parseFromSlice(std.json.Value, a, status_resp.body, .{})).value.object;
+    try std.testing.expectEqual(true, status_obj.get("encrypted").?.bool);
+    try std.testing.expectEqual(true, status_obj.get("locked").?.bool);
+    try std.testing.expectEqualStrings("XChaCha20-Poly1305", status_obj.get("cipher").?.string);
+
+    // Data endpoints cleanly return 423 Locked instead of crashing
+    const locked_targets = [_]struct { method: []const u8, path: []const u8, body: []const u8 }{
+        .{ .method = "GET", .path = "/api/info", .body = "" },
+        .{ .method = "GET", .path = "/api/subgraph", .body = "" },
+        .{ .method = "GET", .path = "/api/timeline", .body = "" },
+        .{ .method = "POST", .path = "/api/query", .body = "{\"cypher\":\"MATCH (n) RETURN n\"}" },
+        .{ .method = "POST", .path = "/api/analytics", .body = "{\"algorithm\":\"pagerank\"}" },
+        .{ .method = "POST", .path = "/api/profile", .body = "{\"query\":\"MATCH (n) RETURN n\"}" },
+    };
+    for (locked_targets) |req| {
+        const resp = try handleHttpRequest(a, &state, req.method, req.path, req.body);
+        try std.testing.expectEqual(@as(u16, 423), resp.status_code);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"locked\":true") != null);
+    }
+
+    // 3. Wrong passphrase fails AEAD authentication with 401 Unauthorized and stays locked
+    const bad_unlock = try handleHttpRequest(
+        a,
+        &state,
+        "POST",
+        "/api/unlock",
+        "{\"encryption_key\":\"wrong-passphrase\"}",
+    );
+    try std.testing.expectEqual(@as(u16, 401), bad_unlock.status_code);
+    try std.testing.expect(state.locked);
+    try std.testing.expect(state.db == null);
+
+    // 4. Correct passphrase unlocks vault live and exposes decrypted graph data
+    const ok_unlock = try handleHttpRequest(
+        a,
+        &state,
+        "POST",
+        "/api/unlock",
+        "{\"encryption_key\":\"correct-horse-battery-staple\"}",
+    );
+    try std.testing.expectEqual(@as(u16, 200), ok_unlock.status_code);
+    try std.testing.expect(!state.locked);
+    try std.testing.expect(state.db != null);
+
+    const info_resp = try handleHttpRequest(a, &state, "GET", "/api/overview", "");
+    try std.testing.expectEqual(@as(u16, 200), info_resp.status_code);
+    const info_obj = (try std.json.parseFromSlice(std.json.Value, a, info_resp.body, .{})).value.object;
+    try std.testing.expectEqual(true, info_obj.get("encrypted").?.bool);
+    try std.testing.expectEqual(false, info_obj.get("locked").?.bool);
+    try std.testing.expectEqual(@as(i64, 1), info_obj.get("node_count").?.integer);
+
+    const q_resp = try handleHttpRequest(
+        a,
+        &state,
+        "POST",
+        "/api/query",
+        "{\"cypher\":\"MATCH (v:VaultSecret) RETURN v.code\"}",
+    );
+    try std.testing.expectEqual(@as(u16, 200), q_resp.status_code);
+    try std.testing.expect(std.mem.indexOf(u8, q_resp.body, "omega-42") != null);
 }

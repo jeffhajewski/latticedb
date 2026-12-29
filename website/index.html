@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>LatticeDB — Embedded Property-Graph, Vector &amp; Full-Text Database</title>
-<meta name="description" content="Single-file ACID database written in Zig combining Cypher property graphs, two-tier HNSW vector search, BM25 full-text search, on-device GGUF embeddings, and XChaCha20-Poly1305 page encryption.">
+<title>LatticeDB — The Single-File Embedded Graph Database</title>
+<meta name="description" content="Think SQLite, built for graphs. LatticeDB embeds an ACID property graph in a single .ltdb file—with Cypher, fast traversal and community algorithms, built-in HNSW vector and BM25 search, local GGUF embeddings, and page-level encryption.">
 <link rel="canonical" href="https://latticedb.org/">
 <meta name="theme-color" content="#fafafa">
 
@@ -12,17 +12,17 @@
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://latticedb.org/">
 <meta property="og:site_name" content="LatticeDB">
-<meta property="og:title" content="LatticeDB — Embedded Property-Graph, Vector &amp; Full-Text Database">
-<meta property="og:description" content="Single-file ACID database in Zig: Cypher property graphs, two-tier SQ8/f32 HNSW vectors, BM25 full-text search, on-device GGUF embeddings, and XChaCha20-Poly1305 encryption.">
+<meta property="og:title" content="LatticeDB — The Single-File Embedded Graph Database">
+<meta property="og:description" content="Think SQLite, built for graphs. One portable .ltdb file with Cypher, traversal and Leiden/PPR algorithms, HNSW vector + BM25 search, on-device embeddings, and 8 native SDKs.">
 <meta property="og:image" content="https://latticedb.org/assets/og-card.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="LatticeDB — single-file property-graph, HNSW vector, and BM25 database.">
+<meta property="og:image:alt" content="LatticeDB — single-file embedded graph database.">
 
 <!-- Twitter -->
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="LatticeDB — Embedded Property-Graph, Vector &amp; Full-Text Database">
-<meta name="twitter:description" content="Single-file ACID database in Zig: Cypher property graphs, two-tier HNSW vectors, BM25 full-text search, on-device GGUF embeddings, and XChaCha20-Poly1305 encryption.">
+<meta name="twitter:title" content="LatticeDB — The Single-File Embedded Graph Database">
+<meta name="twitter:description" content="Think SQLite, built for graphs. One portable .ltdb file with Cypher, traversal algorithms, HNSW vector + BM25 search, local embeddings, and 8 native SDKs.">
 <meta name="twitter:image" content="https://latticedb.org/assets/og-card.png">
 
 <script type="application/ld+json">
@@ -34,10 +34,10 @@
       "@id": "https://latticedb.org/#latticedb",
       "name": "LatticeDB",
       "applicationCategory": "DeveloperApplication",
-      "applicationSubCategory": "Database",
+      "applicationSubCategory": "Graph Database",
       "operatingSystem": "macOS, iOS, Linux, Windows, WebAssembly",
       "url": "https://latticedb.org/",
-      "description": "Single-file encrypted property-graph database with two-tier HNSW vector search, BM25 full-text search, built-in Metal/AMX/SIMD GGUF neural embeddings, Personalized PageRank GraphRAG, and native bindings for Swift, Java, .NET, TypeScript, Rust, Python, Go, and WebAssembly.",
+      "description": "Single-file embedded property-graph database written in Zig with Cypher querying, CSR graph algorithms (Leiden, PageRank, Personalized PageRank), built-in HNSW vector and BM25 full-text search, on-device GGUF embeddings, XChaCha20-Poly1305 page encryption, and native bindings for Swift, Java, .NET, TypeScript, Rust, Python, Go, and WebAssembly.",
       "programmingLanguage": "Zig",
       "codeRepository": "https://github.com/jeffhajewski/latticedb",
       "downloadUrl": "https://github.com/jeffhajewski/latticedb",
@@ -301,7 +301,7 @@ pre code {
 }
 
 /* =========================================================
-   LIGHT SYNTAX HIGHLIGHTING (HIGH CONTRAST ON PAPER)
+   LIGHT SYNTAX HIGHLIGHTING
    ========================================================= */
 .kw { color: #1e40af; font-weight: 600; }
 .fn { color: #7c2d12; }
@@ -310,7 +310,7 @@ pre code {
 .num-lit { color: #1d4ed8; }
 
 /* =========================================================
-   HERO — TECHNICAL OVERVIEW + SINGLE CANONICAL CODE VIEWER
+   HERO — "SQLITE FOR GRAPH DATABASES" + CANONICAL CODE VIEWER
    ========================================================= */
 .hero {
   padding: 52px 0 64px;
@@ -335,10 +335,10 @@ pre code {
 
 .hero-title {
   margin-top: 10px;
-  font-size: clamp(1.95rem, 3.2vw, 2.75rem);
+  font-size: clamp(2.05rem, 3.4vw, 2.85rem);
   font-weight: 750;
-  line-height: 1.13;
-  letter-spacing: -0.032em;
+  line-height: 1.11;
+  letter-spacing: -0.033em;
   color: var(--ink);
   text-wrap: balance;
 }
@@ -348,10 +348,14 @@ pre code {
   font-size: 15.5px;
   line-height: 1.65;
   color: var(--ink-body);
-  max-width: 60ch;
+  max-width: 59ch;
+}
+.hero-lead strong {
+  color: var(--ink);
+  font-weight: 600;
 }
 
-/* 2x2 Technical Specification Facts */
+/* 2x2 Technical Specification Summary */
 .spec-grid {
   margin-top: 22px;
   display: grid;
@@ -647,7 +651,7 @@ pre code {
   border-bottom: 1px solid var(--border);
 }
 .section-header {
-  max-width: 740px;
+  max-width: 760px;
   margin-bottom: 34px;
 }
 .section-title {
@@ -667,9 +671,9 @@ pre code {
 }
 
 /* =========================================================
-   SECTION 2: STORAGE & QUERY ARCHITECTURE (ASYMMETRIC BENTO)
+   SECTION 2: SOLVING THE HARD PARTS OF GRAPH DATABASES
    ========================================================= */
-.arch-grid {
+.bento-grid {
   display: grid;
   grid-template-columns: repeat(12, minmax(0, 1fr));
   gap: 18px;
@@ -677,19 +681,23 @@ pre code {
 .span-7 { grid-column: span 7; }
 .span-5 { grid-column: span 5; }
 .span-6 { grid-column: span 6; }
+.span-12 { grid-column: span 12; }
 
 .panel {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 10px;
-  padding: 24px;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
 }
+.panel-pad {
+  padding: 22px 24px;
+}
 .panel-head h3 {
   margin-top: 8px;
-  font-size: 18px;
+  font-size: 17.5px;
   font-weight: 700;
   letter-spacing: -0.02em;
   color: var(--ink);
@@ -699,12 +707,87 @@ pre code {
   margin-top: 8px;
   font-size: 14px;
   color: var(--ink-body);
-  line-height: 1.6;
+  line-height: 1.58;
 }
 
-/* Light Hex Page Inspector */
+.panel-code {
+  border-top: 1px solid var(--border);
+  background: var(--code-bg);
+  padding: 14px 18px;
+  font-family: var(--mono);
+  font-size: 11.75px;
+  line-height: 1.58;
+  color: var(--ink);
+  overflow-x: auto;
+}
+.panel-code pre {
+  margin: 0;
+  white-space: pre;
+}
+
+.pipeline-list {
+  margin-top: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.pipeline-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 11px;
+  border-radius: 6px;
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+}
+.pipeline-item code {
+  background: none;
+  border: none;
+  padding: 0;
+  font-size: 12px;
+}
+
+.metric-bars {
+  margin-top: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+.metric-bar-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+  margin-bottom: 4px;
+}
+.metric-track {
+  height: 8px;
+  border-radius: 4px;
+  background: var(--subtle);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+.metric-fill {
+  height: 100%;
+  background: var(--accent);
+}
+.metric-fill.muted {
+  background: #9ca3af;
+}
+
+/* Split Encryption + Replication Wide Panel */
+.security-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+  gap: 24px;
+  padding: 22px 24px;
+  align-items: start;
+}
+
 .hex-viewer {
-  margin-top: 18px;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--code-bg);
@@ -780,106 +863,90 @@ pre code {
   border-radius: 5px;
 }
 
-/* Pipeline Rows & Recall Bars */
-.pipeline-list {
-  margin-top: 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.pipeline-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 9px 12px;
-  border-radius: 6px;
-  background: var(--code-bg);
-  border: 1px solid var(--border);
-  font-size: 12.5px;
-}
-.pipeline-item code {
-  background: none;
-  border: none;
-  padding: 0;
-  font-size: 12px;
-}
-
-.metric-bars {
-  margin-top: 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-.metric-bar-head {
-  display: flex;
-  justify-content: space-between;
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--ink);
-  margin-bottom: 4px;
-}
-.metric-track {
-  height: 8px;
-  border-radius: 4px;
-  background: var(--subtle);
-  border: 1px solid var(--border);
-  overflow: hidden;
-}
-.metric-fill {
-  height: 100%;
-  background: var(--accent);
-}
-.metric-fill.muted {
-  background: #9ca3af;
-}
-
 /* =========================================================
-   SECTION 3: DISTINCT ENGINE PRIMITIVES (ZERO REPETITION)
+   SECTION 3: ECOSYSTEM, 8 CLIENT SDKS & AGENT/CLI TOOLING
    ========================================================= */
-.primitives-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 18px;
-}
-.primitive-card {
+.table-box {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 10px;
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
+  padding: 20px 22px;
+  margin-bottom: 20px;
 }
-.primitive-copy {
-  padding: 20px 22px 16px;
-}
-.primitive-copy h3 {
-  margin-top: 6px;
-  font-size: 16.5px;
+.table-box h3 {
+  font-size: 15.5px;
   font-weight: 700;
-  letter-spacing: -0.015em;
   color: var(--ink);
+  margin-bottom: 12px;
+  letter-spacing: -0.01em;
 }
-.primitive-copy p {
-  margin-top: 6px;
-  font-size: 13.5px;
-  color: var(--ink-body);
-  line-height: 1.56;
-}
-.primitive-code {
-  margin-top: auto;
-  border-top: 1px solid var(--border);
-  background: var(--code-bg);
-  padding: 14px 18px;
-  font-family: var(--mono);
-  font-size: 11.75px;
-  line-height: 1.58;
-  color: var(--ink);
+.table-scroll {
   overflow-x: auto;
 }
-.primitive-code pre {
-  margin: 0;
-  white-space: pre;
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+th {
+  text-align: left;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-strong);
+  font-weight: 600;
+  color: var(--ink);
+  background: var(--code-bg);
+  white-space: nowrap;
+}
+td {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  color: var(--ink-body);
+  vertical-align: top;
+}
+tbody tr:last-child td {
+  border-bottom: none;
+}
+tr.em-row td {
+  background: #f8faff;
+  color: var(--ink);
+}
+
+.pill-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 14px;
+}
+.pill-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.pill-link:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.cli-pre {
+  margin-top: 14px;
+  padding: 13px 15px;
+  border-radius: 7px;
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.62;
+  color: var(--ink);
+  overflow-x: auto;
 }
 
 /* =========================================================
@@ -892,7 +959,7 @@ pre code {
   border-radius: 10px;
   background: var(--surface);
   overflow: hidden;
-  margin-bottom: 24px;
+  margin-bottom: 22px;
 }
 .stat-cell {
   padding: 18px 20px;
@@ -920,13 +987,13 @@ pre code {
   color: var(--ink-body);
 }
 
-/* Light Paper In-Browser SQLite vs LatticeDB Race Arena */
+/* Light Cohesive In-Browser SQLite vs LatticeDB Race Arena */
 .race-arena {
   background: var(--surface);
   border: 1px solid var(--border-strong);
   border-radius: 10px;
   padding: 22px 24px;
-  margin-bottom: 24px;
+  margin-bottom: 22px;
 }
 .race-top {
   display: flex;
@@ -1163,52 +1230,6 @@ pre code {
   overflow-x: auto;
 }
 
-/* Tables & Honest Trade-Off Box */
-.table-box {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 20px 22px;
-  margin-bottom: 20px;
-}
-.table-box h3 {
-  font-size: 15.5px;
-  font-weight: 700;
-  color: var(--ink);
-  margin-bottom: 12px;
-  letter-spacing: -0.01em;
-}
-.table-scroll {
-  overflow-x: auto;
-}
-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 13px;
-}
-th {
-  text-align: left;
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--border-strong);
-  font-weight: 600;
-  color: var(--ink);
-  background: var(--code-bg);
-  white-space: nowrap;
-}
-td {
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--border);
-  color: var(--ink-body);
-  vertical-align: top;
-}
-tbody tr:last-child td {
-  border-bottom: none;
-}
-tr.em-row td {
-  background: #f8faff;
-  color: var(--ink);
-}
-
 .tradeoff-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1231,44 +1252,6 @@ tr.em-row td {
   font-size: 13px;
   color: var(--ink-body);
   line-height: 1.55;
-}
-
-.pill-links {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 16px;
-}
-.pill-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 5px 11px;
-  border-radius: 6px;
-  background: var(--code-bg);
-  border: 1px solid var(--border);
-  font-family: var(--mono);
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--ink);
-}
-.pill-link:hover {
-  border-color: var(--accent);
-  color: var(--accent);
-  text-decoration: none;
-}
-
-.cli-pre {
-  margin-top: 14px;
-  padding: 13px 15px;
-  border-radius: 7px;
-  background: var(--code-bg);
-  border: 1px solid var(--border);
-  font-family: var(--mono);
-  font-size: 12px;
-  line-height: 1.62;
-  color: var(--ink);
-  overflow-x: auto;
 }
 
 footer {
@@ -1305,7 +1288,7 @@ footer {
    ========================================================= */
 @media (max-width: 1024px) {
   .hero-grid,
-  .primitives-grid,
+  .security-split,
   .tradeoff-grid {
     grid-template-columns: 1fr;
   }
@@ -1381,11 +1364,9 @@ footer {
     </div>
 
     <nav class="nav-links" aria-label="Primary">
-      <a href="#architecture">Architecture</a>
-      <a href="#primitives">Primitives</a>
+      <a href="#hard-parts">Capabilities</a>
+      <a href="#sdks">Ecosystem &amp; SDKs</a>
       <a href="#benchmarks">Benchmarks</a>
-      <a href="#sdks">Client SDKs</a>
-      <a href="#agent-docs">Agents &amp; Docs</a>
       <a href="https://docs.latticedb.org">Docs</a>
     </nav>
 
@@ -1406,36 +1387,36 @@ footer {
 <main id="main">
 
   <!-- =========================================================
-       HERO — PLAIN TECHNICAL DEFINITION + CANONICAL SDK VIEWER
+       ACT 1 (HERO): "SQLITE, BUT FOR GRAPH DATABASES"
        ========================================================= -->
   <section class="hero">
     <div class="shell hero-grid">
 
       <div>
-        <div class="kicker">Embedded Storage &amp; Query Engine &middot; Written in Zig</div>
+        <div class="kicker">Embedded Graph Database &middot; Single File &middot; Zero Dependencies</div>
         <h1 class="hero-title">
-          Property graph, HNSW vectors, and BM25 search in one encrypted file.
+          The embedded graph database that lives in a single file.
         </h1>
         <p class="hero-lead">
-          LatticeDB is an in-process ACID database with zero external dependencies. It stores labeled property graphs (Cypher), two-tier quantized HNSW vector indexes, positional BM25 full-text indexes, and an optional on-device GGUF embedding runtime inside a single portable <code>.ltdb</code> file.
+          <strong>Think SQLite, purpose-built for graphs.</strong> LatticeDB links directly into your application and stores an entire ACID property graph in one portable <code>.ltdb</code> file—no servers, daemons, or external setup. Out of the box, it handles the hard parts of production graph workloads: Cypher querying, fast traversal and community algorithms, built-in vector and full-text search, local embeddings, and page-level encryption.
         </p>
 
         <div class="spec-grid">
           <div class="spec-cell">
-            <div class="spec-k">Storage &amp; Encryption</div>
-            <div class="spec-v">4 KB B+Tree + ARIES WAL &middot; XChaCha20-Poly1305 AEAD</div>
+            <div class="spec-k">Deployment Model</div>
+            <div class="spec-v">In-process C ABI &middot; Single <code>.ltdb</code> file &middot; ARIES WAL</div>
           </div>
           <div class="spec-cell">
-            <div class="spec-k">Indexes &amp; Graph</div>
-            <div class="spec-v">Two-tier VSQ8/f32 HNSW &middot; BM25 &middot; Cypher + CSR Leiden/PPR</div>
+            <div class="spec-k">Querying &amp; Algorithms</div>
+            <div class="spec-v">Cypher + temporal <code>AS OF</code> &middot; BFS, PPR, PageRank &amp; Leiden</div>
           </div>
           <div class="spec-cell">
-            <div class="spec-k">On-Device Models</div>
-            <div class="spec-v">Built-in GGUF bi-encoder &amp; reranker (Metal, AMX, SIMD)</div>
+            <div class="spec-k">Search &amp; Embeddings</div>
+            <div class="spec-v">Two-tier HNSW vectors &middot; BM25 text &middot; Local GGUF models</div>
           </div>
           <div class="spec-cell">
-            <div class="spec-k">Language Bindings</div>
-            <div class="spec-v">Swift &middot; Java/Maven &middot; .NET &middot; TS &middot; Rust &middot; Python &middot; Go &middot; WASM</div>
+            <div class="spec-k">Security &amp; Portability</div>
+            <div class="spec-v">XChaCha20-Poly1305 encryption &middot; 8 native SDKs + WASM</div>
           </div>
         </div>
 
@@ -1471,18 +1452,18 @@ footer {
         <div class="hero-ctas">
           <a href="./playground.html" class="btn btn-primary btn-lg">Try Live in Browser (WASM)</a>
           <a href="https://docs.latticedb.org" class="btn btn-lg">Read Documentation</a>
-          <a href="#benchmarks" class="btn btn-lg">View Benchmarks</a>
+          <a href="#benchmarks" class="btn btn-lg">Benchmarks</a>
         </div>
       </div>
 
-      <!-- Canonical Multi-Language Query Preview (Light Paper Surface) -->
-      <div class="code-window" aria-label="Hybrid graph, vector, and BM25 query example">
+      <!-- Canonical Multi-Language Preview (Open File -> Traverse Graph + Hybrid Search) -->
+      <div class="code-window" aria-label="Single-file graph traversal and search example">
         <div class="code-window-bar">
           <div class="window-file">
             <span class="window-dots" aria-hidden="true"><span></span><span></span><span></span></span>
-            <span id="heroSnippetFile">hybrid_query.py &rarr; service.ltdb</span>
+            <span id="heroSnippetFile">quickstart.py &rarr; app.ltdb</span>
           </div>
-          <span class="badge badge-green">AEAD Encrypted &middot; Local GGUF</span>
+          <span class="badge badge-green">1 file &middot; 0 servers</span>
         </div>
 
         <div class="lang-strip" role="tablist" aria-label="Select SDK language">
@@ -1503,7 +1484,7 @@ footer {
 
         <div class="code-output num">
           <div class="code-output-head">
-            <span>QUERY RESULT (HNSW &lt;=&gt; + BM25 @@ + 2-HOP GRAPH TRAVERSAL)</span>
+            <span>RETURNED GRAPH PATHS (2-HOP CYPHER + HNSW &lt;=&gt; + BM25 @@)</span>
             <span>160 &micro;s warm p50 @ 100K nodes</span>
           </div>
           <div class="output-rows">
@@ -1528,64 +1509,102 @@ footer {
   </section>
 
   <!-- =========================================================
-       SECTION 2: STORAGE & RETRIEVAL ARCHITECTURE
+       ACT 2: SOLVING ALL THE HARD PARTS OF GRAPH DATABASES
        ========================================================= -->
-  <section class="section" id="architecture">
+  <section class="section" id="hard-parts">
     <div class="shell">
       <div class="section-header">
-        <div class="kicker">Storage &amp; Query Internals</div>
-        <h2 class="section-title">How a single <code>.ltdb</code> file replaces a multi-process retrieval stack.</h2>
+        <div class="kicker">Why Graph Databases Are Usually Hard</div>
+        <h2 class="section-title">The hard parts of graph databases, solved inside the engine.</h2>
         <p class="section-sub">
-          Combining graph adjacency, vector search, lexical search, and page-level encryption inside one buffer pool removes cross-service serialization, dual-write drift, and sidecar processes.
+          Adopting a graph database normally means running a heavy server cluster, bolting on a separate vector store and search index, wiring up an external embedding pipeline, and writing application glue for time-varying edges. LatticeDB builds those primitives directly into one ACID storage kernel.
         </p>
       </div>
 
-      <div class="arch-grid">
+      <div class="bento-grid">
 
-        <!-- 1. Encryption -->
-        <article class="panel span-7">
-          <div class="panel-head">
-            <span class="badge badge-green">01 &middot; Storage Security</span>
-            <h3>Page-level <code>XChaCha20-Poly1305</code> encryption across B+Trees, WAL frames, and backups.</h3>
+        <!-- Hard Part 1: Traversal Algorithms & CSR Analytics -->
+        <article class="panel span-6">
+          <div class="panel-pad panel-head">
+            <span class="badge badge-amber">01 &middot; Traversal &amp; Graph Algorithms</span>
+            <h3>Pointer-free adjacency plus sub-10 ms CSR Leiden, PageRank, and PPR.</h3>
             <p>
-              When opened with an encryption key, every 4 KB page, write-ahead log frame, and crash journal is sealed using per-file 32-byte random salts, HKDF-SHA256 domain-separated subkeys, 24-byte nonces, and 32-byte AAD headers (<code>db_id</code>, <code>page_id</code>, <code>page_lsn</code>) that prevent cross-page splicing. Keyed with 256-bit entropy, symmetric <code>XChaCha20-Poly1305</code> retains 128-bit post-quantum security under Grover's bound and requires no OpenSSL or SQLCipher dependencies.
+              Relational recursive CTEs bog down on variable-depth hops, while standalone graph servers require exporting subgraphs to separate analytics plugins. LatticeDB executes bidirectional <code>shortestPath()</code> over native adjacency lists and materializes Compressed Sparse Row (CSR) views directly from the buffer pool for community detection, centrality, and transitive lineage erasure.
             </p>
           </div>
+          <div class="panel-code"><pre><span class="cm">-- Shortest path, Leiden clustering, and Personalized PageRank in Cypher:</span>
+MATCH p = shortestPath((a:Service {key: <span class="str">'api'</span>})-[*1..6]-&gt;(b:Service {key: <span class="str">'pg'</span>})) RETURN p;
 
-          <div>
-            <div class="hex-viewer">
-              <div class="hex-toolbar">
-                <div class="seg-switch" role="tablist" aria-label="Compare on-disk bytes">
-                  <button type="button" id="btnDiskEnc" class="active" onclick="setVaultView('encrypted')">Encrypted LENC Page</button>
-                  <button type="button" id="btnDiskPlain" onclick="setVaultView('plain')">Unencrypted Page</button>
-                </div>
-                <span class="badge badge-green num" id="vaultStatusBadge">POLY1305 TAG VERIFIED &middot; 0 PLAINTEXT</span>
-              </div>
-              <div class="hex-dump num" id="vaultHexView">0000  4c 45 4e 43 01 00 00 00  <span class="cipher">9f 3a c4 18 e2 77 0b 5d</span>  |LENC....:..w.]|
-0010  <span class="cipher">41 d0 8e 63 2b 91 f4 06</span>  <span class="cipher">c8 72 19 a5 3e 80 4b d1</span>  |A..c+....r..&gt;.K.|
-1000  <span class="cipher">e7 51 90 2c b4 08 6f 33</span>  <span class="cipher">1a f9 7c 4e 82 d5 03 9b</span>  |.Q.,..o3..|N....|
-1010  <span class="cipher">64 2e a8 c1 57 30 9e f2</span>  <span class="cipher">0c 85 b7 49 d9 14 6a 38</span>  |d...W0.....I..j8|</div>
+CALL algo.leiden({resolution: <span class="num-lit">1.0</span>}) YIELD node, communityId, modularity;
+CALL algo.ppr(seedNodes, {damping: <span class="num-lit">0.85</span>, max_hops: <span class="num-lit">2</span>, penalize_hubs: <span class="kw">true</span>}) YIELD node, score;</pre></div>
+        </article>
+
+        <!-- Hard Part 2: Expressive Querying, Temporal AS OF & CoW Branching -->
+        <article class="panel span-6">
+          <div class="panel-pad panel-head">
+            <span class="badge badge-blue">02 &middot; Querying, Time-Travel &amp; Branching</span>
+            <h3>Cypher pattern matching with SQL:2011 <code>AS OF</code> history and <code>&lt; 5 &micro;s</code> CoW forks.</h3>
+            <p>
+              Real-world graphs change over time, and autonomous workflows need safe sandboxes before mutating state. <code>assert_temporal_edge</code> automatically closes superseded relationships for point-in-time <code>AS OF</code> queries, while <code>db.fork()</code> creates an instant Copy-on-Write page overlay you can mutate, 3-way diff, and merge atomically.
+            </p>
+          </div>
+          <div class="panel-code"><pre><span class="cm">// 1. Point-in-time temporal query (automatic valid_from / valid_to intervals):</span>
+db.query(<span class="str">"MATCH (e:Engineer)-[:LEADS]-&gt;(t:Team) AS OF '2024-06-01' RETURN e.name, t.name"</span>);
+
+<span class="cm">// 2. O(1) Copy-on-Write sandbox fork, structural diff, and 3-way ACID merge:</span>
+<span class="kw">const</span> branch = db.fork();
+branch.exec(<span class="str">"MATCH (s:Symbol {name: 'BufferPool'}) SET s.lock = 'rwlock'"</span>);
+<span class="kw">if</span> (!branch.diff(db).is_empty) db.mergeFork(branch);</pre></div>
+        </article>
+
+        <!-- Hard Part 3: Hybrid Vector + Full-Text Search Over the Graph -->
+        <article class="panel span-7">
+          <div class="panel-pad">
+            <div class="panel-head">
+              <span class="badge badge-blue">03 &middot; Built-In Vector &amp; Full-Text Search</span>
+              <h3>Two-tier <code>VSQ8 + f32</code> HNSW and positional BM25 unified with graph hops.</h3>
+              <p>
+                Traditional graph databases lack fast semantic retrieval over unstructured text, while flat vector stores miss multi-hop relationships that share zero keywords with the query. LatticeDB pushes property predicates directly into 8-bit quantized HNSW beam traversal (<strong>0.21 ms</strong> warm p50 at 1M vectors) and positional/fuzzy BM25 indexes, then expands seeds via Personalized PageRank.
+              </p>
             </div>
 
-            <div class="tag-row">
-              <span class="tag">Pre-encryption LZ4 page compression</span>
-              <span class="tag">Argon2id passphrase KDF or raw 32-byte key</span>
-              <span class="tag">Concurrent read-only WAL snapshot isolation</span>
+            <div class="metric-bars num">
+              <div>
+                <div class="metric-bar-head">
+                  <span>LatticeDB Hybrid (BM25 + HNSW + Local PPR Expansion)</span>
+                  <span>91.7% multi-hop recall &middot; 130 &micro;s</span>
+                </div>
+                <div class="metric-track"><div class="metric-fill" style="width:91.7%"></div></div>
+              </div>
+              <div>
+                <div class="metric-bar-head">
+                  <span>Flat Vector Top-K Only (no graph expansion)</span>
+                  <span>33.3% recall</span>
+                </div>
+                <div class="metric-track"><div class="metric-fill muted" style="width:33.3%"></div></div>
+              </div>
+              <div>
+                <div class="metric-bar-head">
+                  <span>Flat Lexical BM25 Only</span>
+                  <span>8.3% recall</span>
+                </div>
+                <div class="metric-track"><div class="metric-fill muted" style="width:8.3%"></div></div>
+              </div>
             </div>
           </div>
         </article>
 
-        <!-- 2. On-Device GGUF Engine -->
+        <!-- Hard Part 4: On-Device Embeddings & Reranking -->
         <article class="panel span-5">
-          <div class="panel-head">
-            <span class="badge badge-blue">02 &middot; Local Neural Runtime</span>
-            <h3>In-process GGUF embeddings and cross-encoder reranking.</h3>
-            <p>
-              <code>liblattice</code> includes a native BERT bi-encoder and cross-encoder execution engine accelerated via Apple <code>Metal</code>, <code>Accelerate</code> AMX, and SIMD (<code>NEON</code> / <code>AVX2</code>). Call <code>embed()</code> and <code>rerank()</code> directly inside Cypher or attach a reactive <code>AutoEmbedder</code> over the WAL changefeed.
-            </p>
-          </div>
+          <div class="panel-pad">
+            <div class="panel-head">
+              <span class="badge badge-green">04 &middot; On-Device Embeddings</span>
+              <h3>Native GGUF bi-encoders and cross-encoders—no Python sidecar or API keys.</h3>
+              <p>
+                Keeping embeddings in sync with graph writes usually requires background queues and external inference APIs. <code>liblattice</code> compiles its own BERT bi-encoder and cross-encoder runtime using Apple <code>Metal</code>, <code>Accelerate</code> AMX, and SIMD (<code>NEON</code> / <code>AVX2</code>).
+              </p>
+            </div>
 
-          <div>
             <div class="pipeline-list">
               <div class="pipeline-item">
                 <code>embed(note.body, 'bge-small')</code>
@@ -1600,71 +1619,41 @@ footer {
                 <span class="badge badge-green">WAL Changefeed</span>
               </div>
             </div>
-            <div class="tag-row">
-              <span class="tag">Offline on macOS, iOS, Linux &amp; Windows</span>
-              <span class="tag">Auto-cached model presets</span>
-            </div>
           </div>
         </article>
 
-        <!-- 3. Two-Tier HNSW & GraphRAG Recall -->
-        <article class="panel span-6">
-          <div class="panel-head">
-            <span class="badge badge-blue">03 &middot; Hybrid Vector + Graph Recall</span>
-            <h3>Two-tier <code>VSQ8 + f32</code> HNSW with Forward-Push Personalized PageRank.</h3>
-            <p>
-              Beam traversal scans cache-dense 8-bit scalar-quantized (<code>VSQ8</code>) vectors with inline predicate pushdown before rescoring finalists against exact <code>f32</code> vectors (<strong>0.21 ms</strong> warm p50 at 1M vectors). Fusing BM25 and HNSW seeds via Reciprocal Rank Fusion and expanding through local Personalized PageRank recovers multi-hop answers that flat vector top-K misses.
-            </p>
-          </div>
-
-          <div class="metric-bars num">
-            <div>
-              <div class="metric-bar-head">
-                <span>LatticeDB Hybrid (BM25 + HNSW + Local PPR)</span>
-                <span>91.7% multi-hop recall &middot; 130 &micro;s</span>
+        <!-- Hard Part 5: Page-Level Encryption & Zero-Knowledge Edge Sync -->
+        <article class="panel span-12">
+          <div class="security-split">
+            <div class="panel-head">
+              <span class="badge badge-green">05 &middot; Encrypted Storage &amp; Block-Delta Sync</span>
+              <h3>Page-level <code>XChaCha20-Poly1305</code> encryption and zero-knowledge 4 KB delta replication.</h3>
+              <p>
+                Because embedded databases run on laptops, phones, and per-tenant disks, plaintext files are a liability. Pass an encryption key and every 4 KB B+Tree page, WAL frame, crash journal, and backup is authenticated with per-file 32-byte salts, HKDF-SHA256 subkeys, 24-byte nonces, and 32-byte anti-splice AAD headers (retaining 128-bit post-quantum symmetric security under Grover's bound, with zero OpenSSL or SQLCipher C dependencies).
+              </p>
+              <p>
+                For cloud backup and edge replicas, <code>snapshot_manifest()</code> and <code>snapshot_diff()</code> compute compact CRC32C block deltas (<code>LSM1</code> / <code>LSD1</code>) directly over encrypted 4 KB pages—syncing changes over S3 or HTTP without sharing keys with the storage relay.
+              </p>
+              <div class="tag-row">
+                <span class="tag">Pre-encryption LZ4 page compression</span>
+                <span class="tag">Transitive GDPR erasure (<code>forget_closure</code>)</span>
+                <span class="tag">Cross-process read-only WAL snapshot isolation</span>
               </div>
-              <div class="metric-track"><div class="metric-fill" style="width:91.7%"></div></div>
             </div>
-            <div>
-              <div class="metric-bar-head">
-                <span>Flat Vector Top-K Only</span>
-                <span>33.3% recall</span>
-              </div>
-              <div class="metric-track"><div class="metric-fill muted" style="width:33.3%"></div></div>
-            </div>
-            <div>
-              <div class="metric-bar-head">
-                <span>Flat Lexical BM25 Only</span>
-                <span>8.3% recall</span>
-              </div>
-              <div class="metric-track"><div class="metric-fill muted" style="width:8.3%"></div></div>
-            </div>
-          </div>
-        </article>
 
-        <!-- 4. CSR Graph Analytics -->
-        <article class="panel span-6">
-          <div class="panel-head">
-            <span class="badge badge-amber">04 &middot; CSR Graph Analytics</span>
-            <h3>Sub-10 ms Leiden communities, PageRank, and hierarchical Global GraphRAG.</h3>
-            <p>
-              Analytical procedures materialize a cache-contiguous Compressed Sparse Row (CSR) view directly from the buffer pool—executing community detection, centrality, and incremental Global GraphRAG hierarchy refreshes without exporting data to external graph servers.
-            </p>
-          </div>
-
-          <div>
-            <div class="pipeline-list">
-              <div class="pipeline-item">
-                <code>CALL algo.leiden({resolution: 1.0})</code>
-                <span class="badge badge-amber">Modularity Clustering</span>
-              </div>
-              <div class="pipeline-item">
-                <code>CALL algo.pageRank({damping: 0.85})</code>
-                <span class="badge badge-amber">Authority Ranking</span>
-              </div>
-              <div class="pipeline-item">
-                <code>db.refreshHierarchy({levels: 3})</code>
-                <span class="badge badge-green">Incremental :Community Tree</span>
+            <div>
+              <div class="hex-viewer">
+                <div class="hex-toolbar">
+                  <div class="seg-switch" role="tablist" aria-label="Compare on-disk bytes">
+                    <button type="button" id="btnDiskEnc" class="active" onclick="setVaultView('encrypted')">Encrypted LENC Page</button>
+                    <button type="button" id="btnDiskPlain" onclick="setVaultView('plain')">Unencrypted Page</button>
+                  </div>
+                  <span class="badge badge-green num" id="vaultStatusBadge">POLY1305 TAG VERIFIED &middot; 0 PLAINTEXT</span>
+                </div>
+                <div class="hex-dump num" id="vaultHexView">0000  4c 45 4e 43 01 00 00 00  <span class="cipher">9f 3a c4 18 e2 77 0b 5d</span>  |LENC....:..w.]|
+0010  <span class="cipher">41 d0 8e 63 2b 91 f4 06</span>  <span class="cipher">c8 72 19 a5 3e 80 4b d1</span>  |A..c+....r..&gt;.K.|
+1000  <span class="cipher">e7 51 90 2c b4 08 6f 33</span>  <span class="cipher">1a f9 7c 4e 82 d5 03 9b</span>  |.Q.,..o3..|N....|
+1010  <span class="cipher">64 2e a8 c1 57 30 9e f2</span>  <span class="cipher">0c 85 b7 49 d9 14 6a 38</span>  |d...W0.....I..j8|</div>
               </div>
             </div>
           </div>
@@ -1675,103 +1664,162 @@ footer {
   </section>
 
   <!-- =========================================================
-       SECTION 3: DISTINCT ENGINE PRIMITIVES (4 NON-OVERLAPPING EXAMPLES)
+       ACT 3: DEEP ECOSYSTEM, 8 CLIENT SDKS, STUDIO & AGENT TOOLING
        ========================================================= -->
-  <section class="section" id="primitives">
+  <section class="section" id="sdks">
     <div class="shell">
       <div class="section-header">
-        <div class="kicker">Built-In State &amp; Replication Primitives</div>
-        <h2 class="section-title">Capabilities usually left to application glue code.</h2>
+        <div class="kicker">Client Libraries &amp; Developer Tooling</div>
+        <h2 class="section-title">Eight lockstep native SDKs, visual Studio, and first-class agent tooling.</h2>
         <p class="section-sub">
-          Beyond standard CRUD and search, LatticeDB implements temporal validity intervals, Copy-on-Write branching, provenance erasure, and block-level delta replication inside the storage kernel.
+          Every release ships prebuilt binaries across package managers with no Zig or C toolchain required. A <code>.ltdb</code> file built by a Python pipeline opens byte-for-byte unchanged on iOS in Swift, inside Java or .NET services, in Rust/Go binaries, or inside a browser WebWorker via WebAssembly.
         </p>
       </div>
 
-      <div class="primitives-grid">
+      <div class="table-box">
+        <h3>Official Client Libraries (v0.24.0 C-ABI Parity)</h3>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Runtime</th>
+                <th>Package / Coordinate</th>
+                <th>Bundled Targets &amp; Transport</th>
+                <th>Ecosystem Integrations</th>
+                <th>Preview / Docs</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Python 3.9+</strong></td>
+                <td><code>pip install latticedb</code></td>
+                <td>macOS, Linux &amp; Windows wheels &middot; packed <code>LPR1</code> C ABI + zero-copy NumPy</td>
+                <td>LangChain, LangGraph &amp; LlamaIndex graph/vector stores</td>
+                <td><a href="#" onclick="jumpToLang('python'); return false;">Code &uarr;</a> &middot; <a href="https://docs.latticedb.org/api/python.html">Docs</a></td>
+              </tr>
+              <tr>
+                <td><strong>TypeScript / Node</strong></td>
+                <td><code>@hajewski/latticedb</code></td>
+                <td>macOS, Linux &amp; Windows native prebuilds + bundled <code>LLM_REFERENCE.md</code></td>
+                <td>Vercel AI SDK &amp; LangChain.js drop-in toolsets</td>
+                <td><a href="#" onclick="jumpToLang('npm'); return false;">Code &uarr;</a> &middot; <a href="https://docs.latticedb.org/api/typescript.html">Docs</a></td>
+              </tr>
+              <tr>
+                <td><strong>Rust</strong></td>
+                <td><code>cargo add latticedb</code></td>
+                <td>Zero crate dependencies &middot; <code>Send + Sync</code> RAII handle over <code>core::ffi</code></td>
+                <td>Tauri v2 desktop apps, native CLIs &amp; async Tokio services</td>
+                <td><a href="#" onclick="jumpToLang('rust'); return false;">Code &uarr;</a> &middot; <a href="https://docs.latticedb.org/api/rust.html">Docs</a></td>
+              </tr>
+              <tr>
+                <td><strong>Swift 6</strong></td>
+                <td><code>latticedb-swift</code> (SwiftPM)</td>
+                <td>Universal <code>LatticeDBCore.xcframework</code> (macOS arm64/x64, iOS, iOS Simulator)</td>
+                <td><code>Sendable</code> types, Keychain keys &amp; Metal/AMX embeddings</td>
+                <td><a href="#" onclick="jumpToLang('swift'); return false;">Code &uarr;</a> &middot; <a href="https://github.com/jeffhajewski/latticedb-swift">Repo</a></td>
+              </tr>
+              <tr>
+                <td><strong>Java 17+ / Kotlin</strong></td>
+                <td><code>org.latticedb:latticedb:0.24.0</code></td>
+                <td>Single Maven Central JAR bundling macOS, Linux &amp; Windows (x64 + arm64) JNI</td>
+                <td>Spring Boot, Kotlin services, <code>AutoCloseable</code> transactions</td>
+                <td><a href="#" onclick="jumpToLang('java'); return false;">Code &uarr;</a> &middot; <a href="https://docs.latticedb.org/api/java.html">Docs</a></td>
+              </tr>
+              <tr>
+                <td><strong>.NET 8+ (C# / F#)</strong></td>
+                <td><code>dotnet add package LatticeDB</code></td>
+                <td>Source-generated <code>LibraryImport</code> NuGet (<code>win-x64</code>, <code>linux</code>, <code>osx</code>)</td>
+                <td>ASP.NET Core, Windows desktop &amp; NativeAOT deployment</td>
+                <td><a href="#" onclick="jumpToLang('dotnet'); return false;">Code &uarr;</a> &middot; <a href="https://docs.latticedb.org/api/dotnet">Docs</a></td>
+              </tr>
+              <tr>
+                <td><strong>Go</strong></td>
+                <td><code>.../latticedb/bindings/go</code></td>
+                <td>cgo client with goroutine-safe shared-lock parallel Cypher readers</td>
+                <td><code>db.View</code> / <code>db.Update</code> closures &amp; reactive <code>ChangefeedWorker</code></td>
+                <td><a href="#" onclick="jumpToLang('go'); return false;">Code &uarr;</a> &middot; <a href="https://docs.latticedb.org/api/go.html">Docs</a></td>
+              </tr>
+              <tr class="em-row">
+                <td><strong>Browser &amp; Edge WASM</strong></td>
+                <td><code>@hajewski/latticedb-wasm</code></td>
+                <td>~1.1 MB gzipped <code>wasm32-wasi + simd128</code> &middot; dual ESM/CJS + <code>.d.ts</code></td>
+                <td>Origin-Private File System (<code>OPFS</code>) &amp; <code>IndexedDB</code> adapters</td>
+                <td><a href="#" onclick="jumpToLang('wasm'); return false;">Code &uarr;</a> &middot; <a href="./playground.html">Playground</a></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
 
-        <!-- Primitive 1: SQL:2011 Temporal AS OF -->
-        <article class="primitive-card">
-          <div class="primitive-copy">
-            <span class="badge badge-amber">Temporal Graph &middot; SQL:2011</span>
-            <h3>Automatic edge supersession &amp; <code>AS OF</code> time-travel</h3>
-            <p>
-              <code>assert_temporal_edge</code> atomically closes the prior active relationship's <code>valid_to</code> timestamp when facts change, enabling point-in-time queries without append-only event replay.
-            </p>
+      <div class="bento-grid" id="agent-docs">
+        <article class="panel span-6">
+          <div class="panel-pad">
+            <div class="panel-head">
+              <span class="badge badge-green">CLI &middot; Web Studio &middot; MCP Server</span>
+              <h3>Single-binary CLI, live read-only Studio, and turnkey MCP memory server.</h3>
+              <p>
+                Inspect a live database in the browser while your application writes (<code>lattice studio app.ltdb --read-only</code>), start a file-watching MCP repository memory server in one command, or install the official LatticeDB skill so Claude Code, Cursor, and Codex write accurate Cypher offline.
+              </p>
+            </div>
+
+            <pre class="cli-pre"><span class="cm"># Install official skill for Claude Code, Cursor, or Codex</span>
+$ lattice docs install-skill .claude/skills/latticedb
+
+<span class="cm"># Query offline Cypher reference or open concurrent visual Studio</span>
+$ lattice docs cypher
+$ lattice studio app.ltdb --read-only
+
+<span class="cm"># Start repo-watching MCP memory server with local embeddings</span>
+$ lattice mcp --memory --watch . --embed-model=bge-small</pre>
           </div>
-          <div class="primitive-code"><pre><span class="cm"># Supersedes prior active LEADS edge (sets old valid_to = 1735689600000)</span>
-txn.assert_temporal_edge(ben_id, core_team_id, <span class="str">"LEADS"</span>, valid_from_ms=<span class="num-lit">1735689600000</span>)
-
-<span class="cm"># Query graph state as it existed on June 1, 2024</span>
-past = db.query(
-    <span class="str">"MATCH (e:Engineer)-[:LEADS]-&gt;(t:Team) AS OF '2024-06-01' RETURN e.name, t.name"</span>
-)</pre></div>
         </article>
 
-        <!-- Primitive 2: Copy-on-Write Fork / Diff / Merge -->
-        <article class="primitive-card">
-          <div class="primitive-copy">
-            <span class="badge badge-blue">Speculative Sandboxes &middot; CoW</span>
-            <h3>Microsecond in-memory <code>fork()</code>, 3-way <code>diff()</code>, and ACID merge</h3>
-            <p>
-              Agents and tests can branch a live database in <code>&lt; 5 &micro;s</code> using Copy-on-Write page overlays, run speculative Cypher mutations in isolation, inspect the structural delta, and merge or discard.
-            </p>
+        <article class="panel span-6">
+          <div class="panel-pad" style="height:100%;display:flex;flex-direction:column;justify-content:space-between;">
+            <div class="panel-head">
+              <span class="badge badge-blue">Human + LLM Native Docs</span>
+              <h3>Dogfooded WASM doc search (<code>&#8984;K</code>), raw Markdown twins, and <code>llms.txt</code> bundles.</h3>
+              <p>
+                Pressing <code>&#8984;K</code> on this site or on <code>docs.latticedb.org</code> queries a 560-node <code>docs.ltdb</code> knowledge graph client-side via <code>lattice.wasm</code> in under a millisecond. Every documentation page also serves a raw <code>.md</code> twin alongside language-scoped LLM reference bundles:
+              </p>
+            </div>
+
+            <div>
+              <div class="pill-links">
+                <a class="pill-link" href="https://docs.latticedb.org/llms.txt">/llms.txt</a>
+                <a class="pill-link" href="https://docs.latticedb.org/llms-cypher.txt">/llms-cypher.txt</a>
+                <a class="pill-link" href="https://docs.latticedb.org/llms-python.txt">/llms-python.txt</a>
+                <a class="pill-link" href="https://docs.latticedb.org/llms-typescript.txt">/llms-typescript.txt</a>
+                <a class="pill-link" href="https://docs.latticedb.org/llms-swift.txt">/llms-swift.txt</a>
+                <a class="pill-link" href="https://docs.latticedb.org/llms-java.txt">/llms-java.txt</a>
+                <a class="pill-link" href="https://docs.latticedb.org/llms-dotnet.txt">/llms-dotnet.txt</a>
+                <a class="pill-link" href="https://docs.latticedb.org/llms-go.txt">/llms-go.txt</a>
+                <a class="pill-link" href="https://docs.latticedb.org/llms-full.txt">/llms-full.txt</a>
+              </div>
+
+              <div style="margin-top:18px;display:flex;gap:8px;flex-wrap:wrap;">
+                <button type="button" class="btn btn-primary" data-lattice-doc-search data-search-query="XChaCha20-Poly1305 encryption">
+                  Search Docs via WASM (&#8984;K)
+                </button>
+                <a href="./playground.html?dataset=docs" class="btn">Inspect docs.ltdb in Studio</a>
+              </div>
+            </div>
           </div>
-          <div class="primitive-code"><pre><span class="kw">const</span> sandbox = db.fork(); <span class="cm">// O(1) page-table overlay, zero file copy</span>
-sandbox.exec(<span class="str">"MATCH (s:Symbol {name: 'BufferPool'}) SET s.lock = 'rwlock'"</span>);
-
-<span class="kw">const</span> delta = sandbox.diff(db); <span class="cm">// { nodes_added, nodes_modified, edges_added }</span>
-<span class="kw">if</span> (checksPass(delta)) {
-  db.mergeFork(sandbox); <span class="cm">// 3-way ACID merge back into main</span>
-}</pre></div>
         </article>
-
-        <!-- Primitive 3: Transitive Provenance Erasure -->
-        <article class="primitive-card">
-          <div class="primitive-copy">
-            <span class="badge badge-red">Compliance &middot; Lineage</span>
-            <h3>Single-call transitive provenance erasure (<code>forget_closure</code>)</h3>
-            <p>
-              When a source document or user record is revoked, LatticeDB walks <code>DERIVED_FROM</code>, <code>CHUNK_OF</code>, and <code>SUMMARIZES</code> lineage edges to tombstone or hard-delete downstream claims and vectors atomically.
-            </p>
-          </div>
-          <div class="primitive-code"><pre><span class="kw">with</span> db.write() <span class="kw">as</span> txn:
-    <span class="cm"># Cascades from revoked source Document -&gt; Chunks -&gt; derived Summaries</span>
-    erased = txn.forget_closure(
-        root_node_ids=[revoked_doc_id],
-        mode=<span class="str">"tombstone"</span>,
-        preserve_property=<span class="str">"external_audit_id"</span>,
-    )</pre></div>
-        </article>
-
-        <!-- Primitive 4: Zero-Knowledge Incremental Snapshot Deltas -->
-        <article class="primitive-card">
-          <div class="primitive-copy">
-            <span class="badge badge-green">Replication &middot; LSM1 / LSD1</span>
-            <h3>Zero-knowledge 4 KB block delta sync over object storage</h3>
-            <p>
-              Compute compact CRC32C page manifests (<code>LSM1</code>) and changed-page deltas (<code>LSD1</code>) directly over encrypted ciphertext blocks—syncing edge or mobile replicas without exposing keys to the relay.
-            </p>
-          </div>
-          <div class="primitive-code"><pre><span class="kw">let</span> manifest = replica.snapshot_manifest()?;           <span class="cm">// 4 bytes per 4 KB block</span>
-<span class="kw">let</span> delta = primary.snapshot_diff(Some(&amp;manifest))?;   <span class="cm">// changed LENC pages only</span>
-<span class="kw">let</span> info = latticedb::snapshot_inspect_delta(&amp;delta)?; <span class="cm">// verifies target CRC32C</span>
-replica_bytes = latticedb::snapshot_apply_bytes(Some(&amp;replica_bytes), &amp;delta)?;</pre></div>
-        </article>
-
       </div>
     </div>
   </section>
 
   <!-- =========================================================
-       SECTION 4: BENCHMARKS, LIVE BROWSER RACE & HONEST TRADE-OFFS
+       ACT 4: REPRODUCIBLE BENCHMARKS, LIVE WASM RACE & TRADE-OFFS
        ========================================================= -->
-  <section class="section" id="benchmarks">
+  <section class="section" id="benchmarks" style="border-bottom:none;">
     <div class="shell">
       <div class="section-header">
         <div class="kicker">Reproducible Performance</div>
-        <h2 class="section-title">Measured against SQLite 3.51 under matched durability settings.</h2>
+        <h2 class="section-title">SQLite-class durable writes. Orders-of-magnitude faster graph and hybrid search.</h2>
         <p class="section-sub">
-          Native numbers below are measured on an Apple M5 through each engine's C API with <code>WAL + synchronous fsync</code> enabled and an identical 100 MB page cache (<code>zig build capi-benchmark</code>). You can also run the WebAssembly build against official <code>sqlite3.wasm</code> directly in your browser below.
+          Native figures below are measured on an Apple M5 through each engine's public C API with <code>WAL + synchronous fsync</code> enabled and an identical 100 MB page cache (<code>zig build capi-benchmark</code>). You can also benchmark the WebAssembly build against official <code>sqlite3.wasm</code> locally on your CPU below.
         </p>
       </div>
 
@@ -1799,7 +1847,7 @@ replica_bytes = latticedb::snapshot_apply_bytes(Some(&amp;replica_bytes), &amp;d
         <div class="race-top">
           <div>
             <span class="badge badge-blue">Client-Side WebAssembly Benchmark &middot; 0 KB Dataset Egress</span>
-            <h3>Run SQLite WASM vs. LatticeDB WASM locally on your CPU</h3>
+            <h3>Run SQLite WASM vs. LatticeDB WASM locally in your browser</h3>
             <p>
               Lazy-loads official <code>sqlite3.wasm</code> alongside <code>lattice.wasm</code>, seeds an identical 384-d vector + Watts-Strogatz graph in memory under matched settings (0 fsync, CDC off, covering B-Trees + FTS5 enabled for SQLite), and reports both upfront index build cost and query latencies.
             </p>
@@ -1951,7 +1999,7 @@ replica_bytes = latticedb::snapshot_apply_bytes(Some(&amp;replica_bytes), &amp;d
 
       <!-- Architectural Matrix -->
       <div class="table-box">
-        <h3>Feature &amp; Deployment Matrix</h3>
+        <h3>Comparison Across Embedded &amp; Server Databases</h3>
         <div class="table-scroll">
           <table>
             <thead>
@@ -2026,185 +2074,28 @@ replica_bytes = latticedb::snapshot_apply_bytes(Some(&amp;replica_bytes), &amp;d
         </div>
       </div>
 
-      <!-- Honest Engineering Guidance: When to use LatticeDB vs Alternatives -->
+      <!-- Honest Engineering Guidance -->
       <div class="tradeoff-grid">
         <div class="tradeoff-card">
           <h4>When to choose LatticeDB</h4>
           <p>
-            Local-first apps (macOS, iOS, desktop, browser WASM), AI agent memory, GraphRAG pipelines, CLI/IDE tools, and per-tenant encrypted microservices where graph + vector + BM25 in one local file eliminates network hops and ops overhead.
+            Local-first apps (macOS, iOS, desktop, browser WASM), AI agent memory, GraphRAG pipelines, CLI/IDE tools, and per-tenant encrypted microservices where keeping a graph, vectors, and BM25 in one local file eliminates network hops and operational sprawl.
           </p>
         </div>
         <div class="tradeoff-card">
           <h4>When to choose SQLite or DuckDB</h4>
           <p>
-            Choose SQLite for strictly relational SQL workloads with mature ORM schemas and no vector ANN or variable-hop traversal needs. Choose DuckDB for wide columnar OLAP aggregations over Parquet and CSV lakes.
+            Choose SQLite for strictly relational SQL schemas with no vector ANN or variable-hop graph traversal needs. Choose DuckDB for wide columnar OLAP aggregations over Parquet and CSV datasets.
           </p>
         </div>
         <div class="tradeoff-card">
           <h4>When to choose Postgres or Neo4j</h4>
           <p>
-            LatticeDB follows a single-writer, multiple-concurrent-reader embedded model (like SQLite WAL). If dozens of remote machines must write concurrently over the network into one shared multi-terabyte cluster, use a client-server database.
+            LatticeDB uses an embedded single-writer, multiple-concurrent-reader WAL model (like SQLite). When dozens of separate machines must write concurrently over the network into a shared multi-terabyte cluster, use a client-server database.
           </p>
         </div>
       </div>
 
-    </div>
-  </section>
-
-  <!-- =========================================================
-       SECTION 5: CLIENT LIBRARIES MATRIX (SCANNABLE, NO DUPLICATE CODE)
-       ========================================================= -->
-  <section class="section" id="sdks">
-    <div class="shell">
-      <div class="section-header">
-        <div class="kicker">Cross-Platform Portability</div>
-        <h2 class="section-title">One C ABI across eight native client libraries.</h2>
-        <p class="section-sub">
-          Every release publishes prebuilt binaries across package managers—no Zig or C compiler required. A <code>.ltdb</code> file written by a Python ingestion job opens byte-for-byte unchanged on iOS in Swift, in Java/.NET backends, or in a browser WebWorker via WebAssembly.
-        </p>
-      </div>
-
-      <div class="table-box" style="margin-bottom:0;">
-        <div class="table-scroll">
-          <table>
-            <thead>
-              <tr>
-                <th>Runtime</th>
-                <th>Package / Coordinate</th>
-                <th>Bundled Targets &amp; Transport</th>
-                <th>Ecosystem Integrations</th>
-                <th>Preview / Docs</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td><strong>Python 3.9+</strong></td>
-                <td><code>pip install latticedb</code></td>
-                <td>macOS, Linux &amp; Windows wheels &middot; packed <code>LPR1</code> C ABI + zero-copy NumPy</td>
-                <td>LangChain, LangGraph &amp; LlamaIndex graph/vector stores</td>
-                <td><a href="#" onclick="jumpToLang('python'); return false;">Code &uarr;</a> &middot; <a href="https://docs.latticedb.org/api/python.html">Docs</a></td>
-              </tr>
-              <tr>
-                <td><strong>TypeScript / Node</strong></td>
-                <td><code>@hajewski/latticedb</code></td>
-                <td>macOS, Linux &amp; Windows N-API / FFI prebuilds + bundled <code>LLM_REFERENCE.md</code></td>
-                <td>Vercel AI SDK &amp; LangChain.js drop-in toolsets</td>
-                <td><a href="#" onclick="jumpToLang('npm'); return false;">Code &uarr;</a> &middot; <a href="https://docs.latticedb.org/api/typescript.html">Docs</a></td>
-              </tr>
-              <tr>
-                <td><strong>Rust</strong></td>
-                <td><code>cargo add latticedb</code></td>
-                <td>Zero crate dependencies &middot; <code>Send + Sync</code> RAII handle over <code>core::ffi</code></td>
-                <td>Tauri v2 desktop apps, native CLIs &amp; async Tokio services</td>
-                <td><a href="#" onclick="jumpToLang('rust'); return false;">Code &uarr;</a> &middot; <a href="https://docs.latticedb.org/api/rust.html">Docs</a></td>
-              </tr>
-              <tr>
-                <td><strong>Swift 6</strong></td>
-                <td><code>latticedb-swift</code> (SwiftPM)</td>
-                <td>Universal <code>LatticeDBCore.xcframework</code> (macOS arm64/x64, iOS, iOS Simulator)</td>
-                <td><code>Sendable</code> types, Keychain keys &amp; Metal/AMX embeddings</td>
-                <td><a href="#" onclick="jumpToLang('swift'); return false;">Code &uarr;</a> &middot; <a href="https://github.com/jeffhajewski/latticedb-swift">Repo</a></td>
-              </tr>
-              <tr>
-                <td><strong>Java 17+ / Kotlin</strong></td>
-                <td><code>org.latticedb:latticedb:0.24.0</code></td>
-                <td>Single Maven Central JAR bundling macOS, Linux &amp; Windows (x64 + arm64) JNI</td>
-                <td>Spring Boot, Kotlin services, <code>AutoCloseable</code> transactions</td>
-                <td><a href="#" onclick="jumpToLang('java'); return false;">Code &uarr;</a> &middot; <a href="https://docs.latticedb.org/api/java.html">Docs</a></td>
-              </tr>
-              <tr>
-                <td><strong>.NET 8+ (C# / F#)</strong></td>
-                <td><code>dotnet add package LatticeDB</code></td>
-                <td>Source-generated <code>LibraryImport</code> NuGet (<code>win-x64</code>, <code>linux</code>, <code>osx</code>)</td>
-                <td>ASP.NET Core, Windows desktop &amp; NativeAOT deployment</td>
-                <td><a href="#" onclick="jumpToLang('dotnet'); return false;">Code &uarr;</a> &middot; <a href="https://docs.latticedb.org/api/dotnet">Docs</a></td>
-              </tr>
-              <tr>
-                <td><strong>Go</strong></td>
-                <td><code>.../latticedb/bindings/go</code></td>
-                <td>cgo client with goroutine-safe shared-lock parallel Cypher readers</td>
-                <td><code>db.View</code> / <code>db.Update</code> closures &amp; reactive <code>ChangefeedWorker</code></td>
-                <td><a href="#" onclick="jumpToLang('go'); return false;">Code &uarr;</a> &middot; <a href="https://docs.latticedb.org/api/go.html">Docs</a></td>
-              </tr>
-              <tr class="em-row">
-                <td><strong>Browser &amp; Edge WASM</strong></td>
-                <td><code>@hajewski/latticedb-wasm</code></td>
-                <td>~1.1 MB gzipped <code>wasm32-wasi + simd128</code> &middot; dual ESM/CJS + <code>.d.ts</code></td>
-                <td>Origin-Private File System (<code>OPFS</code>) &amp; <code>IndexedDB</code> adapters</td>
-                <td><a href="#" onclick="jumpToLang('wasm'); return false;">Code &uarr;</a> &middot; <a href="./playground.html">Playground</a></td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </div>
-  </section>
-
-  <!-- =========================================================
-       SECTION 6: DOCUMENTATION FOR HUMANS & AI CODING AGENTS
-       ========================================================= -->
-  <section class="section" id="agent-docs" style="border-bottom:none;">
-    <div class="shell">
-      <div class="section-header">
-        <div class="kicker">Human &amp; Agent Tooling</div>
-        <h2 class="section-title">Documentation structured for engineers and AI coding agents alike.</h2>
-        <p class="section-sub">
-          To prevent LLMs from hallucinating Neo4j-only Cypher clauses or outdated SDK signatures, LatticeDB ships machine-readable reference bundles online, inside every package, and compiled directly into the <code>lattice</code> CLI binary.
-        </p>
-      </div>
-
-      <div class="arch-grid">
-        <article class="panel span-6">
-          <div class="panel-head">
-            <span class="badge badge-blue">Online &middot; Dogfooded on LatticeDB WASM</span>
-            <h3>Sub-millisecond WASM doc search, raw Markdown twins, and scoped <code>llms.txt</code> bundles.</h3>
-            <p>
-              Pressing <code>&#8984;K</code> on this site or on <code>docs.latticedb.org</code> queries a 560-node <code>docs.ltdb</code> graph client-side via <code>lattice.wasm</code> (BM25 <code>@@</code> + 64-d HNSW <code>&lt;=&gt;</code>). Every documentation page also serves a raw <code>.md</code> twin alongside single-file LLM context bundles:
-            </p>
-          </div>
-
-          <div>
-            <div class="pill-links">
-              <a class="pill-link" href="https://docs.latticedb.org/llms.txt">/llms.txt</a>
-              <a class="pill-link" href="https://docs.latticedb.org/llms-cypher.txt">/llms-cypher.txt</a>
-              <a class="pill-link" href="https://docs.latticedb.org/llms-python.txt">/llms-python.txt</a>
-              <a class="pill-link" href="https://docs.latticedb.org/llms-typescript.txt">/llms-typescript.txt</a>
-              <a class="pill-link" href="https://docs.latticedb.org/llms-swift.txt">/llms-swift.txt</a>
-              <a class="pill-link" href="https://docs.latticedb.org/llms-java.txt">/llms-java.txt</a>
-              <a class="pill-link" href="https://docs.latticedb.org/llms-dotnet.txt">/llms-dotnet.txt</a>
-              <a class="pill-link" href="https://docs.latticedb.org/llms-go.txt">/llms-go.txt</a>
-              <a class="pill-link" href="https://docs.latticedb.org/llms-full.txt">/llms-full.txt</a>
-            </div>
-
-            <div style="margin-top:18px;display:flex;gap:8px;flex-wrap:wrap;">
-              <button type="button" class="btn btn-primary" data-lattice-doc-search data-search-query="XChaCha20-Poly1305 encryption">
-                Search Docs via WASM (&#8984;K)
-              </button>
-              <a href="./playground.html?dataset=docs" class="btn">Inspect docs.ltdb in Studio</a>
-            </div>
-          </div>
-        </article>
-
-        <article class="panel span-6">
-          <div class="panel-head">
-            <span class="badge badge-green">Offline CLI &middot; Agent Skills &middot; MCP</span>
-            <h3>Built-in CLI reference, installable agent skill, and live repo MCP server.</h3>
-            <p>
-              Install the LatticeDB skill into Claude Code, Cursor, or Codex in one command, query Cypher dialect rules offline from the terminal, launch a file-watching MCP memory server, or inspect live databases concurrently in read-only Studio mode.
-            </p>
-          </div>
-
-          <pre class="cli-pre"><span class="cm"># Install official skill for Claude Code, Cursor, or Codex</span>
-$ lattice docs install-skill .claude/skills/latticedb
-
-<span class="cm"># Query offline docs &amp; supported Cypher clauses from terminal</span>
-$ lattice docs search "temporal AS OF"
-$ lattice docs cypher
-
-<span class="cm"># Start repo-watching MCP memory server + read-only web Studio</span>
-$ lattice mcp --memory --watch . --studio</pre>
-        </article>
-      </div>
     </div>
   </section>
 
@@ -2231,12 +2122,13 @@ let currentInstallId = 'install-python';
 
 const LANG_SNIPPETS = {
   python: {
-    file: 'hybrid_query.py → service.ltdb',
+    file: 'quickstart.py → app.ltdb',
     note: 'Prebuilt PyPI wheels (macOS, Linux, Windows) + LangChain & LlamaIndex adapters',
     docs: 'https://docs.latticedb.org/api/python.html',
     html: `<span class="kw">from</span> latticedb <span class="kw">import</span> Database
 
-<span class="kw">with</span> Database(<span class="str">"service.ltdb"</span>, create=<span class="kw">True</span>, encryption_key=vault_key) <span class="kw">as</span> db:
+<span class="cm"># Open a single-file graph database (pass encryption_key=... to seal pages)</span>
+<span class="kw">with</span> Database(<span class="str">"app.ltdb"</span>, create=<span class="kw">True</span>) <span class="kw">as</span> db:
     hits = db.query(
         <span class="str">"""
         MATCH (n:Note)-[:PART_OF]-&gt;(s:Service)-[:OWNED_BY]-&gt;(t:Team)
@@ -2249,15 +2141,13 @@ const LANG_SNIPPETS = {
     )`
   },
   npm: {
-    file: 'hybrid-query.ts → service.ltdb',
+    file: 'quickstart.ts → app.ltdb',
     note: 'Prebuilt native binaries across macOS, Linux & Windows + Vercel AI SDK tools',
     docs: 'https://docs.latticedb.org/api/typescript.html',
     html: `<span class="kw">import</span> { Database } <span class="kw">from</span> <span class="str">"@hajewski/latticedb"</span>;
 
-<span class="kw">const</span> db = <span class="kw">new</span> Database(<span class="str">"service.ltdb"</span>, {
-  create: <span class="kw">true</span>,
-  encryptionKey: process.env.LATTICE_ENCRYPTION_KEY,
-});
+<span class="cm">// Open a single-file graph database (pass encryptionKey to seal pages)</span>
+<span class="kw">const</span> db = <span class="kw">new</span> Database(<span class="str">"app.ltdb"</span>, { create: <span class="kw">true</span> });
 <span class="kw">await</span> db.open();
 
 <span class="kw">const</span> { rows } = <span class="kw">await</span> db.query(
@@ -2268,15 +2158,13 @@ const LANG_SNIPPETS = {
 );`
   },
   rust: {
-    file: 'src/main.rs → service.ltdb',
+    file: 'src/main.rs → app.ltdb',
     note: 'Zero external crate dependencies · Send + Sync RAII handle over core::ffi',
     docs: 'https://docs.latticedb.org/api/rust.html',
     html: `<span class="kw">use</span> latticedb::{Database, OpenOptions, Value};
 
-<span class="kw">let</span> db = Database::open(
-    <span class="str">"service.ltdb"</span>,
-    OpenOptions::create().encryption_key(&amp;vault_key),
-)?;
+<span class="cm">// Open a single-file graph database in-process</span>
+<span class="kw">let</span> db = Database::open(<span class="str">"app.ltdb"</span>, OpenOptions::create())?;
 
 <span class="kw">let</span> hits = db.query_with_params(
     <span class="str">r#"MATCH (n:Note)-[:PART_OF]-&gt;(s:Service)-[:OWNED_BY]-&gt;(t:Team)
@@ -2286,15 +2174,13 @@ const LANG_SNIPPETS = {
 )?;`
   },
   swift: {
-    file: 'AppVault.swift → service.ltdb',
+    file: 'AppGraph.swift → app.ltdb',
     note: 'Universal LatticeDBCore.xcframework (macOS + iOS) · Metal & AMX embeddings',
     docs: 'https://github.com/jeffhajewski/latticedb-swift',
     html: `<span class="kw">import</span> LatticeDB
 
-<span class="kw">let</span> db = <span class="kw">try</span> Database.open(
-    path: <span class="str">"service.ltdb"</span>,
-    options: OpenOptions(create: <span class="kw">true</span>, encryptionKey: keychainKey)
-)
+<span class="cm">// Open a single-file graph database on macOS or iOS</span>
+<span class="kw">let</span> db = <span class="kw">try</span> Database.open(path: <span class="str">"app.ltdb"</span>, options: OpenOptions(create: <span class="kw">true</span>))
 
 <span class="kw">let</span> hits = <span class="kw">try</span> db.query(<span class="str">"""
     MATCH (n:Note)-[:PART_OF]-&gt;(s:Service)-[:OWNED_BY]-&gt;(t:Team)
@@ -2305,15 +2191,13 @@ const LANG_SNIPPETS = {
 )`
   },
   java: {
-    file: 'IncidentStore.java → service.ltdb',
+    file: 'AppGraph.java → app.ltdb',
     note: 'Single Maven Central JAR bundling macOS, Linux & Windows (x64 + arm64) JNI',
     docs: 'https://docs.latticedb.org/api/java.html',
     html: `<span class="kw">import</span> io.latticedb.*;
 <span class="kw">import</span> java.util.Map;
 
-<span class="kw">try</span> (Database db = Database.open(<span class="str">"service.ltdb"</span>,
-        OpenOptions.defaults().create(<span class="kw">true</span>).encryptionKey(vaultKey))) {
-
+<span class="kw">try</span> (Database db = Database.open(<span class="str">"app.ltdb"</span>, OpenOptions.defaults().create(<span class="kw">true</span>))) {
     QueryResult hits = db.query(
         <span class="str">"MATCH (n:Note)-[:PART_OF]-&gt;(s:Service)-[:OWNED_BY]-&gt;(t:Team) "</span> +
         <span class="str">"WHERE n.vec &lt;=&gt; embed($q, 'bge-small') &lt; 0.35 AND n.body @@ 'retry storm' "</span> +
@@ -2323,15 +2207,12 @@ const LANG_SNIPPETS = {
 }`
   },
   dotnet: {
-    file: 'Program.cs → service.ltdb',
+    file: 'Program.cs → app.ltdb',
     note: 'Self-contained NuGet package across win-x64, linux-x64/arm64 & osx-arm64/x64',
     docs: 'https://docs.latticedb.org/api/dotnet',
     html: `<span class="kw">using</span> LatticeDB;
 
-<span class="kw">using var</span> db = Database.Open(<span class="str">"service.ltdb"</span>, <span class="kw">new</span> OpenOptions {
-    Create = <span class="kw">true</span>,
-    EncryptionKey = vaultKey,
-});
+<span class="kw">using var</span> db = Database.Open(<span class="str">"app.ltdb"</span>, <span class="kw">new</span> OpenOptions { Create = <span class="kw">true</span> });
 
 <span class="kw">using var</span> hits = db.Query(
     <span class="str">@"MATCH (n:Note)-[:PART_OF]-&gt;(s:Service)-[:OWNED_BY]-&gt;(t:Team)
@@ -2341,15 +2222,12 @@ const LANG_SNIPPETS = {
 );`
   },
   go: {
-    file: 'main.go → service.ltdb',
+    file: 'main.go → app.ltdb',
     note: 'Goroutine-safe parallel shared-lock readers + closure-scoped transactions',
     docs: 'https://docs.latticedb.org/api/go.html',
     html: `<span class="kw">import</span> latticedb <span class="str">"github.com/jeffhajewski/latticedb/bindings/go"</span>
 
-db, _ := latticedb.Open(<span class="str">"service.ltdb"</span>, latticedb.OpenOptions{
-    Create:        <span class="kw">true</span>,
-    EncryptionKey: vaultKey,
-})
+db, _ := latticedb.Open(<span class="str">"app.ltdb"</span>, latticedb.OpenOptions{Create: <span class="kw">true</span>})
 <span class="kw">defer</span> db.Close()
 
 hits, _ := db.Query(
@@ -2365,7 +2243,7 @@ hits, _ := db.Query(
     docs: './playground.html',
     html: `<span class="kw">import</span> { LatticeDatabase, OpfsStorageAdapter, hashEmbed } <span class="kw">from</span> <span class="str">"@hajewski/latticedb-wasm"</span>;
 
-<span class="kw">const</span> db = <span class="kw">await</span> LatticeDatabase.open(<span class="str">"service.ltdb"</span>, {
+<span class="kw">const</span> db = <span class="kw">await</span> LatticeDatabase.open(<span class="str">"app.ltdb"</span>, {
   storage: <span class="kw">new</span> OpfsStorageAdapter(),
 });
 
@@ -2380,10 +2258,8 @@ hits, _ := db.Query(
     file: 'terminal → lattice CLI',
     note: 'Single static binary including REPL, Cypher runner, MCP server & web Studio',
     docs: 'https://docs.latticedb.org',
-    html: `<span class="cm"># Query an encrypted .ltdb file directly from the terminal (read-only snapshot)</span>
-$ export LATTICE_ENCRYPTION_KEY=<span class="str">"$(cat vault.key)"</span>
-
-$ lattice exec service.ltdb --read-only --query=<span class="str">"
+    html: `<span class="cm"># Open or query any single-file .ltdb graph directly from the terminal</span>
+$ lattice exec app.ltdb --query=<span class="str">"
   MATCH (n:Note)-[:PART_OF]-&gt;(s:Service)-[:OWNED_BY]-&gt;(t:Team)
   WHERE n.vec &lt;=&gt; embed('checkout timeouts', 'bge-small') &lt; 0.35
     AND n.body @@ 'retry storm'

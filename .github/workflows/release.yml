@@ -22,6 +22,14 @@ on:
         description: 'Publish to Maven Central'
         type: boolean
         default: false
+      publish_wasm:
+        description: 'Publish @hajewski/latticedb-wasm to npm'
+        type: boolean
+        default: false
+      publish_crates:
+        description: 'Publish latticedb crate to crates.io'
+        type: boolean
+        default: false
       reuse_run_id:
         description: 'Optional workflow run ID to reuse prebuilt release artifacts from'
         required: false
@@ -926,3 +934,173 @@ jobs:
           MAVEN_CENTRAL_TOKEN: ${{ secrets.MAVEN_CENTRAL_TOKEN }}
           MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
         run: mvn --batch-mode -DskipTests -Pcentral-release deploy
+
+  # ============================================
+  # Build & smoke-test @hajewski/latticedb-wasm
+  # ============================================
+  build-wasm:
+    name: Build WASM Package
+    needs: version-check
+    if: github.event_name != 'workflow_dispatch' || inputs.reuse_run_id == ''
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install TypeScript compiler for .d.ts emission
+        working-directory: bindings/typescript
+        run: npm ci --ignore-scripts
+
+      - name: Build wasm32-wasi + SIMD128 binary
+        run: zig build wasm -Doptimize=ReleaseSmall
+
+      - name: Stage, test, and pack @hajewski/latticedb-wasm
+        working-directory: bindings/wasm
+        run: |
+          npm run stage:wasm
+          npm test
+          npm pack --ignore-scripts
+
+      - name: Upload WASM release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm-package
+          path: |
+            bindings/wasm/package.json
+            bindings/wasm/README.md
+            bindings/wasm/dist/
+            bindings/wasm/wasm/
+            bindings/wasm/*.tgz
+
+  # ============================================
+  # Attach WASM assets to GitHub Release & publish @hajewski/latticedb-wasm
+  # ============================================
+  publish-wasm:
+    name: Publish WASM Package
+    needs: [version-check, build-wasm, release-github]
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_wasm)
+    permissions:
+      contents: write
+      id-token: write
+
+    steps:
+      - name: Download WASM package
+        uses: actions/download-artifact@v4
+        with:
+          name: wasm-package
+          path: wasm-pkg
+
+      - name: Determine version
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Attach WASM tarball and standalone .wasm binary to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          TAG="v${VERSION}"
+          cp wasm-pkg/wasm/lattice.wasm "lattice-${VERSION}-wasm32-wasi.wasm"
+          gh release upload "$TAG" \
+            "wasm-pkg/hajewski-latticedb-wasm-${VERSION}.tgz" \
+            "lattice-${VERSION}-wasm32-wasi.wasm" \
+            --clobber \
+            --repo "${{ github.repository }}"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Publish @hajewski/latticedb-wasm to npm (if configured)
+        working-directory: wasm-pkg
+        env:
+          NPM_TOKEN_SECRET: ${{ secrets.NPM_TOKEN }}
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          if npm view "@hajewski/latticedb-wasm@${VERSION}" version >/dev/null 2>&1; then
+            echo "::notice::@hajewski/latticedb-wasm@${VERSION} is already published on npm."
+            exit 0
+          fi
+
+          if [[ -n "${NPM_TOKEN_SECRET}" ]]; then
+            NODE_AUTH_TOKEN="${NPM_TOKEN_SECRET}" npm publish --ignore-scripts --access public --provenance
+          elif npm view "@hajewski/latticedb-wasm" name >/dev/null 2>&1; then
+            npm publish --ignore-scripts --access public --provenance || \
+              echo "::notice::Configure npm Trusted Publishing for @hajewski/latticedb-wasm (or set NPM_TOKEN secret) to enable automated npm publishing."
+          else
+            echo "::notice::@hajewski/latticedb-wasm has not had its initial 1-time npm bootstrap publish yet (or NPM_TOKEN is unset). Attached hajewski-latticedb-wasm-${VERSION}.tgz to the GitHub Release."
+          fi
+
+  # ============================================
+  # Package Rust crate, attach .crate to GitHub Release, & publish to crates.io
+  # ============================================
+  publish-crates:
+    name: Publish Rust Crate
+    needs: [version-check, release-github]
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_crates)
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Determine version
+        id: version
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Package crate and attach to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          TAG="v${VERSION}"
+          cargo package --manifest-path bindings/rust/Cargo.toml --no-verify
+          gh release upload "$TAG" \
+            "bindings/rust/target/package/latticedb-${VERSION}.crate" \
+            --clobber \
+            --repo "${{ github.repository }}"
+
+      - name: Publish latticedb to crates.io (if CARGO_REGISTRY_TOKEN is configured)
+        env:
+          CARGO_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          if [[ -z "${CARGO_TOKEN}" ]]; then
+            echo "::notice::Skipping crates.io upload (configure CARGO_REGISTRY_TOKEN repository secret after initial crates.io bootstrap to enable automated publishing)."
+            exit 0
+          fi
+
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" -A "latticedb-release-ci" "https://crates.io/api/v1/crates/latticedb/${VERSION}" || true)
+          if [[ "${STATUS}" == "200" ]]; then
+            echo "::notice::latticedb ${VERSION} is already published on crates.io."
+            exit 0
+          fi
+
+          cargo publish --manifest-path bindings/rust/Cargo.toml --no-verify --token "${CARGO_TOKEN}"

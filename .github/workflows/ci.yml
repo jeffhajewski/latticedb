@@ -331,6 +331,72 @@ jobs:
         run: mvn --batch-mode clean package test
 
   # ============================================
+  # Rust SDK tests (Linux and macOS)
+  # ============================================
+  rust-test:
+    name: Rust SDK Tests
+    needs: zig-build
+    if: ${{ !cancelled() }} # see python-test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download shared library
+        uses: actions/download-artifact@v4
+        with:
+          name: shared-lib-${{ matrix.os }}
+          path: zig-out/lib
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Rust SDK unit, integration, and doc tests
+        working-directory: bindings/rust
+        env:
+          LATTICE_LIB_DIR: ${{ github.workspace }}/zig-out/lib
+          LD_LIBRARY_PATH: ${{ github.workspace }}/zig-out/lib
+          DYLD_LIBRARY_PATH: ${{ github.workspace }}/zig-out/lib
+        run: cargo test
+
+  # ============================================
+  # WebAssembly (wasm32-wasi + SIMD128) SDK tests
+  # ============================================
+  wasm-test:
+    name: WebAssembly SDK Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install TypeScript compiler for .d.ts emission
+        working-directory: bindings/typescript
+        run: npm ci --ignore-scripts
+
+      - name: Build wasm32-wasi engine
+        run: zig build wasm -Doptimize=ReleaseSmall
+
+      - name: Stage, build, and test @hajewski/latticedb-wasm
+        working-directory: bindings/wasm
+        run: |
+          npm run stage:wasm
+          npm test
+
+  # ============================================
   # Go installed workflow smoke test
   # ============================================
   go-pkgconfig-test:

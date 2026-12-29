@@ -24,6 +24,15 @@ final class Native {
                             int vectorM, int vectorEfConstruction,
                             int changefeedRetention, long changefeedRetentionValue);
 
+    static native long openEncrypted(String path, String encryptionKey,
+                                     boolean create, boolean readOnly,
+                                     int cacheSizeMB, int pageSize, boolean enableVector,
+                                     int vectorDimensions, boolean enableWal,
+                                     boolean enableAdjacencyCache, boolean lock,
+                                     int syncMode, int fullFsync, int vectorMetric,
+                                     int vectorM, int vectorEfConstruction,
+                                     int changefeedRetention, long changefeedRetentionValue);
+
     static native byte[] serialize(long db);
 
     static native long deserialize(byte[] bytes, int cacheSizeMB, int pageSize,
@@ -82,6 +91,27 @@ final class Native {
 
     static native void nodeRemoveVector(long txn, long nodeId, String key);
 
+    static native boolean nodeHasVector(long txn, long nodeId, String key);
+
+    /** Returns long[2]: nodeId, created (1 or 0). */
+    static native long[] nodeUpsertByKey(long txn, String label, String keyProperty,
+                                         Object keyValue, String[] propKeys, Object[] propValues);
+
+    /** Returns long[2]: edgeId, supersededCount. */
+    static native long[] edgeAssertTemporal(long txn, long sourceId, long targetId,
+                                            String edgeType, long validFromMs,
+                                            String[] propKeys, Object[] propValues,
+                                            boolean disableSupersedeActive,
+                                            boolean disableCoalesceSameTarget,
+                                            String validFromKey, String validToKey);
+
+    /** Returns long[2]: rootsProcessed, derivedAffected. */
+    static native long[] forgetClosure(long txn, long[] rootNodeIds, int mode,
+                                       String[] childEdgeTypes, boolean useCustomChildEdgeTypes,
+                                       String[] provenanceEdgeTypes, boolean useCustomProvenanceEdgeTypes,
+                                       String preserveProperty, String[] removeLabels,
+                                       boolean hasTimestampMs, long timestampMs);
+
     static native long[] batchInsert(long txn, String label, float[][] vectors);
 
     /* Edges */
@@ -135,6 +165,14 @@ final class Native {
     static native Object[] vectorSearchIndexTxn(long txn, String label, String property,
                                                 float[] vector, int k, int efSearch);
 
+    static native Object[] vectorSearchFiltered(long db, String label, String vectorProperty,
+                                                float[] vector, int k, int efSearch,
+                                                String filterProperty, Object filterValue);
+
+    static native Object[] vectorSearchFilteredTxn(long txn, String label, String vectorProperty,
+                                                   float[] vector, int k, int efSearch,
+                                                   String filterProperty, Object filterValue);
+
     /* Full-text search */
     static native void createNodeFtsIndex(long db, String label, String property);
 
@@ -162,6 +200,14 @@ final class Native {
     static native Object[] ftsSearchFuzzyTxn(long txn, String label, String property,
                                              String query, int limit,
                                              int maxDistance, int minTermLength);
+
+    static native Object[] ftsSearchFiltered(long db, String label, String property,
+                                             String query, int limit,
+                                             String filterProperty, Object filterValue);
+
+    static native Object[] ftsSearchFilteredTxn(long txn, String label, String property,
+                                                String query, int limit,
+                                                String filterProperty, Object filterValue);
 
     /* Streams */
     static native void streamPublish(long txn, String stream, String kind, Object payload);
@@ -278,7 +324,10 @@ final class Native {
             long recencyHalfLifeMs, boolean hasReferenceTimeMs, long referenceTimeMs,
             String recencyProperty, String importanceProperty, double importanceWeight,
             boolean useLocalEmbed, String embedModel,
-            boolean useLocalRerank, String rerankModel, String rerankProperty);
+            boolean useLocalRerank, String rerankModel, String rerankProperty,
+            boolean hasWindowStart, long windowStartMs,
+            boolean hasWindowEnd, long windowEndMs, boolean windowStrict,
+            String filterProperty, Object filterValue);
 
     static native Object[] retrieveContextTxn(
             long txn, String query, float[] queryVector, long[] seeds,
@@ -289,7 +338,10 @@ final class Native {
             long recencyHalfLifeMs, boolean hasReferenceTimeMs, long referenceTimeMs,
             String recencyProperty, String importanceProperty, double importanceWeight,
             boolean useLocalEmbed, String embedModel,
-            boolean useLocalRerank, String rerankModel, String rerankProperty);
+            boolean useLocalRerank, String rerankModel, String rerankProperty,
+            boolean hasWindowStart, long windowStartMs,
+            boolean hasWindowEnd, long windowEndMs, boolean windowStrict,
+            String filterProperty, Object filterValue);
 
     /* Native GGUF local embeddings & cross-encoder reranking */
     static native float[] localEmbed(String text, String model);

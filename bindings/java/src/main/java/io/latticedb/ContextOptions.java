@@ -1,7 +1,7 @@
 package io.latticedb;
 
 /**
- * Options for one-call hybrid GraphRAG context retrieval ({@code lattice_context_options_v3}).
+ * Options for one-call hybrid GraphRAG context retrieval ({@code lattice_context_options_v4}).
  */
 public final class ContextOptions {
     private String query;
@@ -30,6 +30,11 @@ public final class ContextOptions {
     private boolean useLocalRerank = false;
     private String rerankModel;
     private String rerankProperty;
+    private Long windowStartMs;
+    private Long windowEndMs;
+    private boolean windowStrict = false;
+    private String filterProperty;
+    private Object filterValue;
 
     public ContextOptions() {}
 
@@ -144,6 +149,43 @@ public final class ContextOptions {
     public String rerankProperty() { return rerankProperty; }
     public ContextOptions rerankProperty(String rerankProperty) {
         this.rerankProperty = rerankProperty;
+        return this;
+    }
+
+    public Long windowStartMs() { return windowStartMs; }
+    public ContextOptions windowStartMs(Long windowStartMs) {
+        this.windowStartMs = windowStartMs;
+        return this;
+    }
+
+    public Long windowEndMs() { return windowEndMs; }
+    public ContextOptions windowEndMs(Long windowEndMs) {
+        this.windowEndMs = windowEndMs;
+        return this;
+    }
+
+    public boolean windowStrict() { return windowStrict; }
+    public ContextOptions windowStrict(boolean windowStrict) {
+        this.windowStrict = windowStrict;
+        return this;
+    }
+
+    /** Pushes {@code property == value} pre-filtering into seed retrieval and PPR traversal. */
+    public ContextOptions filter(String property, Object value) {
+        this.filterProperty = property;
+        this.filterValue = value;
+        return this;
+    }
+
+    public String filterProperty() { return filterProperty; }
+    public ContextOptions filterProperty(String filterProperty) {
+        this.filterProperty = filterProperty;
+        return this;
+    }
+
+    public Object filterValue() { return filterValue; }
+    public ContextOptions filterValue(Object filterValue) {
+        this.filterValue = filterValue;
         return this;
     }
 }

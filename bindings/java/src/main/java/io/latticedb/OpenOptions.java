@@ -32,6 +32,7 @@ public final class OpenOptions {
     private String changefeedRetention = null;
     private int changefeedRetentionMode = 0;
     private long changefeedRetentionValue = 0;
+    private String encryptionKey = null;
 
     // lattice_changefeed_retention values.
     static final int CHANGEFEED_ALL = 1;
@@ -205,6 +206,22 @@ public final class OpenOptions {
         return this;
     }
 
+    /**
+     * Secret or passphrase for XChaCha20-Poly1305 encrypted-at-rest database vaults
+     * ({@code lattice_open_encrypted}). When {@code null} (the default), file-backed
+     * databases fall back to the {@code LATTICE_ENCRYPTION_KEY} environment variable
+     * if set and non-empty, else open unencrypted.
+     */
+    public OpenOptions encryptionKey(String key) {
+        this.encryptionKey = key;
+        return this;
+    }
+
+    /** The configured vault encryption key, or {@code null} if unset. */
+    public String encryptionKey() {
+        return encryptionKey;
+    }
+
     private static boolean allDigits(String s) {
         if (s.isEmpty()) return false;
         for (int i = 0; i < s.length(); i++) {
@@ -298,13 +315,15 @@ public final class OpenOptions {
                 && vectorMetric == other.vectorMetric
                 && vectorM == other.vectorM
                 && vectorEfConstruction == other.vectorEfConstruction
-                && Objects.equals(changefeedRetention, other.changefeedRetention);
+                && Objects.equals(changefeedRetention, other.changefeedRetention)
+                && Objects.equals(encryptionKey, other.encryptionKey);
     }
 
     @Override
     public int hashCode() {
         return Objects.hash(create, readOnly, cacheSizeMB, pageSize, enableVectors,
                 vectorDimensions, enableWal, enableAdjacencyCache, lock, syncMode,
-                fullFsync, vectorMetric, vectorM, vectorEfConstruction, changefeedRetention);
+                fullFsync, vectorMetric, vectorM, vectorEfConstruction,
+                changefeedRetention, encryptionKey);
     }
 }

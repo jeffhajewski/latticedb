@@ -120,6 +120,7 @@ pub const graph = struct {
     pub const property_index = @import("graph/property_index.zig");
     pub const adjacency_cache = @import("graph/adjacency_cache.zig");
     pub const context = @import("graph/context.zig");
+    pub const analytics = @import("graph/analytics.zig");
     pub const diff = @import("graph/diff.zig");
     pub const entity_resolution = @import("graph/entity_resolution.zig");
     pub const indexer = @import("graph/indexer.zig");
@@ -344,6 +345,7 @@ pub const LabelNodeIterator = graph.label_index.LabelIndex.NodeIterator;
 
 pub const AdjacencyCache = graph.adjacency_cache.AdjacencyCache;
 pub const CachedEdge = graph.adjacency_cache.CachedEdge;
+pub const analytics = graph.analytics;
 
 // Full-text search re-exports
 pub const FtsIndex = fts.index.FtsIndex;

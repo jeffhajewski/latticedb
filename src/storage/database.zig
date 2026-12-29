@@ -67,6 +67,7 @@ pub const EdgeRef = edge_mod.EdgeRef;
 pub const EdgeRefIterator = edge_mod.EdgeStore.EdgeRefIterator;
 pub const CompactStats = page_manager.TruncateStats;
 const context_mod = lattice.graph.context;
+const analytics_mod = lattice.graph.analytics;
 const diff_mod = lattice.graph.diff;
 const entity_resolution_mod = lattice.graph.entity_resolution;
 const indexer_mod = lattice.graph.indexer;
@@ -11884,6 +11885,18 @@ pub const Database = struct {
         return self.edgeRefsToInfos(refs);
     }
 
+    pub fn scanEdgeRefsInTxn(
+        self: *Self,
+        txn: ?*Transaction,
+        edge_type: ?[]const u8,
+    ) DatabaseError![]EdgeRef {
+        const type_id = if (edge_type) |value|
+            (try self.edgeTypeIdOrEmpty(value)) orelse return self.allocator.alloc(EdgeRef, 0) catch return DatabaseError.OutOfMemory
+        else
+            null;
+        return self.collectVisibleAllEdgeRefs(txn, type_id, 0);
+    }
+
     pub fn scanEdgesInTxn(
         self: *Self,
         txn: ?*Transaction,
@@ -12751,6 +12764,101 @@ pub const Database = struct {
         options: context_mod.ContextOptions,
     ) DatabaseError!context_mod.ContextResult {
         return context_mod.retrieveContextInTxn(allocator, self, txn, options);
+    }
+
+    /// Run Global PageRank over a CSR graph snapshot.
+    pub fn pageRank(
+        self: *Self,
+        allocator: Allocator,
+        options: analytics_mod.PageRankOptions,
+    ) DatabaseError![]analytics_mod.PageRankEntry {
+        return analytics_mod.pageRankInTxn(allocator, self, null, options);
+    }
+
+    /// Run Global PageRank over a CSR graph snapshot within a transaction.
+    pub fn pageRankInTxn(
+        self: *Self,
+        allocator: Allocator,
+        txn: ?*Transaction,
+        options: analytics_mod.PageRankOptions,
+    ) DatabaseError![]analytics_mod.PageRankEntry {
+        return analytics_mod.pageRankInTxn(allocator, self, txn, options);
+    }
+
+    /// Run Louvain Modularity Community Detection over a CSR graph snapshot.
+    pub fn louvain(
+        self: *Self,
+        allocator: Allocator,
+        options: analytics_mod.LouvainOptions,
+    ) DatabaseError!analytics_mod.CommunityResult {
+        return analytics_mod.louvainInTxn(allocator, self, null, options);
+    }
+
+    /// Run Louvain Modularity Community Detection within a transaction.
+    pub fn louvainInTxn(
+        self: *Self,
+        allocator: Allocator,
+        txn: ?*Transaction,
+        options: analytics_mod.LouvainOptions,
+    ) DatabaseError!analytics_mod.CommunityResult {
+        return analytics_mod.louvainInTxn(allocator, self, txn, options);
+    }
+
+    /// Run Leiden Community Detection (with partition refinement) over a CSR graph snapshot.
+    pub fn leiden(
+        self: *Self,
+        allocator: Allocator,
+        options: analytics_mod.LeidenOptions,
+    ) DatabaseError!analytics_mod.CommunityResult {
+        return analytics_mod.leidenInTxn(allocator, self, null, options);
+    }
+
+    /// Run Leiden Community Detection within a transaction.
+    pub fn leidenInTxn(
+        self: *Self,
+        allocator: Allocator,
+        txn: ?*Transaction,
+        options: analytics_mod.LeidenOptions,
+    ) DatabaseError!analytics_mod.CommunityResult {
+        return analytics_mod.leidenInTxn(allocator, self, txn, options);
+    }
+
+    /// Run Weakly Connected Components (WCC) over a CSR graph snapshot.
+    pub fn wcc(
+        self: *Self,
+        allocator: Allocator,
+        options: analytics_mod.WccOptions,
+    ) DatabaseError![]analytics_mod.WccEntry {
+        return analytics_mod.wccInTxn(allocator, self, null, options);
+    }
+
+    /// Run Weakly Connected Components (WCC) within a transaction.
+    pub fn wccInTxn(
+        self: *Self,
+        allocator: Allocator,
+        txn: ?*Transaction,
+        options: analytics_mod.WccOptions,
+    ) DatabaseError![]analytics_mod.WccEntry {
+        return analytics_mod.wccInTxn(allocator, self, txn, options);
+    }
+
+    /// Run Degree Centrality over a CSR graph snapshot.
+    pub fn degree(
+        self: *Self,
+        allocator: Allocator,
+        options: analytics_mod.DegreeOptions,
+    ) DatabaseError![]analytics_mod.DegreeEntry {
+        return analytics_mod.degreeInTxn(allocator, self, null, options);
+    }
+
+    /// Run Degree Centrality within a transaction.
+    pub fn degreeInTxn(
+        self: *Self,
+        allocator: Allocator,
+        txn: ?*Transaction,
+        options: analytics_mod.DegreeOptions,
+    ) DatabaseError![]analytics_mod.DegreeEntry {
+        return analytics_mod.degreeInTxn(allocator, self, txn, options);
     }
 
     /// Resolve a candidate entity surface form against existing nodes (exact, alias,

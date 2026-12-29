@@ -159,7 +159,7 @@ pub const QueryPlanner = struct {
     /// plan", which tells someone who mistyped a property name nothing at all.
     /// Written into a fixed buffer rather than allocated, because it has to
     /// outlive the arena the plan was built in without owning anything.
-    detail_buf: [256]u8 = undefined,
+    detail_buf: [640]u8 = undefined,
     detail_len: usize = 0,
     edge_bindings: std.StringHashMap(EdgeBinding),
     hidden_binding_names: std.ArrayList([]u8),
@@ -1198,7 +1198,7 @@ pub const QueryPlanner = struct {
             return "for BM25 full-text search use the @@ operator in WHERE (e.g. MATCH (n:Chunk) WHERE n.text @@ $query RETURN n)";
         }
         if (std.ascii.startsWithIgnoreCase(name, "apoc.") or std.ascii.startsWithIgnoreCase(name, "gds.")) {
-            return "APOC and GDS plugins are not used — built-in graph/RAG procedures are CALL algo.ppr(...), CALL algo.shortestPath(...), and CALL db.retrieveContext(...)";
+            return "APOC and GDS plugins are not used — built-in graph/RAG procedures are CALL algo.pageRank(), CALL algo.leiden(), CALL algo.louvain(), CALL algo.wcc(), CALL algo.degree(), CALL algo.ppr(), CALL algo.shortestPath(), and CALL db.retrieveContext()";
         }
         return null;
     }
@@ -1209,12 +1209,12 @@ pub const QueryPlanner = struct {
         const procedure = procedure_ops.Procedure.find(call.procedure) orelse {
             if (unknownProcedureHint(call.procedure)) |hint| {
                 self.setPlanDetail(
-                    "Unknown procedure '{s}'; {s}. Built-in procedures: db.labels(), db.relationshipTypes(), db.propertyKeys(), db.indexes(), db.metrics(), db.retrieveContext(), algo.ppr() and algo.shortestPath()",
+                    "Unknown procedure '{s}'; {s}. Built-in procedures: db.labels(), db.relationshipTypes(), db.propertyKeys(), db.indexes(), db.metrics(), db.retrieveContext(), algo.ppr(), algo.shortestPath(), algo.pageRank(), algo.louvain(), algo.leiden(), algo.wcc() and algo.degree()",
                     .{ call.procedure, hint },
                 );
             } else {
                 self.setPlanDetail(
-                    "Unknown procedure '{s}'; the procedures are db.labels(), db.relationshipTypes(), db.propertyKeys(), db.indexes(), db.metrics(), db.retrieveContext(), algo.ppr() and algo.shortestPath()",
+                    "Unknown procedure '{s}'; the procedures are db.labels(), db.relationshipTypes(), db.propertyKeys(), db.indexes(), db.metrics(), db.retrieveContext(), algo.ppr(), algo.shortestPath(), algo.pageRank(), algo.louvain(), algo.leiden(), algo.wcc() and algo.degree()",
                     .{call.procedure},
                 );
             }
@@ -1313,6 +1313,10 @@ pub const QueryPlanner = struct {
             .ppr => "`node`, `nodeId`, `score`, `hop` and `isSeed`",
             .shortest_path => "`step`, `node`, `nodeId`, `edge`, `edgeId` and `relationshipType`",
             .retrieve_context => "`rank`, `node`, `nodeId`, `score`, `hop`, `isSeed`, `renderedText` and `estimatedTokens`",
+            .page_rank => "`node`, `nodeId`, `score` and `rank`",
+            .louvain, .leiden => "`node`, `nodeId`, `communityId`, `communitySize` and `modularity`",
+            .wcc => "`node`, `nodeId`, `componentId` and `componentSize`",
+            .degree => "`node`, `nodeId`, `inDegree`, `outDegree` and `degree`",
         };
     }
 

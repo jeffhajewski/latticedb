@@ -51,13 +51,15 @@ use std::ffi::CString;
 
 pub use db::{
     BackupStats, ChangefeedRetention, CheckpointMode, CheckpointStats, ContextEdge, ContextNode,
-    ContextOptions, ContextResult, Database, FtsMatch, FullFsync, IndexOptions, IndexStats,
-    IntoParams, MergeStats, OpenOptions, QueryResult, SyncMode, VectorMatch, VectorMetric,
+    ContextOptions, ContextResult, Database, FtsHit, FtsMatch, FullFsync, IndexOptions, IndexStats,
+    IntoParams, MergeStats, OpenOptions, QueryResult, SyncMode, VectorHit, VectorMatch,
+    VectorMetric,
 };
 pub use error::{ErrorCode, ErrorLocation, LatticeError, QueryStage, Result};
 pub use txn::{
-    EdgeId, EdgeSpec, EntityMatchKind, EntityResolution, NodeId, NodeSpec, ResolveOptions,
-    Transaction,
+    EdgeId, EdgeSpec, EntityMatchKind, EntityResolution, ForgetClosureOptions, ForgetClosureStats,
+    ForgetMode, NodeId, NodeSpec, ResolveOptions, TemporalEdgeOptions, TemporalEdgeResult,
+    Transaction, UpsertResult,
 };
 pub use value::Value;
 
@@ -83,7 +85,7 @@ macro_rules! params {
     };
 }
 
-/// Return the loaded native `liblattice` semantic version string (e.g. `"0.23.0"`).
+/// Return the loaded native `liblattice` semantic version string (e.g. `"0.24.0"`).
 pub fn version() -> String {
     unsafe {
         let ptr = ffi::lattice_version();

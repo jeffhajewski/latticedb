@@ -8,10 +8,13 @@ Idiomatic, zero-dependency Rust bindings for [LatticeDB](https://github.com/jeff
 - **Thread-Safe (`Send + Sync`) for Tauri & Async Servers:** Wrap `Database` in `Arc<Database>` (or `tauri::State<Database>`) and run parallel multi-core `db.query(...)` and `db.retrieve_context(...)` readers concurrently under LatticeDB's native shared `RwLock`.
 - **Panic-Safe RAII Transactions:** `db.write(|tx| { ... })` commits automatically on `Ok(T)` and rolls back automatically on `Err` or panic unwind via `Drop`, never wedging the writer lock.
 - **Full `0.24.0` Feature Parity:**
-  - Single-round-trip `tx.batch_insert_nodes` & `tx.batch_insert_edges`
+  - Encrypted-at-rest `XChaCha20-Poly1305` vaults (`OpenOptions::encryption_key(...)` or `LATTICE_ENCRYPTION_KEY`) including encrypted hot `db.backup(...)`
+  - Single-round-trip `tx.batch_insert_nodes` & `tx.batch_insert_edges`, O(1) keyed `tx.upsert_node_by_key`, and zero-copy `tx.has_vector` probes
+  - SQL:2011 functional temporal relationship supersession (`tx.assert_temporal_edge`) and transitive provenance cascade invalidation (`tx.forget_closure` in `Tombstone` or `HardDelete` mode)
   - Lexical, alias, fuzzy, and semantic `tx.resolve_entity`
-  - Parameterized Cypher (`<=>` vector distance, `@@` BM25 FTS, `AS OF` temporal queries, `rrf()`, `rerank()`) packed via binary `LPR1` batches
-  - One-call budgeted GraphRAG `db.retrieve_context` (BM25 + HNSW + RRF + Forward-Push Local Personalized PageRank + `AS OF` + Ebbinghaus recency decay)
+  - Pre-filtered multi-tenant HNSW & BM25 search (`db.vector_search_filtered`, `db.fts_search_filtered`, plus `tx.*` snapshot variants)
+  - Parameterized Cypher (`<=>` vector distance, `@@` BM25 FTS, `AS OF` temporal queries, `rrf()`, `rerank()`, and zero-setup CSR analytics `CALL algo.pageRank()`, `CALL algo.leiden()`) packed via binary `LPR1` batches
+  - One-call budgeted GraphRAG `db.retrieve_context` v4 (BM25 + HNSW + RRF + Forward-Push Local Personalized PageRank + `AS OF` + `[window_start_ms, window_end_ms]` temporal intervals + multi-tenant `.filter(...)` + Ebbinghaus recency decay)
   - Incremental codebase & Markdown vault indexing (`db.index_directory`)
   - Instant Copy-on-Write branching (`db.fork`, `fork.diff_json(&base)`, `db.merge_fork(&fork)`)
   - Single-buffer snapshots (`db.serialize` / `Database::deserialize`) for S3/R2 or IPC
@@ -150,6 +153,71 @@ fn speculative_agent() -> latticedb::Result<()> {
 
     let stats = base.merge_fork(&branch)?;
     assert_eq!(stats.nodes_added, 1);
+    Ok(())
+}
+```
+
+## Encrypted Vaults, Temporal Edges, Provenance & Filtered Retrieval (`0.24.0`)
+
+```rust
+use latticedb::{
+    ContextOptions, Database, ForgetClosureOptions, ForgetMode, OpenOptions, TemporalEdgeOptions,
+    Value,
+};
+
+fn memory_lifecycle() -> latticedb::Result<()> {
+    // Open an XChaCha20-Poly1305 encrypted-at-rest vault (or set $LATTICE_ENCRYPTION_KEY)
+    let db = Database::open(
+        "agent_vault.ltdb",
+        OpenOptions::create()
+            .enable_vectors(128)
+            .encryption_key("my-vault-passphrase"),
+    )?;
+    db.create_node_property_index("Entity", "ext_id")?;
+    db.create_node_fts_index("Fact", "body")?;
+
+    db.write(|tx| {
+        // O(1) idempotent keyed upsert & vector existence probe
+        let alice = tx.upsert_node_by_key(
+            "Entity",
+            "ext_id",
+            "user:alice",
+            &[("name", Value::from("Alice")), ("tenant", Value::from("acme"))],
+        )?;
+        let team = tx.upsert_node_by_key(
+            "Entity",
+            "ext_id",
+            "team:storage",
+            &[("name", Value::from("Storage"))],
+        )?;
+        let _has_vec = tx.has_vector(alice.node_id, None)?;
+
+        // SQL:2011 functional temporal relationship assertion & supersession
+        tx.assert_temporal_edge(
+            &TemporalEdgeOptions::new(alice.node_id, team.node_id, "ASSIGNED_TO", 1_700_000_000_000)
+                .prop("role", "Lead"),
+        )?;
+
+        // Transitive provenance cascade invalidation (Tombstone or HardDelete)
+        let _forgetting = tx.forget_closure(
+            &[],
+            &ForgetClosureOptions::default()
+                .mode(ForgetMode::Tombstone)
+                .preserve_property("ext_id"),
+        )?;
+        Ok(())
+    })?;
+
+    // Pre-filtered multi-tenant search & temporal-windowed GraphRAG retrieval (v4)
+    let _fts = db.fts_search_filtered("Fact", "body", "storage", 10, "tenant", "acme")?;
+    let _ctx = db.retrieve_context(
+        &ContextOptions::new("storage lead")
+            .fts_index("Fact", "body")
+            .window_start_ms(1_690_000_000_000)
+            .window_end_ms(1_710_000_000_000)
+            .window_strict(true)
+            .filter("tenant", "acme"),
+    )?;
     Ok(())
 }
 ```

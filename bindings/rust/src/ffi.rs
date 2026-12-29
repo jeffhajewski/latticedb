@@ -66,6 +66,7 @@ pub type lattice_value_type = c_int;
 pub type lattice_query_error_stage = c_int;
 pub type lattice_entity_match_kind = c_int;
 pub type lattice_checkpoint_mode = c_int;
+pub type lattice_forget_mode = c_int;
 
 // Error codes (`lattice_error`)
 pub const LATTICE_OK: lattice_error = 0;
@@ -146,6 +147,10 @@ pub const LATTICE_ENTITY_MATCH_ALIAS: lattice_entity_match_kind = 2;
 pub const LATTICE_ENTITY_MATCH_FUZZY: lattice_entity_match_kind = 3;
 pub const LATTICE_ENTITY_MATCH_SEMANTIC: lattice_entity_match_kind = 4;
 pub const LATTICE_ENTITY_MATCH_CREATED: lattice_entity_match_kind = 5;
+
+// Provenance cascade forget modes (`lattice_forget_mode`)
+pub const LATTICE_FORGET_HARD_DELETE: lattice_forget_mode = 0;
+pub const LATTICE_FORGET_TOMBSTONE: lattice_forget_mode = 1;
 
 pub const LATTICE_PACKED_RESULT_MAGIC: u32 = 0x4C50_5231;
 pub const LATTICE_PACKED_RESULT_VERSION: u32 = 1;
@@ -361,6 +366,84 @@ pub struct lattice_context_options_v3 {
 
 #[repr(C)]
 #[derive(Copy, Clone)]
+pub struct lattice_context_options_v4 {
+    pub struct_size: usize,
+    pub query_text: *const c_char,
+    pub query_text_len: usize,
+    pub fts_label: *const c_char,
+    pub fts_property: *const c_char,
+    pub query_vector: *const f32,
+    pub query_vector_dims: u32,
+    pub vector_label: *const c_char,
+    pub vector_property: *const c_char,
+    pub seed_node_ids: *const lattice_node_id,
+    pub seed_count: usize,
+    pub damping: f64,
+    pub epsilon: f64,
+    pub max_hops: u16,
+    pub max_nodes: u32,
+    pub max_tokens: u32,
+    pub penalize_hubs: bool,
+    pub use_hash_embed: bool,
+    pub active_only: bool,
+    pub has_as_of_ms: bool,
+    pub as_of_ms: i64,
+    pub recency_half_life_ms: u64,
+    pub has_reference_time_ms: bool,
+    pub reference_time_ms: i64,
+    pub recency_property: *const c_char,
+    pub importance_property: *const c_char,
+    pub importance_weight: f64,
+    pub use_local_embed: bool,
+    pub embed_model: *const c_char,
+    pub use_local_rerank: bool,
+    pub rerank_model: *const c_char,
+    pub rerank_property: *const c_char,
+    pub has_window_start: bool,
+    pub window_start_ms: i64,
+    pub has_window_end: bool,
+    pub window_end_ms: i64,
+    pub window_strict: bool,
+    pub filter_property: *const c_char,
+    pub filter_value: lattice_value,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct lattice_temporal_edge_options {
+    pub struct_size: usize,
+    pub source_id: lattice_node_id,
+    pub target_id: lattice_node_id,
+    pub edge_type: *const c_char,
+    pub valid_from_ms: i64,
+    pub properties: *const lattice_property_entry,
+    pub property_count: u32,
+    pub disable_supersede_active: bool,
+    pub disable_coalesce_same_target: bool,
+    pub valid_from_key: *const c_char,
+    pub valid_to_key: *const c_char,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct lattice_forget_closure_options {
+    pub struct_size: usize,
+    pub mode: lattice_forget_mode,
+    pub child_edge_types: *const *const c_char,
+    pub child_edge_type_count: usize,
+    pub use_custom_child_edge_types: bool,
+    pub provenance_edge_types: *const *const c_char,
+    pub provenance_edge_type_count: usize,
+    pub use_custom_provenance_edge_types: bool,
+    pub preserve_property: *const c_char,
+    pub remove_labels: *const *const c_char,
+    pub remove_label_count: usize,
+    pub has_timestamp_ms: bool,
+    pub timestamp_ms: i64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
 pub struct lattice_resolve_entity_options {
     pub struct_size: usize,
     pub label: *const c_char,
@@ -423,6 +506,13 @@ extern "C" {
     // Database lifecycle, checkpoint, backup, branching, serialization
     pub fn lattice_open_v5(
         path: *const c_char,
+        options: *const lattice_open_options_v5,
+        db_out: *mut *mut lattice_database,
+    ) -> lattice_error;
+    pub fn lattice_open_encrypted(
+        path: *const c_char,
+        encryption_key: *const u8,
+        key_len: usize,
         options: *const lattice_open_options_v5,
         db_out: *mut *mut lattice_database,
     ) -> lattice_error;
@@ -541,6 +631,17 @@ extern "C" {
         vector_out: *mut *mut f32,
         dimensions_out: *mut u32,
     ) -> lattice_error;
+    pub fn lattice_node_remove_vector(
+        txn: *mut lattice_txn,
+        node_id: lattice_node_id,
+        key: *const c_char,
+    ) -> lattice_error;
+    pub fn lattice_node_has_vector(
+        txn: *mut lattice_txn,
+        node_id: lattice_node_id,
+        key: *const c_char,
+        has_vector_out: *mut bool,
+    ) -> lattice_error;
     pub fn lattice_edge_create(
         txn: *mut lattice_txn,
         source: lattice_node_id,
@@ -579,6 +680,30 @@ extern "C" {
         count: u32,
         edge_ids_out: *mut lattice_edge_id,
         count_out: *mut u32,
+    ) -> lattice_error;
+    pub fn lattice_node_upsert_by_key(
+        txn: *mut lattice_txn,
+        label: *const c_char,
+        key_property: *const c_char,
+        key_value: *const lattice_value,
+        properties: *const lattice_property_entry,
+        property_count: u32,
+        node_id_out: *mut lattice_node_id,
+        created_out: *mut bool,
+    ) -> lattice_error;
+    pub fn lattice_edge_assert_temporal(
+        txn: *mut lattice_txn,
+        options: *const lattice_temporal_edge_options,
+        edge_id_out: *mut lattice_edge_id,
+        superseded_count_out: *mut u32,
+    ) -> lattice_error;
+    pub fn lattice_forget_closure(
+        txn: *mut lattice_txn,
+        root_ids: *const lattice_node_id,
+        root_count: usize,
+        options: *const lattice_forget_closure_options,
+        roots_processed_out: *mut u32,
+        derived_affected_out: *mut u32,
     ) -> lattice_error;
     pub fn lattice_resolve_entity(
         txn: *mut lattice_txn,
@@ -643,6 +768,14 @@ extern "C" {
         ef_search: u16,
         result_out: *mut *mut lattice_vector_result,
     ) -> lattice_error;
+    pub fn lattice_vector_search_txn(
+        txn: *mut lattice_txn,
+        vector: *const f32,
+        dimensions: u32,
+        k: u32,
+        ef_search: u16,
+        result_out: *mut *mut lattice_vector_result,
+    ) -> lattice_error;
     pub fn lattice_vector_search_index(
         db: *mut lattice_database,
         label: *const c_char,
@@ -651,6 +784,40 @@ extern "C" {
         dimensions: u32,
         k: u32,
         ef_search: u16,
+        result_out: *mut *mut lattice_vector_result,
+    ) -> lattice_error;
+    pub fn lattice_vector_search_index_txn(
+        txn: *mut lattice_txn,
+        label: *const c_char,
+        property: *const c_char,
+        vector: *const f32,
+        dimensions: u32,
+        k: u32,
+        ef_search: u16,
+        result_out: *mut *mut lattice_vector_result,
+    ) -> lattice_error;
+    pub fn lattice_vector_search_filtered(
+        db: *mut lattice_database,
+        label: *const c_char,
+        vector_property: *const c_char,
+        vector: *const f32,
+        dimensions: u32,
+        k: u32,
+        ef_search: u16,
+        filter_property: *const c_char,
+        filter_value: *const lattice_value,
+        result_out: *mut *mut lattice_vector_result,
+    ) -> lattice_error;
+    pub fn lattice_vector_search_filtered_txn(
+        txn: *mut lattice_txn,
+        label: *const c_char,
+        vector_property: *const c_char,
+        vector: *const f32,
+        dimensions: u32,
+        k: u32,
+        ef_search: u16,
+        filter_property: *const c_char,
+        filter_value: *const lattice_value,
         result_out: *mut *mut lattice_vector_result,
     ) -> lattice_error;
     pub fn lattice_vector_result_count(result: *mut lattice_vector_result) -> u32;
@@ -669,6 +836,35 @@ extern "C" {
         query: *const c_char,
         query_len: usize,
         limit: u32,
+        result_out: *mut *mut lattice_fts_result,
+    ) -> lattice_error;
+    pub fn lattice_fts_search_txn(
+        txn: *mut lattice_txn,
+        label: *const c_char,
+        property: *const c_char,
+        query: *const c_char,
+        query_len: usize,
+        limit: u32,
+        result_out: *mut *mut lattice_fts_result,
+    ) -> lattice_error;
+    pub fn lattice_fts_search_filtered(
+        db: *mut lattice_database,
+        label: *const c_char,
+        property: *const c_char,
+        query: *const c_char,
+        limit: u32,
+        filter_property: *const c_char,
+        filter_value: *const lattice_value,
+        result_out: *mut *mut lattice_fts_result,
+    ) -> lattice_error;
+    pub fn lattice_fts_search_filtered_txn(
+        txn: *mut lattice_txn,
+        label: *const c_char,
+        property: *const c_char,
+        query: *const c_char,
+        limit: u32,
+        filter_property: *const c_char,
+        filter_value: *const lattice_value,
         result_out: *mut *mut lattice_fts_result,
     ) -> lattice_error;
     pub fn lattice_fts_result_count(result: *mut lattice_fts_result) -> u32;
@@ -768,6 +964,16 @@ extern "C" {
     pub fn lattice_retrieve_context_txn_v3(
         txn: *mut lattice_txn,
         options: *const lattice_context_options_v3,
+        result_out: *mut *mut lattice_context_result,
+    ) -> lattice_error;
+    pub fn lattice_retrieve_context_v4(
+        db: *mut lattice_database,
+        options: *const lattice_context_options_v4,
+        result_out: *mut *mut lattice_context_result,
+    ) -> lattice_error;
+    pub fn lattice_retrieve_context_txn_v4(
+        txn: *mut lattice_txn,
+        options: *const lattice_context_options_v4,
         result_out: *mut *mut lattice_context_result,
     ) -> lattice_error;
     pub fn lattice_context_result_node_count(result: *mut lattice_context_result) -> u32;

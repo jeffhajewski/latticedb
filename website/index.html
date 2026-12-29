@@ -224,6 +224,11 @@ a {
   letter-spacing: -0.03em;
   color: var(--ink);
 }
+.brand-word {
+  display: inline;
+  letter-spacing: -0.03em;
+  color: var(--ink);
+}
 .brand-glyph {
   width: 26px;
   height: 26px;
@@ -234,7 +239,7 @@ a {
   align-items: center;
   justify-content: center;
 }
-.brand span {
+.brand-word span {
   color: var(--accent);
 }
 
@@ -1494,7 +1499,7 @@ footer {
           <path d="M8.2 7.2L10.8 15.8M15.8 7.2L13.2 15.8M8.5 6h7"/>
         </svg>
       </span>
-      Lattice<span>DB</span>
+      <span class="brand-word">Lattice<span>DB</span></span>
     </a>
 
     <div class="nav-links">
@@ -2600,7 +2605,7 @@ db.query(
 
 <footer>
   <div class="shell footer-inner">
-    <div class="brand">Lattice<span>DB</span></div>
+    <div class="brand"><span class="brand-word">Lattice<span>DB</span></span></div>
     <div class="footer-links">
       <a href="./playground.html">WASM Playground</a>
       <a href="https://docs.latticedb.org">Documentation</a>

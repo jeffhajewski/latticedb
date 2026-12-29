@@ -540,3 +540,580 @@ def test_framework_retrievers_and_chat_memory(tmp_path: Path) -> None:
         removed = mem.clear()
         assert removed == 2
         assert mem.get_messages() == []
+
+
+def test_langchain_vector_store_filtered_search_delete_and_retriever(tmp_path: Path) -> None:
+    import asyncio
+
+    from latticedb.integrations.langchain import LatticeVectorStore, SimpleDocument
+
+    class FakeLangChainEmbeddings:
+        def embed_documents(self, texts: List[str]) -> List[List[float]]:
+            return [self.embed_query(t) for t in texts]
+
+        def embed_query(self, text: str) -> List[float]:
+            lower = text.lower()
+            vec = [
+                1.0 if "graph" in lower else 0.0,
+                1.0 if "vector" in lower else 0.0,
+                1.0 if "temporal" in lower else 0.0,
+                0.1,
+            ]
+            norm = math.hypot(*vec)
+            return [x / norm for x in vec]
+
+    with latticedb.Database(tmp_path / "lc_vec.ltdb", create=True) as db:
+        store = LatticeVectorStore(
+            db,
+            embedding=FakeLangChainEmbeddings(),
+            label="Chunk",
+            metadata_properties=["tenant", "tier"],
+        )
+        ids = store.add_texts(
+            [
+                "Graph traversal with Personalized PageRank",
+                "Graph storage for tenant beta",
+                "Vector quantization with SQ8 HNSW",
+                "Temporal Cypher AS OF point in time",
+            ],
+            metadatas=[
+                {"tenant": "acme", "tier": "pro"},
+                {"tenant": "beta", "tier": "pro"},
+                {"tenant": "acme", "tier": "free"},
+                {"tenant": "acme", "tier": "pro"},
+            ],
+            ids=["c1", "c2", "c3", "c4"],
+        )
+        assert ids == ["c1", "c2", "c3", "c4"]
+
+        # Upsert existing ID updates text in place without duplicating
+        store.add_documents(
+            [
+                SimpleDocument(
+                    page_content="Graph traversal with Personalized PageRank v2",
+                    metadata={"tenant": "acme", "tier": "pro"},
+                    id="c1",
+                )
+            ]
+        )
+
+        # Single-key filter pushes directly down into db.vector_search_filtered
+        acme_scored = store.similarity_search_with_score(
+            "graph architecture",
+            k=3,
+            filter={"tenant": "acme"},
+        )
+        assert len(acme_scored) >= 1
+        assert all(doc.metadata["tenant"] == "acme" for doc, _ in acme_scored)
+        assert acme_scored[0][0].id == "c1"
+        assert "v2" in acme_scored[0][0].page_content
+        assert acme_scored[0][1] > 0.8
+
+        # Multi-key filter combines index pushdown with exact property check
+        pro_docs = store.similarity_search(
+            "vector or temporal",
+            k=4,
+            filter={"tenant": "acme", "tier": "pro"},
+        )
+        assert all(
+            d.metadata == {"tenant": "acme", "tier": "pro"} for d in pro_docs
+        )
+
+        # as_retriever supports sync invoke, async ainvoke, and score thresholds
+        retriever = store.as_retriever(
+            search_type="similarity_score_threshold",
+            search_kwargs={"k": 3, "filter": {"tenant": "acme"}, "score_threshold": 0.5},
+        )
+        ret_docs = retriever.invoke("temporal query")
+        assert len(ret_docs) >= 1
+        assert ret_docs[0].id == "c4"
+        async_ret = asyncio.run(retriever.ainvoke({"query": "vector"}))
+        assert any(d.id == "c3" for d in async_ret)
+
+        # Delete specific ID, then verify removal
+        assert store.delete(ids=["c1"]) is True
+        remaining_acme = store.similarity_search("graph", k=5, filter={"tenant": "acme"})
+        assert all(d.id != "c1" for d in remaining_acme)
+
+        # Built-in hash_embed fallback via from_texts
+        mem_store = LatticeVectorStore.from_texts(
+            ["ARIES recovery", "BM25 inverted index"],
+            metadatas=[{"topic": "wal"}, {"topic": "fts"}],
+        )
+        try:
+            hits = mem_store.similarity_search("ARIES recovery", k=1)
+            assert len(hits) == 1
+            assert hits[0].metadata["topic"] == "wal"
+        finally:
+            mem_store.db.close()
+
+
+def test_langchain_graphrag_retriever_and_chat_history(tmp_path: Path) -> None:
+    from latticedb.integrations.langchain import (
+        LatticeChatMessageHistory,
+        LatticeGraphRAGRetriever,
+        SimpleChatMessage,
+    )
+
+    with latticedb.Database(tmp_path / "lc_graphrag.ltdb", create=True) as db:
+        db.create_node_property_index("Entity", "name")
+        db.create_node_fts_index("Entity", "name")
+        with db.write() as txn:
+            alice = txn.upsert_node_by_key(
+                "Entity",
+                "name",
+                "Alice",
+                {"text": "Alice principal database engineer", "tenant": "acme"},
+            )
+            old_co = txn.upsert_node_by_key(
+                "Entity",
+                "name",
+                "LegacyDB",
+                {
+                    "text": "LegacyDB relational system",
+                    "tenant": "acme",
+                    "valid_from": 1000,
+                    "valid_to": 2000,
+                },
+            )
+            new_co = txn.upsert_node_by_key(
+                "Entity",
+                "name",
+                "LatticeCorp",
+                {
+                    "text": "LatticeCorp embedded graph engine",
+                    "tenant": "acme",
+                    "valid_from": 2000,
+                },
+            )
+            txn.assert_temporal_edge(
+                alice.node_id,
+                old_co.node_id,
+                "WORKS_AT",
+                1000,
+            )
+            sup = txn.assert_temporal_edge(
+                alice.node_id,
+                new_co.node_id,
+                "WORKS_AT",
+                2000,
+            )
+            assert sup.superseded_count == 1
+            txn.commit()
+
+        # Active-only GraphRAG retriever with rendered subgraph + individual ranked nodes
+        active_ret = LatticeGraphRAGRetriever(
+            db,
+            fts_label="Entity",
+            fts_property="name",
+            max_hops=2,
+            active_only=True,
+            filter_property="tenant",
+            filter_value="acme",
+            include_rendered_context=True,
+        )
+        active_docs = active_ret.invoke("Alice")
+        assert len(active_docs) >= 2
+        assert active_docs[0].metadata["kind"] == "subgraph_context"
+        node_names = [d.metadata.get("name") for d in active_docs[1:]]
+        assert "Alice" in node_names
+        assert "LatticeCorp" in node_names
+        assert "LegacyDB" not in node_names
+
+        # Point-in-time AS OF GraphRAG retriever sees LegacyDB at t=1500
+        past_ret = LatticeGraphRAGRetriever(
+            db,
+            fts_label="Entity",
+            fts_property="name",
+            max_hops=2,
+            as_of_ms=1500,
+        )
+        past_docs = past_ret.get_relevant_documents("Alice")
+        past_names = [d.metadata.get("name") for d in past_docs]
+        assert "LegacyDB" in past_names
+        assert "LatticeCorp" not in past_names
+
+        # LatticeChatMessageHistory (BaseChatMessageHistory interface + temporal AS OF + recall)
+        history = LatticeChatMessageHistory(db, session_id="lc-hist-1")
+        history.add_user_message(
+            "Deploying LatticeDB to edge workers.",
+            entities=["LatticeDB"],
+            timestamp_ms=1000,
+        )
+        history.add_ai_message(
+            "Edge worker snapshot sync enabled.",
+            entities=["LatticeDB"],
+            timestamp_ms=2000,
+        )
+        history.add_message(
+            SimpleChatMessage(
+                role="human",
+                content="Enable SQ8 vectors too.",
+                additional_kwargs={"timestamp_ms": 3000},
+            )
+        )
+
+        msgs = history.messages
+        assert [m.type for m in msgs] == ["human", "ai", "human"]
+        assert len(history.messages_as_of(1500)) == 1
+        assert history.messages_as_of(1500)[0].content == "Deploying LatticeDB to edge workers."
+
+        recalled = history.recall("snapshot sync")
+        assert len(recalled.nodes) >= 1
+
+        history.clear()
+        assert history.messages == []
+
+
+def test_langchain_sandbox_manager_and_agent_tools(tmp_path: Path) -> None:
+    from latticedb.integrations.langchain import (
+        LatticeSandboxManager,
+        create_lattice_agent_tools,
+    )
+
+    with latticedb.Database(tmp_path / "agent_tools.ltdb", create=True) as db:
+        sandbox = LatticeSandboxManager(db)
+        tools = create_lattice_agent_tools(db, sandbox=sandbox)
+        assert set(tools.names()) == {
+            "remember_entity",
+            "assert_temporal_fact",
+            "recall_graph_context",
+            "forget_provenance",
+            "fork_branch",
+            "merge_branch",
+            "cypher_query",
+        }
+        assert len(tools.openai_tools()) == 7
+
+        ent = tools.remember_entity(
+            name="ServiceA",
+            properties={"owner": "platform"},
+            aliases=["svc-a"],
+        )
+        assert ent["created"] is True
+
+        f1 = tools["assert_temporal_fact"](
+            source="ServiceA",
+            relation="DEPENDS_ON",
+            target="CacheV1",
+            valid_from_ms=1000,
+        )
+        assert f1["superseded_count"] == 0
+
+        f2 = tools.execute(
+            "assert_temporal_fact",
+            {
+                "source": "ServiceA",
+                "relation": "DEPENDS_ON",
+                "target": "CacheV2",
+                "valid_from_ms": 2000,
+            },
+        )
+        assert f2["superseded_count"] == 1
+
+        as_of_rows = tools.cypher_query(
+            "MATCH (:Entity {name: 'ServiceA'})-[:DEPENDS_ON]->(t:Entity) AS OF $ts "
+            "RETURN t.name AS name",
+            parameters={"ts": 1500},
+        )
+        assert [r["name"] for r in as_of_rows["rows"]] == ["CacheV1"]
+
+        ctx_now = tools.recall_graph_context("ServiceA", active_only=True)
+        now_names = [n["properties"].get("name") for n in ctx_now["nodes"]]
+        assert "ServiceA" in now_names
+
+        # Speculative CoW branch via fork_branch & merge_branch tools
+        fork_out = tools.fork_branch(name="spec-migration")
+        assert fork_out["branch"] == "spec-migration"
+        tools.remember_entity(name="CanaryRouter", branch="spec-migration")
+
+        main_check = tools.cypher_query(
+            "MATCH (e:Entity {name: 'CanaryRouter'}) RETURN count(e) AS c"
+        )
+        assert main_check["rows"][0]["c"] == 0
+
+        delta = sandbox.diff_branch("spec-migration")
+        assert delta["is_empty"] is False
+
+        merge_out = tools.merge_branch(name="spec-migration")
+        assert merge_out["nodes_added"] >= 1
+
+        merged_check = tools.cypher_query(
+            "MATCH (e:Entity {name: 'CanaryRouter'}) RETURN count(e) AS c"
+        )
+        assert merged_check["rows"][0]["c"] == 1
+
+        # Provenance cascade invalidation via forget_provenance
+        with db.write() as txn:
+            src_doc = txn.create_node(labels=["Source"], properties={"id": "raw-1", "secret": "x"})
+            summary = txn.create_node(labels=["Summary"], properties={"text": "derived summary"})
+            txn.create_edge(summary.id, src_doc.id, "DERIVED_FROM")
+            txn.commit()
+
+        forgotten = tools.forget_provenance(
+            root_node_ids=[src_doc.id],
+            mode="tombstone",
+            preserve_property="id",
+        )
+        assert forgotten["roots_processed"] == 1
+        assert forgotten["derived_affected"] == 1
+
+
+def test_llamaindex_property_graph_store_and_retriever(tmp_path: Path) -> None:
+    import asyncio
+
+    from latticedb.integrations.llamaindex import (
+        LatticeLlamaRetriever,
+        LatticePropertyGraphStore,
+        SimpleGraphNode,
+        SimpleRelation,
+    )
+
+    embedder = LocalEmbedder(backend="hash", dimensions=16)
+    with latticedb.Database(tmp_path / "llamaindex_pg.ltdb", create=True) as db:
+        pg = LatticePropertyGraphStore(db, embedder=embedder)
+        assert pg.client is db
+
+        pg.upsert_nodes(
+            [
+                SimpleGraphNode(
+                    name="Atlas",
+                    label="System",
+                    properties={"tier": "core", "text": "Atlas distributed coordinator"},
+                ),
+                SimpleGraphNode(
+                    name="RegionWest",
+                    label="Region",
+                    properties={"tier": "edge", "text": "West coast deployment"},
+                ),
+                SimpleGraphNode(
+                    name="RegionEast",
+                    label="Region",
+                    properties={"tier": "edge", "text": "East coast failover deployment"},
+                ),
+            ]
+        )
+
+        # Idempotent node update via upsert_node_by_key
+        pg.upsert_nodes(
+            [
+                SimpleGraphNode(
+                    name="Atlas",
+                    label="System",
+                    properties={"tier": "critical", "text": "Atlas distributed coordinator v2"},
+                )
+            ]
+        )
+        fetched = pg.get(ids=["Atlas"])
+        assert len(fetched) == 1
+        assert fetched[0].properties["tier"] == "critical"
+
+        # Temporal relation supersession via assert_temporal_edge
+        pg.upsert_relations(
+            [
+                SimpleRelation(
+                    label="PRIMARY_IN",
+                    source_id="Atlas",
+                    target_id="RegionWest",
+                    valid_from_ms=1000,
+                )
+            ]
+        )
+        pg.upsert_relations(
+            [
+                SimpleRelation(
+                    label="PRIMARY_IN",
+                    source_id="Atlas",
+                    target_id="RegionEast",
+                    valid_from_ms=2000,
+                )
+            ]
+        )
+
+        past_triplets = pg.get_rel_map(fetched, depth=1, as_of_ms=1500)
+        assert [t[2].name for t in past_triplets] == ["RegionWest"]
+
+        active_triplets = pg.get_rel_map(fetched, depth=1, active_only=True)
+        assert [t[2].name for t in active_triplets] == ["RegionEast"]
+
+        rows = pg.structured_query(
+            "MATCH (s:System {name: $name}) RETURN s.tier AS tier",
+            param_map={"name": "Atlas"},
+        )
+        assert rows == [{"tier": "critical"}]
+
+        v_nodes, v_scores = pg.vector_query(
+            "distributed coordinator",
+            label="System",
+            similarity_top_k=1,
+            filter={"tier": "critical"},
+        )
+        assert len(v_nodes) == 1
+        assert v_nodes[0].name == "Atlas"
+        assert len(v_scores) == 1
+
+        retriever = LatticeLlamaRetriever(
+            pg,
+            fts_label="System",
+            fts_property="text",
+            similarity_top_k=3,
+            active_only=True,
+        )
+        scored = retriever.retrieve("Atlas coordinator")
+        assert len(scored) >= 1
+        assert any("Atlas" in item.get_content() for item in scored)
+        async_scored = asyncio.run(retriever.aretrieve("Atlas coordinator"))
+        assert len(async_scored) >= 1
+
+        pg.delete(ids=["RegionWest"])
+        assert pg.get(ids=["RegionWest"]) == []
+
+
+def test_dynamic_base_class_subclassing_with_mock_frameworks(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    import abc
+    import importlib
+    import sys
+    import types
+
+    class MockVectorStore(abc.ABC):
+        @abc.abstractmethod
+        def add_texts(self, texts: Any, metadatas: Any = None, **kwargs: Any) -> List[str]:
+            raise NotImplementedError
+
+        @abc.abstractmethod
+        def similarity_search(self, query: str, k: int = 4, **kwargs: Any) -> List[Any]:
+            raise NotImplementedError
+
+    class MockBaseRetriever(abc.ABC):
+        @abc.abstractmethod
+        def _get_relevant_documents(self, query: str, *, run_manager: Any = None) -> List[Any]:
+            raise NotImplementedError
+
+    class MockBaseChatMessageHistory(abc.ABC):
+        @property
+        @abc.abstractmethod
+        def messages(self) -> List[Any]:
+            raise NotImplementedError
+
+        @abc.abstractmethod
+        def add_message(self, message: Any) -> None:
+            raise NotImplementedError
+
+        @abc.abstractmethod
+        def clear(self) -> None:
+            raise NotImplementedError
+
+    class MockPropertyGraphStore(abc.ABC):
+        @property
+        @abc.abstractmethod
+        def client(self) -> Any:
+            raise NotImplementedError
+
+        @abc.abstractmethod
+        def get(self, properties: Any = None, ids: Any = None) -> List[Any]:
+            raise NotImplementedError
+
+        @abc.abstractmethod
+        def get_triplets(
+            self,
+            entity_names: Any = None,
+            relation_names: Any = None,
+            properties: Any = None,
+            ids: Any = None,
+        ) -> List[Any]:
+            raise NotImplementedError
+
+        @abc.abstractmethod
+        def get_rel_map(
+            self,
+            graph_nodes: Any = None,
+            depth: int = 2,
+            limit: int = 30,
+            ignore_rels: Any = None,
+        ) -> List[Any]:
+            raise NotImplementedError
+
+        @abc.abstractmethod
+        def upsert_nodes(self, nodes: Any) -> None:
+            raise NotImplementedError
+
+        @abc.abstractmethod
+        def upsert_relations(self, relations: Any) -> None:
+            raise NotImplementedError
+
+        @abc.abstractmethod
+        def delete(
+            self,
+            entity_names: Any = None,
+            relation_names: Any = None,
+            properties: Any = None,
+            ids: Any = None,
+        ) -> None:
+            raise NotImplementedError
+
+        @abc.abstractmethod
+        def structured_query(self, query: str, param_map: Any = None) -> Any:
+            raise NotImplementedError
+
+        @abc.abstractmethod
+        def vector_query(self, query: Any, **kwargs: Any) -> Any:
+            raise NotImplementedError
+
+    class MockLlamaRetriever(abc.ABC):
+        @abc.abstractmethod
+        def _retrieve(self, query_bundle: Any) -> List[Any]:
+            raise NotImplementedError
+
+    import latticedb.integrations.langchain as lc_mod
+    import latticedb.integrations.llamaindex as li_mod
+
+    lc_pkg = types.ModuleType("langchain_core")
+    lc_vs = types.ModuleType("langchain_core.vectorstores")
+    lc_vs.VectorStore = MockVectorStore  # type: ignore[attr-defined]
+    lc_ret = types.ModuleType("langchain_core.retrievers")
+    lc_ret.BaseRetriever = MockBaseRetriever  # type: ignore[attr-defined]
+    lc_ch = types.ModuleType("langchain_core.chat_history")
+    lc_ch.BaseChatMessageHistory = MockBaseChatMessageHistory  # type: ignore[attr-defined]
+
+    li_root = types.ModuleType("llama_index")
+    li_core = types.ModuleType("llama_index.core")
+    li_gs = types.ModuleType("llama_index.core.graph_stores")
+    li_gs_types = types.ModuleType("llama_index.core.graph_stores.types")
+    li_gs_types.PropertyGraphStore = MockPropertyGraphStore  # type: ignore[attr-defined]
+    li_ret = types.ModuleType("llama_index.core.retrievers")
+    li_ret.BaseRetriever = MockLlamaRetriever  # type: ignore[attr-defined]
+
+    try:
+        with monkeypatch.context() as mp:
+            mp.setitem(sys.modules, "langchain_core", lc_pkg)
+            mp.setitem(sys.modules, "langchain_core.vectorstores", lc_vs)
+            mp.setitem(sys.modules, "langchain_core.retrievers", lc_ret)
+            mp.setitem(sys.modules, "langchain_core.chat_history", lc_ch)
+            mp.setitem(sys.modules, "llama_index", li_root)
+            mp.setitem(sys.modules, "llama_index.core", li_core)
+            mp.setitem(sys.modules, "llama_index.core.graph_stores", li_gs)
+            mp.setitem(sys.modules, "llama_index.core.graph_stores.types", li_gs_types)
+            mp.setitem(sys.modules, "llama_index.core.retrievers", li_ret)
+
+            importlib.reload(lc_mod)
+            importlib.reload(li_mod)
+
+            with latticedb.Database(tmp_path / "dyn_sub.ltdb", create=True) as db:
+                vs = lc_mod.LatticeVectorStore(db)
+                gr = lc_mod.LatticeGraphRAGRetriever(db)
+                ch = lc_mod.LatticeChatMessageHistory(db)
+                pg = li_mod.LatticePropertyGraphStore(db)
+                lr = li_mod.LatticeLlamaRetriever(db)
+
+                assert isinstance(vs, MockVectorStore)
+                assert isinstance(vs.as_retriever(), MockBaseRetriever)
+                assert isinstance(gr, MockBaseRetriever)
+                assert isinstance(ch, MockBaseChatMessageHistory)
+                assert isinstance(pg, MockPropertyGraphStore)
+                assert isinstance(lr, MockLlamaRetriever)
+    finally:
+        importlib.reload(lc_mod)
+        importlib.reload(li_mod)

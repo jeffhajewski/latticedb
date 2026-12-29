@@ -1,13 +1,11 @@
-"""Agent memory toolkits, speculative CoW branching, and 3-way snapshot sync helpers."""
+"""Agent memory toolkits, speculative CoW branching, 3-way snapshot sync, and framework adapters."""
 
 from __future__ import annotations
 
-import asyncio
-import importlib
 import json
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -234,7 +232,7 @@ class AgentMemoryToolkit:
         importance_weight: float = 0.25,
         active_only: bool = True,
     ) -> ContextResult:
-        """Retrieve hybrid GraphRAG context ranked by BM25, vectors, PPR, recency, and importance."""
+        """Retrieve GraphRAG context ranked by BM25, vectors, PPR, recency, and importance."""
         vec = self._embed_text(query)
         has_vec = vec is not None and self._db.has_node_vector_index(
             self._memory_label, self._vector_property
@@ -459,13 +457,7 @@ class AgentMemoryToolkit:
 
 
 class SnapshotSession:
-    """Zero-copy 3-way Copy-on-Write snapshot session for S3/R2/GCS/file object stores.
-
-    Opens ``initial_bytes`` without copying via ``deserialize(..., copy=False)``, creates a
-    Copy-on-Write working fork carrying the ancestor ``fork_horizon``, and supports
-    conflict-free 3-way graph rebasing (:meth:`rebase`) when a concurrent writer updates
-    the remote snapshot before ``If-Match`` upload completes.
-    """
+    """Zero-copy 3-way Copy-on-Write snapshot session for S3/R2/GCS/file object stores."""
 
     def __init__(self, base: Database, working: Database) -> None:
         self._base = base
@@ -539,18 +531,7 @@ def sync_snapshot(
     mutate: Callable[[Database], T],
     max_retries: int = 5,
 ) -> Tuple[T, int]:
-    """Run ``mutate(db)`` against a pulled snapshot and push with automatic 3-way CAS rebase.
-
-    Args:
-        pull: Returns ``(snapshot_bytes_or_none, version_token_or_etag)``.
-        push: Attempts conditional upload of ``(new_bytes, expected_token)``; returns
-            ``True`` on success or ``False`` on CAS / ``If-Match`` conflict.
-        mutate: Applies mutations to the writable CoW ``Database`` fork (called once).
-        max_retries: Maximum CAS rebase retries after the initial push attempt.
-
-    Returns:
-        ``(mutate_return_value, rebase_count)``.
-    """
+    """Run ``mutate(db)`` against a pulled snapshot and push with automatic 3-way CAS rebase."""
     if max_retries < 0:
         raise ValueError("max_retries must be non-negative")
 
@@ -573,59 +554,6 @@ def sync_snapshot(
             rebases += 1
 
 
-# ============================================================================
-# Drop-in Framework Adapters (LangChain, LlamaIndex, Persistent Chat Memory)
-# ============================================================================
-
-
-@dataclass
-class LatticeDocument:
-    """LangChain ``Document``-compatible container returned when ``langchain_core`` is absent."""
-
-    page_content: str
-    metadata: Dict[str, Any] = field(default_factory=dict)
-    id: Optional[str] = None
-
-
-@dataclass
-class LatticeTextNode:
-    """LlamaIndex ``TextNode``-compatible container returned when ``llama_index`` is absent."""
-
-    text: str
-    id_: str
-    metadata: Dict[str, Any] = field(default_factory=dict)
-
-    @property
-    def node_id(self) -> str:
-        return self.id_
-
-    def get_content(self) -> str:
-        return self.text
-
-
-@dataclass
-class LatticeScoredNode:
-    """LlamaIndex ``NodeWithScore``-compatible container returned when ``llama_index`` is absent."""
-
-    node: LatticeTextNode
-    score: float
-
-    @property
-    def text(self) -> str:
-        return self.node.text
-
-    @property
-    def node_id(self) -> str:
-        return self.node.node_id
-
-    @property
-    def metadata(self) -> Dict[str, Any]:
-        return self.node.metadata
-
-    def get_content(self) -> str:
-        return self.node.get_content()
-
-
 @dataclass(frozen=True)
 class ChatMessage:
     """A single persisted conversational turn from :class:`LatticeChatMemory`."""
@@ -636,272 +564,6 @@ class ChatMessage:
     content: str
     turn_index: int
     timestamp_ms: int
-
-
-def _extract_node_page_content(
-    props: Mapping[str, Any],
-    preferred_property: Optional[str],
-) -> str:
-    if preferred_property and isinstance(props.get(preferred_property), str):
-        val = str(props[preferred_property]).strip()
-        if val:
-            return val
-    for candidate in ("text", "content", "body", "summary", "signature", "title", "name"):
-        raw = props.get(candidate)
-        if isinstance(raw, str) and raw.strip():
-            return raw.strip()
-    return json.dumps(dict(props), ensure_ascii=False, default=str)
-
-
-def _build_node_metadata(
-    ctx: ContextResult,
-    node_idx: int,
-) -> Dict[str, Any]:
-    cnode = ctx.nodes[node_idx]
-    incident_edges: List[Dict[str, Any]] = []
-    for edge in ctx.edges:
-        if edge.source_id == cnode.id or edge.target_id == cnode.id:
-            incident_edges.append(
-                {
-                    "id": edge.id,
-                    "source_id": edge.source_id,
-                    "target_id": edge.target_id,
-                    "type": edge.edge_type,
-                }
-            )
-    meta: Dict[str, Any] = {}
-    for k, v in cnode.properties.items():
-        if type(v).__name__ == "ndarray":
-            continue
-        meta[k] = v
-    meta["node_id"] = cnode.id
-    meta["labels"] = list(cnode.labels)
-    meta["score"] = float(cnode.score)
-    meta["hop"] = int(cnode.hop)
-    meta["is_seed"] = bool(cnode.is_seed)
-    if incident_edges:
-        meta["relationships"] = incident_edges
-    return meta
-
-
-class LatticeLangChainRetriever:
-    """Drop-in LangChain retriever backed by LatticeDB hybrid BM25 + HNSW + PPR + Reranker.
-
-    Works with zero third-party dependencies installed (implementing ``invoke``, ``ainvoke``,
-    ``get_relevant_documents``, and ``aget_relevant_documents``). When ``langchain-core`` is
-    installed, returns native ``langchain_core.documents.Document`` instances and provides
-    :meth:`as_langchain_retriever` for strict Pydantic ``BaseRetriever`` pipelines.
-    """
-
-    def __init__(
-        self,
-        db: Database,
-        *,
-        text_property: str = "text",
-        fts_label: Optional[str] = None,
-        fts_property: Optional[str] = None,
-        vector_label: Optional[str] = None,
-        vector_property: Optional[str] = None,
-        embedder: Optional[EmbedSource] = None,
-        use_hash_embed: bool = False,
-        use_local_embed: bool = False,
-        embed_model: Optional[str] = None,
-        use_local_rerank: bool = False,
-        rerank_model: Optional[str] = None,
-        rerank_property: Optional[str] = None,
-        max_nodes: int = 10,
-        max_hops: int = 2,
-        max_tokens: int = 2000,
-        active_only: bool = False,
-        recency_half_life_ms: int = 0,
-        importance_property: Optional[str] = None,
-        importance_weight: float = 0.0,
-    ) -> None:
-        self._db = db
-        self._text_property = text_property
-        self._fts_label = fts_label
-        self._fts_property = fts_property
-        self._vector_label = vector_label
-        self._vector_property = vector_property
-        self._embedder = embedder
-        self._use_hash_embed = use_hash_embed
-        self._use_local_embed = use_local_embed
-        self._embed_model = embed_model
-        self._use_local_rerank = use_local_rerank
-        self._rerank_model = rerank_model
-        self._rerank_property = rerank_property or text_property
-        self._max_nodes = max_nodes
-        self._max_hops = max_hops
-        self._max_tokens = max_tokens
-        self._active_only = active_only
-        self._recency_half_life_ms = recency_half_life_ms
-        self._importance_property = importance_property
-        self._importance_weight = importance_weight
-
-    def _retrieve_ctx(self, query: str) -> ContextResult:
-        qvec: Any = None
-        if self._embedder is not None:
-            if isinstance(self._embedder, (EmbeddingClient, LocalEmbedder)):
-                qvec = self._embedder.embed(query)
-            else:
-                qvec = self._embedder(query)
-
-        return self._db.retrieve_context(
-            query,
-            query_vector=qvec,
-            fts_label=self._fts_label,
-            fts_property=self._fts_property,
-            vector_label=self._vector_label,
-            vector_property=self._vector_property,
-            use_hash_embed=self._use_hash_embed,
-            use_local_embed=self._use_local_embed,
-            embed_model=self._embed_model,
-            use_local_rerank=self._use_local_rerank,
-            rerank_model=self._rerank_model,
-            rerank_property=self._rerank_property if self._use_local_rerank else None,
-            max_nodes=self._max_nodes,
-            max_hops=self._max_hops,
-            max_tokens=self._max_tokens,
-            active_only=self._active_only,
-            recency_half_life_ms=self._recency_half_life_ms,
-            importance_property=self._importance_property,
-            importance_weight=self._importance_weight,
-        )
-
-    def get_relevant_documents(self, query: str) -> List[Any]:
-        """Retrieve ranked graph documents for ``query``."""
-        ctx = self._retrieve_ctx(query)
-        lc_doc_cls: Any = None
-        try:
-            lc_docs = importlib.import_module("langchain_core.documents")
-            lc_doc_cls = getattr(lc_docs, "Document", None)
-        except ImportError:
-            lc_doc_cls = None
-
-        docs: List[Any] = []
-        for idx, cnode in enumerate(ctx.nodes):
-            content = _extract_node_page_content(cnode.properties, self._text_property)
-            meta = _build_node_metadata(ctx, idx)
-            doc_id = str(cnode.id)
-            if lc_doc_cls is not None:
-                docs.append(lc_doc_cls(page_content=content, metadata=meta, id=doc_id))
-            else:
-                docs.append(LatticeDocument(page_content=content, metadata=meta, id=doc_id))
-        return docs
-
-    async def aget_relevant_documents(self, query: str) -> List[Any]:
-        """Asynchronously retrieve ranked graph documents for ``query``."""
-        return await asyncio.to_thread(self.get_relevant_documents, query)
-
-    def invoke(
-        self,
-        input: Union[str, Mapping[str, Any]],
-        config: Optional[Mapping[str, Any]] = None,
-        **kwargs: Any,
-    ) -> List[Any]:
-        """LangChain LCEL ``Runnable.invoke`` entrypoint."""
-        _ = (config, kwargs)
-        query = input if isinstance(input, str) else str(input.get("query", ""))
-        return self.get_relevant_documents(query)
-
-    async def ainvoke(
-        self,
-        input: Union[str, Mapping[str, Any]],
-        config: Optional[Mapping[str, Any]] = None,
-        **kwargs: Any,
-    ) -> List[Any]:
-        """LangChain LCEL ``Runnable.ainvoke`` entrypoint."""
-        _ = (config, kwargs)
-        query = input if isinstance(input, str) else str(input.get("query", ""))
-        return await self.aget_relevant_documents(query)
-
-
-class LatticeLlamaIndexRetriever:
-    """Drop-in LlamaIndex retriever backed by LatticeDB hybrid BM25 + HNSW + PPR + Reranker.
-
-    Accepts either a plain query string or a LlamaIndex ``QueryBundle`` (``.query_str``).
-    Returns native ``llama_index.core.schema.NodeWithScore`` objects when ``llama-index-core``
-    is installed, or :class:`LatticeScoredNode` objects with an identical surface otherwise.
-    """
-
-    def __init__(
-        self,
-        db: Database,
-        *,
-        text_property: str = "text",
-        fts_label: Optional[str] = None,
-        fts_property: Optional[str] = None,
-        vector_label: Optional[str] = None,
-        vector_property: Optional[str] = None,
-        embedder: Optional[EmbedSource] = None,
-        use_hash_embed: bool = False,
-        use_local_embed: bool = False,
-        embed_model: Optional[str] = None,
-        use_local_rerank: bool = False,
-        rerank_model: Optional[str] = None,
-        rerank_property: Optional[str] = None,
-        similarity_top_k: int = 10,
-        max_hops: int = 2,
-        max_tokens: int = 2000,
-    ) -> None:
-        self._inner = LatticeLangChainRetriever(
-            db,
-            text_property=text_property,
-            fts_label=fts_label,
-            fts_property=fts_property,
-            vector_label=vector_label,
-            vector_property=vector_property,
-            embedder=embedder,
-            use_hash_embed=use_hash_embed,
-            use_local_embed=use_local_embed,
-            embed_model=embed_model,
-            use_local_rerank=use_local_rerank,
-            rerank_model=rerank_model,
-            rerank_property=rerank_property,
-            max_nodes=similarity_top_k,
-            max_hops=max_hops,
-            max_tokens=max_tokens,
-        )
-        self._text_property = text_property
-
-    def retrieve(self, str_or_query_bundle: Any) -> List[Any]:
-        """Retrieve ranked ``NodeWithScore`` items for a string or ``QueryBundle``."""
-        if isinstance(str_or_query_bundle, str):
-            query = str_or_query_bundle
-        else:
-            query = str(getattr(str_or_query_bundle, "query_str", str_or_query_bundle))
-
-        ctx = self._inner._retrieve_ctx(query)
-        li_text_node: Any = None
-        li_node_with_score: Any = None
-        try:
-            li_schema = importlib.import_module("llama_index.core.schema")
-            li_text_node = getattr(li_schema, "TextNode", None)
-            li_node_with_score = getattr(li_schema, "NodeWithScore", None)
-        except ImportError:
-            pass
-
-        results: List[Any] = []
-        for idx, cnode in enumerate(ctx.nodes):
-            text = _extract_node_page_content(cnode.properties, self._text_property)
-            meta = _build_node_metadata(ctx, idx)
-            nid = str(cnode.id)
-            score = float(cnode.score)
-            if li_text_node is not None and li_node_with_score is not None:
-                tnode = li_text_node(text=text, id_=nid, metadata=meta)
-                results.append(li_node_with_score(node=tnode, score=score))
-            else:
-                results.append(
-                    LatticeScoredNode(
-                        node=LatticeTextNode(text=text, id_=nid, metadata=meta),
-                        score=score,
-                    )
-                )
-        return results
-
-    async def aretrieve(self, str_or_query_bundle: Any) -> List[Any]:
-        """Asynchronously retrieve ranked ``NodeWithScore`` items."""
-        return await asyncio.to_thread(self.retrieve, str_or_query_bundle)
 
 
 class LatticeChatMemory:
@@ -1095,7 +757,7 @@ class LatticeChatMemory:
         limit: Optional[int] = None,
         as_of_ms: Optional[int] = None,
     ) -> List[ChatMessage]:
-        """Return chronological messages for this session (optionally point-in-time ``as_of_ms``)."""
+        """Return chronological messages for this session (optionally ``as_of_ms``)."""
         if as_of_ms is not None:
             cypher = (
                 "MATCH (:ChatSession {session_id: $sid})-[:HAS_TURN]->(t:ChatTurn) AS OF $ts "
@@ -1170,3 +832,59 @@ class LatticeChatMemory:
             )
         )
         return int(cast(Any, rows[0]["c"])) if rows else 0
+
+
+# Re-export framework adapters from submodules
+from latticedb.integrations.langchain import (  # noqa: E402
+    LatticeAgentTool,
+    LatticeAgentToolset,
+    LatticeChatMessageHistory,
+    LatticeDocument,
+    LatticeGraphRAGRetriever,
+    LatticeSandboxManager,
+    LatticeVectorStore,
+    LatticeVectorStoreRetriever,
+    SimpleChatMessage,
+    SimpleDocument,
+    create_lattice_agent_tools,
+)
+from latticedb.integrations.llamaindex import (  # noqa: E402
+    LatticeLlamaIndexRetriever,
+    LatticeLlamaRetriever,
+    LatticePropertyGraphStore,
+    LatticeScoredNode,
+    LatticeTextNode,
+    SimpleGraphNode,
+    SimpleRelation,
+)
+
+# Backward-compatible alias for LatticeLangChainRetriever
+LatticeLangChainRetriever = LatticeGraphRAGRetriever
+
+__all__ = [
+    "AgentMemoryToolkit",
+    "ChatMessage",
+    "EmbedSource",
+    "LatticeAgentTool",
+    "LatticeAgentToolset",
+    "LatticeChatMemory",
+    "LatticeChatMessageHistory",
+    "LatticeDocument",
+    "LatticeGraphRAGRetriever",
+    "LatticeLangChainRetriever",
+    "LatticeLlamaIndexRetriever",
+    "LatticeLlamaRetriever",
+    "LatticePropertyGraphStore",
+    "LatticeSandboxManager",
+    "LatticeScoredNode",
+    "LatticeTextNode",
+    "LatticeVectorStore",
+    "LatticeVectorStoreRetriever",
+    "SimpleChatMessage",
+    "SimpleDocument",
+    "SimpleGraphNode",
+    "SimpleRelation",
+    "SnapshotSession",
+    "create_lattice_agent_tools",
+    "sync_snapshot",
+]

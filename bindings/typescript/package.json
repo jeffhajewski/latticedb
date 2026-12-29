@@ -19,9 +19,19 @@
       "default": "./dist/embedding.js"
     },
     "./integrations": {
-      "types": "./dist/integrations.d.ts",
-      "require": "./dist/integrations.js",
-      "default": "./dist/integrations.js"
+      "types": "./dist/integrations/index.d.ts",
+      "require": "./dist/integrations/index.js",
+      "default": "./dist/integrations/index.js"
+    },
+    "./integrations/vercel-ai": {
+      "types": "./dist/integrations/vercel-ai.d.ts",
+      "require": "./dist/integrations/vercel-ai.js",
+      "default": "./dist/integrations/vercel-ai.js"
+    },
+    "./integrations/langchain": {
+      "types": "./dist/integrations/langchain.d.ts",
+      "require": "./dist/integrations/langchain.js",
+      "default": "./dist/integrations/langchain.js"
     }
   },
   "scripts": {

@@ -46,13 +46,14 @@ import (
 
 | Task | Exact Go Call |
 |------|---------------|
-| Open & close | `db, err := latticedb.Open("app.ltdb", latticedb.OpenOptions{Create: true}); defer db.Close()` |
+| Open & close | `db, err := latticedb.Open("app.ltdb", latticedb.OpenOptions{Create: true}); defer db.Close()` (or `EncryptionKey: "..."`) |
 | Declare indexes | `db.CreateNodePropertyIndex("Entity", "name")`<br>`db.CreateNodeFTSIndex("Note", "body")`<br>`db.CreateNodeVectorIndex("Note", "embedding", 384, latticedb.VectorIndexOptions{})` |
-| Bulk insert nodes & edges | `ids, err := tx.BatchInsertNodes([]latticedb.CreateNodeOptions{{Labels: []string{"Note"}, Properties: map[string]latticedb.Value{"body": "..."}}})`<br>`tx.BatchInsertEdges([]latticedb.BatchEdgeSpec{{SourceID: ids[0], TargetID: ids[1], Type: "RELATES_TO"}})` |
+| Bulk insert & keyed upsert | `ids, err := tx.BatchInsertNodes([]latticedb.CreateNodeOptions{{Labels: []string{"Note"}, Properties: map[string]latticedb.Value{"body": "..."}}})`<br>`tx.BatchInsertEdges([]latticedb.BatchEdgeSpec{{SourceID: ids[0], TargetID: ids[1], Type: "RELATES_TO"}})`<br>`up, err := tx.UpsertNodeByKey("Entity", "name", "Alice", props)` |
+| Temporal & provenance | `tx.AssertTemporalEdge(latticedb.TemporalEdgeOptions{SourceID: a, TargetID: b, Type: "WORKS_AT", ValidFromMS: 1000})`<br>`tx.ForgetClosure([]latticedb.NodeID{docID}, latticedb.ForgetClosureOptions{})` |
 | Entity resolution | `ent, err := tx.ResolveEntity(latticedb.ResolveEntityOptions{Label: "Entity", Name: "Postgre-SQL"})` (`ent.NodeID`) |
-| Parameterized Cypher | `res, err := db.Query("MATCH (n:Note) WHERE n.k = $k RETURN n.body AS b", map[string]latticedb.Value{"k": "v"})` (`res.Rows`) |
+| Cypher & filtered search | `res, err := db.Query("MATCH (n:Note) WHERE n.k = $k RETURN n.body AS b", map[string]latticedb.Value{"k": "v"})`<br>`db.VectorSearchFiltered("", "", qVec, 10, 64, "tenant", "acme")`<br>`db.FTSSearchFiltered("Note", "body", "graph", 10, "tenant", "acme")` |
 | On-device GGUF embedding | `vec, err := latticeembedding.Native("text", "bge-small")` / `latticeembedding.NativeRerank("q", docs, "ms-marco-minilm")` |
-| One-call GraphRAG context | `ctx, err := db.RetrieveContext(latticedb.ContextOptions{Query: "...", UseLocalEmbed: true, EmbedModel: "bge-small", MaxHops: 2, MaxTokens: 1500})` |
+| One-call GraphRAG context | `ctx, err := db.RetrieveContext(latticedb.ContextOptions{Query: "...", UseLocalEmbed: true, EmbedModel: "bge-small", FilterProperty: "tenant", FilterValue: "acme", MaxHops: 2, MaxTokens: 1500})` |
 | Index repo / Markdown folder | `st, err := db.IndexDirectory("./docs", latticedb.IndexOptions{EmbedModel: "bge-small", UseLocalEmbed: true})` |
 | Temporal chat memory | `chat, err := latticedb.NewChatMemory(db, latticedb.ChatMemoryOptions{SessionID: "s1"})` |
 | Copy-on-Write branch | `fork, err := db.Fork(); defer fork.Close()` → `delta, err := fork.Diff(db)` → `db.MergeFork(fork)` |
@@ -88,6 +89,7 @@ defer db.Close()
 | `DisableWAL` | Open without write-ahead logging: transactions work as with the log, and a commit reaches the file at the next flush. See [Running without the log](../configuration/durability.md#running-without-the-log) |
 | `DisableLock` | Open without taking a lock on the file |
 | `ChangefeedRetention` | How much of the changefeed to keep: `"all"`, `"off"`, `"last:N"`, `"age:7d"`; empty keeps the file's. See [The Changefeed](../guides/changefeed.md) |
+| `EncryptionKey` | Secret or passphrase enabling `XChaCha20-Poly1305` AEAD encryption at rest across `.ltdb` pages, `-wal` frames, journals, and backups (`LATTICE_ENCRYPTION_KEY` fallback when unset) |
 
 Three of these need a word of explanation. `DisableWAL` and `DisableLock` are
 phrased as negatives because a Go `bool` cannot tell "the caller left this alone"

@@ -13,13 +13,14 @@
 
 | Task | Exact Swift Call | Notes |
 |---|---|---|
-| Open file / memory | `let db = try Database.open(path: "app.ltdb", options: OpenOptions(create: true))` or `try Database.inMemory()` | All model types are `Sendable` for Swift 6 strict concurrency |
+| Open file / memory | `let db = try Database.open(path: "app.ltdb", options: OpenOptions(create: true))` or `try Database.inMemory()` | Pass `encryptionKey: "..."` for `XChaCha20-Poly1305` vaults |
 | Declare indexes | `try db.createNodePropertyIndex(label: "Entity", property: "name")`<br>`try db.createNodeFTSIndex(label: "Note", property: "body")`<br>`try db.createNodeVectorIndex(label: "Note", property: "embedding", dimensions: 384)` | Declare via `Database`, never Cypher DDL |
-| Write & batch | `try db.write { txn in let ids = try txn.batchInsertNodes([NodeSpec(labels: ["Note"], properties: ["body": "..."])]); try txn.batchInsertEdges([EdgeSpec(from: ids[0], to: ids[1], type: "RELATES_TO")]) }` | Auto-commits on return, rolls back on thrown error |
+| Write, batch & upsert | `try db.write { txn in let ids = try txn.batchInsertNodes([NodeSpec(labels: ["Note"], properties: ["body": "..."])]); try txn.batchInsertEdges([EdgeSpec(from: ids[0], to: ids[1], type: "RELATES_TO")]); try txn.upsertNodeByKey(label: "Entity", keyProperty: "name", keyValue: "Alice") }` | Auto-commits on return; `try txn.hasVector(nodeID: id)` probes in O(1) |
+| Temporal & provenance | `try txn.assertTemporalEdge(from: a, to: b, type: "WORKS_AT", validFromMilliseconds: 1000)`<br>`try txn.forgetClosure(rootNodeIDs: [docID])` | SQL:2011 `valid_to` supersession & provenance invalidation |
 | Entity resolution | `let ent = try txn.resolveEntity(label: "Entity", name: "Postgre-SQL")` | `ent.nodeID`, `ent.created`, `ent.matchKind` |
-| Cypher query | `let rows = try db.query("MATCH (n:Note) WHERE n.embedding <=> $q < 0.4 RETURN n.body AS b", parameters: ["q": .vector(qVec)])` | `for row in rows { row["b"]?.stringValue }` |
+| Cypher & filtered search | `let rows = try db.query("MATCH (n:Note) WHERE n.embedding <=> $q < 0.4 RETURN n.body AS b", parameters: ["q": .vector(qVec)])`<br>`try db.vectorSearchFiltered(queryVector: qVec, filterProperty: "tenant", filterValue: "acme")`<br>`try db.ftsSearchFiltered(label: "Note", property: "body", query: "graph", filterProperty: "tenant", filterValue: "acme")` | `for row in rows { row["b"]?.stringValue }` |
 | Local GGUF embed | `let local = try LocalEmbedder(model: "bge-small")`<br>`let auto = try AutoEmbedder(database: db, label: "Note", sourceProperties: ["title", "body"], localEmbedder: local)`<br>`try auto.syncOnce()` | Accelerated via Apple `Accelerate` AMX + `Metal` GPU |
-| GraphRAG context | `let ctx = try db.retrieveContext(options: ContextOptions(query: "...", useLocalEmbed: true, embedModel: "bge-small", maxHops: 2, maxTokens: 1500))` | `ctx.text`, `ctx.nodes`, `ctx.edges` |
+| GraphRAG context | `let ctx = try db.retrieveContext(options: ContextOptions(query: "...", useLocalEmbed: true, embedModel: "bge-small", maxHops: 2, maxTokens: 1500, filterProperty: "tenant", filterValue: "acme"))` | `ctx.text`, `ctx.nodes`, `ctx.edges` |
 | Index & Chat | `let st = try db.indexDirectory("./docs", options: IndexOptions(embedModel: "bge-small", useLocalEmbed: true))`<br>`let chat = try LatticeChatMemory(database: db, sessionID: "s1")` | `chat.addUserMessage`, `chat.messages(asOfMilliseconds:)`, `chat.recall` |
 | CoW fork & merge | `let fork = try db.fork(); defer { try? fork.close() }; let diff = try fork.diff(from: db); try db.mergeFork(fork)` | Instant Copy-on-Write sandbox |
 

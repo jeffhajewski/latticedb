@@ -85,15 +85,19 @@ fn main() -> latticedb::Result<()> {
 
 | Method | Description |
 |--------|-------------|
-| `Database::open(path, OpenOptions)` / `Database::in_memory()` | Open a file-backed `.ltdb` database or `:memory:` instance |
+| `Database::open(path, OpenOptions)` / `Database::in_memory()` | Open a `.ltdb` database (optional `.encryption_key(...)` for `XChaCha20-Poly1305` vaults) or `:memory:` instance |
 | `db.create_node_property_index(label, prop)` | Declare an ordered B+Tree property index |
 | `db.create_node_fts_index(label, prop)` | Declare a positional BM25 full-text index (`@@`) |
 | `db.create_node_vector_index(label, prop, dims, opts)` | Declare a scoped two-tier `VSQ8` + `f32` HNSW index (`<=>`) |
 | `db.write(\|tx\| ...)` / `db.read(\|tx\| ...)` | Execute an ACID write or read-only transaction |
 | `tx.batch_insert_nodes(&[NodeSpec])` / `tx.batch_insert_edges(&[EdgeSpec])` | Single-FFI bulk node and edge ingestion |
+| `tx.upsert_node_by_key(...)` / `tx.has_vector(id, key)` | O(1) indexed keyed node upsert and zero-copy vector existence check |
+| `tx.assert_temporal_edge(&TemporalEdgeOptions)` | SQL:2011 functional temporal edge assertion with automatic `valid_to` supersession |
+| `tx.forget_closure(&[NodeId], &ForgetClosureOptions)` | Transitive provenance cascade invalidation (`Tombstone` or `HardDelete`) |
 | `tx.resolve_entity(label, name, ResolveOptions)` | 4-tier exact/folded, alias, fuzzy, and semantic entity resolution |
+| `db.vector_search_filtered(...)` / `db.fts_search_filtered(...)` | Pre-filtered HNSW and BM25 search with multi-tenant predicate pushdown |
 | `db.query(cypher, params)` | Parameterized Cypher decoded via packed binary `LPR1` batches |
-| `db.retrieve_context(&ContextOptions)` | Hybrid BM25 + HNSW + RRF + Forward-Push Personalized PageRank GraphRAG |
+| `db.retrieve_context(&ContextOptions)` | Hybrid BM25 + HNSW + RRF + Forward-Push Personalized PageRank GraphRAG (`ContextOptions` v4 with `.window_start_ms` / `.filter`) |
 | `db.index_directory(path, &IndexOptions)` | Incremental repository and Markdown/Obsidian graph indexer |
 | `db.fork()` / `fork.diff_json(&base)` / `db.merge_fork(&fork)` | Instant Copy-on-Write sandbox branching, diff, and 3-way ACID merge |
 | `db.serialize()` / `Database::deserialize(bytes)` | Export or hydrate `.ltdb` byte buffers |

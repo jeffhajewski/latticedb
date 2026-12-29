@@ -14,13 +14,14 @@
 
 | Task | Exact Java Call | Notes |
 |---|---|---|
-| Open file / memory | `try (Database db = Database.open("app.ltdb", OpenOptions.defaults().create(true)))` | Also accepts `java.nio.file.Path` or `":memory:"` |
+| Open file / memory | `try (Database db = Database.open("app.ltdb", OpenOptions.defaults().create(true)))` | Also accepts `Path`, `":memory:"`, or `.encryptionKey("...")` |
 | Declare indexes | `db.createNodePropertyIndex("Entity", "name");`<br>`db.createNodeFtsIndex("Note", "body");`<br>`db.createNodeVectorIndex("Note", "vec", 384, VectorIndexOptions.defaults());` | Declare via `Database`, never Cypher DDL |
-| Bulk insert | `List<Long> ids = tx.batchInsertNodes(List.of(NodeSpec.of("Note", Map.of("body", "..."))));`<br>`tx.batchInsertEdges(List.of(EdgeSpec.of(ids.get(0), ids.get(1), "RELATES_TO")));` | Single JNI round-trip |
+| Bulk insert & upsert | `List<Long> ids = tx.batchInsertNodes(List.of(NodeSpec.of("Note", Map.of("body", "..."))));`<br>`tx.batchInsertEdges(List.of(EdgeSpec.of(ids.get(0), ids.get(1), "RELATES_TO")));`<br>`UpsertNodeResult up = tx.upsertNodeByKey("Entity", "name", "Alice", Map.of("role", "Lead"));` | Single JNI round-trip; `tx.hasVector(nodeId)` probes vector in O(1) |
+| Temporal & provenance | `tx.assertTemporalEdge(TemporalEdgeOptions.of(a, b, "WORKS_AT", 1000L));`<br>`tx.forgetClosure(List.of(docId), ForgetClosureOptions.defaults().mode(ForgetMode.TOMBSTONE));` | SQL:2011 `valid_to` supersession & provenance invalidation |
 | Entity resolution | `ResolveEntityResult ent = tx.resolveEntity("Entity", "Postgre-SQL");` | `ent.nodeId()`, `ent.created()`, `ent.matchKind()` |
-| Cypher query | `QueryResult res = db.query("MATCH (n:Note) WHERE n.id = $id RETURN n.body AS b", Map.of("id", 1L));` | `res.rows()` is `List<Map<String, Object>>`; `float[]` binds as vector |
+| Cypher & filtered search | `QueryResult res = db.query("MATCH (n:Note) WHERE n.id = $id RETURN n.body AS b", Map.of("id", 1L));`<br>`db.vectorSearchFiltered(null, null, qVec, 10, 64, "tenant", "acme");`<br>`db.ftsSearchFiltered("Note", "body", "graph", 10, "tenant", "acme");` | `res.rows()` is `List<Map<String, Object>>`; `float[]` binds as vector |
 | Local GGUF embed | `var embedder = new Embedding.LocalEmbedder("bge-small");`<br>`try (AutoEmbedder auto = db.autoEmbedLocal("Note", "body", embedder).build()) { auto.backfill(); }` | Static helpers: `Embedding.localEmbed`, `localEmbedBatch`, `localRerank` |
-| GraphRAG context | `ContextResult ctx = db.retrieveContext(new ContextOptions().query("...").embedModel("bge-small").maxHops(2).maxTokens(1500));` | `ctx.text()`, `ctx.nodes()`, `ctx.edges()` |
+| GraphRAG context | `ContextResult ctx = db.retrieveContext(new ContextOptions().query("...").embedModel("bge-small").filter("tenant", "acme").windowStartMs(1000L).maxHops(2).maxTokens(1500));` | `ctx.text()`, `ctx.nodes()`, `ctx.edges()` |
 | Index directory | `IndexStats st = db.indexDirectory(Path.of("./docs"), IndexOptions.defaults().embedModel("bge-small").useLocalEmbed(true));` | Incremental repo & Markdown graph indexer |
 | Chat memory | `var chat = new LatticeChatMemory(db, "s1"); chat.addUserMessage("...", List.of("LatticeDB"), null); chat.recall("...");` | `chat.messages(limit, asOfMs)` runs `MATCH ... AS OF` |
 | CoW fork & CLI | `try (Database fork = db.fork()) { ... db.mergeFork(fork); }` / `LatticeCLI.run("info", "app.ltdb");` | Instant in-memory branch & embedded CLI |

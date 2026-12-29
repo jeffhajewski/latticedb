@@ -76,6 +76,11 @@ type OpenOptions struct {
 	// read-only open never changes it. Retention drops the oldest events at
 	// checkpoints; DB.TrimChangefeed applies it at once.
 	ChangefeedRetention string
+	// EncryptionKey is an arbitrary secret or passphrase enabling
+	// XChaCha20-Poly1305 AEAD encrypted-at-rest database vaults (covering the
+	// main database file, -wal, -journal, and online backups). When empty and
+	// path is not ":memory:", Open falls back to LATTICE_ENCRYPTION_KEY if set.
+	EncryptionKey string
 }
 
 // SyncMode sets when a commit waits for the disk.
@@ -340,6 +345,64 @@ type ContextOptions struct {
 	UseLocalRerank     bool
 	RerankModel        string
 	RerankProperty     string
+	WindowStartMS      *int64
+	WindowEndMS        *int64
+	WindowStrict       bool
+	FilterProperty     string
+	FilterValue        Value
+}
+
+type UpsertNodeResult struct {
+	NodeID  NodeID
+	Created bool
+}
+
+type TemporalEdgeOptions struct {
+	SourceID                  NodeID
+	TargetID                  NodeID
+	EdgeType                  string
+	ValidFromMS               int64
+	Properties                map[string]Value
+	DisableSupersedeActive    bool
+	DisableCoalesceSameTarget bool
+	ValidFromKey              string
+	ValidToKey                string
+}
+
+type TemporalEdgeResult struct {
+	EdgeID          EdgeID
+	SupersededCount uint32
+}
+
+// ForgetMode selects how Tx.ForgetClosure invalidates nodes in a provenance closure.
+type ForgetMode uint8
+
+const (
+	// ForgetTombstone (the default zero value) scrubs vectors and properties
+	// (except PreserveProperty), removes RemoveLabels, and marks nodes with
+	// deleted=true while preserving graph topology for auditability.
+	ForgetTombstone ForgetMode = 0
+	// ForgetHardDelete detaches and deletes every node in the provenance closure.
+	ForgetHardDelete ForgetMode = 1
+
+	ForgetModeTombstone  ForgetMode = ForgetTombstone
+	ForgetModeHardDelete ForgetMode = ForgetHardDelete
+)
+
+type ForgetClosureOptions struct {
+	Mode                         ForgetMode
+	ChildEdgeTypes               []string
+	UseCustomChildEdgeTypes      bool
+	ProvenanceEdgeTypes          []string
+	UseCustomProvenanceEdgeTypes bool
+	PreserveProperty             string
+	RemoveLabels                 []string
+	TimestampMS                  *int64
+}
+
+type ForgetClosureStats struct {
+	RootsProcessed  uint32
+	DerivedAffected uint32
 }
 
 type BatchEdgeSpec struct {

@@ -2,6 +2,7 @@ package latticedb
 
 import (
 	"errors"
+	"fmt"
 
 	cgobridge "github.com/jeffhajewski/latticedb/bindings/go/internal/cgo"
 )
@@ -201,6 +202,21 @@ func (tx *Tx) RemoveVector(nodeID NodeID, key string) error {
 		return err
 	}
 	return wrapError(tx.raw.RemoveNodeVector(uint64(nodeID), key))
+}
+
+// HasVector performs an O(1) zero-copy existence probe checking whether nodeID
+// currently holds a vector under key (defaults to "embedding" when key == "",
+// or checks a declared scoped vector property on nodeID's labels).
+// Returns ErrorNotFound if nodeID does not exist in this transaction.
+func (tx *Tx) HasVector(nodeID NodeID, key string) (bool, error) {
+	if err := tx.ensureActive(); err != nil {
+		return false, err
+	}
+	if key == "" {
+		key = "embedding"
+	}
+	ok, err := tx.raw.HasNodeVector(uint64(nodeID), key)
+	return ok, wrapError(err)
 }
 
 func (tx *Tx) GetProperty(nodeID NodeID, key string) (Value, bool, error) {
@@ -485,6 +501,102 @@ func (tx *Tx) ResolveEntity(opts ResolveEntityOptions) (ResolveEntityResult, err
 	}, nil
 }
 
+// UpsertNodeByKey performs an O(1) idempotent node create-or-update using a
+// required declared (label, keyProperty) equality index. Returns ErrorUnsupported
+// when no (label, keyProperty) index is declared.
+func (tx *Tx) UpsertNodeByKey(
+	label, keyProperty string,
+	keyValue Value,
+	properties map[string]Value,
+) (UpsertNodeResult, error) {
+	if err := tx.ensureWritable(); err != nil {
+		return UpsertNodeResult{}, err
+	}
+	nodeID, created, err := tx.raw.UpsertNodeByKey(label, keyProperty, keyValue, properties)
+	if err != nil {
+		return UpsertNodeResult{}, wrapError(err)
+	}
+	return UpsertNodeResult{
+		NodeID:  NodeID(nodeID),
+		Created: created,
+	}, nil
+}
+
+// AssertTemporalEdge performs SQL:2011-style functional temporal relationship
+// assertion and active interval supersession.
+func (tx *Tx) AssertTemporalEdge(opts TemporalEdgeOptions) (TemporalEdgeResult, error) {
+	if err := tx.ensureWritable(); err != nil {
+		return TemporalEdgeResult{}, err
+	}
+	edgeID, supersededCount, err := tx.raw.AssertTemporalEdge(cgobridge.TemporalEdgeOptions{
+		SourceID:                  uint64(opts.SourceID),
+		TargetID:                  uint64(opts.TargetID),
+		EdgeType:                  opts.EdgeType,
+		ValidFromMS:               opts.ValidFromMS,
+		Properties:                opts.Properties,
+		DisableSupersedeActive:    opts.DisableSupersedeActive,
+		DisableCoalesceSameTarget: opts.DisableCoalesceSameTarget,
+		ValidFromKey:              opts.ValidFromKey,
+		ValidToKey:                opts.ValidToKey,
+	})
+	if err != nil {
+		return TemporalEdgeResult{}, wrapError(err)
+	}
+	return TemporalEdgeResult{
+		EdgeID:          EdgeID(edgeID),
+		SupersededCount: supersededCount,
+	}, nil
+}
+
+// ForgetClosure performs transitive provenance cascade invalidation across
+// owned child edges and incoming provenance edges in tombstone (default) or
+// hard-delete mode.
+func (tx *Tx) ForgetClosure(rootNodeIDs []NodeID, opts ForgetClosureOptions) (ForgetClosureStats, error) {
+	if err := tx.ensureWritable(); err != nil {
+		return ForgetClosureStats{}, err
+	}
+	var hardDelete bool
+	switch opts.Mode {
+	case ForgetTombstone:
+		hardDelete = false
+	case ForgetHardDelete:
+		hardDelete = true
+	default:
+		return ForgetClosureStats{}, &Error{
+			Code:    ErrorInvalidArg,
+			Message: fmt.Sprintf("latticedb: unknown forget mode %d", int(opts.Mode)),
+		}
+	}
+	rawRoots := make([]uint64, len(rootNodeIDs))
+	for i, id := range rootNodeIDs {
+		rawRoots[i] = uint64(id)
+	}
+	var hasTS bool
+	var tsMS int64
+	if opts.TimestampMS != nil {
+		hasTS = true
+		tsMS = *opts.TimestampMS
+	}
+	rootsProcessed, derivedAffected, err := tx.raw.ForgetClosure(rawRoots, cgobridge.ForgetClosureOptions{
+		HardDelete:                   hardDelete,
+		ChildEdgeTypes:               opts.ChildEdgeTypes,
+		UseCustomChildEdgeTypes:      opts.UseCustomChildEdgeTypes || opts.ChildEdgeTypes != nil,
+		ProvenanceEdgeTypes:          opts.ProvenanceEdgeTypes,
+		UseCustomProvenanceEdgeTypes: opts.UseCustomProvenanceEdgeTypes || opts.ProvenanceEdgeTypes != nil,
+		PreserveProperty:             opts.PreserveProperty,
+		RemoveLabels:                 opts.RemoveLabels,
+		HasTimestampMS:               hasTS,
+		TimestampMS:                  tsMS,
+	})
+	if err != nil {
+		return ForgetClosureStats{}, wrapError(err)
+	}
+	return ForgetClosureStats{
+		RootsProcessed:  rootsProcessed,
+		DerivedAffected: derivedAffected,
+	}, nil
+}
+
 // BatchInsertVectors inserts multiple vector-bearing nodes in a single call.
 // It returns ErrorUnsupported, and creates no node, when the database was
 // created without a vector index.
@@ -529,6 +641,57 @@ func (tx *Tx) VectorSearchIndex(label, property string, vector []float32, opts V
 		})
 	}
 	return out, nil
+}
+
+// VectorSearchFiltered runs a pre-filtered HNSW vector similarity search within
+// this transaction's snapshot, pushing filterProperty == filterValue directly
+// into the index search. Pass "" for label and vectorProperty to search the
+// global vector index.
+func (tx *Tx) VectorSearchFiltered(
+	label, vectorProperty string,
+	vector []float32,
+	k uint32,
+	efSearch uint16,
+	filterProperty string,
+	filterValue Value,
+) ([]VectorSearchResult, error) {
+	if err := tx.ensureActive(); err != nil {
+		return nil, err
+	}
+	results, err := tx.raw.VectorSearchFiltered(label, vectorProperty, vector, k, efSearch, filterProperty, filterValue)
+	if err != nil {
+		if label == "" && vectorProperty == "" {
+			return nil, wrapVectorError(err, "search vectors")
+		}
+		return nil, wrapError(err)
+	}
+	out := make([]VectorSearchResult, 0, len(results))
+	for _, result := range results {
+		out = append(out, VectorSearchResult{
+			NodeID:   NodeID(result.NodeID),
+			Distance: result.Distance,
+		})
+	}
+	return out, nil
+}
+
+// FTSSearchFiltered runs a pre-filtered BM25 full-text search within this
+// transaction's snapshot, pushing filterProperty == filterValue directly into
+// posting-list top-K evaluation.
+func (tx *Tx) FTSSearchFiltered(
+	label, property, query string,
+	limit uint32,
+	filterProperty string,
+	filterValue Value,
+) ([]FTSSearchResult, error) {
+	if err := tx.ensureActive(); err != nil {
+		return nil, err
+	}
+	results, err := tx.raw.FTSSearchFiltered(label, property, query, limit, filterProperty, filterValue)
+	if err != nil {
+		return nil, wrapError(err)
+	}
+	return convertFTSResults(results), nil
 }
 
 func (tx *Tx) PublishStream(stream, kind string, payload Value) error {

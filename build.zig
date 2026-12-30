@@ -596,6 +596,29 @@ pub fn build(b: *std.Build) void {
     const atc27_sqlite_step = b.step("atc27-sqlite-bench", "Run native C11 F_NOCACHE LatticeDB Spans vs SQLite 3 benchmark");
     atc27_sqlite_step.dependOn(&run_atc27_sqlite.step);
 
+    const atc27_vlog_module = b.createModule(.{
+        .target = target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+    });
+    atc27_vlog_module.addCSourceFile(.{
+        .file = b.path("tests/benchmark/paper_evals/01_atc27_storage/wisckey_vlog_vs_span_bench.c"),
+        .flags = &.{ "-std=gnu11", "-O2" },
+    });
+    atc27_vlog_module.addIncludePath(b.path("include"));
+    atc27_vlog_module.linkLibrary(capi_bench_lib);
+    atc27_vlog_module.linkSystemLibrary("sqlite3", .{});
+    const atc27_vlog_exe = b.addExecutable(.{
+        .name = "atc27-wisckey-vlog-bench",
+        .root_module = atc27_vlog_module,
+    });
+    const run_atc27_vlog = b.addRunArtifact(atc27_vlog_exe);
+    if (b.args) |args| {
+        run_atc27_vlog.addArgs(args);
+    }
+    const atc27_vlog_step = b.step("atc27-vlog-bench", "Run WiscKey/BlobDB 1-Key-1-Blob Value Log vs LatticeDB 16B Span benchmark");
+    atc27_vlog_step.dependOn(&run_atc27_vlog.step);
+
     // Compile every benchmark without running one.
     //
     // The benchmarks are built by no other step, so an API they use can be

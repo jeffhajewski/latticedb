@@ -1,0 +1,27 @@
+╔══════════════════════════════════════════════════════════════════════════════════════════════════╗
+║  Experiment E5: WiscKey / BlobDB 1-Key-1-Blob Value Log vs. LatticeDB 16B Span + subspan + GC    ║
+║  Identical LZ4 Block Codec | SQLite 3.51.0 B-Tree Index vs LatticeDB 0.24.0 (F_NOCACHE)       ║
+╚══════════════════════════════════════════════════════════════════════════════════════════════════╝
+
+========================================================================================================
+CASE V1: Hierarchical Files + Nested Symbol Slices (5000 files x ~18 KiB + 100000 nested symbols)
+Raw parent bytes = 81.63 MiB | Sum of parent + child logical text = 163.26 MiB | F_NOCACHE active
+========================================================================================================
+  Engine                              | Files |  Index MiB |   Blob MiB |  Total MiB | Build(s) | Cold Hydrate p50/p95
+  ------------------------------------+-------+------------+------------+------------+----------+---------------------
+  WiscKey 1-Key-1-Blob (.db + .vlog)  |     2 |       3.60 |      64.61 |      68.21 |     0.29 |   0.083 /   0.121 ms
+  LatticeDB 16B Span + subspan (.ltdb)|     1 |        --- |        --- |      48.95 |     0.58 |   0.009 /   0.012 ms
+  -> Span + subspan Savings           |  1 vs 2 files (atomic WAL) | 1.39x smaller total disk (zero child duplication + 32KB LZ4)
+
+========================================================================================================
+CASE V2: Repeated Agent System Prompts / Schemas (100000 steps sharing 5000 x ~4 KiB prompts = 20x reuse)
+========================================================================================================
+  WiscKey Append-Only .vlog + .db     :   105.35 MiB | ingest   0.32s
+  LatticeDB Content-Addressed BLOBS   :    17.42 MiB | ingest   0.53s  (6.05x smaller disk, 0.60x faster ingest)
+
+========================================================================================================
+CASE V3: Online GC After 75% Random Delete (24000 x 1 KiB blobs x 4 refs = 96000 nodes -> 24000 live refs)
+========================================================================================================
+  WiscKey .vlog Segment Compaction    :   66.96 ms |  24000 B-Tree node rows rewritten (+1005.9 KiB WAL) | .vlog 12.98 -> 3.25 MiB
+  LatticeDB Node-Free lattice_blobs_gc:   26.11 ms |      0 graph node records rewritten (658 chunks compacted, 15.16 MiB reclaimed)
+  -> GC Speedup & Node Write Savings  : 2.56x faster GC | 0 vs 24000 pointing node records rewritten!

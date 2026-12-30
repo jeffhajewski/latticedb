@@ -1,0 +1,14 @@
+========================================================================================================
+EXPERIMENT E6: Production Agent-Memory Schema on Real LongMemEval Multi-Session Dialogues
+========================================================================================================
+  Corpus source            : Real LongMemEval splits (dev.json, heldout.json)
+  Loaded graph entities    : 2678 Sessions | 27857 Messages | 54145 Overlapping Chunks (84680 nodes)
+  Logical stored text      : 148.21 MiB | Queries: 56
+
+  Engine / Storage Design          | Disk MiB | Ingest(s) | Session Walk p95 | BM25+Text p95 | 2k Upd(4rdr) | 16x Fork+10w
+  ---------------------------------+----------+-----------+------------------+---------------+--------------+-------------
+  Legacy Inline Graph (< v0.25)    |   477.21 |    13.75s |  0.07/  0.09 ms | 0.22/ 0.57 ms |     26.48 ms |     50.40 ms
+  SQLite 3 Agent Store (WAL+FTS5)  |   212.73 |     1.61s |  0.01/  0.01 ms | 0.05/ 0.07 ms |     11.52 ms |   3953.58 ms
+  Span + BLOBS + subspan (v0.25)   |   204.04 |    12.52s |  0.03/  0.04 ms | 0.22/ 0.74 ms |      9.51 ms |     17.20 ms
+
+  [Summary] Span + BLOBS shrinks on-disk agent memory 2.34x vs Legacy Inline (1.04x vs SQLite+FTS5), accelerates 4-reader salience updates 2.79x, and spawns 16 writable metathinking branches 229.9x faster than SQLite backup() (2.93x faster than Inline).

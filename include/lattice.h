@@ -753,10 +753,25 @@ lattice_error lattice_node_property_index_drop(
  *
  * These schema operations fail with LATTICE_ERROR_LOCK_TIMEOUT while a write
  * transaction is active. */
+typedef struct {
+    bool use_stemming;       /* Porter stemming (default: true) */
+    bool split_identifiers;  /* snake_case / camelCase / digit sub-tokens (default: true) */
+    bool trigrams;           /* 3-gram infix substring postings + plain-term fallback (default: false) */
+    bool remove_stop_words;  /* Filter stop words (default: true) */
+    bool remove_accents;     /* Accent folding, e.g. café -> cafe (default: true) */
+} lattice_fts_index_options;
+
 lattice_error lattice_node_fts_index_create(
     lattice_database* db,
     const char* label,
     const char* property
+);
+
+lattice_error lattice_node_fts_index_create_with_options(
+    lattice_database* db,
+    const char* label,
+    const char* property,
+    const lattice_fts_index_options* options
 );
 
 lattice_error lattice_node_fts_index_drop(
@@ -810,6 +825,13 @@ lattice_error lattice_edge_fts_index_create(
     lattice_database* db,
     const char* edge_type,
     const char* property
+);
+
+lattice_error lattice_edge_fts_index_create_with_options(
+    lattice_database* db,
+    const char* edge_type,
+    const char* property,
+    const lattice_fts_index_options* options
 );
 
 lattice_error lattice_edge_fts_index_drop(
@@ -1434,8 +1456,12 @@ void lattice_vector_result_free(lattice_vector_result* result);
  *   fox -dog           excludes documents with "dog"; -"a phrase" excludes a phrase
  *   "quick brown"      the words next to each other, in order
  *   data*              any word starting with "data"
+ *   *order*            any word containing substring "order" (uses trigram postings when trigrams=true)
  *   databse~ / ~1      words within two / one edit(s)
  *   \- \* \~ \" \OR   a backslash makes an operator character literal
+ * Compound identifiers (`api_purchaseorder_2`, `getPurchaseOrders`) are split at
+ * snake_case, camelCase, acronym, and multi-letter/digit boundaries and Porter-stemmed
+ * by default; enabling `trigrams` also matches unseparated substrings on plain terms.
  * A query of only exclusions returns LATTICE_ERROR_INVALID_ARG, as does a phrase
  * on an index created before 0.17.0, which stores no word positions (drop and
  * re-create the index to get them). */

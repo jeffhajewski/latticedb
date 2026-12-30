@@ -25,7 +25,6 @@
 | Index directory | `IndexStats st = db.indexDirectory(Path.of("./docs"), IndexOptions.defaults().embedModel("bge-small").useLocalEmbed(true));` | Incremental repo & Markdown graph indexer |
 | Chat memory | `var chat = new LatticeChatMemory(db, "s1"); chat.addUserMessage("...", List.of("LatticeDB"), null); chat.recall("...");` | `chat.messages(limit, asOfMs)` runs `MATCH ... AS OF` |
 | CoW fork & CLI | `try (Database fork = db.fork()) { ... db.mergeFork(fork); }` / `LatticeCLI.run("info", "app.ltdb");` | Instant in-memory branch & embedded CLI |
-| Zero-copy Spans & BLOBS | `Span sp = tx.putTextBlob(source); Span sub = sp.slice(off, len); String s = db.readSpanText(sub); db.blobsGc();` | 16B `Span` over BLAKE3-deduplicated 32 KiB LZ4 `BLOBS` |
 
 ## Canonical End-to-End Recipe
 

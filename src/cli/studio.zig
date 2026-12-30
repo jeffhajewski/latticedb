@@ -3124,7 +3124,16 @@ fn handlePostIndex(allocator: Allocator, state: *StudioState, body: []const u8) 
         if (std.mem.eql(u8, kind, "property")) {
             db.createNodePropertyIndex(label, property) catch |err| return jsonError(allocator, 400, "Bad Request", @errorName(err));
         } else if (std.mem.eql(u8, kind, "fts")) {
-            db.createNodeFtsIndex(label, property) catch |err| return jsonError(allocator, 400, "Bad Request", @errorName(err));
+            const preset = optNonEmptyString(obj, "preset");
+            const is_code = if (preset) |p| std.mem.eql(u8, p, "code") else false;
+            const trigrams = if (obj.get("trigrams")) |v| (v == .bool and v.bool) else is_code;
+            const stemming = if (obj.get("stemming")) |v| (if (v == .bool) v.bool else true) else true;
+            const split_ids = if (obj.get("split_identifiers")) |v| (if (v == .bool) v.bool else true) else true;
+            db.createNodeFtsIndexWithOptions(label, property, .{
+                .use_stemming = stemming,
+                .split_identifiers = split_ids,
+                .trigrams = trigrams,
+            }) catch |err| return jsonError(allocator, 400, "Bad Request", @errorName(err));
         } else if (std.mem.eql(u8, kind, "vector")) {
             const dims_i64 = if (obj.get("dimensions")) |v| (jsonToI64(v) orelse 128) else 128;
             if (dims_i64 <= 0 or dims_i64 > 4096) return jsonError(allocator, 400, "Bad Request", "dimensions must be in 1..4096");

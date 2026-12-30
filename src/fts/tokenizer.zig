@@ -51,7 +51,13 @@ pub const TokenizerConfig = struct {
     /// Remove stop words
     remove_stop_words: bool = true,
     /// Apply Porter stemming (reduces words to root form)
-    use_stemming: bool = false,
+    use_stemming: bool = true,
+    /// Emit compound identifier sub-tokens (`snake_case`, `camelCase`,
+    /// `ACRONYMWord`, and multi-letter+digit runs) alongside the full token.
+    split_identifiers: bool = true,
+    /// Index positionless 3-byte trigrams (`\x01abc`) for fast infix substring
+    /// matching (`*substr*` and plain-term substring fallback).
+    trigrams: bool = false,
     /// Language for stop words and stemming
     language: Language = .english,
     /// Split and normalize words the way 0.16.0 did: only ASCII letters,
@@ -576,6 +582,184 @@ pub fn normalizeTerm(config: TokenizerConfig, text: []const u8, buf: *[MAX_TERM_
     return buf[0..stemmed.len];
 }
 
+/// Leading byte for 3-byte trigram keys (`[0x01, b0, b1, b2]`) in `fts_dict`.
+/// Every normal UTF-8 word term begins with a byte `>= 0x20`, so trigram keys
+/// live in a disjoint prefix range at the start of each scoped dictionary.
+pub const TRIGRAM_KEY_PREFIX: u8 = 0x01;
+
+/// Leading byte for unstemmed folded surface witnesses (`\x02word`) recorded
+/// only in `fts_reverse` when `trigrams` is enabled and stemming altered `word`.
+pub const SURFACE_WITNESS_PREFIX: u8 = 0x02;
+
+/// Maximum terms a single whitespace-delimited token can expand into (full
+/// compound + `_`-segments + `camelCase` / digit sub-tokens).
+pub const MAX_SUBTOKENS_PER_TOKEN: usize = 32;
+
+pub const SubSpan = struct {
+    start: usize,
+    end: usize,
+};
+
+fn isAllAsciiDigits(slice: []const u8) bool {
+    if (slice.len == 0) return false;
+    for (slice) |c| {
+        if (!std.ascii.isDigit(c)) return false;
+    }
+    return true;
+}
+
+/// Split a single underscore-free segment on `camelCase`, `ACRONYMWord`, and
+/// multi-letter (`>= 2`) <-> digit boundaries. Single-letter + digit tokens
+/// (`u32`, `f64`, `w100000`, `3d`, `v2`) are kept intact so code types and
+/// synthetic IDs do not flood the index with bare numbers.
+fn collectCamelAndDigitSpans(seg: []const u8, out: []SubSpan) usize {
+    if (seg.len < 2 or out.len == 0) return 0;
+    var count: usize = 0;
+    var run_start: usize = 0;
+    var i: usize = 1;
+    while (i < seg.len) : (i += 1) {
+        const p = seg[i - 1];
+        const c = seg[i];
+        var split_here = false;
+
+        if (std.ascii.isLower(p) and std.ascii.isUpper(c)) {
+            split_here = true;
+        } else if (std.ascii.isUpper(p) and std.ascii.isUpper(c) and i + 1 < seg.len and std.ascii.isLower(seg[i + 1])) {
+            split_here = true;
+        } else if (std.ascii.isAlphabetic(p) and std.ascii.isDigit(c)) {
+            if (i - run_start >= 2) split_here = true;
+        } else if (std.ascii.isDigit(p) and std.ascii.isAlphabetic(c)) {
+            var alpha_end = i;
+            while (alpha_end < seg.len and std.ascii.isAlphabetic(seg[alpha_end])) : (alpha_end += 1) {}
+            if (alpha_end - i >= 2) split_here = true;
+        }
+
+        if (split_here) {
+            if (count < out.len) {
+                out[count] = .{ .start = run_start, .end = i };
+                count += 1;
+            }
+            run_start = i;
+        }
+    }
+    if (run_start > 0 and run_start < seg.len and count < out.len) {
+        out[count] = .{ .start = run_start, .end = seg.len };
+        count += 1;
+    }
+    return if (count >= 2) count else 0;
+}
+
+/// Decompose a raw word token into identifier sub-spans (byte offsets inside
+/// `raw`). When `include_underscore_composites` is true (index time), an
+/// underscore segment like `purchaseOrder` in `api_purchaseOrder_2` emits both
+/// `purchaseOrder` and its camelCase leaves `purchase`, `Order`. At query time
+/// (`include_underscore_composites = false`), only the atomic leaf parts are
+/// emitted so `purchase_order`, `purchaseOrder`, and `purchase order` all match.
+pub fn collectIdentifierSubSpans(
+    raw: []const u8,
+    include_underscore_composites: bool,
+    out: *[MAX_SUBTOKENS_PER_TOKEN]SubSpan,
+) usize {
+    var count: usize = 0;
+    if (std.mem.indexOfScalar(u8, raw, '_') != null) {
+        var i: usize = 0;
+        while (i < raw.len) {
+            while (i < raw.len and raw[i] == '_') : (i += 1) {}
+            if (i >= raw.len) break;
+            const seg_start = i;
+            while (i < raw.len and raw[i] != '_') : (i += 1) {}
+            const seg_end = i;
+            const seg = raw[seg_start..seg_end];
+
+            var camel_buf: [MAX_SUBTOKENS_PER_TOKEN]SubSpan = undefined;
+            const camel_n = collectCamelAndDigitSpans(seg, &camel_buf);
+            if (camel_n >= 2) {
+                if (include_underscore_composites and seg.len < raw.len and count < out.len) {
+                    out[count] = .{ .start = seg_start, .end = seg_end };
+                    count += 1;
+                }
+                for (camel_buf[0..camel_n]) |sp| {
+                    if (count >= out.len) break;
+                    out[count] = .{ .start = seg_start + sp.start, .end = seg_start + sp.end };
+                    count += 1;
+                }
+            } else if (seg.len < raw.len and count < out.len) {
+                out[count] = .{ .start = seg_start, .end = seg_end };
+                count += 1;
+            }
+        }
+        return count;
+    }
+
+    return collectCamelAndDigitSpans(raw, out);
+}
+
+/// Normalize one extracted identifier sub-span. Pure digit sub-spans (`"2"` in
+/// `"api_purchaseorder_2"`) are kept down to length 1 so versioned identifiers
+/// distinguish `_1` from `_2`; alphabetic sub-spans obey `min_token_length` and
+/// stop-word filtering.
+pub fn normalizeSubSpan(
+    config: TokenizerConfig,
+    sub_text: []const u8,
+    buf: *[MAX_TERM_LEN]u8,
+) ?[]const u8 {
+    if (sub_text.len == 0 or sub_text.len > config.max_token_length or sub_text.len > MAX_TERM_LEN) {
+        return null;
+    }
+    if (isAllAsciiDigits(sub_text)) {
+        @memcpy(buf[0..sub_text.len], sub_text);
+        return buf[0..sub_text.len];
+    }
+    if (sub_text.len < config.min_token_length) return null;
+    if (config.remove_stop_words) {
+        var fold_buf: [MAX_TERM_LEN]u8 = undefined;
+        const folded = foldTerm(config, sub_text, &fold_buf);
+        if (stopwords.isStopWord(folded, config.language)) return null;
+    }
+    return normalizeTerm(config, sub_text, buf);
+}
+
+/// Collect all deduplicated index terms for a single scanned token (the full
+/// normalized token plus, when `config.split_identifiers` is active, any
+/// compound sub-tokens). `bufs` backs the returned slices.
+pub fn collectIndexedTokenTerms(
+    config: TokenizerConfig,
+    token_text: []const u8,
+    bufs: *[MAX_SUBTOKENS_PER_TOKEN][MAX_TERM_LEN]u8,
+    out: *[MAX_SUBTOKENS_PER_TOKEN][]const u8,
+) struct { count: usize, emitted_subtokens: bool } {
+    var count: usize = 0;
+    var emitted_subtokens = false;
+
+    if (normalizeTerm(config, token_text, &bufs[0])) |primary| {
+        out[0] = primary;
+        count = 1;
+    }
+
+    if (config.split_identifiers and !config.ascii_only) {
+        var spans: [MAX_SUBTOKENS_PER_TOKEN]SubSpan = undefined;
+        const n_spans = collectIdentifierSubSpans(token_text, true, &spans);
+        for (spans[0..n_spans]) |sp| {
+            if (count >= MAX_SUBTOKENS_PER_TOKEN) break;
+            const sub_term = normalizeSubSpan(config, token_text[sp.start..sp.end], &bufs[count]) orelse continue;
+            var dup = false;
+            for (out[0..count]) |existing| {
+                if (std.mem.eql(u8, existing, sub_term)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                out[count] = sub_term;
+                count += 1;
+                emitted_subtokens = true;
+            }
+        }
+    }
+
+    return .{ .count = count, .emitted_subtokens = emitted_subtokens };
+}
+
 /// Normalize a token: lowercase and allocate a copy
 /// Caller owns the returned slice
 pub fn normalize(allocator: Allocator, text: []const u8) ![]u8 {
@@ -923,18 +1107,19 @@ fn termsOf(config: TokenizerConfig, text: []const u8, out: []u8) ![]const u8 {
 
 test "unicode words are words, case-folded and accent-folded" {
     var out: [256]u8 = undefined;
+    const fold_only = TokenizerConfig{ .use_stemming = false, .split_identifiers = false };
     try std.testing.expectEqualStrings(
         "muller|zoller|cafe|naive|strasse|москва|東|京|ελλαδα",
-        try termsOf(.{}, "Müller, Zöller; CAFÉ naïve Straße «Москва» 東京。 Ελλάδα", &out),
+        try termsOf(fold_only, "Müller, Zöller; CAFÉ naïve Straße «Москва» 東京。 Ελλάδα", &out),
     );
     // Decomposed accents fold the same as precomposed ones.
-    try std.testing.expectEqualStrings("cafe", try termsOf(.{}, "cafe\u{301}", &out));
+    try std.testing.expectEqualStrings("cafe", try termsOf(fold_only, "cafe\u{301}", &out));
     // Without accent folding, case still folds and the accents stay.
-    try std.testing.expectEqualStrings("müller|café", try termsOf(.{ .remove_accents = false }, "MÜLLER Café", &out));
+    try std.testing.expectEqualStrings("müller|café", try termsOf(.{ .remove_accents = false, .use_stemming = false, .split_identifiers = false }, "MÜLLER Café", &out));
     // Bytes that are not UTF-8 separate words rather than joining them.
-    try std.testing.expectEqualStrings("ab|cd", try termsOf(.{}, "ab\xffcd\xc3", &out));
+    try std.testing.expectEqualStrings("ab|cd", try termsOf(fold_only, "ab\xffcd\xc3", &out));
     // Emoji and general punctuation are separators.
-    try std.testing.expectEqualStrings("hello|world", try termsOf(.{}, "hello\u{1F600}world\u{2014}", &out));
+    try std.testing.expectEqualStrings("hello|world", try termsOf(fold_only, "hello\u{1F600}world\u{2014}", &out));
 }
 
 test "ascii_only splits words and folds case as 0.16.0 did" {
@@ -949,11 +1134,12 @@ test "ascii text gives the same tokens and terms in both modes" {
     const rnd = prng.random();
     const alphabet = "abcXYZ019_ .,;:-'\"!?()\t\n@/";
     var text: [200]u8 = undefined;
+    const unstemmed = TokenizerConfig{ .use_stemming = false, .split_identifiers = false };
     for (0..2000) |_| {
         const len = rnd.uintLessThan(usize, text.len);
         for (text[0..len]) |*c| c.* = alphabet[rnd.uintLessThan(usize, alphabet.len)];
         var a = Tokenizer.init(std.testing.allocator, text[0..len], .{ .ascii_only = true });
-        var b = Tokenizer.init(std.testing.allocator, text[0..len], .{});
+        var b = Tokenizer.init(std.testing.allocator, text[0..len], unstemmed);
         while (true) {
             const x = a.next();
             const y = b.next();
@@ -966,11 +1152,47 @@ test "ascii text gives the same tokens and terms in both modes" {
             var bx: [MAX_TERM_LEN]u8 = undefined;
             var by: [MAX_TERM_LEN]u8 = undefined;
             const nx = normalizeTerm(.{ .ascii_only = true }, tx.text, &bx);
-            const ny = normalizeTerm(.{}, ty.text, &by);
+            const ny = normalizeTerm(unstemmed, ty.text, &by);
             try std.testing.expectEqual(nx == null, ny == null);
             if (nx) |n| try std.testing.expectEqualStrings(n, ny.?);
         }
     }
+}
+
+test "compound identifier sub-tokenization and default stemming" {
+    var bufs: [MAX_SUBTOKENS_PER_TOKEN][MAX_TERM_LEN]u8 = undefined;
+    var terms: [MAX_SUBTOKENS_PER_TOKEN][]const u8 = undefined;
+
+    // snake_case: api_purchaseorder_2 -> full + api + purchaseord + 2
+    const snake = collectIndexedTokenTerms(.{}, "api_purchaseorder_2", &bufs, &terms);
+    try std.testing.expect(snake.emitted_subtokens);
+    try std.testing.expectEqual(@as(usize, 4), snake.count);
+    try std.testing.expectEqualStrings("api_purchaseorder_2", terms[0]);
+    try std.testing.expectEqualStrings("api", terms[1]);
+    try std.testing.expectEqualStrings("purchaseord", terms[2]);
+    try std.testing.expectEqualStrings("2", terms[3]);
+
+    // camelCase + acronym + trailing digit: parseXMLPurchaseOrders2 ("get" in getXML... is a stop word)
+    const camel = collectIndexedTokenTerms(.{}, "parseXMLPurchaseOrders2", &bufs, &terms);
+    try std.testing.expect(camel.emitted_subtokens);
+    try std.testing.expectEqual(@as(usize, 6), camel.count);
+    try std.testing.expectEqualStrings("parsexmlpurchaseorders2", terms[0]);
+    try std.testing.expectEqualStrings("pars", terms[1]);
+    try std.testing.expectEqualStrings("xml", terms[2]);
+    try std.testing.expectEqualStrings("purchas", terms[3]);
+    try std.testing.expectEqualStrings("order", terms[4]);
+    try std.testing.expectEqualStrings("2", terms[5]);
+
+    // Single-letter + digits (u32, w100000) stay intact without spurious number splits
+    const u32_res = collectIndexedTokenTerms(.{}, "u32", &bufs, &terms);
+    try std.testing.expect(!u32_res.emitted_subtokens);
+    try std.testing.expectEqual(@as(usize, 1), u32_res.count);
+    try std.testing.expectEqualStrings("u32", terms[0]);
+
+    const w_res = collectIndexedTokenTerms(.{}, "w100000", &bufs, &terms);
+    try std.testing.expect(!w_res.emitted_subtokens);
+    try std.testing.expectEqual(@as(usize, 1), w_res.count);
+    try std.testing.expectEqualStrings("w100000", terms[0]);
 }
 
 test "case and accent folding never lengthen a word" {

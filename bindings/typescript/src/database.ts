@@ -10,6 +10,7 @@ import {
   PropertyValue,
   VectorIndexOptions,
   VectorSearchOptions,
+  FtsIndexOptions,
   FtsSearchOptions,
   StreamRecord,
   CheckpointStats,
@@ -649,9 +650,13 @@ export class Database {
    * carrying the label, and writes maintain it from then on. Only string
    * properties are indexed.
    */
-  async createNodeFtsIndex(label: string, property: string): Promise<void> {
+  async createNodeFtsIndex(
+    label: string,
+    property: string,
+    options?: FtsIndexOptions
+  ): Promise<void> {
     this.ensureOpen();
-    this.ffi!.createNodeFtsIndex(this.dbHandle!, label, property);
+    this.ffi!.createNodeFtsIndex(this.dbHandle!, label, property, options);
   }
 
   /**
@@ -675,9 +680,13 @@ export class Database {
    *
    * A Cypher `-[x:TYPE]->` pattern with `x.property @@ "query"` searches it.
    */
-  async createEdgeFtsIndex(edgeType: string, property: string): Promise<void> {
+  async createEdgeFtsIndex(
+    edgeType: string,
+    property: string,
+    options?: FtsIndexOptions
+  ): Promise<void> {
     this.ensureOpen();
-    this.ffi!.createEdgeFtsIndex(this.dbHandle!, edgeType, property);
+    this.ffi!.createEdgeFtsIndex(this.dbHandle!, edgeType, property, options);
   }
 
   /**

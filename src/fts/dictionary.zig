@@ -205,14 +205,18 @@ pub const Dictionary = struct {
         return if (self.get(token)) |entry| entry != null else |_| false;
     }
 
-    /// Number of terms this index holds. Walks the dictionary: the count is
-    /// not stored, and only statistics ask for it.
+    /// Number of user vocabulary terms this index holds (excluding `\x01`
+    /// trigram entries). Walks the dictionary: the count is not stored, and
+    /// only statistics ask for it.
     pub fn countTerms(self: *Self) DictionaryError!u32 {
         var iter: DictionaryIterator = undefined;
         try self.iterate(&iter);
         defer iter.deinit();
         var count: u32 = 0;
-        while (try iter.next()) |_| count += 1;
+        while (try iter.next()) |item| {
+            if (item.term.len > 0 and item.term[0] < 0x20) continue;
+            count += 1;
+        }
         return count;
     }
 

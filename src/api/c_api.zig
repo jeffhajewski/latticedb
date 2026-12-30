@@ -3099,10 +3099,38 @@ pub export fn lattice_node_property_index_drop(
     return .ok;
 }
 
+pub const lattice_fts_index_options = extern struct {
+    use_stemming: bool = true,
+    split_identifiers: bool = true,
+    trigrams: bool = false,
+    remove_stop_words: bool = true,
+    remove_accents: bool = true,
+};
+
+fn cFtsOptionsToZig(opts: *const lattice_fts_index_options) lattice.storage.database.FtsIndexOptions {
+    return .{
+        .use_stemming = opts.use_stemming,
+        .split_identifiers = opts.split_identifiers,
+        .trigrams = opts.trigrams,
+        .remove_stop_words = opts.remove_stop_words,
+        .remove_accents = opts.remove_accents,
+        .store_positions = true,
+    };
+}
+
 pub export fn lattice_node_fts_index_create(
     db: ?*lattice_database,
     label: [*c]const u8,
     property: [*c]const u8,
+) lattice_error {
+    return lattice_node_fts_index_create_with_options(db, label, property, null);
+}
+
+pub export fn lattice_node_fts_index_create_with_options(
+    db: ?*lattice_database,
+    label: [*c]const u8,
+    property: [*c]const u8,
+    options: ?*const lattice_fts_index_options,
 ) lattice_error {
     const db_handle = acquireDb(db) orelse return .err_invalid_arg;
     defer releaseDb(db_handle);
@@ -3113,7 +3141,15 @@ pub export fn lattice_node_fts_index_create(
     defer db_handle.rwlock.unlock();
     const active = ensureActiveDbLocked(db_handle);
     if (active != .ok) return active;
-    db_handle.db.createNodeFtsIndex(label_slice, property_slice) catch |err| return mapDatabaseError(err);
+    if (options) |opts| {
+        db_handle.db.createNodeFtsIndexWithOptions(
+            label_slice,
+            property_slice,
+            cFtsOptionsToZig(opts),
+        ) catch |err| return mapDatabaseError(err);
+    } else {
+        db_handle.db.createNodeFtsIndex(label_slice, property_slice) catch |err| return mapDatabaseError(err);
+    }
     return .ok;
 }
 
@@ -3229,6 +3265,15 @@ pub export fn lattice_edge_fts_index_create(
     edge_type: [*c]const u8,
     property: [*c]const u8,
 ) lattice_error {
+    return lattice_edge_fts_index_create_with_options(db, edge_type, property, null);
+}
+
+pub export fn lattice_edge_fts_index_create_with_options(
+    db: ?*lattice_database,
+    edge_type: [*c]const u8,
+    property: [*c]const u8,
+    options: ?*const lattice_fts_index_options,
+) lattice_error {
     const db_handle = acquireDb(db) orelse return .err_invalid_arg;
     defer releaseDb(db_handle);
     const type_slice = cStrToSlice(edge_type) orelse return .err_invalid_arg;
@@ -3238,7 +3283,15 @@ pub export fn lattice_edge_fts_index_create(
     defer db_handle.rwlock.unlock();
     const active = ensureActiveDbLocked(db_handle);
     if (active != .ok) return active;
-    db_handle.db.createEdgeFtsIndex(type_slice, property_slice) catch |err| return mapDatabaseError(err);
+    if (options) |opts| {
+        db_handle.db.createEdgeFtsIndexWithOptions(
+            type_slice,
+            property_slice,
+            cFtsOptionsToZig(opts),
+        ) catch |err| return mapDatabaseError(err);
+    } else {
+        db_handle.db.createEdgeFtsIndex(type_slice, property_slice) catch |err| return mapDatabaseError(err);
+    }
     return .ok;
 }
 

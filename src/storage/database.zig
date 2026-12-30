@@ -118,6 +118,7 @@ const FtsCatalogError = fts_catalog_mod.FtsCatalogError;
 const fts_legacy = lattice.fts.legacy;
 const FtsDefinition = fts_catalog_mod.FtsDefinition;
 const FtsEntityKind = fts_catalog_mod.FtsEntityKind;
+pub const FtsIndexOptions = fts_catalog_mod.FtsIndexOptions;
 pub const FtsSearchResult = scorer_mod.ScoredDoc;
 
 // Vector storage and HNSW
@@ -6227,17 +6228,52 @@ pub const Database = struct {
     /// Built per call rather than kept, because it holds nothing worth keeping:
     /// the trees belong to the database and the scope is four bytes derived from
     /// the definition, and everything it reads, counts included, is in the trees.
-    fn ftsIndexFor(self: *Self, definition: FtsDefinition) FtsIndex {
+    fn ftsConfigWithOptions(self: *const Self, opts: FtsIndexOptions) FtsConfig {
+        var cfg = self.config.fts_config;
+        cfg.tokenizer.use_stemming = opts.use_stemming;
+        cfg.tokenizer.split_identifiers = opts.split_identifiers;
+        cfg.tokenizer.trigrams = opts.trigrams;
+        cfg.tokenizer.remove_stop_words = opts.remove_stop_words;
+        cfg.tokenizer.remove_accents = opts.remove_accents;
+        cfg.store_positions = opts.store_positions;
+        return cfg;
+    }
+
+    fn defaultFtsIndexOptions(self: *const Self) FtsIndexOptions {
+        return .{
+            .use_stemming = self.config.fts_config.tokenizer.use_stemming,
+            .split_identifiers = self.config.fts_config.tokenizer.split_identifiers,
+            .trigrams = self.config.fts_config.tokenizer.trigrams,
+            .remove_stop_words = self.config.fts_config.tokenizer.remove_stop_words,
+            .remove_accents = self.config.fts_config.tokenizer.remove_accents,
+            .store_positions = self.config.fts_config.store_positions,
+        };
+    }
+
+    fn ftsIndexForWithOptions(self: *Self, definition: FtsDefinition, explicit_opts: ?FtsIndexOptions) FtsIndex {
+        var cfg = self.config.fts_config;
+        if (explicit_opts) |opts| {
+            cfg = self.ftsConfigWithOptions(opts);
+        } else if (self.ftsCatalog()) |cat_val| {
+            var catalog = cat_val;
+            if (catalog.getOptions(definition, self.defaultFtsIndexOptions()) catch null) |stored_opts| {
+                cfg = self.ftsConfigWithOptions(stored_opts);
+            }
+        }
         return FtsIndex.initScoped(
             self.allocator,
             &self.buffer_pool,
             &self.fts_dict_tree,
             &self.fts_lengths_tree,
             if (self.fts_reverse_tree) |*t| t else null,
-            self.config.fts_config,
+            cfg,
             self.id_key_order,
             fts_catalog_mod.scopePrefix(definition),
         );
+    }
+
+    fn ftsIndexFor(self: *Self, definition: FtsDefinition) FtsIndex {
+        return self.ftsIndexForWithOptions(definition, null);
     }
 
     fn ftsDefinitionFor(
@@ -6264,8 +6300,13 @@ pub const Database = struct {
         return .{ .kind = kind, .scope_id = scope_id, .property_id = property_id };
     }
 
-    fn populateFtsDefinition(self: *Self, definition: FtsDefinition) DatabaseError!void {
-        var index = self.ftsIndexFor(definition);
+    fn populateFtsDefinition(self: *Self, definition: FtsDefinition, options: ?FtsIndexOptions) DatabaseError!void {
+        var index = self.ftsIndexForWithOptions(definition, options);
+        if (options) |opts| {
+            if (!opts.isDefault()) {
+                index.recordConfiguredAnalysis() catch |err| return mapFtsError(err);
+            }
+        }
         switch (definition.kind) {
             .node => {
                 const node_ids = self.label_index.getNodesByLabel(definition.scope_id) catch return DatabaseError.IoError;
@@ -6320,6 +6361,7 @@ pub const Database = struct {
         kind: FtsEntityKind,
         scope: []const u8,
         property: []const u8,
+        options: ?FtsIndexOptions,
     ) DatabaseError!void {
         if (self.read_only) return DatabaseError.ReadOnly;
         if (scope.len == 0 or property.len == 0) return DatabaseError.InvalidArgument;
@@ -6356,8 +6398,8 @@ pub const Database = struct {
         try self.clearFtsDefinition(definition);
         {
             errdefer self.clearFtsDefinition(definition) catch {};
-            try self.populateFtsDefinition(definition);
-            catalog.create(definition) catch |err| return mapFtsCatalogError(err);
+            try self.populateFtsDefinition(definition, options);
+            catalog.createWithOptions(definition, options) catch |err| return mapFtsCatalogError(err);
         }
         {
             // A declaration the file did not get is taken back, so the error
@@ -6458,8 +6500,9 @@ pub const Database = struct {
             catalog.iterate(kind, &iter) catch |err| return mapFtsCatalogError(err);
             defer iter.deinit();
             while (iter.next() catch |err| return mapFtsCatalogError(err)) |definition| {
+                const stored_opts = catalog.getOptions(definition, self.defaultFtsIndexOptions()) catch null;
                 try self.clearFtsDefinition(definition);
-                try self.populateFtsDefinition(definition);
+                try self.populateFtsDefinition(definition, stored_opts);
             }
         }
     }
@@ -7006,7 +7049,16 @@ pub const Database = struct {
     /// a relationship type with the same name and the same property: the two
     /// would share storage.
     pub fn createNodeFtsIndex(self: *Self, label: []const u8, property: []const u8) DatabaseError!void {
-        try self.createFtsIndex(.node, label, property);
+        try self.createFtsIndex(.node, label, property, null);
+    }
+
+    pub fn createNodeFtsIndexWithOptions(
+        self: *Self,
+        label: []const u8,
+        property: []const u8,
+        options: FtsIndexOptions,
+    ) DatabaseError!void {
+        try self.createFtsIndex(.node, label, property, options);
     }
 
     pub fn dropNodeFtsIndex(self: *Self, label: []const u8, property: []const u8) DatabaseError!void {
@@ -7023,7 +7075,16 @@ pub const Database = struct {
     /// a label with the same name and the same property: the two would share
     /// storage.
     pub fn createEdgeFtsIndex(self: *Self, edge_type: []const u8, property: []const u8) DatabaseError!void {
-        try self.createFtsIndex(.edge, edge_type, property);
+        try self.createFtsIndex(.edge, edge_type, property, null);
+    }
+
+    pub fn createEdgeFtsIndexWithOptions(
+        self: *Self,
+        edge_type: []const u8,
+        property: []const u8,
+        options: FtsIndexOptions,
+    ) DatabaseError!void {
+        try self.createFtsIndex(.edge, edge_type, property, options);
     }
 
     pub fn dropEdgeFtsIndex(self: *Self, edge_type: []const u8, property: []const u8) DatabaseError!void {

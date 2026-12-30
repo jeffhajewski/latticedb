@@ -15,8 +15,24 @@ LatticeDB's full-text search uses:
   "Straße" is stored as "strasse". Single ASCII characters, words longer than 64
   bytes and English stop words ("the", "and", …) are dropped. A query goes
   through the same steps, so `"Müller"` and `"muller"` find the same documents.
-- **No stemming** — "run" does not find "running". The engine has an English
-  stemmer, but the C API, the bindings and Cypher cannot turn it on.
+- **Compound identifier sub-tokenization** — enabled by default (`split_identifiers=True`):
+  compound identifiers like `api_purchaseorder_2` and `parseXMLPurchaseOrders2`
+  index both the full token and their `snake_case`, `camelCase`, acronym, and
+  multi-letter/digit sub-tokens (`api`, `purchaseorder`, `parse`, `xml`,
+  `purchase`, `order`, `2`), while keeping single-letter type/ID tokens (`u32`,
+  `f64`) intact. Searching `purchaseorder` matches `api_purchaseorder_2`, while
+  searching `api_purchaseorder_2` keeps exact-identifier precision.
+- **Porter stemming** — enabled by default (`stemming=True`): English inflections
+  reduce to their root stem (`"run"` matches `"running"`, `"order"` matches
+  `"orders"`). Pass `stemming=False` (`{ stemming: false }`) when declaring an
+  index if you want literal unstemmed forms only.
+- **Opt-in 3-byte trigram infix index (`trigrams=True` / `preset="code"`)** — adds
+  positionless 3-byte trigram postings inside the same `fts_dict` B+Tree so
+  explicit `*infix*` wildcards (`*chaseord*`) run via rarest-trigram posting
+  intersection and plain query terms (`order`, `query`) also match unseparated
+  compound substrings (`api_purchaseorder_2`, `api_querybuilder_2`), ranked
+  cleanly below exact/sub-token/stem matches with zero multi-word trigram false
+  positives.
 - **Inverted index** — maps terms to the nodes containing them
 - **BM25 scoring** — ranks results by relevance considering term frequency, document frequency, and document length
 
@@ -150,6 +166,7 @@ The same syntax works in `@@`, `fts_search` and `fts_search_fuzzy`:
 | `fox -dog` | "fox" and not "dog"; `-"lazy dog"` excludes a phrase |
 | `"quick brown"` | the words next to each other, in that order |
 | `data*` | any word starting with "data" (at least two characters before the `*`) |
+| `*order*` | any word containing substring "order" (at least two characters inside `*...*`; accelerated by trigram postings when `trigrams=True` / `preset="code"`) |
 | `databse~`, `databse~1` | words within two edits, or one (`~0`: exactly; more than two counts as two); words under four characters match exactly |
 | `\-fox`, `fox\*`, `fox\~`, `\"` | a backslash makes the next character literal; inside quotes nothing is an operator |
 

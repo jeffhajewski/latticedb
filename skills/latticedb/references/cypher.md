@@ -23,9 +23,9 @@ RETURN c.text, rerank($question, c.text, 'ms-marco-minilm') AS score
 ORDER BY score DESC LIMIT 5
 
 // 3. BM25 full-text search (requires declared FTS index on (Chunk, text))
-// Supports: terms, "exact phrases", OR, -exclusions, prefix*, fuzzy~
+// Supports: Porter stemming, snake_case/camelCase sub-tokens, "exact phrases", OR, -exclusions, prefix*, *infix*, fuzzy~
 MATCH (c:Chunk)
-WHERE c.text @@ '"write-ahead log" OR recovery* -deprecated'
+WHERE c.text @@ '"write-ahead log" OR recovery* OR *chaseord* -deprecated'
 RETURN id(c) AS id, c.text LIMIT 10
 
 // 4. Temporal point-in-time query over [valid_from, valid_to) intervals
@@ -67,7 +67,7 @@ ORDER BY c.qname LIMIT 20
 
 ## Key Built-in Functions
 - Entities & paths: `id(n)`, `labels(n)`, `type(r)`, `properties(x)`, `keys(x)`, `startNode(r)`, `endNode(r)`, `nodes(p)`, `relationships(p)`, `length(p)`
-- Zero-copy Spans & BLOBS: `blob(str_or_bytes)`, `subspan(span, offset, length)`, `byte_size(span)`, `text(span)`, `bytes(span)` (note: string operators like `CONTAINS` require explicit `text(span)`)
+- Zero-copy Spans & BLOBS: `blob(str_or_bytes)`, `subspan(span, offset, length)`, `byte_size(span)`, `text(span)`, `bytes(span)` (hydrate lazily; FTS `@@` indexes `Span` properties natively)
 - Embedding & fusion: `embed(text[, model])`, `hashEmbed(text[, dims])`, `rerank(query, doc[, model])`, `rrf(rank1, rank2, ...)`
 - Strings & lists: `toLower(s)`, `toUpper(s)`, `trim(s)`, `substring(s, start[, len])`, `split(s, delim)`, `replace(s, find, repl)`, `size(x)`, `head(list)`, `last(list)`, `tail(list)`, `range(a, b[, step])`
 - Math & types: `coalesce(a, b, ...)`, `toInteger(x)`, `toFloat(x)`, `toString(x)`, `toBoolean(x)`, `abs(x)`, `ceil(x)`, `floor(x)`, `round(x)`, `sqrt(x)`, `sign(x)`

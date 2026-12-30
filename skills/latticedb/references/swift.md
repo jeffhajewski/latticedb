@@ -23,7 +23,6 @@
 | GraphRAG & hierarchy | `try db.refreshHierarchy(options: HierarchyOptions(levels: 2)); try db.setCommunitySummary(communityNodeID: cid, summary: "...")`<br>`let ctx = try db.retrieveContext(options: ContextOptions(query: "...", useLocalEmbed: true, embedModel: "bge-small", maxHops: 2, maxTokens: 1500))` | Blends Global `:Community` themes + Local PPR; also `try db.snapshotManifest()`, `try db.snapshotDiff(baseManifest: m)` |
 | Index & Chat | `let st = try db.indexDirectory("./docs", options: IndexOptions(embedModel: "bge-small", useLocalEmbed: true))`<br>`let chat = try LatticeChatMemory(database: db, sessionID: "s1")` | `chat.addUserMessage`, `chat.messages(asOfMilliseconds:)`, `chat.recall` |
 | CoW fork & merge | `let fork = try db.fork(); defer { try? fork.close() }; let diff = try fork.diff(from: db); try db.mergeFork(fork)` | Instant Copy-on-Write sandbox |
-| Zero-copy Spans & BLOBS | `let sp = try txn.putTextBlob(source); let sub = sp.slice(offset: off, length: len); let s = try db.readSpanText(sub); try db.blobsGC()` | Store `.span(sub)` on nodes/edges; FTS (`@@`) and `AutoEmbedder` support `Span` natively |
 
 ## Canonical End-to-End Recipe
 

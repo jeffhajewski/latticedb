@@ -175,6 +175,10 @@ pub const FileHeader = extern struct {
         /// B+Tree leaf entries (`posting_page == 0` + inline varint payload):
         /// older releases treat `posting_page == 0` as an empty term.
         pub const inline_fts_postings: u16 = 0x40;
+        /// Full-text compound identifier sub-tokens (`snake_case` / `camelCase`)
+        /// or `\x01`-prefixed 3-gram infix postings stored in `fts_dict`:
+        /// older releases neither split identifier queries nor skip `\x01` keys.
+        pub const fts_subtokens_trigrams: u16 = 0x80;
 
         pub const all = [_]struct { bit: u16, name: []const u8, version: u16 }{
             .{ .bit = vector_index, .name = "vector index settings", .version = types.REASONS_READER_VERSION },
@@ -184,6 +188,7 @@ pub const FileHeader = extern struct {
             .{ .bit = ordered_id_keys, .name = "ordered id keys", .version = types.ORDERED_ID_KEYS_READER_VERSION },
             .{ .bit = blobs, .name = "content-addressed blobs", .version = types.BLOBS_READER_VERSION },
             .{ .bit = inline_fts_postings, .name = "inline full-text postings", .version = types.INLINE_FTS_READER_VERSION },
+            .{ .bit = fts_subtokens_trigrams, .name = "full-text sub-tokens and trigrams", .version = types.FTS_SUBTOKENS_READER_VERSION },
         };
 
         /// The reader version `reasons` (one bit or several) require: the

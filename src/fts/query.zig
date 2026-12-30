@@ -52,6 +52,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const tokenizer_mod = @import("tokenizer.zig");
+const stemmer_mod = @import("stemmer.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
 const TokenizerConfig = tokenizer_mod.TokenizerConfig;
 const stopwords_mod = @import("stopwords.zig");
@@ -59,16 +60,28 @@ const fuzzy_mod = @import("fuzzy.zig");
 
 pub const ParseError = error{ OutOfMemory, InvalidQuery };
 
+/// Score discount applied when a plain query term on a `trigrams = true` index
+/// matches only as an unseparated infix substring (e.g. `order` matching
+/// `api_purchaseorder_2`) rather than an exact/sub-token/stemmed word.
+pub const SUBSTRING_SCORE_WEIGHT: f32 = 0.45;
+
 /// One requirement of a branch, analysed as the index analyses text.
 pub const Unit = union(enum) {
     term: []const u8,
+    /// Plain query term on a `trigrams = true` index: scores exact/sub-token/stem
+    /// `term` at 1.0x BM25 and falls back to infix substring match on `folded`
+    /// (or `term` when stemmed differently) at `SUBSTRING_SCORE_WEIGHT`.
+    term_substr: TermSubstr,
     /// Two or more terms at consecutive positions.
     phrase: []const []const u8,
-    /// Every term starting with this.
+    /// Every term starting with this (`word*`).
     prefix: []const u8,
+    /// Every word containing this folded substring (`*word*`).
+    infix: []const u8,
     fuzzy: Fuzzy,
 
     pub const Fuzzy = struct { term: []const u8, distance: u32 };
+    pub const TermSubstr = struct { term: []const u8, folded: []const u8 };
 };
 
 /// Documents that match every required unit and no exclusion group. An
@@ -131,6 +144,9 @@ pub const Query = struct {
                 if (unit.* == .term and max_distance > 0 and unit.term.len >= min_length) {
                     const term = unit.term;
                     unit.* = .{ .fuzzy = .{ .term = term, .distance = max_distance } };
+                } else if (unit.* == .term_substr and max_distance > 0 and unit.term_substr.term.len >= min_length) {
+                    const term = unit.term_substr.term;
+                    unit.* = .{ .fuzzy = .{ .term = term, .distance = max_distance } };
                 }
             }
             out.* = .{ .required = required, .excluded = branch.excluded };
@@ -143,6 +159,7 @@ pub const ParseOptions = struct {
     /// How the index splits and normalises text.
     analysis: TokenizerConfig,
     min_prefix_length: u32 = 2,
+    min_infix_length: u32 = 2,
     min_fuzzy_length: u32 = 4,
     default_fuzzy_distance: u32 = 2,
     max_fuzzy_distance: u32 = 2,
@@ -152,7 +169,7 @@ pub const ParseOptions = struct {
 // Lexing
 // ============================================================================
 
-const Suffix = union(enum) { none, prefix, fuzzy: ?u32 };
+const Suffix = union(enum) { none, prefix, infix, fuzzy: ?u32 };
 
 const Lexeme = union(enum) {
     or_op,
@@ -222,7 +239,13 @@ fn lex(arena: Allocator, text: []const u8) ParseError![]Lexeme {
         }
 
         var suffix: Suffix = .none;
-        if (word.len > 0 and word[word.len - 1] == '*' and !escaped.items[word.len - 1]) {
+        if (word.len >= 3 and
+            word[0] == '*' and !escaped.items[0] and
+            word[word.len - 1] == '*' and !escaped.items[word.len - 1])
+        {
+            suffix = .infix;
+            word = word[1 .. word.len - 1];
+        } else if (word.len > 0 and word[word.len - 1] == '*' and !escaped.items[word.len - 1]) {
             suffix = .prefix;
             word = word[0 .. word.len - 1];
         } else {
@@ -318,7 +341,7 @@ fn parseBranch(arena: Allocator, lexemes: []const Lexeme, options: ParseOptions)
         }
         if (!possible) impossible = true;
         for (units.items) |u| {
-            if (u == .term and containsTerm(required.items, u.term)) continue;
+            if (containsUnit(required.items, u)) continue;
             try required.append(arena, u);
         }
     }
@@ -326,15 +349,23 @@ fn parseBranch(arena: Allocator, lexemes: []const Lexeme, options: ParseOptions)
     return .{ .required = required.items, .excluded = excluded.items };
 }
 
-fn containsTerm(units: []const Unit, term: []const u8) bool {
+fn containsUnit(units: []const Unit, candidate: Unit) bool {
     for (units) |u| {
-        if (u == .term and std.mem.eql(u8, u.term, term)) return true;
+        switch (candidate) {
+            .term => |t| if (u == .term and std.mem.eql(u8, u.term, t)) return true,
+            .term_substr => |ts| if (u == .term_substr and
+                std.mem.eql(u8, u.term_substr.term, ts.term) and
+                std.mem.eql(u8, u.term_substr.folded, ts.folded)) return true,
+            .infix => |sub| if (u == .infix and std.mem.eql(u8, u.infix, sub)) return true,
+            else => {},
+        }
     }
     return false;
 }
 
-/// The analysed terms of `text` in order, each with its position.
-fn analysedTerms(arena: Allocator, text: []const u8, config: TokenizerConfig) ParseError![]const []const u8 {
+/// The primary analysed terms of `text` in order, one per scanned token,
+/// matching the token-by-token word positions stored for phrase queries.
+fn analysedPhraseTerms(arena: Allocator, text: []const u8, config: TokenizerConfig) ParseError![]const []const u8 {
     var terms: std.ArrayListUnmanaged([]const u8) = .empty;
     var tok = Tokenizer.init(arena, text, config);
     while (tok.next()) |token| {
@@ -343,6 +374,32 @@ fn analysedTerms(arena: Allocator, text: []const u8, config: TokenizerConfig) Pa
         try terms.append(arena, try arena.dupe(u8, term));
     }
     return terms.items;
+}
+
+const AnalysedQueryTerm = struct {
+    term: []const u8,
+    folded: []const u8,
+};
+
+/// Analyse an unquoted query piece: uses the index's word scanner and normalizer
+/// without splitting query tokens on internal case/underscore transitions, so
+/// mixed-case words (`ApPlE`) and exact identifiers (`needle_0007`) keep full
+/// precision while sub-word queries (`purchaseorder`) match indexed sub-tokens
+/// of `api_purchaseorder_2`.
+fn analysedQueryTerms(arena: Allocator, text: []const u8, config: TokenizerConfig) ParseError![]const AnalysedQueryTerm {
+    var out: std.ArrayListUnmanaged(AnalysedQueryTerm) = .empty;
+    var tok = Tokenizer.init(arena, text, config);
+    while (tok.next()) |token| {
+        var stem_buf: [tokenizer_mod.MAX_TERM_LEN]u8 = undefined;
+        const term = tokenizer_mod.normalizeTerm(config, token.text, &stem_buf) orelse continue;
+        var fold_buf: [tokenizer_mod.MAX_TERM_LEN]u8 = undefined;
+        const folded = if (config.ascii_only) term else tokenizer_mod.foldTerm(config, token.text, &fold_buf);
+        try out.append(arena, .{
+            .term = try arena.dupe(u8, term),
+            .folded = try arena.dupe(u8, folded),
+        });
+    }
+    return out.items;
 }
 
 /// Append what one written unit requires. False when it can match nothing.
@@ -356,32 +413,74 @@ fn analyseUnit(
 ) ParseError!bool {
     const config = options.analysis;
     if (quoted) {
-        const terms = try analysedTerms(arena, text, config);
+        const terms = try analysedPhraseTerms(arena, text, config);
         switch (terms.len) {
             0 => {},
-            1 => try out.append(arena, .{ .term = terms[0] }),
+            1 => {
+                if (config.trigrams and !config.ascii_only and terms[0].len >= 3) {
+                    try out.append(arena, .{ .term_substr = .{ .term = terms[0], .folded = terms[0] } });
+                } else {
+                    try out.append(arena, .{ .term = terms[0] });
+                }
+            },
             else => try out.append(arena, .{ .phrase = terms }),
         }
         return true;
     }
     switch (suffix) {
         .none => {
-            for (try analysedTerms(arena, text, config)) |term| try out.append(arena, .{ .term = term });
+            for (try analysedQueryTerms(arena, text, config)) |qt| {
+                if (config.trigrams and !config.ascii_only and qt.folded.len >= 3) {
+                    try out.append(arena, .{ .term_substr = .{ .term = qt.term, .folded = qt.folded } });
+                } else {
+                    try out.append(arena, .{ .term = qt.term });
+                }
+            }
             return true;
         },
         .fuzzy => |written| {
             const distance = @min(written orelse options.default_fuzzy_distance, options.max_fuzzy_distance);
-            for (try analysedTerms(arena, text, config)) |term| {
-                if (distance == 0 or term.len < options.min_fuzzy_length) {
-                    try out.append(arena, .{ .term = term });
+            for (try analysedQueryTerms(arena, text, config)) |qt| {
+                if (distance == 0 or qt.term.len < options.min_fuzzy_length) {
+                    try out.append(arena, .{ .term = qt.term });
                 } else {
-                    try out.append(arena, .{ .fuzzy = .{ .term = term, .distance = distance } });
+                    try out.append(arena, .{ .fuzzy = .{ .term = qt.term, .distance = distance } });
                 }
             }
             return true;
         },
         .prefix => return analysePrefix(arena, text, options, out),
+        .infix => return analyseInfix(arena, text, options, out),
     }
+}
+
+/// `*word*`: folded (never stemmed or identifier-split so underscores inside
+/// `*api_purchase*` stay intact as a literal infix substring).
+fn analyseInfix(
+    arena: Allocator,
+    text: []const u8,
+    options: ParseOptions,
+    out: *std.ArrayListUnmanaged(Unit),
+) ParseError!bool {
+    if (text.len == 0) return false;
+    var fold_cfg = options.analysis;
+    fold_cfg.min_token_length = 1;
+    fold_cfg.max_token_length = std.math.maxInt(u8);
+    fold_cfg.remove_stop_words = false;
+    fold_cfg.use_stemming = false;
+    fold_cfg.split_identifiers = false;
+
+    var tok = Tokenizer.init(arena, text, fold_cfg);
+    var any = false;
+    while (tok.next()) |token| {
+        if (token.text.len > tokenizer_mod.MAX_TERM_LEN) return false;
+        var buf: [tokenizer_mod.MAX_TERM_LEN]u8 = undefined;
+        const folded = tokenizer_mod.normalizeTerm(fold_cfg, token.text, &buf) orelse return false;
+        if (folded.len < options.min_infix_length) return false;
+        try out.append(arena, .{ .infix = try arena.dupe(u8, folded) });
+        any = true;
+    }
+    return any;
 }
 
 /// `word*`: the words before the last are plain terms, and the last is the
@@ -442,6 +541,8 @@ fn isWordByte(c: u8) bool {
 /// indexing analyses it.
 pub const TextTerms = struct {
     terms: std.StringHashMapUnmanaged(Occurrences) = .empty,
+    folded_words: std.ArrayListUnmanaged([]const u8) = .empty,
+    config: TokenizerConfig = .{},
     /// What indexing records as the document's length.
     length: u32 = 0,
 
@@ -451,21 +552,38 @@ pub const TextTerms = struct {
     };
 
     pub fn init(arena: Allocator, text: []const u8, config: TokenizerConfig) Allocator.Error!TextTerms {
-        var self: TextTerms = .{};
+        var self: TextTerms = .{ .config = config };
         var tok = Tokenizer.init(arena, text, config);
+        var sub_bufs: [tokenizer_mod.MAX_SUBTOKENS_PER_TOKEN][tokenizer_mod.MAX_TERM_LEN]u8 = undefined;
+        var sub_slices: [tokenizer_mod.MAX_SUBTOKENS_PER_TOKEN][]const u8 = undefined;
+        var fold_cfg = config;
+        fold_cfg.use_stemming = false;
         while (tok.next()) |token| {
             self.length += 1;
-            var buf: [tokenizer_mod.MAX_TERM_LEN]u8 = undefined;
-            const term = tokenizer_mod.normalizeTerm(config, token.text, &buf) orelse continue;
-            const slot = try self.terms.getOrPut(arena, term);
-            if (!slot.found_existing) {
-                slot.key_ptr.* = try arena.dupe(u8, term);
-                slot.value_ptr.* = .{};
+            var fold_buf: [tokenizer_mod.MAX_TERM_LEN]u8 = undefined;
+            if (tokenizer_mod.normalizeTerm(fold_cfg, token.text, &fold_buf)) |folded| {
+                try self.folded_words.append(arena, try arena.dupe(u8, folded));
             }
-            slot.value_ptr.freq += 1;
-            try slot.value_ptr.positions.append(arena, token.position);
+            const emitted = tokenizer_mod.collectIndexedTokenTerms(config, token.text, &sub_bufs, &sub_slices);
+            for (sub_slices[0..emitted.count]) |term| {
+                const slot = try self.terms.getOrPut(arena, term);
+                if (!slot.found_existing) {
+                    slot.key_ptr.* = try arena.dupe(u8, term);
+                    slot.value_ptr.* = .{};
+                }
+                slot.value_ptr.freq += 1;
+                try slot.value_ptr.positions.append(arena, token.position);
+            }
         }
         return self;
+    }
+
+    pub fn containsSubstring(self: *const TextTerms, sub: []const u8) bool {
+        if (sub.len == 0) return false;
+        for (self.folded_words.items) |w| {
+            if (std.mem.indexOf(u8, w, sub) != null) return true;
+        }
+        return false;
     }
 };
 
@@ -476,6 +594,9 @@ pub const Presence = struct {
     }
     pub fn fuzzy(_: Presence, _: []const u8, _: u32, _: u32, _: u32, _: u32) anyerror!f32 {
         return 1;
+    }
+    pub fn infix(_: Presence, _: []const u8, _: u32, _: u32, weight: f32) anyerror!f32 {
+        return weight;
     }
 };
 
@@ -512,6 +633,22 @@ fn unitScore(unit: Unit, text: *const TextTerms, scorer: anytype) !?f32 {
             const occ = text.terms.get(t) orelse return null;
             return try scorer.term(t, occ.freq, text.length);
         },
+        .term_substr => |ts| {
+            if (text.terms.get(ts.term)) |occ| {
+                return try scorer.term(ts.term, occ.freq, text.length);
+            }
+            if (text.containsSubstring(ts.folded)) {
+                return try scorer.infix(ts.folded, 1, text.length, SUBSTRING_SCORE_WEIGHT);
+            }
+            if (ts.term.len >= 3 and !std.mem.eql(u8, ts.term, ts.folded) and text.containsSubstring(ts.term)) {
+                return try scorer.infix(ts.term, 1, text.length, SUBSTRING_SCORE_WEIGHT);
+            }
+            return null;
+        },
+        .infix => |sub| {
+            if (!text.containsSubstring(sub)) return null;
+            return try scorer.infix(sub, 1, text.length, 1.0);
+        },
         .phrase => |terms| {
             const first = text.terms.get(terms[0]) orelse return null;
             for (terms[1..]) |t| {
@@ -536,6 +673,16 @@ fn unitScore(unit: Unit, text: *const TextTerms, scorer: anytype) !?f32 {
                 if (!std.mem.startsWith(u8, entry.key_ptr.*, p)) continue;
                 score += try scorer.term(entry.key_ptr.*, entry.value_ptr.freq, text.length);
                 any = true;
+            }
+            if (text.config.use_stemming and !text.config.ascii_only and p.len <= tokenizer_mod.MAX_TERM_LEN) {
+                var stem_buf: [tokenizer_mod.MAX_TERM_LEN]u8 = undefined;
+                const stemmed = stemmer_mod.stemWithLanguage(p, &stem_buf, text.config.language);
+                if (!std.mem.eql(u8, stemmed, p) and !std.mem.startsWith(u8, stemmed, p)) {
+                    if (text.terms.get(stemmed)) |occ| {
+                        score += try scorer.term(stemmed, occ.freq, text.length);
+                        any = true;
+                    }
+                }
             }
             return if (any) score else null;
         },

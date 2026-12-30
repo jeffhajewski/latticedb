@@ -53,6 +53,57 @@ pub const FtsDefinition = struct {
     property_id: SymbolId,
 };
 
+/// Per-index full-text analysis and trigram settings persisted in the catalog.
+pub const FtsIndexOptions = struct {
+    use_stemming: bool = true,
+    split_identifiers: bool = true,
+    trigrams: bool = false,
+    remove_stop_words: bool = true,
+    remove_accents: bool = true,
+    store_positions: bool = true,
+
+    const VERSION: u8 = 1;
+    const FLAG_STEMMING: u8 = 0x01;
+    const FLAG_SPLIT_IDENTIFIERS: u8 = 0x02;
+    const FLAG_TRIGRAMS: u8 = 0x04;
+    const FLAG_STOP_WORDS: u8 = 0x08;
+    const FLAG_ACCENTS: u8 = 0x10;
+    const FLAG_POSITIONS: u8 = 0x20;
+
+    pub fn isDefault(self: FtsIndexOptions) bool {
+        return self.use_stemming and
+            self.split_identifiers and
+            !self.trigrams and
+            self.remove_stop_words and
+            self.remove_accents and
+            self.store_positions;
+    }
+
+    pub fn encode(self: FtsIndexOptions) [2]u8 {
+        var flags: u8 = 0;
+        if (self.use_stemming) flags |= FLAG_STEMMING;
+        if (self.split_identifiers) flags |= FLAG_SPLIT_IDENTIFIERS;
+        if (self.trigrams) flags |= FLAG_TRIGRAMS;
+        if (self.remove_stop_words) flags |= FLAG_STOP_WORDS;
+        if (self.remove_accents) flags |= FLAG_ACCENTS;
+        if (self.store_positions) flags |= FLAG_POSITIONS;
+        return .{ VERSION, flags };
+    }
+
+    pub fn decode(bytes: []const u8, fallback: FtsIndexOptions) FtsIndexOptions {
+        if (bytes.len < 2 or bytes[0] == 0) return fallback;
+        const flags = bytes[1];
+        return .{
+            .use_stemming = (flags & FLAG_STEMMING) != 0,
+            .split_identifiers = (flags & FLAG_SPLIT_IDENTIFIERS) != 0,
+            .trigrams = (flags & FLAG_TRIGRAMS) != 0,
+            .remove_stop_words = (flags & FLAG_STOP_WORDS) != 0,
+            .remove_accents = (flags & FLAG_ACCENTS) != 0,
+            .store_positions = (flags & FLAG_POSITIONS) != 0,
+        };
+    }
+};
+
 /// The declared full-text indexes, stored in the shared index catalog.
 pub const FtsCatalog = struct {
     catalog: *BTree,
@@ -64,11 +115,38 @@ pub const FtsCatalog = struct {
     }
 
     pub fn create(self: *Self, definition: FtsDefinition) FtsCatalogError!void {
+        return self.createWithOptions(definition, null);
+    }
+
+    pub fn createWithOptions(
+        self: *Self,
+        definition: FtsDefinition,
+        options: ?FtsIndexOptions,
+    ) FtsCatalogError!void {
         const key = definitionKey(definition);
         if (self.catalog.contains(&key) catch return FtsCatalogError.IoError) {
             return FtsCatalogError.AlreadyExists;
         }
+        if (options) |opts| {
+            if (!opts.isDefault()) {
+                const encoded = opts.encode();
+                self.catalog.insert(&key, &encoded) catch |err| return mapBTreeError(err);
+                return;
+            }
+        }
         self.catalog.insert(&key, &.{}) catch |err| return mapBTreeError(err);
+    }
+
+    pub fn getOptions(
+        self: *Self,
+        definition: FtsDefinition,
+        fallback: FtsIndexOptions,
+    ) FtsCatalogError!?FtsIndexOptions {
+        const key = definitionKey(definition);
+        const val = (self.catalog.get(&key) catch |err| return mapBTreeError(err)) orelse return null;
+        defer self.catalog.freeValue(val);
+        if (val.len == 0) return null;
+        return FtsIndexOptions.decode(val, fallback);
     }
 
     pub fn drop(self: *Self, definition: FtsDefinition) FtsCatalogError!void {

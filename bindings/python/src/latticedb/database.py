@@ -1196,24 +1196,59 @@ class Database:
         check_error(code)
         return bool(exists.value)
 
-    def create_node_fts_index(self, label: str, prop: str) -> None:
+    def create_node_fts_index(
+        self,
+        label: str,
+        prop: str,
+        *,
+        stemming: bool = True,
+        split_identifiers: bool = True,
+        trigrams: bool = False,
+        stop_words: bool = True,
+        remove_accents: bool = True,
+        preset: Optional[str] = None,
+    ) -> None:
         """
         Declare a full-text index over one label/property pair.
 
-        The property holds the text. Declaring the index reads it from every node
-        already carrying the label, and writes maintain it from then on. Only
-        string properties are indexed.
-
-        Args:
-            label: Node label the index covers.
-            prop: Property holding the text.
+        By default, Porter stemming and compound identifier sub-tokenization
+        (``snake_case``, ``camelCase``, acronym, and multi-letter/digit runs)
+        are enabled. Passing ``trigrams=True`` (or ``preset="code"``) also
+        indexes positionless 3-byte trigrams so arbitrary infix substrings
+        (``*order*`` or plain ``order`` against ``api_purchaseorder_2``) match.
         """
         if self._handle is None:
             raise RuntimeError("Database is not open")
+        if preset is not None:
+            if preset == "code":
+                trigrams = True
+            elif preset != "default":
+                raise ValueError(f"Unsupported FTS preset {preset!r}; expected 'default' or 'code'")
         lib = get_lib()
-        code = lib._lib.lattice_node_fts_index_create(
-            self._handle, label.encode("utf-8"), prop.encode("utf-8")
+        is_default = (
+            stemming
+            and split_identifiers
+            and not trigrams
+            and stop_words
+            and remove_accents
         )
+        if is_default or not hasattr(lib._lib, "lattice_node_fts_index_create_with_options"):
+            code = lib._lib.lattice_node_fts_index_create(
+                self._handle, label.encode("utf-8"), prop.encode("utf-8")
+            )
+        else:
+            from latticedb._bindings import LatticeFtsIndexOptions
+
+            opts = LatticeFtsIndexOptions(
+                use_stemming=stemming,
+                split_identifiers=split_identifiers,
+                trigrams=trigrams,
+                remove_stop_words=stop_words,
+                remove_accents=remove_accents,
+            )
+            code = lib._lib.lattice_node_fts_index_create_with_options(
+                self._handle, label.encode("utf-8"), prop.encode("utf-8"), byref(opts)
+            )
         check_error(code)
 
     def drop_node_fts_index(self, label: str, prop: str) -> None:
@@ -1238,18 +1273,55 @@ class Database:
         check_error(code)
         return bool(exists.value)
 
-    def create_edge_fts_index(self, edge_type: str, prop: str) -> None:
+    def create_edge_fts_index(
+        self,
+        edge_type: str,
+        prop: str,
+        *,
+        stemming: bool = True,
+        split_identifiers: bool = True,
+        trigrams: bool = False,
+        stop_words: bool = True,
+        remove_accents: bool = True,
+        preset: Optional[str] = None,
+    ) -> None:
         """
         Declare a full-text index over one relationship type/property pair.
 
-        A Cypher `-[x:TYPE]->` pattern with `x.property @@ "query"` searches it.
+        A Cypher ``-[x:TYPE]->`` pattern with ``x.property @@ "query"`` searches it.
         """
         if self._handle is None:
             raise RuntimeError("Database is not open")
+        if preset is not None:
+            if preset == "code":
+                trigrams = True
+            elif preset != "default":
+                raise ValueError(f"Unsupported FTS preset {preset!r}; expected 'default' or 'code'")
         lib = get_lib()
-        code = lib._lib.lattice_edge_fts_index_create(
-            self._handle, edge_type.encode("utf-8"), prop.encode("utf-8")
+        is_default = (
+            stemming
+            and split_identifiers
+            and not trigrams
+            and stop_words
+            and remove_accents
         )
+        if is_default or not hasattr(lib._lib, "lattice_edge_fts_index_create_with_options"):
+            code = lib._lib.lattice_edge_fts_index_create(
+                self._handle, edge_type.encode("utf-8"), prop.encode("utf-8")
+            )
+        else:
+            from latticedb._bindings import LatticeFtsIndexOptions
+
+            opts = LatticeFtsIndexOptions(
+                use_stemming=stemming,
+                split_identifiers=split_identifiers,
+                trigrams=trigrams,
+                remove_stop_words=stop_words,
+                remove_accents=remove_accents,
+            )
+            code = lib._lib.lattice_edge_fts_index_create_with_options(
+                self._handle, edge_type.encode("utf-8"), prop.encode("utf-8"), byref(opts)
+            )
         check_error(code)
 
     def drop_edge_fts_index(self, edge_type: str, prop: str) -> None:

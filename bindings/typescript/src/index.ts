@@ -115,6 +115,7 @@ export {
   DeleteNodeOptions,
   VectorIndexOptions,
   VectorSearchOptions,
+  FtsIndexOptions,
   FtsSearchOptions,
   PprSeed,
   PprOptions,

@@ -34,6 +34,7 @@ import type {
   EntityMatchKind,
   ForgetClosureOptions,
   ForgetClosureStats,
+  FtsIndexOptions,
   GraphDiff,
   HierarchyOptions,
   HierarchyStats,
@@ -2766,7 +2767,23 @@ export class LatticeFFI {
   /**
    * Declare a full-text index over one label/property pair.
    */
-  createNodeFtsIndex(db: DatabaseHandle, label: string, property: string): void {
+  createNodeFtsIndex(
+    db: DatabaseHandle,
+    label: string,
+    property: string,
+    options?: FtsIndexOptions
+  ): void {
+    const resolved = this.resolveFtsIndexOptions(options);
+    if (resolved && this.bindings.lattice_node_fts_index_create_with_options) {
+      const err = this.bindings.lattice_node_fts_index_create_with_options(
+        db,
+        label,
+        property,
+        resolved
+      );
+      this.checkError(err);
+      return;
+    }
     const err = this.bindings.lattice_node_fts_index_create(db, label, property);
     this.checkError(err);
   }
@@ -2792,9 +2809,53 @@ export class LatticeFFI {
   /**
    * Declare a full-text index over one relationship type/property pair.
    */
-  createEdgeFtsIndex(db: DatabaseHandle, edgeType: string, property: string): void {
+  createEdgeFtsIndex(
+    db: DatabaseHandle,
+    edgeType: string,
+    property: string,
+    options?: FtsIndexOptions
+  ): void {
+    const resolved = this.resolveFtsIndexOptions(options);
+    if (resolved && this.bindings.lattice_edge_fts_index_create_with_options) {
+      const err = this.bindings.lattice_edge_fts_index_create_with_options(
+        db,
+        edgeType,
+        property,
+        resolved
+      );
+      this.checkError(err);
+      return;
+    }
     const err = this.bindings.lattice_edge_fts_index_create(db, edgeType, property);
     this.checkError(err);
+  }
+
+  private resolveFtsIndexOptions(options?: FtsIndexOptions): {
+    use_stemming: boolean;
+    split_identifiers: boolean;
+    trigrams: boolean;
+    remove_stop_words: boolean;
+    remove_accents: boolean;
+  } | null {
+    if (!options) return null;
+    if (options.preset !== undefined && options.preset !== 'default' && options.preset !== 'code') {
+      throw new Error(`Unsupported FTS preset '${String(options.preset)}'; expected 'default' or 'code'`);
+    }
+    const use_stemming = options.stemming ?? true;
+    const split_identifiers = options.splitIdentifiers ?? true;
+    const trigrams = options.trigrams ?? (options.preset === 'code');
+    const remove_stop_words = options.removeStopWords ?? true;
+    const remove_accents = options.removeAccents ?? true;
+    if (use_stemming && split_identifiers && !trigrams && remove_stop_words && remove_accents) {
+      return null;
+    }
+    return {
+      use_stemming,
+      split_identifiers,
+      trigrams,
+      remove_stop_words,
+      remove_accents,
+    };
   }
 
   /**

@@ -20,6 +20,7 @@ const NodeId = lattice.core.types.NodeId;
 const IdKeyOrder = lattice.core.id_key.IdKeyOrder;
 
 const tokenizer_mod = @import("tokenizer.zig");
+const stemmer_mod = @import("stemmer.zig");
 const dictionary_mod = @import("dictionary.zig");
 const posting_mod = @import("posting.zig");
 const scorer_mod = @import("scorer.zig");
@@ -369,6 +370,10 @@ pub const FtsIndex = struct {
     const ANALYSIS_STEMMING: u8 = 2;
     /// Postings carry positions. Releases before this one ignore the bit.
     const ANALYSIS_POSITIONS: u8 = 4;
+    /// Compound identifiers emit `snake_case` / `camelCase` / digit sub-tokens.
+    const ANALYSIS_SPLIT_IDENTIFIERS: u8 = 8;
+    /// Dictionary holds `\x01`-prefixed 3-gram postings for infix search.
+    const ANALYSIS_TRIGRAMS: u8 = 16;
 
     fn freshAnalysis(config: TokenizerConfig) TokenizerConfig {
         var result = config;
@@ -381,6 +386,8 @@ pub const FtsIndex = struct {
         result.ascii_only = true;
         result.remove_accents = false;
         result.use_stemming = false;
+        result.split_identifiers = false;
+        result.trigrams = false;
         return result;
     }
 
@@ -390,6 +397,8 @@ pub const FtsIndex = struct {
         if (positions) flags |= ANALYSIS_POSITIONS;
         if (config.remove_accents) flags |= ANALYSIS_ACCENTS;
         if (config.use_stemming) flags |= ANALYSIS_STEMMING;
+        if (config.split_identifiers) flags |= ANALYSIS_SPLIT_IDENTIFIERS;
+        if (config.trigrams) flags |= ANALYSIS_TRIGRAMS;
         return .{ ANALYSIS_VERSION, flags, @intFromEnum(config.language), 0 };
     }
 
@@ -398,18 +407,36 @@ pub const FtsIndex = struct {
         // A later version's record is read as far as this one understands it.
         result.remove_accents = recorded[1] & ANALYSIS_ACCENTS != 0;
         result.use_stemming = recorded[1] & ANALYSIS_STEMMING != 0;
+        result.split_identifiers = recorded[1] & ANALYSIS_SPLIT_IDENTIFIERS != 0;
+        result.trigrams = recorded[1] & ANALYSIS_TRIGRAMS != 0;
         if (std.enums.fromInt(tokenizer_mod.Language, recorded[2])) |language| result.language = language;
         return result;
+    }
+
+    /// Persist this index's configured analysis upfront (used when declaring a
+    /// scoped index with explicit `FtsIndexOptions` before documents exist).
+    pub fn recordConfiguredAnalysis(self: *Self) FtsError!void {
+        const fresh = freshAnalysis(self.config.tokenizer);
+        const encoded = encodeAnalysis(fresh, self.config.store_positions);
+        self.doc_lengths.putAnalysis(encoded) catch return FtsError.ScorerError;
+        if (fresh.trigrams) {
+            self.posting_store.bp.pm.requireReaderVersion(
+                lattice.storage.page.FileHeader.ReaderReason.fts_subtokens_trigrams,
+            ) catch return FtsError.IoError;
+        }
+        self.analysis_cache = fresh;
+        self.positions_cache = self.config.store_positions;
     }
 
     // ========================================================================
     // Indexing Operations
     // ========================================================================
 
-    /// Term info for indexing (frequency + positions)
+    /// Term info for indexing (frequency + positions + trigram marker)
     const TermInfo = struct {
         freq: u32,
         positions: ArrayListUnmanaged(u32),
+        is_trigram: bool = false,
     };
 
     /// Index a document's text content
@@ -452,7 +479,7 @@ pub const FtsIndex = struct {
             return 0;
         }
 
-        // 2. Count term frequencies and collect positions
+        // 2. Count term frequencies and collect positions (+ optional trigrams)
         var term_infos = StringHashMap(TermInfo).init(self.allocator);
         defer {
             var it = term_infos.iterator();
@@ -463,39 +490,107 @@ pub const FtsIndex = struct {
             term_infos.deinit();
         }
 
-        for (tokens) |token| {
-            var lower_buf: [tokenizer_mod.MAX_TERM_LEN]u8 = undefined;
-            const normalized = tokenizer_mod.normalizeTerm(tokenizer_config, token.text, &lower_buf) orelse continue;
+        var surface_witnesses = StringHashMap(void).init(self.allocator);
+        defer {
+            var wit = surface_witnesses.keyIterator();
+            while (wit.next()) |k| self.allocator.free(k.*);
+            surface_witnesses.deinit();
+        }
 
-            const result = term_infos.getOrPut(normalized) catch {
-                return FtsError.OutOfMemory;
-            };
-            if (result.found_existing) {
-                result.value_ptr.freq += 1;
-                if (store_positions) {
-                    result.value_ptr.positions.append(self.allocator, token.position) catch {
-                        return FtsError.OutOfMemory;
-                    };
-                }
-            } else {
-                // Need to copy the key since normalized is stack-allocated.
-                // Until it is, the new entry holds that stack key and no
-                // value, so it must not be left for the cleanup above.
-                const key_copy = self.allocator.dupe(u8, normalized) catch {
-                    term_infos.removeByPtr(result.key_ptr);
+        var used_new_fts_features = false;
+        var sub_bufs: [tokenizer_mod.MAX_SUBTOKENS_PER_TOKEN][tokenizer_mod.MAX_TERM_LEN]u8 = undefined;
+        var sub_slices: [tokenizer_mod.MAX_SUBTOKENS_PER_TOKEN][]const u8 = undefined;
+        var fold_cfg = tokenizer_config;
+        fold_cfg.use_stemming = false;
+
+        for (tokens) |token| {
+            const emitted = tokenizer_mod.collectIndexedTokenTerms(tokenizer_config, token.text, &sub_bufs, &sub_slices);
+            if (emitted.emitted_subtokens) used_new_fts_features = true;
+
+            for (sub_slices[0..emitted.count]) |normalized| {
+                const result = term_infos.getOrPut(normalized) catch {
                     return FtsError.OutOfMemory;
                 };
-                result.key_ptr.* = key_copy;
-                result.value_ptr.* = TermInfo{
-                    .freq = 1,
-                    .positions = .empty,
-                };
-                if (store_positions) {
-                    result.value_ptr.positions.append(self.allocator, token.position) catch {
+                if (result.found_existing) {
+                    result.value_ptr.freq += 1;
+                    if (store_positions) {
+                        result.value_ptr.positions.append(self.allocator, token.position) catch {
+                            return FtsError.OutOfMemory;
+                        };
+                    }
+                } else {
+                    const key_copy = self.allocator.dupe(u8, normalized) catch {
+                        term_infos.removeByPtr(result.key_ptr);
                         return FtsError.OutOfMemory;
                     };
+                    result.key_ptr.* = key_copy;
+                    result.value_ptr.* = TermInfo{
+                        .freq = 1,
+                        .positions = .empty,
+                        .is_trigram = false,
+                    };
+                    if (store_positions) {
+                        result.value_ptr.positions.append(self.allocator, token.position) catch {
+                            return FtsError.OutOfMemory;
+                        };
+                    }
                 }
             }
+
+            if (tokenizer_config.trigrams and !tokenizer_config.ascii_only) {
+                var fold_buf: [tokenizer_mod.MAX_TERM_LEN]u8 = undefined;
+                if (tokenizer_mod.normalizeTerm(fold_cfg, token.text, &fold_buf)) |folded| {
+                    if (folded.len >= 3) {
+                        used_new_fts_features = true;
+                        var k: usize = 0;
+                        while (k + 3 <= folded.len) : (k += 1) {
+                            const tg_key = [4]u8{
+                                tokenizer_mod.TRIGRAM_KEY_PREFIX,
+                                folded[k],
+                                folded[k + 1],
+                                folded[k + 2],
+                            };
+                            const tg_res = term_infos.getOrPut(&tg_key) catch return FtsError.OutOfMemory;
+                            if (tg_res.found_existing) {
+                                tg_res.value_ptr.freq += 1;
+                            } else {
+                                const tg_copy = self.allocator.dupe(u8, &tg_key) catch {
+                                    term_infos.removeByPtr(tg_res.key_ptr);
+                                    return FtsError.OutOfMemory;
+                                };
+                                tg_res.key_ptr.* = tg_copy;
+                                tg_res.value_ptr.* = .{
+                                    .freq = 1,
+                                    .positions = .empty,
+                                    .is_trigram = true,
+                                };
+                            }
+                        }
+                    }
+                    // Record an unstemmed folded witness in `fts_reverse` whenever
+                    // stemming modified the primary token (e.g. "purchasing" -> "purchas")
+                    // so exact substring verification of `*purchasing*` never loses the tail.
+                    if (emitted.count > 0 and !std.mem.eql(u8, folded, sub_slices[0])) {
+                        var wit_buf: [tokenizer_mod.MAX_TERM_LEN + 1]u8 = undefined;
+                        wit_buf[0] = tokenizer_mod.SURFACE_WITNESS_PREFIX;
+                        @memcpy(wit_buf[1..][0..folded.len], folded);
+                        const wit_slice = wit_buf[0 .. folded.len + 1];
+                        if (!surface_witnesses.contains(wit_slice)) {
+                            const wit_copy = self.allocator.dupe(u8, wit_slice) catch return FtsError.OutOfMemory;
+                            surface_witnesses.put(wit_copy, {}) catch {
+                                self.allocator.free(wit_copy);
+                                return FtsError.OutOfMemory;
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
+        if (used_new_fts_features) {
+            self.posting_store.bp.pm.requireReaderVersion(
+                lattice.storage.page.FileHeader.ReaderReason.fts_subtokens_trigrams,
+            ) catch return FtsError.IoError;
         }
 
         // 3. Update dictionary and posting lists for each term
@@ -504,6 +599,7 @@ pub const FtsIndex = struct {
         while (iter.next()) |entry| {
             const term = entry.key_ptr.*;
             const info = entry.value_ptr.*;
+            const entry_store_positions = store_positions and !info.is_trigram;
 
             // One read of the term's record and one write back: short posting
             // lists stay inline inside `fts_dict` leaves until they exceed
@@ -516,7 +612,7 @@ pub const FtsIndex = struct {
             const posting_entry = PostingEntry{
                 .doc_id = doc_id,
                 .term_freq = info.freq,
-                .positions = if (store_positions and info.positions.items.len > 0)
+                .positions = if (entry_store_positions and info.positions.items.len > 0)
                     info.positions.items
                 else
                     null,
@@ -524,7 +620,7 @@ pub const FtsIndex = struct {
 
             if (self.allow_inline_postings) {
                 if (existing_rec == null) {
-                    const wants_pos = store_positions and posting_entry.positions != null;
+                    const wants_pos = entry_store_positions and posting_entry.positions != null;
                     const enc_len = posting_mod.encodeEntry(posting_entry, wants_pos, &encode_buf);
                     if (enc_len <= dictionary_mod.MAX_INLINE_POSTING_BYTES) {
                         self.posting_store.bp.pm.requireReaderVersion(
@@ -618,7 +714,7 @@ pub const FtsIndex = struct {
                 dict_entry.token_id,
                 dict_entry.tail_page,
                 posting_entry,
-                store_positions,
+                entry_store_positions,
             ) catch {
                 return FtsError.PostingError;
             };
@@ -635,10 +731,10 @@ pub const FtsIndex = struct {
             return FtsError.ScorerError;
         };
 
-        // 5. Store reverse index entry for document deletion support
+        // 5. Store reverse index entry for document deletion & substring witness support
         if (self.reverse_index) |*ri| {
-            // Collect unique terms - allocate array directly
-            const num_terms = term_infos.count();
+            // Collect unique terms (+ any unstemmed surface witnesses)
+            const num_terms = term_infos.count() + surface_witnesses.count();
             const term_slice = self.allocator.alloc([]const u8, num_terms) catch {
                 return FtsError.OutOfMemory;
             };
@@ -648,6 +744,11 @@ pub const FtsIndex = struct {
             var idx: usize = 0;
             while (term_iter.next()) |entry| {
                 term_slice[idx] = entry.key_ptr.*;
+                idx += 1;
+            }
+            var wit_iter = surface_witnesses.keyIterator();
+            while (wit_iter.next()) |k| {
+                term_slice[idx] = k.*;
                 idx += 1;
             }
 
@@ -901,7 +1002,7 @@ pub const FtsIndex = struct {
                 const terms: []const []const u8 = switch (unit) {
                     .term => |t| &.{t},
                     .phrase => |p| p,
-                    .prefix, .fuzzy => continue,
+                    .prefix, .fuzzy, .infix, .term_substr => continue,
                 };
                 for (terms) |term| {
                     const entry = self.dictionary.get(term) catch return FtsError.DictionaryError;
@@ -1250,6 +1351,8 @@ pub const FtsIndex = struct {
         query: query_mod.Query,
         /// Document frequencies already looked up, by term.
         doc_freqs: std.StringHashMapUnmanaged(u32) = .empty,
+        /// Substring document frequencies already looked up, by folded infix.
+        infix_doc_freqs: std.StringHashMapUnmanaged(u32) = .empty,
 
         pub fn deinit(self: *QueryMatcher) void {
             self.scratch.deinit();
@@ -1277,6 +1380,22 @@ pub const FtsIndex = struct {
             return freq;
         }
 
+        fn infixDocFreq(self: *QueryMatcher, sub: []const u8) FtsError!u32 {
+            if (self.infix_doc_freqs.get(sub)) |freq| return freq;
+            const docs = try self.index.collectSubstringDocIds(sub);
+            defer self.index.allocator.free(docs);
+            const lengths = try self.index.lookupLengths(docs);
+            defer self.index.allocator.free(lengths);
+            var live: u32 = 0;
+            for (lengths) |len_opt| {
+                if (len_opt != null) live += 1;
+            }
+            const arena = self.query_arena.allocator();
+            const key = arena.dupe(u8, sub) catch return FtsError.OutOfMemory;
+            self.infix_doc_freqs.put(arena, key, live) catch return FtsError.OutOfMemory;
+            return live;
+        }
+
         /// The index's statistics, as they would be with this document in
         /// them if there are none yet.
         fn stats(self: *QueryMatcher, doc_length: u32) scorer_mod.DocStats {
@@ -1300,6 +1419,11 @@ pub const FtsIndex = struct {
             pub fn fuzzy(self: Bm25, t: []const u8, tf: u32, doc_length: u32, distance: u32, max_distance: u32) FtsError!f32 {
                 const df = @max(try self.matcher.docFreq(t), 1);
                 return self.matcher.index.scorer.scoreTermFuzzy(self.matcher.stats(doc_length), tf, df, doc_length, distance, max_distance);
+            }
+
+            pub fn infix(self: Bm25, sub: []const u8, tf: u32, doc_length: u32, weight: f32) FtsError!f32 {
+                const df = @max(try self.matcher.infixDocFreq(sub), 1);
+                return self.matcher.index.scorer.scoreTerm(self.matcher.stats(doc_length), tf, df, doc_length) * weight;
             }
         };
     };
@@ -1583,13 +1707,26 @@ pub const FtsIndex = struct {
                 const rec = (self.dictionary.getRecord(term) catch return FtsError.DictionaryError) orelse return scores;
                 try self.addTermScores(&rec, &scores);
             },
+            .term_substr => |ts| {
+                if (self.dictionary.getRecord(ts.term) catch return FtsError.DictionaryError) |rec| {
+                    try self.addTermScores(&rec, &scores);
+                }
+                try self.addSubstringScores(ts.folded, query_mod.SUBSTRING_SCORE_WEIGHT, &scores, true);
+                if (ts.term.len >= 3 and !std.mem.eql(u8, ts.term, ts.folded)) {
+                    try self.addSubstringScores(ts.term, query_mod.SUBSTRING_SCORE_WEIGHT, &scores, true);
+                }
+            },
+            .infix => |sub| {
+                try self.addSubstringScores(sub, 1.0, &scores, false);
+            },
             .phrase => |terms| {
                 const found = try self.searchPhraseTerms(terms, std.math.maxInt(u32));
                 defer self.freeResults(found);
                 for (found) |doc| scores.put(doc.doc_id, doc.score) catch return FtsError.OutOfMemory;
             },
             // A document's score for a prefix is the sum over the terms it
-            // holds that start with it.
+            // holds that start with it (plus its Porter stem if stemming
+            // shortened a matching root below `prefix.len`, e.g. `database*` -> `databas`).
             .prefix => |prefix| {
                 const matches = prefix_mod.expandPrefixTerms(self.allocator, prefix, &self.dictionary, .{
                     .min_prefix_length = 0,
@@ -1600,6 +1737,17 @@ pub const FtsIndex = struct {
                 };
                 defer prefix_mod.freeMatches(self.allocator, matches);
                 for (matches) |*match| try self.addTermScores(&match.record, &scores);
+
+                const cfg = try self.analysis();
+                if (cfg.use_stemming and !cfg.ascii_only and prefix.len <= tokenizer_mod.MAX_TERM_LEN) {
+                    var stem_buf: [tokenizer_mod.MAX_TERM_LEN]u8 = undefined;
+                    const stemmed = stemmer_mod.stemWithLanguage(prefix, &stem_buf, cfg.language);
+                    if (!std.mem.eql(u8, stemmed, prefix) and !std.mem.startsWith(u8, stemmed, prefix)) {
+                        if (self.dictionary.getRecord(stemmed) catch return FtsError.DictionaryError) |rec| {
+                            try self.addTermScores(&rec, &scores);
+                        }
+                    }
+                }
             },
             // A document's score for a fuzzy word is its best match. Taking
             // the best rather than the sum keeps a document holding several
@@ -1632,6 +1780,183 @@ pub const FtsIndex = struct {
             },
         }
         return scores;
+    }
+
+    /// Verify via `fts_reverse` that `doc_id` genuinely holds at least one word
+    /// containing `sub`, eliminating multi-word trigram collisions (e.g.
+    /// `"cord"` + `"murder"` sharing `"ord"`, `"rde"`, `"der"` without `"order"`).
+    fn docContainsSubstringWitness(self: *Self, doc_id: DocId, sub: []const u8) FtsError!bool {
+        if (self.reverse_index) |*ri| {
+            const terms_opt = ri.getDocTerms(doc_id) catch return FtsError.IoError;
+            if (terms_opt) |terms| {
+                defer ri.freeTerms(terms);
+                for (terms) |t| {
+                    if (t.len == 0 or t[0] == tokenizer_mod.TRIGRAM_KEY_PREFIX) continue;
+                    const word = if (t[0] == tokenizer_mod.SURFACE_WITNESS_PREFIX) t[1..] else t;
+                    if (std.mem.indexOf(u8, word, sub) != null) return true;
+                }
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// Find every document containing folded substring `sub`. Uses rarest-first
+    /// `\x01` trigram posting intersection (+ `fts_reverse` witness check for
+    /// `sub.len >= 4`) when the index stores trigrams and `sub.len >= 3`; falls
+    /// back to a dictionary scan for explicit `*substr*` on non-trigram indexes
+    /// or 2-byte substrings.
+    fn collectSubstringDocIds(self: *Self, sub: []const u8) FtsError![]DocId {
+        if (sub.len == 0) return self.allocator.alloc(DocId, 0) catch return FtsError.OutOfMemory;
+        const cfg = try self.analysis();
+
+        if (cfg.trigrams and !cfg.ascii_only and sub.len >= 3) {
+            const TrigramRec = struct {
+                key: [4]u8,
+                record: DictionaryRecord,
+            };
+            var tg_recs: ArrayListUnmanaged(TrigramRec) = .empty;
+            defer tg_recs.deinit(self.allocator);
+
+            var k: usize = 0;
+            while (k + 3 <= sub.len) : (k += 1) {
+                const key = [4]u8{ tokenizer_mod.TRIGRAM_KEY_PREFIX, sub[k], sub[k + 1], sub[k + 2] };
+                var dup = false;
+                for (tg_recs.items) |existing| {
+                    if (std.mem.eql(u8, &existing.key, &key)) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) continue;
+
+                const rec = (self.dictionary.getRecord(&key) catch return FtsError.DictionaryError) orelse {
+                    return self.allocator.alloc(DocId, 0) catch return FtsError.OutOfMemory;
+                };
+                if (!rec.hasPostings()) {
+                    return self.allocator.alloc(DocId, 0) catch return FtsError.OutOfMemory;
+                }
+                tg_recs.append(self.allocator, .{ .key = key, .record = rec }) catch return FtsError.OutOfMemory;
+            }
+
+            std.mem.sort(TrigramRec, tg_recs.items, {}, struct {
+                fn lessThan(_: void, a: TrigramRec, b: TrigramRec) bool {
+                    return a.record.entry.doc_freq < b.record.entry.doc_freq;
+                }
+            }.lessThan);
+
+            var candidates: std.AutoHashMapUnmanaged(DocId, u32) = .empty;
+            defer candidates.deinit(self.allocator);
+
+            {
+                var iter0 = try self.iterateRecord(&tg_recs.items[0].record);
+                defer iter0.deinit();
+                while (iter0.next() catch return FtsError.PostingError) |entry| {
+                    candidates.put(self.allocator, entry.doc_id, 1) catch return FtsError.OutOfMemory;
+                }
+            }
+
+            var step: u32 = 1;
+            for (tg_recs.items[1..]) |*tg| {
+                var iter = try self.iterateRecord(&tg.record);
+                defer iter.deinit();
+                var any_matched = false;
+                while (iter.next() catch return FtsError.PostingError) |entry| {
+                    if (candidates.getPtr(entry.doc_id)) |matched_ptr| {
+                        if (matched_ptr.* == step) {
+                            matched_ptr.* = step + 1;
+                            any_matched = true;
+                        }
+                    }
+                }
+                step += 1;
+                if (!any_matched) {
+                    return self.allocator.alloc(DocId, 0) catch return FtsError.OutOfMemory;
+                }
+            }
+
+            var out: ArrayListUnmanaged(DocId) = .empty;
+            errdefer out.deinit(self.allocator);
+            var cit = candidates.iterator();
+            while (cit.next()) |hit| {
+                if (hit.value_ptr.* != step) continue;
+                if (sub.len >= 4) {
+                    if (!(try self.docContainsSubstringWitness(hit.key_ptr.*, sub))) continue;
+                }
+                out.append(self.allocator, hit.key_ptr.*) catch return FtsError.OutOfMemory;
+            }
+            return out.toOwnedSlice(self.allocator) catch return FtsError.OutOfMemory;
+        }
+
+        // Dictionary scan path (explicit `*substr*` on non-trigram index or 2-byte `*ab*`).
+        var matching_records: ArrayListUnmanaged(DictionaryRecord) = .empty;
+        defer matching_records.deinit(self.allocator);
+        {
+            var iter: Dictionary.DictionaryIterator = undefined;
+            self.dictionary.iterate(&iter) catch return FtsError.DictionaryError;
+            defer iter.deinit();
+            while (iter.next() catch return FtsError.DictionaryError) |item| {
+                if (!item.record.hasPostings() or item.term.len == 0) continue;
+                if (item.term[0] == tokenizer_mod.TRIGRAM_KEY_PREFIX) {
+                    if (sub.len < 3 and item.term.len == 4 and std.mem.indexOf(u8, item.term[1..4], sub) != null) {
+                        matching_records.append(self.allocator, item.record) catch return FtsError.OutOfMemory;
+                    }
+                    continue;
+                }
+                if (item.term[0] < 0x20) continue;
+                if (std.mem.indexOf(u8, item.term, sub) != null) {
+                    matching_records.append(self.allocator, item.record) catch return FtsError.OutOfMemory;
+                }
+            }
+        }
+
+        var doc_set: std.AutoHashMapUnmanaged(DocId, void) = .empty;
+        defer doc_set.deinit(self.allocator);
+        for (matching_records.items) |*rec| {
+            var p_iter = try self.iterateRecord(rec);
+            defer p_iter.deinit();
+            while (p_iter.next() catch return FtsError.PostingError) |entry| {
+                doc_set.put(self.allocator, entry.doc_id, {}) catch return FtsError.OutOfMemory;
+            }
+        }
+
+        var out = self.allocator.alloc(DocId, doc_set.count()) catch return FtsError.OutOfMemory;
+        var idx: usize = 0;
+        var dit = doc_set.keyIterator();
+        while (dit.next()) |doc_id| {
+            out[idx] = doc_id.*;
+            idx += 1;
+        }
+        return out;
+    }
+
+    fn addSubstringScores(
+        self: *Self,
+        sub: []const u8,
+        weight: f32,
+        scores: *DocScores,
+        skip_existing: bool,
+    ) FtsError!void {
+        const docs = try self.collectSubstringDocIds(sub);
+        defer self.allocator.free(docs);
+        if (docs.len == 0) return;
+
+        const lengths = try self.lookupLengths(docs);
+        defer self.allocator.free(lengths);
+
+        var live_df: u32 = 0;
+        for (lengths) |len_opt| {
+            if (len_opt != null) live_df += 1;
+        }
+        if (live_df == 0) return;
+
+        for (docs, lengths) |doc_id, len_opt| {
+            const doc_length = len_opt orelse continue;
+            if (skip_existing and scores.contains(doc_id)) continue;
+            const score = self.scorer.scoreTerm(self.doc_lengths.stats, 1, live_df, doc_length) * weight;
+            const slot = scores.getOrPut(doc_id) catch return FtsError.OutOfMemory;
+            slot.value_ptr.* = if (slot.found_existing) @max(slot.value_ptr.*, score) else score;
+        }
     }
 
     // ========================================================================
@@ -2396,7 +2721,9 @@ const AndSearchFixture = struct {
     }
 
     fn postingDocIds(self: *AndSearchFixture, allocator: Allocator, term: []const u8) ![]DocId {
-        const entry = (try self.index.dictionary.get(term)).?;
+        var norm_buf: [tokenizer_mod.MAX_TERM_LEN]u8 = undefined;
+        const key = tokenizer_mod.normalizeTerm(try self.index.analysis(), term, &norm_buf) orelse term;
+        const entry = (try self.index.dictionary.get(key)).?;
         var ids: ArrayListUnmanaged(DocId) = .empty;
         errdefer ids.deinit(allocator);
         var iter = try self.index.posting_store.iterate(entry.posting_page);
@@ -2973,7 +3300,8 @@ test "fts prefix and fuzzy matches keep their terms after the walk" {
         fx.index.freeResults(r);
     }
 
-    try std.testing.expectEqual(@as(usize, 400), prefix_matches.len);
+    // 400 `optimNNNN` tokens + 1 shared `optim` sub-token = 401 `"optim*"` entries
+    try std.testing.expectEqual(@as(usize, 401), prefix_matches.len);
     for (prefix_matches) |m| try std.testing.expect(std.mem.startsWith(u8, m.term, "optim"));
     try std.testing.expect(fuzzy_matches.len >= 10);
     for (fuzzy_matches) |m| try std.testing.expect(std.mem.startsWith(u8, m.term, "optim"));
@@ -3215,7 +3543,9 @@ test "fts the recorded analysis wins over a changed config" {
 
     // Opened with stemming off: the stored term is "run", and the query must
     // still be stemmed to find it.
-    var plain = FtsIndex.init(allocator, &fx.bp, &fx.dict_tree, &fx.lengths_tree, &fx.reverse_tree, .{}, .big);
+    var plain = FtsIndex.init(allocator, &fx.bp, &fx.dict_tree, &fx.lengths_tree, &fx.reverse_tree, .{
+        .tokenizer = .{ .use_stemming = false },
+    }, .big);
     try std.testing.expect((try plain.analysis()).use_stemming);
     const got = try plain.search("running", 10);
     defer plain.freeResults(got);

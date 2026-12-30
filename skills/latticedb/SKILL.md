@@ -5,7 +5,7 @@ description: "Write accurate client code, Cypher queries, GraphRAG retrieval pip
 
 # LatticeDB — Agent Quick Reference & Guardrails
 
-LatticeDB is an **embedded, single-file (`.ltdb` or `:memory:`) ACID database** combining a labeled property graph, zero-copy 16-byte `Span` slices over BLAKE3 content-addressed LZ4 `BLOBS`, two-tier `VSQ8` + exact `f32` HNSW vector search, BM25 + fuzzy full-text search (with inline `<= 128 B` dictionary postings), Personalized PageRank & CSR GraphRAG analytics (`algo.leiden`, `algo.pageRank`), Copy-on-Write branching (`fork`/`diff`/`merge`), optional `XChaCha20-Poly1305` encrypted-at-rest vaults, and durable event streams in one engine (no daemon, no Docker, single-writer + concurrent multi-thread and cross-process WAL snapshot readers).
+LatticeDB is an **embedded, single-file (`.ltdb` or `:memory:`) ACID database** combining a labeled property graph, zero-copy 16-byte `Span` slices over BLAKE3 content-addressed LZ4 `BLOBS`, two-tier `VSQ8` + exact `f32` HNSW vector search, BM25 + fuzzy/trigram full-text search (with Porter stemming, `snake_case`/`camelCase` sub-tokens, `*infix*` wildcards, and inline `<= 128 B` dictionary postings), Personalized PageRank & CSR GraphRAG analytics (`algo.leiden`, `algo.pageRank`), Copy-on-Write branching (`fork`/`diff`/`merge`), optional `XChaCha20-Poly1305` encrypted-at-rest vaults, and durable event streams in one engine (no daemon, no Docker, single-writer + concurrent multi-thread and cross-process WAL snapshot readers).
 
 ## Critical Guardrails: LatticeDB vs Neo4j / SQL (DO vs DON'T)
 
@@ -16,7 +16,7 @@ Do **not** guess Neo4j server DDL, APOC/GDS procedures, or DIY RAG loops. Use La
 | `CREATE INDEX FOR (n:Person) ON (n.name)` (Cypher DDL) | Create indexes via SDK API: `create_node_property_index`, `create_node_fts_index`, `create_node_vector_index` |
 | `CALL db.index.vector.queryNodes(...)` or `cosineSimilarity()` | Use `<=>` vector distance operator (smaller = closer): `WHERE n.embedding <=> $vec < 0.35 ORDER BY n.embedding <=> $vec LIMIT 10` |
 | External OpenAI/PyTorch setup just for local embeddings | Use built-in zero-dep GGUF engine: `LocalEmbedder("bge-small")` or inline Cypher `WHERE n.embedding <=> embed($q) < 0.35` |
-| `CALL db.index.fulltext.queryNodes(...)` | Declare FTS index on `(Label, prop)` first, then `WHERE n.text @@ "phrase OR prefix* -excluded"` |
+| `CALL db.index.fulltext.queryNodes(...)` | Declare FTS index on `(Label, prop)` first (`preset="code"` / `trigrams=True` for unseparated code substrings), then `WHERE n.text @@ "phrase OR prefix* OR *infix* -excluded"` |
 | `CALL gds.pageRank.stream(...)` / `gds.louvain.*` / `apoc.*` | Use built-in zero-setup CSR procedures: `CALL algo.pageRank()`, `CALL algo.leiden()`, `CALL algo.louvain()`, `CALL algo.wcc()`, `CALL algo.degree()`, `CALL algo.ppr()`, `CALL algo.shortestPath()` |
 | `elementId(n)` | Use `id(n)` (returns 64-bit integer node/edge ID) |
 | `'a' \|\| 'b'` or `len(s)` / `char_length(s)` | Use `'a' + 'b'` for string/list concatenation and `size(x)` for string/list length (`length(p)` is path hop count) |

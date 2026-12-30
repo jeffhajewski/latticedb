@@ -1,6 +1,6 @@
 # LatticeDB — Agent Quick Reference & Guardrails
 
-LatticeDB is an **embedded, single-file (`.ltdb` or `:memory:`) ACID database** combining a labeled property graph, zero-copy 16-byte `Span` slices over BLAKE3 content-addressed LZ4 `BLOBS`, two-tier `VSQ8` + exact `f32` HNSW vector search, BM25 + fuzzy full-text search (with inline `<= 128 B` dictionary postings), Personalized PageRank & CSR GraphRAG analytics (`algo.leiden`, `algo.pageRank`), Copy-on-Write branching (`fork`/`diff`/`merge`), optional `XChaCha20-Poly1305` encrypted-at-rest vaults, and durable event streams in one engine (no daemon, no Docker, single-writer + concurrent multi-thread and cross-process WAL snapshot readers).
+LatticeDB is an **embedded, single-file (`.ltdb` or `:memory:`) ACID database** combining a labeled property graph, zero-copy 16-byte `Span` slices over BLAKE3 content-addressed LZ4 `BLOBS`, two-tier `VSQ8` + exact `f32` HNSW vector search, BM25 + fuzzy/trigram full-text search (with Porter stemming, `snake_case`/`camelCase` sub-tokens, `*infix*` wildcards, and inline `<= 128 B` dictionary postings), Personalized PageRank & CSR GraphRAG analytics (`algo.leiden`, `algo.pageRank`), Copy-on-Write branching (`fork`/`diff`/`merge`), optional `XChaCha20-Poly1305` encrypted-at-rest vaults, and durable event streams in one engine (no daemon, no Docker, single-writer + concurrent multi-thread and cross-process WAL snapshot readers).
 
 ## Critical Guardrails: LatticeDB vs Neo4j / SQL (DO vs DON'T)
 
@@ -11,7 +11,7 @@ Do **not** guess Neo4j server DDL, APOC/GDS procedures, or DIY RAG loops. Use La
 | `CREATE INDEX FOR (n:Person) ON (n.name)` (Cypher DDL) | Create indexes via SDK API: `create_node_property_index`, `create_node_fts_index`, `create_node_vector_index` |
 | `CALL db.index.vector.queryNodes(...)` or `cosineSimilarity()` | Use `<=>` vector distance operator (smaller = closer): `WHERE n.embedding <=> $vec < 0.35 ORDER BY n.embedding <=> $vec LIMIT 10` |
 | External OpenAI/PyTorch setup just for local embeddings | Use built-in zero-dep GGUF engine: `LocalEmbedder("bge-small")` or inline Cypher `WHERE n.embedding <=> embed($q) < 0.35` |
-| `CALL db.index.fulltext.queryNodes(...)` | Declare FTS index on `(Label, prop)` first, then `WHERE n.text @@ "phrase OR prefix* -excluded"` |
+| `CALL db.index.fulltext.queryNodes(...)` | Declare FTS index on `(Label, prop)` first (`preset="code"` / `trigrams=True` for unseparated code substrings), then `WHERE n.text @@ "phrase OR prefix* OR *infix* -excluded"` |
 | `CALL gds.pageRank.stream(...)` / `gds.louvain.*` / `apoc.*` | Use built-in zero-setup CSR procedures: `CALL algo.pageRank()`, `CALL algo.leiden()`, `CALL algo.louvain()`, `CALL algo.wcc()`, `CALL algo.degree()`, `CALL algo.ppr()`, `CALL algo.shortestPath()` |
 | `elementId(n)` | Use `id(n)` (returns 64-bit integer node/edge ID) |
 | `'a' \|\| 'b'` or `len(s)` / `char_length(s)` | Use `'a' + 'b'` for string/list concatenation and `size(x)` for string/list length (`length(p)` is path hop count) |
@@ -40,7 +40,7 @@ Do **not** guess Neo4j server DDL, APOC/GDS procedures, or DIY RAG loops. Use La
 - **Install:** `npm install @hajewski/latticedb` (Node.js 18+, bundles `liblattice` + `latticedb` CLI across Linux/macOS/Windows x64+arm64).
 - **Core imports:**
   ```typescript
-  import { Database, Span, ChangefeedWorker, createAgentMemoryToolkit, SnapshotSession, syncSnapshot } from "@hajewski/latticedb";
+  import { Database, ChangefeedWorker, createAgentMemoryToolkit, SnapshotSession, syncSnapshot } from "@hajewski/latticedb";
   import { LocalEmbedder, hashEmbed, nativeEmbed, nativeEmbedBatch, nativeEmbedInfo, nativeRerank } from "@hajewski/latticedb/embedding";
   import { LatticeChatMemory, LatticeRetriever, createVercelAiTools } from "@hajewski/latticedb/integrations";
   ```
@@ -54,7 +54,7 @@ Do **not** guess Neo4j server DDL, APOC/GDS procedures, or DIY RAG loops. Use La
 | Task | Exact TypeScript Call | Notes |
 |---|---|---|
 | Open & close | `const db = new Database("app.ltdb", { create: true }); await db.open(); ... await db.close();` | Pass `readOnly: true` for cross-process WAL snapshot readers; `encryptionKey: "..."` for AEAD encrypted vaults |
-| Declare indexes | `await db.createNodePropertyIndex("Entity", "name");`<br>`await db.createNodeFtsIndex("Note", "body");`<br>`await db.createNodeVectorIndex("Note", "embedding", 384);` | Declare via SDK, never Cypher `CREATE INDEX` |
+| Declare indexes | `await db.createNodePropertyIndex("Entity", "name");`<br>`await db.createNodeFtsIndex("Note", "body");`<br>`await db.createNodeFtsIndex("Symbol", "name", { preset: "code" });`<br>`await db.createNodeVectorIndex("Note", "embedding", 384);` | Declare via SDK (`{ preset: "code" }` / `{ trigrams: true }` enables unseparated substring trigrams), never Cypher `CREATE INDEX` |
 | Write & batch | `await db.write(async (txn) => { const ids = await txn.batchInsertNodes([{ labels: ["Note"], properties: { body: "..." } }]); await txn.batchInsertEdges([{ sourceId: ids[0]!, targetId: ids[1]!, type: "RELATES_TO" }]); });` | Single FFI round-trip (`ids` are `bigint[]`) |
 | Keyed upsert & vector probe | `const u = await txn.upsertNodeByKey("Entity", "slug", "pg", { title: "Postgres" });`<br>`const has = await txn.hasVector(u.nodeId);` | O(1) create-or-update (requires declared `(Label, key)` property index) & zero-copy vector check |
 | Temporal & provenance | `await txn.assertTemporalEdge({ sourceId, targetId, edgeType: "WORKS_AT", validFromMs });`<br>`await txn.forgetClosure([msgId], { mode: "tombstone" });` | SQL:2011 `[valid_from, valid_to)` supersession & transitive provenance DAG cascade purge |
@@ -63,7 +63,6 @@ Do **not** guess Neo4j server DDL, APOC/GDS procedures, or DIY RAG loops. Use La
 | Local GGUF embed | `const embedder = new LocalEmbedder({ model: "bge-small" });`<br>`const auto = await db.autoEmbed({ label: "Note", sourceProperty: ["title", "body"], embedder });`<br>`await auto.syncOnce();` | Uses built-in Apple AMX / Metal / SIMD GGUF engine |
 | GraphRAG context & hierarchy | `await db.refreshHierarchy({ levels: 2 }); await db.setCommunitySummary(cid, "...");`<br>`const ctx = await db.retrieveContext({ query: "...", useLocalEmbed: true, embedModel: "bge-small", maxHops: 2, maxTokens: 1500 });` | Returns `{ text, nodes, edges, estimatedTokens, truncated }`; blends Global `:Community` themes + Local PPR |
 | Snapshot deltas | `const m = await db.snapshotManifest(); const d = await db.snapshotDiff(m); Database.snapshotApplyBytes(d, baseBytes);` | Zero-knowledge `LSM1`/`LSD1` incremental page deltas |
-| Zero-copy Spans & BLOBS | `const sp = await txn.putBlob(buf, true); const sub = sp.slice(off, len); const txt = await db.readSpanText(sub); await db.blobsGc();` | 16B `Span` over content-addressed 32 KiB LZ4 `BLOBS` + node-free online chunk compaction |
 | Index directory | `const stats = await db.indexDirectory("./docs", { embedModel: "bge-small", useLocalEmbed: true });` | Incremental Markdown + 11-language code graph indexer |
 | Chat & Vercel AI | `const chat = new LatticeChatMemory(db, { sessionId: "s1" });`<br>`const tools = createVercelAiTools(db);` | Drop-in tools for Vercel AI SDK `generateText` / `streamText` |
 | CoW fork & merge | `const fork = await db.fork(); const diff = await fork.diff(db); await db.mergeFork(fork); await fork.close();` | Instant Copy-on-Write sandbox |
@@ -138,9 +137,9 @@ RETURN c.text, rerank($question, c.text, 'ms-marco-minilm') AS score
 ORDER BY score DESC LIMIT 5
 
 // 3. BM25 full-text search (requires declared FTS index on (Chunk, text))
-// Supports: terms, "exact phrases", OR, -exclusions, prefix*, fuzzy~
+// Supports: Porter stemming, snake_case/camelCase sub-tokens, "exact phrases", OR, -exclusions, prefix*, *infix*, fuzzy~
 MATCH (c:Chunk)
-WHERE c.text @@ '"write-ahead log" OR recovery* -deprecated'
+WHERE c.text @@ '"write-ahead log" OR recovery* OR *chaseord* -deprecated'
 RETURN id(c) AS id, c.text LIMIT 10
 
 // 4. Temporal point-in-time query over [valid_from, valid_to) intervals
@@ -182,7 +181,7 @@ ORDER BY c.qname LIMIT 20
 
 ## Key Built-in Functions
 - Entities & paths: `id(n)`, `labels(n)`, `type(r)`, `properties(x)`, `keys(x)`, `startNode(r)`, `endNode(r)`, `nodes(p)`, `relationships(p)`, `length(p)`
-- Zero-copy Spans & BLOBS: `blob(str_or_bytes)`, `subspan(span, offset, length)`, `byte_size(span)`, `text(span)`, `bytes(span)` (note: string operators like `CONTAINS` require explicit `text(span)`)
+- Zero-copy Spans & BLOBS: `blob(str_or_bytes)`, `subspan(span, offset, length)`, `byte_size(span)`, `text(span)`, `bytes(span)` (hydrate lazily; FTS `@@` indexes `Span` properties natively)
 - Embedding & fusion: `embed(text[, model])`, `hashEmbed(text[, dims])`, `rerank(query, doc[, model])`, `rrf(rank1, rank2, ...)`
 - Strings & lists: `toLower(s)`, `toUpper(s)`, `trim(s)`, `substring(s, start[, len])`, `split(s, delim)`, `replace(s, find, repl)`, `size(x)`, `head(list)`, `last(list)`, `tail(list)`, `range(a, b[, step])`
 - Math & types: `coalesce(a, b, ...)`, `toInteger(x)`, `toFloat(x)`, `toString(x)`, `toBoolean(x)`, `abs(x)`, `ceil(x)`, `floor(x)`, `round(x)`, `sqrt(x)`, `sign(x)`

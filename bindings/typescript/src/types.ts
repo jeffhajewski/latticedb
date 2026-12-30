@@ -257,6 +257,24 @@ export interface VectorSearchOptions {
 }
 
 /**
+ * Options for declaring a full-text search index.
+ */
+export interface FtsIndexOptions {
+  /** Apply Porter stemming (default: true) */
+  stemming?: boolean;
+  /** Split compound identifiers on snake_case / camelCase / digit boundaries (default: true) */
+  splitIdentifiers?: boolean;
+  /** Index positionless 3-byte trigrams for infix substring search (default: false; true when preset='code') */
+  trigrams?: boolean;
+  /** Filter language stop words (default: true) */
+  removeStopWords?: boolean;
+  /** Fold Latin/Greek accents, e.g. café -> cafe (default: true) */
+  removeAccents?: boolean;
+  /** Preset configuration (`'code'` enables `trigrams: true`) */
+  preset?: 'default' | 'code';
+}
+
+/**
  * Options for full-text search.
  */
 export interface FtsSearchOptions {

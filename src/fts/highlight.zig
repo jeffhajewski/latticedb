@@ -12,6 +12,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const tokenizer_mod = @import("tokenizer.zig");
+const stemmer_mod = @import("stemmer.zig");
 const query_mod = @import("query.zig");
 const fuzzy_mod = @import("fuzzy.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
@@ -115,14 +116,32 @@ pub fn findMatches(
 
     var tokenizer = Tokenizer.init(allocator, text, doc_config);
 
-    var term_buf: [tokenizer_mod.MAX_TERM_LEN]u8 = undefined;
+    var sub_bufs: [tokenizer_mod.MAX_SUBTOKENS_PER_TOKEN][tokenizer_mod.MAX_TERM_LEN]u8 = undefined;
+    var sub_slices: [tokenizer_mod.MAX_SUBTOKENS_PER_TOKEN][]const u8 = undefined;
+    var fold_cfg = tokenizer_config;
+    fold_cfg.use_stemming = false;
 
     while (tokenizer.next()) |token| {
-        // Normalize the token as indexing does to match against query terms
-        const normalized = tokenizer_mod.normalizeTerm(tokenizer_config, token.text, &term_buf) orelse continue;
-
-        // Check if this token matches any query term
-        if (term_set.contains(normalized)) {
+        const emitted = tokenizer_mod.collectIndexedTokenTerms(tokenizer_config, token.text, &sub_bufs, &sub_slices);
+        var matched = false;
+        for (sub_slices[0..emitted.count]) |term| {
+            if (term_set.contains(term)) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched and tokenizer_config.trigrams and !tokenizer_config.ascii_only and token.text.len <= tokenizer_mod.MAX_TERM_LEN) {
+            var fold_buf: [tokenizer_mod.MAX_TERM_LEN]u8 = undefined;
+            if (tokenizer_mod.normalizeTerm(fold_cfg, token.text, &fold_buf)) |folded| {
+                for (query_terms) |qt| {
+                    if (qt.len >= 3 and std.mem.indexOf(u8, folded, qt) != null) {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (matched) {
             const end: u32 = token.byte_offset + @as(u32, @intCast(token.text.len));
             matches.append(allocator, .{
                 .start = token.byte_offset,
@@ -402,18 +421,40 @@ pub fn findQueryMatches(
     query: query_mod.Query,
     tokenizer_config: TokenizerConfig,
 ) HighlightError![]Match {
-    const Word = struct { term: []const u8, position: u32, start: u32, end: u32 };
+    const Word = struct {
+        primary_term: []const u8,
+        folded: []const u8,
+        all_terms: []const []const u8,
+        position: u32,
+        start: u32,
+        end: u32,
+    };
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     var words: std.ArrayListUnmanaged(Word) = .empty;
     var tokenizer = Tokenizer.init(arena, text, tokenizer_config);
+    var sub_bufs: [tokenizer_mod.MAX_SUBTOKENS_PER_TOKEN][tokenizer_mod.MAX_TERM_LEN]u8 = undefined;
+    var sub_slices: [tokenizer_mod.MAX_SUBTOKENS_PER_TOKEN][]const u8 = undefined;
+    var fold_cfg = tokenizer_config;
+    fold_cfg.use_stemming = false;
     while (tokenizer.next()) |token| {
-        var buf: [tokenizer_mod.MAX_TERM_LEN]u8 = undefined;
-        const term = tokenizer_mod.normalizeTerm(tokenizer_config, token.text, &buf) orelse continue;
+        const emitted = tokenizer_mod.collectIndexedTokenTerms(tokenizer_config, token.text, &sub_bufs, &sub_slices);
+        if (emitted.count == 0) continue;
+        const duped = arena.alloc([]const u8, emitted.count) catch return HighlightError.OutOfMemory;
+        for (sub_slices[0..emitted.count], duped) |src, *dst| {
+            dst.* = arena.dupe(u8, src) catch return HighlightError.OutOfMemory;
+        }
+        var fold_buf: [tokenizer_mod.MAX_TERM_LEN]u8 = undefined;
+        const folded = if (tokenizer_mod.normalizeTerm(fold_cfg, token.text, &fold_buf)) |f|
+            arena.dupe(u8, f) catch return HighlightError.OutOfMemory
+        else
+            duped[0];
         words.append(arena, .{
-            .term = arena.dupe(u8, term) catch return HighlightError.OutOfMemory,
+            .primary_term = duped[0],
+            .folded = folded,
+            .all_terms = duped,
             .position = token.position,
             .start = token.byte_offset,
             .end = token.byte_offset + @as(u32, @intCast(token.text.len)),
@@ -426,20 +467,60 @@ pub fn findQueryMatches(
         for (branch.required) |unit| {
             switch (unit) {
                 .term => |t| for (words.items, marked) |w, *m| {
-                    if (std.mem.eql(u8, w.term, t)) m.* = true;
+                    for (w.all_terms) |wt| {
+                        if (std.mem.eql(u8, wt, t)) {
+                            m.* = true;
+                            break;
+                        }
+                    }
                 },
-                .prefix => |p| for (words.items, marked) |w, *m| {
-                    if (std.mem.startsWith(u8, w.term, p)) m.* = true;
+                .term_substr => |ts| for (words.items, marked) |w, *m| {
+                    for (w.all_terms) |wt| {
+                        if (std.mem.eql(u8, wt, ts.term)) {
+                            m.* = true;
+                            break;
+                        }
+                    }
+                    if (!m.* and (std.mem.indexOf(u8, w.folded, ts.folded) != null or
+                        (ts.term.len >= 3 and std.mem.indexOf(u8, w.folded, ts.term) != null)))
+                    {
+                        m.* = true;
+                    }
+                },
+                .infix => |sub| for (words.items, marked) |w, *m| {
+                    if (std.mem.indexOf(u8, w.folded, sub) != null) m.* = true;
+                },
+                .prefix => |p| {
+                    var stem_buf: [tokenizer_mod.MAX_TERM_LEN]u8 = undefined;
+                    const stemmed_p: ?[]const u8 = if (tokenizer_config.use_stemming and !tokenizer_config.ascii_only and p.len <= tokenizer_mod.MAX_TERM_LEN) blk: {
+                        const s = stemmer_mod.stemWithLanguage(p, &stem_buf, tokenizer_config.language);
+                        break :blk if (!std.mem.eql(u8, s, p)) s else null;
+                    } else null;
+                    for (words.items, marked) |w, *m| {
+                        for (w.all_terms) |wt| {
+                            if (std.mem.startsWith(u8, wt, p) or
+                                (stemmed_p != null and std.mem.eql(u8, wt, stemmed_p.?)))
+                            {
+                                m.* = true;
+                                break;
+                            }
+                        }
+                    }
                 },
                 .fuzzy => |f| for (words.items, marked) |w, *m| {
-                    if (fuzzy_mod.levenshteinDistanceBounded(f.term, w.term, f.distance) != null) m.* = true;
+                    for (w.all_terms) |wt| {
+                        if (fuzzy_mod.levenshteinDistanceBounded(f.term, wt, f.distance) != null) {
+                            m.* = true;
+                            break;
+                        }
+                    }
                 },
                 .phrase => |terms| for (words.items, 0..) |w, start| {
-                    if (!std.mem.eql(u8, w.term, terms[0])) continue;
+                    if (!std.mem.eql(u8, w.primary_term, terms[0])) continue;
                     if (start + terms.len > words.items.len) break;
                     const whole = for (terms[1..], 1..) |t, k| {
                         const next = words.items[start + k];
-                        if (next.position != w.position + k or !std.mem.eql(u8, next.term, t)) break false;
+                        if (next.position != w.position + k or !std.mem.eql(u8, next.primary_term, t)) break false;
                     } else true;
                     if (whole) @memset(marked[start..][0..terms.len], true);
                 },

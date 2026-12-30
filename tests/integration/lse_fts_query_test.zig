@@ -645,3 +645,162 @@ test "fts query: @@ under OPTIONAL MATCH, UNION, subqueries, comprehensions and 
         for (walk.rows) |row| try std.testing.expectEqual(@as(i64, 1), row.values[0].int_val);
     }
 }
+
+test "fts query: identifier sub-tokens, Porter stemming, *infix* wildcards, and trigrams agree across all paths and reclaim space" {
+    const allocator = std.testing.allocator;
+    const path = "/tmp/lse_fts_identifiers_trigrams.ltdb";
+    removeFiles(path);
+    defer removeFiles(path);
+
+    // Part 1: Default FTS index (Porter stemming + identifier sub-tokenization on, trigrams off)
+    {
+        const db = try openDb(allocator, path);
+        defer db.close();
+        try db.createNodeFtsIndex("Sym", "name");
+
+        const sym_texts = [_][]const u8{
+            "call api_purchaseorder_2 today",
+            "call api_purchaseorder_1 yesterday",
+            "parseXMLPurchaseOrders2 handler",
+            "running database migrations",
+            "cord murder mystery",
+        };
+        var ids: [sym_texts.len]u64 = undefined;
+        for (sym_texts, &ids) |t, *id| {
+            id.* = try db.createNode(null, &.{"Sym"});
+            try db.setNodeProperty(null, id.*, "name", .{ .string_val = t });
+            try db.setNodeProperty(null, id.*, "n", .{ .int_val = 1 });
+        }
+
+        const sym_queries = [_][]const u8{
+            "purchaseorder",
+            "purchaseorders",
+            "api_purchaseorder_2",
+            "purchasing orders",
+            "xml",
+            "\"call purchaseorder today\"",
+            "\"call api_purchaseorder_2 today\"",
+            "database*",
+            "*purchaseorder*",
+            "*chaseord*",
+        };
+
+        for (sym_queries) |q| {
+            var want: u32 = 0;
+            for (sym_texts, 0..) |t, i| {
+                if (try lattice.fts.query.textMatches(allocator, q, t, .{})) want |= @as(u32, 1) << @intCast(i);
+            }
+            try std.testing.expect(want != 0);
+
+            const found = try db.ftsSearchIndex(.node, "Sym", "name", q, 50);
+            defer db.freeFtsSearchResults(found);
+            var searched: u32 = 0;
+            for (found) |r| {
+                for (ids, 0..) |id, i| {
+                    if (id == r.doc_id) searched |= @as(u32, 1) << @intCast(i);
+                }
+            }
+
+            var lit_buf: [128]u8 = undefined;
+            var lit: std.Io.Writer = .fixed(&lit_buf);
+            for (q) |c| {
+                if (c == '"' or c == '\\') try lit.writeByte('\\');
+                try lit.writeByte(c);
+            }
+            var qbuf1: [256]u8 = undefined;
+            const seek = try std.fmt.bufPrint(&qbuf1, "MATCH (s:Sym) WHERE s.name @@ \"{s}\" RETURN id(s)", .{lit.buffered()});
+            const by_seek = try cypherMatches(db, null, seek, &ids);
+
+            var qbuf2: [256]u8 = undefined;
+            const per_row = try std.fmt.bufPrint(&qbuf2, "MATCH (s:Sym) WHERE s.name @@ \"{s}\" OR s.n < 0 RETURN id(s)", .{lit.buffered()});
+            const by_row = try cypherMatches(db, null, per_row, &ids);
+
+            try std.testing.expectEqual(want, searched);
+            try std.testing.expectEqual(want, by_seek);
+            try std.testing.expectEqual(want, by_row);
+        }
+
+        // Exact compound identifier distinguishes `_2` (bit 0) from `_1` (bit 1)
+        const exact_v2 = try db.ftsSearchIndex(.node, "Sym", "name", "api_purchaseorder_2", 10);
+        defer db.freeFtsSearchResults(exact_v2);
+        try std.testing.expectEqual(@as(usize, 1), exact_v2.len);
+        try std.testing.expectEqual(ids[0], exact_v2[0].doc_id);
+
+        // Highlight marks compound identifier matched by sub-token
+        var hl = try db.query("MATCH (s:Sym) WHERE s.name @@ 'purchaseorder' RETURN fts_highlight(s.name, 'purchaseorder', '[', ']') ORDER BY id(s) LIMIT 1");
+        defer hl.deinit();
+        try std.testing.expectEqual(@as(usize, 1), hl.rows.len);
+        try std.testing.expect(std.mem.indexOf(u8, hl.rows[0].values[0].string_val, "[api_purchaseorder_2]") != null);
+    }
+
+    // Part 2: Trigram FTS index (`trigrams = true`) declared on an empty label, reopened, populated, queried, and emptied
+    const trigram_path = "/tmp/lse_fts_trigrams_persist.ltdb";
+    removeFiles(trigram_path);
+    defer removeFiles(trigram_path);
+    {
+        const db = try openDb(allocator, trigram_path);
+        try db.createNodeFtsIndexWithOptions("Code", "symbol", .{ .trigrams = true });
+        db.close();
+    }
+    {
+        const db = try Database.open(allocator, trigram_path, .{
+            .create = false,
+            .config = .{ .enable_wal = true, .enable_fts = true, .enable_vector = false },
+        });
+        defer db.close();
+
+        const code_docs = [_][]const u8{
+            "order service",
+            "api_purchase_order_2",
+            "api_purchaseorder_2",
+            "api_querybuilder_2",
+            "purchasing workflow",
+            "cord murder mystery",
+        };
+        var ids: [code_docs.len]u64 = undefined;
+        for (code_docs, &ids) |t, *id| {
+            id.* = try db.createNode(null, &.{"Code"});
+            try db.setNodeProperty(null, id.*, "symbol", .{ .string_val = t });
+        }
+
+        // Plain `order` matches `order service`, `api_purchase_order_2`, AND unseparated `api_purchaseorder_2`,
+        // ranks exact/sub-token hits above pure substring hit, and rejects `cord murder` trigram collision!
+        const order_hits = try db.ftsSearchIndex(.node, "Code", "symbol", "order", 20);
+        defer db.freeFtsSearchResults(order_hits);
+        try std.testing.expectEqual(@as(usize, 3), order_hits.len);
+        try std.testing.expect(order_hits[0].doc_id == ids[0] or order_hits[0].doc_id == ids[1]);
+        try std.testing.expect(order_hits[1].doc_id == ids[0] or order_hits[1].doc_id == ids[1]);
+        try std.testing.expectEqual(ids[2], order_hits[2].doc_id);
+        try std.testing.expect(order_hits[1].score > order_hits[2].score);
+
+        // Plain `query` (stems to `queri`) still matches `api_querybuilder_2` via folded trigram fallback!
+        const q_hits = try db.ftsSearchIndex(.node, "Code", "symbol", "query", 20);
+        defer db.freeFtsSearchResults(q_hits);
+        try std.testing.expectEqual(@as(usize, 1), q_hits.len);
+        try std.testing.expectEqual(ids[3], q_hits[0].doc_id);
+
+        // Explicit `*purchasing*` matches unstemmed surface witness `"purchasing"` despite stemming to `"purchas"`!
+        const ing_hits = try db.ftsSearchIndex(.node, "Code", "symbol", "*purchasing*", 20);
+        defer db.freeFtsSearchResults(ing_hits);
+        try std.testing.expectEqual(@as(usize, 1), ing_hits.len);
+        try std.testing.expectEqual(ids[4], ing_hits[0].doc_id);
+
+        // Uncommitted transaction overlay agrees with committed trigram search!
+        var txn = try db.beginTransaction(.read_write);
+        const pending_id = try db.createNode(&txn, &.{"Code"});
+        try db.setNodeProperty(&txn, pending_id, "symbol", .{ .string_val = "v3_purchaseorder_hook" });
+        const in_txn = try db.ftsSearchIndexInTxn(&txn, .node, "Code", "symbol", "order", 20);
+        defer db.freeFtsSearchResults(in_txn);
+        try std.testing.expectEqual(@as(usize, 4), in_txn.len);
+        try db.abortTransaction(&txn);
+
+        // Deleting all documents removes every word AND `\x01` trigram entry from `fts_dict_tree`!
+        for (ids) |id| try db.deleteNode(null, id);
+        try db.sync();
+        var iter = try db.fts_dict_tree.range(null, null);
+        defer iter.deinit();
+        var remaining: usize = 0;
+        while (try iter.next()) |_| remaining += 1;
+        try std.testing.expectEqual(@as(usize, 0), remaining);
+    }
+}

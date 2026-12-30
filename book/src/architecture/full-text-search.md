@@ -59,8 +59,17 @@ matching and highlighting all call with the same configuration:
    `Straße` → `strasse`, `æ` → `ae`, Greek tonos and dialytika removed, and
    combining marks of decomposed text dropped. Folding never makes a word longer
    in bytes.
-3. **Stem** when `use_stemming` is set (off by default), with the English Porter
-   stemmer.
+3. **Stem** when `use_stemming` is set (on by default in 0.25.0+), with the
+   English Porter stemmer.
+4. **Emit compound identifier sub-tokens** when `split_identifiers` is set (on by
+   default in 0.25.0+): `api_purchaseorder_2` and `parseXMLPurchaseOrders2`
+   emit both the full normalized compound token and their `snake_case`,
+   `camelCase`, acronym, and multi-letter/digit sub-tokens at the same token
+   position.
+5. **Emit 3-byte trigrams** when `trigrams` is set (opt-in via `trigrams=True` /
+   `preset="code"`): positionless `\x01`-prefixed 3-gram postings are written
+   into the same `fts_dict` B+Tree alongside `\x02` unstemmed surface witnesses
+   in `fts_reverse` for exact infix substring verification.
 
 Words shorter than `min_token_length` (2) or longer than `max_token_length` (64)
 bytes are dropped before normalisation, and stop words are compared against the

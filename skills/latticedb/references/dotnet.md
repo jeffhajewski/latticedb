@@ -67,17 +67,4 @@ ContextResult ctx = db.RetrieveContext(new ContextOptions("how were signing keys
 byte[] manifest = db.SnapshotManifest();
 byte[] delta = db.SnapshotDiff(manifest);
 SnapshotDeltaInfo info = Database.SnapshotInspectDelta(delta);
-
-// Zero-copy 16-byte Spans over BLAKE3-deduplicated 32 KiB LZ4 BLOBS:
-Span fileSpan = default;
-db.Write(tx =>
-{
-    fileSpan = tx.PutTextBlob("pub fn check() -> bool { return true; }");
-    tx.CreateNode(["Symbol"], new Dictionary<string, Value>
-    {
-        ["body"] = Value.FromSpan(fileSpan.Slice(0, 22)),
-    });
-});
-string headerSlice = db.ReadSpanText(fileSpan.Slice(0, 22));
-BlobsGcStats gc = db.BlobsGc();
 ```

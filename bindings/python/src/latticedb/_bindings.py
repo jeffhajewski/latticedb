@@ -494,6 +494,18 @@ class LatticeEdgeSpec(Structure):
     ]
 
 
+class LatticeFtsIndexOptions(Structure):
+    """Corresponds to lattice_fts_index_options in lattice.h."""
+
+    _fields_ = [
+        ("use_stemming", c_bool),
+        ("split_identifiers", c_bool),
+        ("trigrams", c_bool),
+        ("remove_stop_words", c_bool),
+        ("remove_accents", c_bool),
+    ]
+
+
 class OpenOptions(Structure):
     _fields_ = [
         ("create", c_bool),
@@ -1746,6 +1758,15 @@ class LatticeLib:
         ]
         self._lib.lattice_node_fts_index_create.restype = c_int
 
+        if hasattr(self._lib, "lattice_node_fts_index_create_with_options"):
+            self._lib.lattice_node_fts_index_create_with_options.argtypes = [
+                LatticeDatabase,
+                c_char_p,
+                c_char_p,
+                POINTER(LatticeFtsIndexOptions),
+            ]
+            self._lib.lattice_node_fts_index_create_with_options.restype = c_int
+
         # lattice_node_fts_index_drop
         self._lib.lattice_node_fts_index_drop.argtypes = [
             LatticeDatabase,
@@ -1770,6 +1791,15 @@ class LatticeLib:
             c_char_p,
         ]
         self._lib.lattice_edge_fts_index_create.restype = c_int
+
+        if hasattr(self._lib, "lattice_edge_fts_index_create_with_options"):
+            self._lib.lattice_edge_fts_index_create_with_options.argtypes = [
+                LatticeDatabase,
+                c_char_p,
+                c_char_p,
+                POINTER(LatticeFtsIndexOptions),
+            ]
+            self._lib.lattice_edge_fts_index_create_with_options.restype = c_int
 
         # lattice_edge_fts_index_drop
         self._lib.lattice_edge_fts_index_drop.argtypes = [

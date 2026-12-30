@@ -94,6 +94,12 @@ pub const BLOBS_READER_VERSION: u16 = 6;
 /// matches on inline terms unless prevented from opening the file.
 pub const INLINE_FTS_READER_VERSION: u16 = 6;
 
+/// The `min_reader_version` of a file whose full-text index stores compound
+/// identifier sub-tokens (`snake_case` / `camelCase`) or `\x01`-prefixed 3-gram
+/// postings for infix substring search. Earlier releases do not split
+/// identifier queries or filter `\x01` trigram keys from dictionary walks.
+pub const FTS_SUBTOKENS_READER_VERSION: u16 = 6;
+
 comptime {
     std.debug.assert(MIN_READER_VERSION < REASONS_READER_VERSION);
     std.debug.assert(INLINE_FTS_READER_VERSION <= FORMAT_VERSION);

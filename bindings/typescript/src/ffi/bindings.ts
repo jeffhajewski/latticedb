@@ -64,6 +64,17 @@ const LatticeContextResult = defineNamedType(
   () => koffi.opaque('lattice_context_result')
 );
 
+const LatticeFtsIndexOptions = defineNamedType(
+  'lattice_fts_index_options',
+  () => koffi.struct('lattice_fts_index_options', {
+    use_stemming: 'bool',
+    split_identifiers: 'bool',
+    trigrams: 'bool',
+    remove_stop_words: 'bool',
+    remove_accents: 'bool',
+  })
+);
+
 const LatticeContextOptions = defineNamedType(
   'lattice_context_options',
   () => koffi.struct('lattice_context_options', {
@@ -1077,6 +1088,18 @@ export interface LatticeBindings {
     label: string,
     property: string
   ) => number;
+  lattice_node_fts_index_create_with_options?: (
+    db: unknown,
+    label: string,
+    property: string,
+    options: {
+      use_stemming: boolean;
+      split_identifiers: boolean;
+      trigrams: boolean;
+      remove_stop_words: boolean;
+      remove_accents: boolean;
+    }
+  ) => number;
   lattice_node_fts_index_drop: (
     db: unknown,
     label: string,
@@ -1092,6 +1115,18 @@ export interface LatticeBindings {
     db: unknown,
     edge_type: string,
     property: string
+  ) => number;
+  lattice_edge_fts_index_create_with_options?: (
+    db: unknown,
+    edge_type: string,
+    property: string,
+    options: {
+      use_stemming: boolean;
+      split_identifiers: boolean;
+      trigrams: boolean;
+      remove_stop_words: boolean;
+      remove_accents: boolean;
+    }
   ) => number;
   lattice_edge_fts_index_drop: (
     db: unknown,
@@ -2195,6 +2230,12 @@ function createBindings(): LatticeBindings {
       'str',
       'str',
     ]),
+    lattice_node_fts_index_create_with_options: tryOptionalFunc(
+      lib,
+      'lattice_node_fts_index_create_with_options',
+      'int',
+      [DatabasePtr, 'str', 'str', koffi.pointer(LatticeFtsIndexOptions)]
+    ),
     lattice_node_fts_index_drop: lib.func('lattice_node_fts_index_drop', 'int', [
       DatabasePtr,
       'str',
@@ -2211,6 +2252,12 @@ function createBindings(): LatticeBindings {
       'str',
       'str',
     ]),
+    lattice_edge_fts_index_create_with_options: tryOptionalFunc(
+      lib,
+      'lattice_edge_fts_index_create_with_options',
+      'int',
+      [DatabasePtr, 'str', 'str', koffi.pointer(LatticeFtsIndexOptions)]
+    ),
     lattice_edge_fts_index_drop: lib.func('lattice_edge_fts_index_drop', 'int', [
       DatabasePtr,
       'str',

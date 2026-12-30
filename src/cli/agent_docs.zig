@@ -184,7 +184,7 @@ pub const SKILL_HEADER =
 pub const OVERVIEW_MD =
     \\# LatticeDB — Agent Quick Reference & Guardrails
     \\
-    \\LatticeDB is an **embedded, single-file (`.ltdb` or `:memory:`) ACID database** combining a labeled property graph, two-tier `VSQ8` + exact `f32` HNSW vector search, BM25 + fuzzy full-text search, Personalized PageRank & CSR GraphRAG analytics (`algo.leiden`, `algo.pageRank`), Copy-on-Write branching (`fork`/`diff`/`merge`), optional `XChaCha20-Poly1305` encrypted-at-rest vaults, and durable event streams in one engine (no daemon, no Docker, single-writer + concurrent multi-thread and cross-process WAL snapshot readers).
+    \\LatticeDB is an **embedded, single-file (`.ltdb` or `:memory:`) ACID database** combining a labeled property graph, zero-copy 16-byte `Span` slices over BLAKE3 content-addressed LZ4 `BLOBS`, two-tier `VSQ8` + exact `f32` HNSW vector search, BM25 + fuzzy/trigram full-text search (with Porter stemming, `snake_case`/`camelCase` sub-tokens, `*infix*` wildcards, and inline `<= 128 B` dictionary postings), Personalized PageRank & CSR GraphRAG analytics (`algo.leiden`, `algo.pageRank`), Copy-on-Write branching (`fork`/`diff`/`merge`), optional `XChaCha20-Poly1305` encrypted-at-rest vaults, and durable event streams in one engine (no daemon, no Docker, single-writer + concurrent multi-thread and cross-process WAL snapshot readers).
     \\
     \\## Critical Guardrails: LatticeDB vs Neo4j / SQL (DO vs DON'T)
     \\
@@ -195,7 +195,7 @@ pub const OVERVIEW_MD =
     \\| `CREATE INDEX FOR (n:Person) ON (n.name)` (Cypher DDL) | Create indexes via SDK API: `create_node_property_index`, `create_node_fts_index`, `create_node_vector_index` |
     \\| `CALL db.index.vector.queryNodes(...)` or `cosineSimilarity()` | Use `<=>` vector distance operator (smaller = closer): `WHERE n.embedding <=> $vec < 0.35 ORDER BY n.embedding <=> $vec LIMIT 10` |
     \\| External OpenAI/PyTorch setup just for local embeddings | Use built-in zero-dep GGUF engine: `LocalEmbedder("bge-small")` or inline Cypher `WHERE n.embedding <=> embed($q) < 0.35` |
-    \\| `CALL db.index.fulltext.queryNodes(...)` | Declare FTS index on `(Label, prop)` first, then `WHERE n.text @@ "phrase OR prefix* -excluded"` |
+    \\| `CALL db.index.fulltext.queryNodes(...)` | Declare FTS index on `(Label, prop)` first (`preset="code"` / `trigrams=True` for unseparated code substrings), then `WHERE n.text @@ "phrase OR prefix* OR *infix* -excluded"` |
     \\| `CALL gds.pageRank.stream(...)` / `gds.louvain.*` / `apoc.*` | Use built-in zero-setup CSR procedures: `CALL algo.pageRank()`, `CALL algo.leiden()`, `CALL algo.louvain()`, `CALL algo.wcc()`, `CALL algo.degree()`, `CALL algo.ppr()`, `CALL algo.shortestPath()` |
     \\| `elementId(n)` | Use `id(n)` (returns 64-bit integer node/edge ID) |
     \\| `'a' \|\| 'b'` or `len(s)` / `char_length(s)` | Use `'a' + 'b'` for string/list concatenation and `size(x)` for string/list length (`length(p)` is path hop count) |
@@ -261,14 +261,24 @@ pub const CYPHER_MD =
     \\ORDER BY score DESC LIMIT 5
     \\
     \\// 3. BM25 full-text search (requires declared FTS index on (Chunk, text))
-    \\// Supports: terms, "exact phrases", OR, -exclusions, prefix*, fuzzy~
+    \\// Supports: Porter stemming, snake_case/camelCase sub-tokens, "exact phrases", OR, -exclusions, prefix*, *infix*, fuzzy~
     \\MATCH (c:Chunk)
-    \\WHERE c.text @@ '"write-ahead log" OR recovery* -deprecated'
+    \\WHERE c.text @@ '"write-ahead log" OR recovery* OR *chaseord* -deprecated'
     \\RETURN id(c) AS id, c.text LIMIT 10
     \\
     \\// 4. Temporal point-in-time query over [valid_from, valid_to) intervals
     \\MATCH (p:Person {name: 'Alice'})-[:WORKS_AT]->(c:Company) AS OF $timestamp_ms
     \\RETURN c.name
+    \\
+    \\// 5. Zero-copy 16-byte Spans over BLAKE3-deduplicated LZ4 BLOBS (hydrated only on text()/bytes())
+    \\CREATE (f:File {path: $path, content: blob($source)})
+    \\WITH f
+    \\CREATE (f)-[:DEFINES]->(:Symbol {qname: $qname, body: subspan(f.content, $offset, $length)});
+    \\
+    \\MATCH (c:Symbol)-[:CALLS]->(s:Symbol {qname: $qname})
+    \\WHERE c.body @@ 'checkpoint'
+    \\RETURN c.qname, byte_size(c.body) AS bytes, text(c.body) AS code
+    \\ORDER BY c.qname LIMIT 20
     \\```
     \\
     \\## Built-in `CALL` Procedures
@@ -332,7 +342,7 @@ pub const PYTHON_MD =
     \\| Task | Exact Python Call | Notes |
     \\|---|---|---|
     \\| Open file / memory | `with Database("app.ltdb", create=True) as db:` or `Database(":memory:")` | Pass `read_only=True` for concurrent cross-process WAL snapshot readers; `encryption_key="..."` (or `LATTICE_ENCRYPTION_KEY`) for XChaCha20-Poly1305 encrypted vaults |
-    \\| Declare indexes | `db.create_node_property_index("Entity", "name")`<br>`db.create_node_fts_index("Chunk", "text")`<br>`db.create_node_vector_index("Chunk", "vec", dimensions=384)` | Idempotent schema setup belongs in app init, never Cypher DDL |
+    \\| Declare indexes | `db.create_node_property_index("Entity", "name")`<br>`db.create_node_fts_index("Chunk", "text")`<br>`db.create_node_fts_index("Symbol", "name", preset="code")`<br>`db.create_node_vector_index("Chunk", "vec", dimensions=384)` | Idempotent schema setup (`preset="code"` / `trigrams=True` adds 3-byte substring trigrams on top of default Porter stemming + `snake_case`/`camelCase` sub-tokens) |
     \\| Write transaction | `with db.write() as txn: ... txn.commit()` | Rolls back automatically on exception or exit if `commit()` is not reached |
     \\| Bulk insert | `ids = txn.batch_insert_nodes([{"labels": ["Chunk"], "properties": {"text": "..."}}])`<br>`eids = txn.batch_insert_edges([{"source": src, "target": dst, "type": "PART_OF"}])` | Single FFI round-trip (~2.09M nodes/s); prefer over loops of `create_node` |
     \\| Keyed upsert & vector probe | `u = txn.upsert_node_by_key("Entity", "slug", "pg", {"title": "Postgres"})`<br>`has = txn.has_vector(u.node_id)` | O(1) create-or-update (requires declared `(Label, key)` property index) & zero-copy vector check |
@@ -410,7 +420,7 @@ pub const TYPESCRIPT_MD =
     \\| Task | Exact TypeScript Call | Notes |
     \\|---|---|---|
     \\| Open & close | `const db = new Database("app.ltdb", { create: true }); await db.open(); ... await db.close();` | Pass `readOnly: true` for cross-process WAL snapshot readers; `encryptionKey: "..."` for AEAD encrypted vaults |
-    \\| Declare indexes | `await db.createNodePropertyIndex("Entity", "name");`<br>`await db.createNodeFtsIndex("Note", "body");`<br>`await db.createNodeVectorIndex("Note", "embedding", 384);` | Declare via SDK, never Cypher `CREATE INDEX` |
+    \\| Declare indexes | `await db.createNodePropertyIndex("Entity", "name");`<br>`await db.createNodeFtsIndex("Note", "body");`<br>`await db.createNodeFtsIndex("Symbol", "name", { preset: "code" });`<br>`await db.createNodeVectorIndex("Note", "embedding", 384);` | Declare via SDK (`{ preset: "code" }` / `{ trigrams: true }` enables unseparated substring trigrams), never Cypher `CREATE INDEX` |
     \\| Write & batch | `await db.write(async (txn) => { const ids = await txn.batchInsertNodes([{ labels: ["Note"], properties: { body: "..." } }]); await txn.batchInsertEdges([{ sourceId: ids[0]!, targetId: ids[1]!, type: "RELATES_TO" }]); });` | Single FFI round-trip (`ids` are `bigint[]`) |
     \\| Keyed upsert & vector probe | `const u = await txn.upsertNodeByKey("Entity", "slug", "pg", { title: "Postgres" });`<br>`const has = await txn.hasVector(u.nodeId);` | O(1) create-or-update (requires declared `(Label, key)` property index) & zero-copy vector check |
     \\| Temporal & provenance | `await txn.assertTemporalEdge({ sourceId, targetId, edgeType: "WORKS_AT", validFromMs });`<br>`await txn.forgetClosure([msgId], { mode: "tombstone" });` | SQL:2011 `[valid_from, valid_to)` supersession & transitive provenance DAG cascade purge |

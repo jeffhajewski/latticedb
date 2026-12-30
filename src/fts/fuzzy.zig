@@ -245,6 +245,7 @@ pub fn expandFuzzyTerms(
     defer iter.deinit();
 
     while (try iter.next()) |item| {
+        if (item.term.len > 0 and item.term[0] < 0x20) continue;
         // Check if within edit distance
         if (levenshteinDistanceBounded(query_term, item.term, max_distance)) |distance| {
             // The iterator's term lives in a leaf page that is unpinned once

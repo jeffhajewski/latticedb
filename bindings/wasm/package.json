@@ -1,6 +1,6 @@
 {
   "name": "@hajewski/latticedb-wasm",
-  "version": "0.24.0",
+  "version": "0.25.0",
   "description": "Zero-dependency WebAssembly (wasm32-wasi + SIMD128) SDK for LatticeDB embedded property-graph, HNSW vector, and BM25 database",
   "type": "module",
   "main": "./dist/cjs/index.js",

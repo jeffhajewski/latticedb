@@ -1,6 +1,6 @@
 # LatticeDB Go SDK Reference (`github.com/jeffhajewski/latticedb/bindings/go`)
 
-- **Install:** `go get github.com/jeffhajewski/latticedb/bindings/go@v0.24.0` (uses `cgo` + `pkg-config` against installed `liblattice`, or `-tags repolocal` in a repo checkout).
+- **Install:** `go get github.com/jeffhajewski/latticedb/bindings/go@v0.25.0` (uses `cgo` + `pkg-config` against installed `liblattice`, or `-tags repolocal` in a repo checkout).
 - **Imports:**
   ```go
   import (
@@ -27,3 +27,4 @@
 | GraphRAG & hierarchy | `db.RefreshHierarchy(&latticedb.HierarchyOptions{Levels: 2}); db.SetCommunitySummary(cid, "...")`<br>`ctx, err := db.RetrieveContext(latticedb.ContextOptions{Query: "...", UseLocalEmbed: true, EmbedModel: "bge-small", MaxHops: 2, MaxTokens: 1500})` | Blends Global `:Community` themes + Local PPR; also `db.SnapshotManifest()`, `db.SnapshotDiff(m)` |
 | Index & Chat | `stats, err := db.IndexDirectory("./docs", latticedb.IndexOptions{EmbedModel: "bge-small", UseLocalEmbed: true})`<br>`chat, err := latticedb.NewChatMemory(db, latticedb.ChatMemoryOptions{SessionID: "s1"})` | `chat.AddUserMessage`, `chat.Messages(limit)`, `chat.MessagesAsOf(asOfMS, limit)`, `chat.Recall` |
 | CoW fork & CLI | `fork, err := db.Fork()` -> `stats, err := db.MergeFork(fork)` / `latticedb.RunCLI("--version")` | Instant Copy-on-Write sandbox |
+| Zero-copy Spans & BLOBS | `sp, err := tx.PutTextBlob(src)` -> `sub, _ := sp.Slice(off, ln)` -> `txt, _ := db.ReadSpanText(sub, 0, 0)` -> `db.BlobsGC()` | 16B `Span` over BLAKE3 content-addressed LZ4 `BLOBS` |

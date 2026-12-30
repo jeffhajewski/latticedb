@@ -203,18 +203,19 @@ pub const OVERVIEW_MD =
     \\| Looping `create_node` 10,000 times | Use single-call `batch_insert_nodes` / `batchInsertNodes` & `batch_insert_edges` / `batchInsertEdges` (~2.09M nodes/s) |
     \\| Hand-rolling BM25 + vector RRF + BFS in application code | Call `retrieve_context` / `retrieveContext` (one-call BM25 + HNSW + RRF + Forward-Push Personalized PageRank + pre-filtering + token budget) |
     \\| Duplicate entity nodes (`"Postgre-SQL"` vs `"PostgreSQL"`) | Call `resolve_entity` / `resolveEntity` (4-tier folded exact -> `aliases` -> Levenshtein fuzzy -> HNSW semantic) or `upsert_node_by_key` for deterministic keys |
+    \\| Inlining 10–100 KB source files, tool logs, or repeated prompts directly inside node strings | Store immutable, BLAKE3-deduplicated `BLOBS` via `txn.put_blob` / `blob($src)` + zero-copy `Span.slice` / `subspan(f.content, $off, $len)` and hydrate lazily via `text(n.body)` or `db.read_span_text(span)` |
     \\
     \\## Package Coordinates & Offline Reference Commands
     \\
     \\- **Python (`3.9+`):** `pip install latticedb` (`uvx latticedb docs python`)
     \\- **TypeScript / Node (`18+`):** `npm install @hajewski/latticedb` (`npx @hajewski/latticedb docs typescript`)
     \\- **Browser / Edge WASM:** `npm install @hajewski/latticedb-wasm` (2.1 MB `wasm32-wasi` + SIMD128 with Memory, IndexedDB & OPFS persistence)
-    \\- **Java / Kotlin (`JDK 17+`):** Maven/Gradle `org.latticedb:latticedb:0.24.0` (bundles Linux/macOS/Windows x64+arm64 JNI)
+    \\- **Java / Kotlin (`JDK 17+`):** Maven/Gradle `org.latticedb:latticedb:0.25.0` (bundles Linux/macOS/Windows x64+arm64 JNI)
     \\- **.NET (`net8.0+`, C# & F#):** `dotnet add package LatticeDB` (bundles Linux/macOS/Windows x64+arm64 native RID libraries)
-    \\- **Swift (`Swift 6`, macOS 13+ / iOS 16+):** `.package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.24.0")`
-    \\- **Go (`cgo`):** `go get github.com/jeffhajewski/latticedb/bindings/go@v0.24.0`
-    \\- **Rust (`edition 2021`, zero external deps):** `latticedb = "0.24.0"` (`bindings/rust`, links `liblattice` for CLI/Tauri/desktop apps)
-    \\- **CLI / MCP / Studio / Snapshots:** `lattice docs [cypher|python|typescript|java|go|swift|dotnet]`, `lattice mcp --memory --watch . --embed-model=bge-small --studio`, `lattice mcp --memory --watch . --print-config claude`, `lattice snapshot manifest|diff|apply|inspect`, `lattice query app.ltdb --read-only`
+    \\- **Swift (`Swift 6`, macOS 13+ / iOS 16+):** `.package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.25.0")`
+    \\- **Go (`cgo`):** `go get github.com/jeffhajewski/latticedb/bindings/go@v0.25.0`
+    \\- **Rust (`edition 2021`, zero external deps):** `latticedb = "0.25.0"` (`bindings/rust`, links `liblattice` for CLI/Tauri/desktop apps)
+    \\- **CLI / MCP / Studio / Snapshots / Blobs:** `lattice docs [cypher|python|typescript|java|go|swift|dotnet]`, `lattice mcp --memory --watch . --embed-model=bge-small --studio`, `lattice mcp --memory --watch . --print-config claude`, `lattice snapshot manifest|diff|apply|inspect`, `lattice blobs gc app.ltdb`, `lattice query app.ltdb --read-only`
     \\
 ;
 
@@ -294,6 +295,7 @@ pub const CYPHER_MD =
     \\
     \\## Key Built-in Functions
     \\- Entities & paths: `id(n)`, `labels(n)`, `type(r)`, `properties(x)`, `keys(x)`, `startNode(r)`, `endNode(r)`, `nodes(p)`, `relationships(p)`, `length(p)`
+    \\- Zero-copy Spans & BLOBS: `blob(str_or_bytes)`, `subspan(span, offset, length)`, `byte_size(span)`, `text(span)`, `bytes(span)` (hydrate lazily; FTS `@@` indexes `Span` properties natively)
     \\- Embedding & fusion: `embed(text[, model])`, `hashEmbed(text[, dims])`, `rerank(query, doc[, model])`, `rrf(rank1, rank2, ...)`
     \\- Strings & lists: `toLower(s)`, `toUpper(s)`, `trim(s)`, `substring(s, start[, len])`, `split(s, delim)`, `replace(s, find, repl)`, `size(x)`, `head(list)`, `last(list)`, `tail(list)`, `range(a, b[, step])`
     \\- Math & types: `coalesce(a, b, ...)`, `toInteger(x)`, `toFloat(x)`, `toString(x)`, `toBoolean(x)`, `abs(x)`, `ceil(x)`, `floor(x)`, `round(x)`, `sqrt(x)`, `sign(x)`
@@ -470,8 +472,8 @@ pub const JAVA_MD =
     \\# LatticeDB Java 17+ SDK Reference (`org.latticedb:latticedb`)
     \\
     \\- **Install (Maven Central, JDK 17+, zero native setup — bundles Linux/macOS/Windows x64+arm64 JNI):**
-    \\  - Maven: `<groupId>org.latticedb</groupId><artifactId>latticedb</artifactId><version>0.24.0</version>`
-    \\  - Gradle: `implementation("org.latticedb:latticedb:0.24.0")`
+    \\  - Maven: `<groupId>org.latticedb</groupId><artifactId>latticedb</artifactId><version>0.25.0</version>`
+    \\  - Gradle: `implementation("org.latticedb:latticedb:0.25.0")`
     \\- **Package:** `import io.latticedb.*;` *(Maven groupId is `org.latticedb`, Java package is `io.latticedb` — do not write `import org.latticedb.*`)*
     \\- **Gotchas:**
     \\  1. `Database`, `Transaction`, `AutoEmbedder`, and `Embedding.Client` implement `AutoCloseable` — always wrap in `try (...)`.
@@ -538,7 +540,7 @@ pub const JAVA_MD =
 pub const GO_MD =
     \\# LatticeDB Go SDK Reference (`github.com/jeffhajewski/latticedb/bindings/go`)
     \\
-    \\- **Install:** `go get github.com/jeffhajewski/latticedb/bindings/go@v0.24.0` (uses `cgo` + `pkg-config` against installed `liblattice`, or `-tags repolocal` in a repo checkout).
+    \\- **Install:** `go get github.com/jeffhajewski/latticedb/bindings/go@v0.25.0` (uses `cgo` + `pkg-config` against installed `liblattice`, or `-tags repolocal` in a repo checkout).
     \\- **Imports:**
     \\  ```go
     \\  import (
@@ -573,7 +575,7 @@ pub const SWIFT_MD =
     \\
     \\- **Install (SwiftPM, macOS 13+ & iOS 16+, downloads prebuilt universal `LatticeDBCore.xcframework`):**
     \\  ```swift
-    \\  .package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.24.0")
+    \\  .package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.25.0")
     \\  // Target dependency: .product(name: "LatticeDB", package: "latticedb-swift")
     \\  ```
     \\- **Gotchas:**

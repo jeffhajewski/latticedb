@@ -9,14 +9,14 @@ Java 17+ bindings for LatticeDB via a single self-contained Zig-compiled JNI bin
 <dependency>
   <groupId>org.latticedb</groupId>
   <artifactId>latticedb</artifactId>
-  <version>0.24.0</version>
+  <version>0.25.0</version>
 </dependency>
 ```
 
 ### Gradle (`build.gradle.kts`)
 ```kotlin
 dependencies {
-    implementation("org.latticedb:latticedb:0.24.0")
+    implementation("org.latticedb:latticedb:0.25.0")
 }
 ```
 

@@ -6,7 +6,7 @@ LatticeDB is a single-file local database for connected, semantic, and textual d
 
 LatticeDB is an embedded, single-file graph database that lets local applications query the same data by relationship, semantics, and text, then consume durable graph and application events from the same file. Workloads like Graph RAG, agent memory, and local knowledge tools are examples built on those primitives, not the definition of the engine.
 
-- **One portable file — optionally encrypted at rest with zero-knowledge delta sync.** Your entire graph, vector index, BM25 index, and event log live in one `.ltdb` file (or `:memory:`), with transparent pure-Zig LZ4 overflow compression (~4.8x smaller text-heavy encrypted vaults). Pass an encryption key for zero-dependency **256-bit `XChaCha20-Poly1305` AEAD on-disk encryption** across every 4 KB page and WAL block — plus `LSM1`/`LSD1` incremental page deltas (`lattice snapshot`) that sync 99%+ smaller patches without ever revealing your key.
+- **One portable file — zero-copy `16B Span` + `BLOBS`, encrypted at rest with zero-knowledge delta sync.** Your entire graph, content-addressed 32 KiB LZ4 `BLOBS` store (`blob()`, `subspan()`, `text()`), vector index, BM25 index (with `<= 128 B` inline dictionary postings), and event log live in one `.ltdb` file (or `:memory:`). Large source files, documents, and agent tool outputs stay out of node records (`82.2 B/node` at 5 million symbols, `468x` lower 8-reader `p99` tail latency under live writes). Pass an encryption key for zero-dependency **256-bit `XChaCha20-Poly1305` AEAD on-disk encryption** across every 4 KB page and WAL block — plus `LSM1`/`LSD1` incremental page deltas (`lattice snapshot`) that sync up to 97%+ smaller patches without ever revealing your key.
 - **One query & Hierarchical GraphRAG layer.** Cypher traversal, two-tier `VSQ8` + `f32` HNSW vector similarity (`<=>`), BM25 full-text (`@@`), point-in-time `MATCH ... AS OF`, built-in local GGUF embeddings/reranking (`embed()`, `rerank()`), Forward-Push Personalized PageRank + incremental multi-level Leiden Global GraphRAG (`CALL algo.hierarchy.refresh()`, `retrieveContext`), and sub-10ms CSR analytics (`CALL algo.leiden()`, `CALL algo.pageRank()`).
 - **Single writer + live cross-process readers & CoW forks.** One owning writer with WAL durability, multi-core shared-read buffer pool (`3.93M ops/s`), concurrent cross-process WAL snapshot readers (`--read-only`), and microsecond Copy-on-Write `fork()` / `diff()` / `mergeFork()` sandboxes.
 - **One event log & turnkey agent runtime.** Durable named streams, a built-in graph changefeed, zero-config `lattice mcp --memory --watch .` (`--print-config claude|cursor|codex|zed`), drop-in LangChain / LlamaIndex / Vercel AI SDK adapters, embedded **Lattice Studio 2.0** (temporal `AS OF` scrubber, Leiden community lens, visual `PROFILE` waterfall, live vault unlock), and compiled-in AI coding agent skills (`lattice docs`, `install-skill`, `llms.txt`).
@@ -56,12 +56,12 @@ Electron apps run the bindings in the main process and must unpack the native li
 <dependency>
   <groupId>org.latticedb</groupId>
   <artifactId>latticedb</artifactId>
-  <version>0.24.0</version>
+  <version>0.25.0</version>
 </dependency>
 ```
 
 ```kotlin
-implementation("org.latticedb:latticedb:0.24.0")
+implementation("org.latticedb:latticedb:0.25.0")
 ```
 
 Requires JDK 17+. The published JAR on Maven Central bundles prebuilt native binaries for Linux (`x86_64`, `aarch64`), macOS (`x86_64`, `aarch64`), and Windows (`x86_64`, `aarch64`) — plus the embedded CLI (`LatticeCLI.run(...)`) — and auto-extracts the matching binary on first load with zero native setup. See [bindings/java/README.md](bindings/java/README.md).
@@ -69,7 +69,7 @@ Requires JDK 17+. The published JAR on Maven Central bundles prebuilt native bin
 **.NET (C# & F#)**
 
 ```bash
-dotnet add package LatticeDB --version 0.24.0
+dotnet add package LatticeDB --version 0.25.0
 ```
 
 Targets `.NET 8.0+` across Windows (`win-x64`, `win-arm64`), macOS (`osx-arm64`, `osx-x64`), and Linux (`linux-x64`, `linux-arm64`) with zero third-party managed dependencies and packed `LPR1` P/Invoke query decoding. See [bindings/dotnet/README.md](bindings/dotnet/README.md).
@@ -77,7 +77,7 @@ Targets `.NET 8.0+` across Windows (`win-x64`, `win-arm64`), macOS (`osx-arm64`,
 **Go**
 
 ```bash
-go get github.com/jeffhajewski/latticedb/bindings/go@v0.24.0
+go get github.com/jeffhajewski/latticedb/bindings/go@v0.25.0
 ```
 
 See [bindings/go/README.md](bindings/go/README.md) for the current cgo workflow (`pkg-config` for installed `liblattice`, or `-tags repolocal` against `zig-out/lib`) and [examples/go](examples/go) for a runnable retrieval example.
@@ -85,7 +85,7 @@ See [bindings/go/README.md](bindings/go/README.md) for the current cgo workflow 
 **Swift (macOS & iOS)**
 
 ```swift
-.package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.24.0")
+.package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.25.0")
 ```
 
 Ships a prebuilt universal `LatticeDBCore.xcframework` (macOS `arm64` + `x86_64`, iOS `arm64`, and iOS Simulator `arm64` + `x86_64`) via Swift Package Manager; see [`latticedb-swift`](https://github.com/jeffhajewski/latticedb-swift).
@@ -94,7 +94,7 @@ Ships a prebuilt universal `LatticeDBCore.xcframework` (macOS `arm64` + `x86_64`
 
 ```toml
 [dependencies]
-latticedb = "0.24.0"
+latticedb = "0.25.0"
 ```
 
 Safe, zero-dependency (`Send + Sync`) Rust bindings for CLI, server, and Tauri v2 desktop applications; see [bindings/rust/README.md](bindings/rust/README.md).
@@ -598,7 +598,9 @@ The links below are the in-repo copies and design notes.
 - [Examples Overview](examples/README.md)
 - [CLI Quickstart](examples/cli/README.md)
 - [Architecture Overview](docs/00_introduction.md)
+- [Spans and Content-Addressed BLOBS Design](docs/spans_and_blobs_design.md)
 - [Multi-Hop GraphRAG Evaluation Benchmark](docs/graphrag_benchmark.md)
+- [0.25.0 Release Notes](docs/release_notes_0.25.0.md)
 - [0.24.0 Release Notes](docs/release_notes_0.24.0.md)
 - [0.23.0 Release Notes](docs/release_notes_0.23.0.md)
 - [0.22.1 Release Notes](docs/release_notes_0.22.1.md)

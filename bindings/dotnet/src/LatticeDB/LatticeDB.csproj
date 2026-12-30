@@ -8,7 +8,7 @@
     <LangVersion>latest</LangVersion>
 
     <PackageId>LatticeDB</PackageId>
-    <Version>0.24.0</Version>
+    <Version>0.25.0</Version>
     <Authors>Jeff Hajewski</Authors>
     <Description>Embedded single-file knowledge graph, HNSW vector, and BM25 full-text database with XChaCha20-Poly1305 encryption, temporal Cypher, and on-device GGUF embeddings.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>

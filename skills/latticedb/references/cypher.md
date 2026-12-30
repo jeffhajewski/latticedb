@@ -31,6 +31,16 @@ RETURN id(c) AS id, c.text LIMIT 10
 // 4. Temporal point-in-time query over [valid_from, valid_to) intervals
 MATCH (p:Person {name: 'Alice'})-[:WORKS_AT]->(c:Company) AS OF $timestamp_ms
 RETURN c.name
+
+// 5. Zero-copy 16-byte Spans over BLAKE3-deduplicated LZ4 BLOBS (hydrated only on text()/bytes())
+CREATE (f:File {path: $path, content: blob($source)})
+WITH f
+CREATE (f)-[:DEFINES]->(:Symbol {qname: $qname, body: subspan(f.content, $offset, $length)});
+
+MATCH (c:Symbol)-[:CALLS]->(s:Symbol {qname: $qname})
+WHERE c.body @@ 'checkpoint'
+RETURN c.qname, byte_size(c.body) AS bytes, text(c.body) AS code
+ORDER BY c.qname LIMIT 20
 ```
 
 ## Built-in `CALL` Procedures
@@ -57,6 +67,7 @@ RETURN c.name
 
 ## Key Built-in Functions
 - Entities & paths: `id(n)`, `labels(n)`, `type(r)`, `properties(x)`, `keys(x)`, `startNode(r)`, `endNode(r)`, `nodes(p)`, `relationships(p)`, `length(p)`
+- Zero-copy Spans & BLOBS: `blob(str_or_bytes)`, `subspan(span, offset, length)`, `byte_size(span)`, `text(span)`, `bytes(span)` (note: string operators like `CONTAINS` require explicit `text(span)`)
 - Embedding & fusion: `embed(text[, model])`, `hashEmbed(text[, dims])`, `rerank(query, doc[, model])`, `rrf(rank1, rank2, ...)`
 - Strings & lists: `toLower(s)`, `toUpper(s)`, `trim(s)`, `substring(s, start[, len])`, `split(s, delim)`, `replace(s, find, repl)`, `size(x)`, `head(list)`, `last(list)`, `tail(list)`, `range(a, b[, step])`
 - Math & types: `coalesce(a, b, ...)`, `toInteger(x)`, `toFloat(x)`, `toString(x)`, `toBoolean(x)`, `abs(x)`, `ceil(x)`, `floor(x)`, `round(x)`, `sqrt(x)`, `sign(x)`

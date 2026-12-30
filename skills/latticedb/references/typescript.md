@@ -3,7 +3,7 @@
 - **Install:** `npm install @hajewski/latticedb` (Node.js 18+, bundles `liblattice` + `latticedb` CLI across Linux/macOS/Windows x64+arm64).
 - **Core imports:**
   ```typescript
-  import { Database, ChangefeedWorker, createAgentMemoryToolkit, SnapshotSession, syncSnapshot } from "@hajewski/latticedb";
+  import { Database, Span, ChangefeedWorker, createAgentMemoryToolkit, SnapshotSession, syncSnapshot } from "@hajewski/latticedb";
   import { LocalEmbedder, hashEmbed, nativeEmbed, nativeEmbedBatch, nativeEmbedInfo, nativeRerank } from "@hajewski/latticedb/embedding";
   import { LatticeChatMemory, LatticeRetriever, createVercelAiTools } from "@hajewski/latticedb/integrations";
   ```
@@ -26,6 +26,7 @@
 | Local GGUF embed | `const embedder = new LocalEmbedder({ model: "bge-small" });`<br>`const auto = await db.autoEmbed({ label: "Note", sourceProperty: ["title", "body"], embedder });`<br>`await auto.syncOnce();` | Uses built-in Apple AMX / Metal / SIMD GGUF engine |
 | GraphRAG context & hierarchy | `await db.refreshHierarchy({ levels: 2 }); await db.setCommunitySummary(cid, "...");`<br>`const ctx = await db.retrieveContext({ query: "...", useLocalEmbed: true, embedModel: "bge-small", maxHops: 2, maxTokens: 1500 });` | Returns `{ text, nodes, edges, estimatedTokens, truncated }`; blends Global `:Community` themes + Local PPR |
 | Snapshot deltas | `const m = await db.snapshotManifest(); const d = await db.snapshotDiff(m); Database.snapshotApplyBytes(d, baseBytes);` | Zero-knowledge `LSM1`/`LSD1` incremental page deltas |
+| Zero-copy Spans & BLOBS | `const sp = await txn.putBlob(buf, true); const sub = sp.slice(off, len); const txt = await db.readSpanText(sub); await db.blobsGc();` | 16B `Span` over content-addressed 32 KiB LZ4 `BLOBS` + node-free online chunk compaction |
 | Index directory | `const stats = await db.indexDirectory("./docs", { embedModel: "bge-small", useLocalEmbed: true });` | Incremental Markdown + 11-language code graph indexer |
 | Chat & Vercel AI | `const chat = new LatticeChatMemory(db, { sessionId: "s1" });`<br>`const tools = createVercelAiTools(db);` | Drop-in tools for Vercel AI SDK `generateText` / `streamText` |
 | CoW fork & merge | `const fork = await db.fork(); const diff = await fork.diff(db); await db.mergeFork(fork); await fork.close();` | Instant Copy-on-Write sandbox |

@@ -207,3 +207,32 @@ RETURN true OR null   // Returns true
 RETURN NOT null       // Returns null
 RETURN 2 IN [1, null] // Returns null
 ```
+
+## Spans and Content-Addressed Blobs
+
+A `Span` is a 16-byte property handle (`{ blob_id, offset, length }`) pointing into an immutable, BLAKE3-deduplicated, 32 KiB LZ4-compressed blob stored in the `BLOBS` B+Tree inside the same database file. Graph traversals, metadata updates, and full-text searches (`@@`) never load blob chunks unless `text()` or `bytes()` is requested:
+
+| Function | Arguments | Return Type | Description |
+|----------|-----------|-------------|-------------|
+| `blob(value)` | `STRING` or `BYTES` | `SPAN` | Stores `value` once in `BLOBS` (deduplicated by BLAKE3-256) and returns a full span (`offset = 0`, `length = bytes`) |
+| `subspan(span, offset, length)` | `SPAN`, `INTEGER`, `INTEGER` | `SPAN` | Derives a zero-copy byte slice `[offset .. offset + length)` over the same blob (verifying UTF-8 character boundaries on text blobs) |
+| `byte_size(span)` | `SPAN` | `INTEGER` | Returns `span.length` in bytes without reading blob chunks |
+| `text(span)` | `SPAN` | `STRING` | Hydrates the UTF-8 string slice referenced by `span` |
+| `bytes(span)` | `SPAN` | `BYTES` | Hydrates the raw byte slice referenced by `span` |
+
+```cypher
+CREATE (f:File {path: $path, content: blob($source)})
+WITH f
+CREATE (f)-[:DEFINES]->(:Symbol {
+  qname: $qname,
+  kind: 'function',
+  body: subspan(f.content, $offset, $length)
+})
+
+MATCH (c:Symbol)-[:CALLS]->(s:Symbol {qname: $qname})
+RETURN c.qname, byte_size(c.body) AS bytes, text(c.body) AS code
+ORDER BY c.qname
+LIMIT 20
+```
+
+String predicates such as `CONTAINS`, `STARTS WITH`, and `ENDS WITH` reject a bare `SPAN` with an error naming `text(...)` so full content scans are always explicit in the query.

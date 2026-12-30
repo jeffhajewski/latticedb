@@ -1,6 +1,6 @@
 [package]
 name = "latticedb"
-version = "0.24.0"
+version = "0.25.0"
 edition = "2021"
 license = "MIT"
 description = "Idiomatic, zero-dependency Rust bindings for LatticeDB — an embedded single-file property graph, HNSW vector, and BM25 full-text search engine for local AI & GraphRAG."

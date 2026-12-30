@@ -8140,7 +8140,7 @@ pub export fn lattice_database_clear_slow_queries(db: ?*lattice_database) lattic
 
 /// Get version string
 pub export fn lattice_version() [*c]const u8 {
-    return "0.24.0";
+    return "0.25.0";
 }
 
 /// Get error message for error code
@@ -9336,7 +9336,7 @@ test "value type tags match header" {
 test "version returns expected string" {
     const version = lattice_version();
     try std.testing.expect(version != null);
-    try std.testing.expectEqualStrings("0.24.0", std.mem.sliceTo(version, 0));
+    try std.testing.expectEqualStrings("0.25.0", std.mem.sliceTo(version, 0));
 }
 
 test "error message returns valid strings" {

@@ -1,8 +1,8 @@
 # LatticeDB Java 17+ SDK Reference (`org.latticedb:latticedb`)
 
 - **Install (Maven Central, JDK 17+, zero native setup — bundles Linux/macOS/Windows x64+arm64 JNI):**
-  - Maven: `<groupId>org.latticedb</groupId><artifactId>latticedb</artifactId><version>0.24.0</version>`
-  - Gradle: `implementation("org.latticedb:latticedb:0.24.0")`
+  - Maven: `<groupId>org.latticedb</groupId><artifactId>latticedb</artifactId><version>0.25.0</version>`
+  - Gradle: `implementation("org.latticedb:latticedb:0.25.0")`
 - **Package:** `import io.latticedb.*;` *(Maven groupId is `org.latticedb`, Java package is `io.latticedb` — do not write `import org.latticedb.*`)*
 - **Gotchas:**
   1. `Database`, `Transaction`, `AutoEmbedder`, and `Embedding.Client` implement `AutoCloseable` — always wrap in `try (...)`.
@@ -25,6 +25,7 @@
 | Index directory | `IndexStats st = db.indexDirectory(Path.of("./docs"), IndexOptions.defaults().embedModel("bge-small").useLocalEmbed(true));` | Incremental repo & Markdown graph indexer |
 | Chat memory | `var chat = new LatticeChatMemory(db, "s1"); chat.addUserMessage("...", List.of("LatticeDB"), null); chat.recall("...");` | `chat.messages(limit, asOfMs)` runs `MATCH ... AS OF` |
 | CoW fork & CLI | `try (Database fork = db.fork()) { ... db.mergeFork(fork); }` / `LatticeCLI.run("info", "app.ltdb");` | Instant in-memory branch & embedded CLI |
+| Zero-copy Spans & BLOBS | `Span sp = tx.putTextBlob(source); Span sub = sp.slice(off, len); String s = db.readSpanText(sub); db.blobsGc();` | 16B `Span` over BLAKE3-deduplicated 32 KiB LZ4 `BLOBS` |
 
 ## Canonical End-to-End Recipe
 

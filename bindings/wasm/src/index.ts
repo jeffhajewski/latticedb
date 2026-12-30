@@ -1597,7 +1597,7 @@ export class LatticeDatabase {
   }
 
   /**
-   * Return the LatticeDB engine version (`"0.24.0"`).
+   * Return the LatticeDB engine version (`"0.25.0"`).
    */
   static async version(options?: WasmInitOptions): Promise<string> {
     return version(options);

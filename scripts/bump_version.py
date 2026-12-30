@@ -205,23 +205,20 @@ def _update_website(text: str, version: str, path: Path) -> str:
     """
     text = _replace_exactly_one(
         text,
-        r"(<h2>What's new in )[0-9]+\.[0-9]+\.[0-9]+(</h2>)",
+        r'(<span class="version-tag">v)[0-9]+\.[0-9]+\.[0-9]+( &middot; MIT</span>)',
         rf"\g<1>{version}\g<2>",
         path,
     )
     text = _replace_exactly_one(
         text,
-        r"(docs/release_notes_)[0-9]+\.[0-9]+\.[0-9]+(\.md)",
+        r"(<h3>Official Client Libraries \(v)[0-9]+\.[0-9]+\.[0-9]+( C-ABI Parity\)</h3>)",
         rf"\g<1>{version}\g<2>",
         path,
     )
-    # The link's text as well as its target. Updating only the href leaves the
-    # page offering "the 0.14.0 release notes" and delivering the 0.15.0 ones,
-    # which is worse than either being stale on its own.
     text = _replace_exactly_one(
         text,
-        r"(Read the )[0-9]+\.[0-9]+\.[0-9]+( release notes)",
-        rf"\g<1>{version}\g<2>",
+        r"(docs/release_notes_)[0-9]+\.[0-9]+\.[0-9]+(\.md\">)[0-9]+\.[0-9]+\.[0-9]+( Release Notes</a>)",
+        rf"\g<1>{version}\g<2>{version}\g<3>",
         path,
     )
     text = re.sub(
@@ -785,12 +782,12 @@ def _collect_version_observations(
     website = _load(website_path)
     website_version = _extract_exactly_one(
         website,
-        r"<h2>What's new in ([0-9]+\.[0-9]+\.[0-9]+)</h2>",
+        r'<span class="version-tag">v([0-9]+\.[0-9]+\.[0-9]+) &middot; MIT</span>',
         website_path,
-        "website release heading",
+        "website version badge",
     )
     observations.append(
-        VersionObservation("Website release heading", website_path, website_version)
+        VersionObservation("Website version badge", website_path, website_version)
     )
 
     for observation in observations:

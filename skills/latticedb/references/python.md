@@ -4,7 +4,7 @@
 - **Core imports:**
   ```python
   from latticedb import (
-      Database, AutoEmbedder, ChangefeedWorker, AgentMemoryToolkit,
+      Database, Span, AutoEmbedder, ChangefeedWorker, AgentMemoryToolkit,
       LatticeChatMemory, LatticeLangChainRetriever, LatticeLlamaIndexRetriever,
       SnapshotSession, sync_snapshot, LatticeError, LatticeQueryError,
   )
@@ -33,6 +33,7 @@
 | GraphRAG context & hierarchy | `db.refresh_hierarchy(levels=2)` -> `db.set_community_summary(cid, "...")`<br>`ctx = db.retrieve_context(query="...", use_local_embed=True, embed_model="bge-small", max_hops=2, max_tokens=1500)` | Fuses Global `:Community` themes + BM25 + HNSW + RRF + Local PPR; supports `filter_property`/`filter_value` & `window_start_ms`/`window_end_ms` |
 | Framework adapters | `from latticedb.integrations import LatticeLangChainRetriever, LatticeChatMessageHistory, create_langchain_tools, LatticeLlamaIndexRetriever, LatticePropertyGraphReader` | Zero-mandatory-dep LangChain/LangGraph & LlamaIndex adapters |
 | Snapshot deltas | `m = db.snapshot_manifest()` -> `d = db.snapshot_diff(m)` -> `Database.snapshot_apply_bytes(d, base_bytes)` | Zero-knowledge `LSM1`/`LSD1` incremental page deltas (plaintext & `LENC` vaults) |
+| Zero-copy Spans & BLOBS | `sp = txn.put_blob(src_bytes, is_text=True)` -> `sub = sp.slice(off, ln)` -> `db.read_span_text(sub)` -> `db.blobs_gc()` | 16B `Span` handles over BLAKE3 content-addressed 32 KiB LZ4 `BLOBS`; FTS (`@@`) indexes `Span` properties natively |
 | Index directory | `stats = db.index_directory("./docs", embed_model="bge-small", use_local_embed=True)` | Indexes Markdown (`[[WikiLinks]]`, headings) + code (11 languages) incrementally |
 | Chat memory | `chat = LatticeChatMemory(db, session_id="s1")`<br>`chat.add_user_message("...", entities=["LatticeDB"])`<br>`chat.recall("...")` | Supports `chat.get_messages(as_of_ms=...)` and `chat.to_openai_messages()` |
 | CoW fork & merge | `fork = db.fork()` -> `delta = fork.diff(db)` -> `stats = db.merge_fork(fork)` | Instant zero-copy in-memory sandbox; `fork.close()` when done |

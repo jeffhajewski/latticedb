@@ -19,9 +19,9 @@ extern "C" {
 #endif
 
 /* Version information */
-#define LATTICE_VERSION "0.24.0"
+#define LATTICE_VERSION "0.25.0"
 #define LATTICE_VERSION_MAJOR 0
-#define LATTICE_VERSION_MINOR 24
+#define LATTICE_VERSION_MINOR 25
 #define LATTICE_VERSION_PATCH 0
 
 /* Opaque handle types */

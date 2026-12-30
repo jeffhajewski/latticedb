@@ -100,3 +100,36 @@ def test_spans_and_blobs_dedup_subspan_fts_ranged_reads_and_gc(tmp_path: Path) -
         assert isinstance(gc_stats, BlobsGcStats)
         assert gc_stats.chunks_compacted >= 0
         assert gc_stats.bytes_reclaimed >= 0
+
+
+def test_add_and_remove_label_updates_span_fts(tmp_path: Path) -> None:
+    db_path = tmp_path / "span_label_fts.ltdb"
+    with latticedb.Database(db_path, create=True) as db:
+        db.create_node_fts_index("Current", "body")
+        with db.write() as txn:
+            sp = txn.put_blob("fn checkpoint_flush_journal() { sync_wal(); }", is_text=True)
+            ver = txn.create_node(
+                labels=["SymbolVersion"],
+                properties={"qname": "wal::checkpoint", "body": sp},
+            )
+            assert list(db.query("MATCH (v:Current) WHERE v.body @@ 'checkpoint_flush_journal' RETURN v")) == []
+            txn.add_label(ver.id, "Current")
+            txn.commit()
+
+        hits = list(
+            db.query(
+                "MATCH (v:Current) WHERE v.body @@ 'checkpoint_flush_journal' RETURN v.qname AS q"
+            )
+        )
+        assert [r["q"] for r in hits] == ["wal::checkpoint"]
+
+        with db.write() as txn:
+            txn.remove_label(ver.id, "Current")
+            txn.commit()
+
+        after = list(
+            db.query(
+                "MATCH (v:Current) WHERE v.body @@ 'checkpoint_flush_journal' RETURN v.qname AS q"
+            )
+        )
+        assert after == []

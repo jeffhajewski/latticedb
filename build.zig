@@ -572,6 +572,30 @@ pub fn build(b: *std.Build) void {
     const capi_bench_step = b.step("capi-benchmark", "Run the public C API benchmarks behind the published tables (see book/src/performance/benchmarks.md)");
     capi_bench_step.dependOn(&run_capi_bench.step);
 
+    // Native C11 + F_NOCACHE SQLite 3 vs LatticeDB Spans+Blobs head-to-head benchmark (Paper 1 ATC '27)
+    const atc27_sqlite_module = b.createModule(.{
+        .target = target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+    });
+    atc27_sqlite_module.addCSourceFile(.{
+        .file = b.path("tests/benchmark/paper_evals/01_atc27_storage/native_sqlite_nocache_bench.c"),
+        .flags = &.{ "-std=gnu11", "-O2" },
+    });
+    atc27_sqlite_module.addIncludePath(b.path("include"));
+    atc27_sqlite_module.linkLibrary(capi_bench_lib);
+    atc27_sqlite_module.linkSystemLibrary("sqlite3", .{});
+    const atc27_sqlite_exe = b.addExecutable(.{
+        .name = "atc27-sqlite-nocache-bench",
+        .root_module = atc27_sqlite_module,
+    });
+    const run_atc27_sqlite = b.addRunArtifact(atc27_sqlite_exe);
+    if (b.args) |args| {
+        run_atc27_sqlite.addArgs(args);
+    }
+    const atc27_sqlite_step = b.step("atc27-sqlite-bench", "Run native C11 F_NOCACHE LatticeDB Spans vs SQLite 3 benchmark");
+    atc27_sqlite_step.dependOn(&run_atc27_sqlite.step);
+
     // Compile every benchmark without running one.
     //
     // The benchmarks are built by no other step, so an API they use can be
@@ -591,7 +615,9 @@ pub fn build(b: *std.Build) void {
         sqlite_bench_exe,
         graph_bench_exe,
         space_report_exe,
+        span_bench_exe,
         capi_bench_exe,
+        atc27_sqlite_exe,
     }) |exe| {
         bench_build_step.dependOn(&exe.step);
     }

@@ -311,6 +311,36 @@ class Transaction:
 
         return node
 
+    def add_label(self, node_id: int, label: str) -> None:
+        """Add ``label`` to ``node_id`` in this write transaction."""
+        if self._read_only:
+            raise RuntimeError("Cannot add label in read-only transaction")
+        if self._handle is None:
+            raise RuntimeError("Transaction not started")
+
+        lib = get_lib()
+        code = lib._lib.lattice_node_add_label(
+            self._handle,
+            node_id,
+            label.encode("utf-8"),
+        )
+        check_error(code)
+
+    def remove_label(self, node_id: int, label: str) -> None:
+        """Remove ``label`` from ``node_id`` in this write transaction."""
+        if self._read_only:
+            raise RuntimeError("Cannot remove label in read-only transaction")
+        if self._handle is None:
+            raise RuntimeError("Transaction not started")
+
+        lib = get_lib()
+        code = lib._lib.lattice_node_remove_label(
+            self._handle,
+            node_id,
+            label.encode("utf-8"),
+        )
+        check_error(code)
+
     def delete_node(self, node_id: int, *, detach: bool = False) -> None:
         """
         Delete a node.

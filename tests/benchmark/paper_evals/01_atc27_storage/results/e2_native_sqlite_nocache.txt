@@ -1,0 +1,68 @@
+╔══════════════════════════════════════════════════════════════════════════════════════════════════╗
+║  Experiment E2: Native C11 + Prepared Statements + F_NOCACHE — LatticeDB Spans vs SQLite 3      ║
+║  SQLite 3.51.0 vs LatticeDB 0.24.0                                                          ║
+╚══════════════════════════════════════════════════════════════════════════════════════════════════╝
+
+==================================================================================================================
+PROFILE: P1 sliced_parent (~896 B symbol/section slices from 18 KiB parent files, 20 slices/parent)
+Scale: 100000 nodes, 400000 edges | Internal Cache: 16 MiB (both engines) | mmap=0 | F_NOCACHE fds: sq=3, lt=1
+==================================================================================================================
+  Metric                             |  SQLite 3 Inline WAL | SQLite 3 Normalized Blobs | LatticeDB (16B Span+BLOBS) | Inline/LT Ratio
+  -----------------------------------+----------------------+--------------------------+------------------------+---------------
+  Checkpointed DB File Size          |           130.35 MiB |               123.84 MiB |             110.71 MiB |          1.18x
+  Bulk Ingest + Checkpoint           |      66.1 MB/s ( 1.3s) |          69.4 MB/s ( 1.2s) |        72.4 MB/s ( 1.2s) |          1.09x
+  Cold SSD 2-Hop Filtered (p50/p95)  |     0.66 /   1.25 ms |         0.32 /   0.78 ms |       0.66 /   1.45 ms |  1.00x / 0.86x
+  16MiB Warmed F_NOCACHE 2-Hop       |     0.78 /   1.45 ms |         0.01 /   0.15 ms |       0.45 /   0.73 ms |  1.73x / 1.97x
+  Cold 1-Hop + Text Hydrate (p50/95) |     0.56 /   0.98 ms |         1.40 /   2.16 ms |       1.10 /   1.80 ms |  0.51x / 0.55x
+  5k Flag Updates (4 Open Readers)   |            549.59 ms |                 92.66 ms |               89.92 ms |          6.11x
+    -> WAL Bytes Appended            |            20117 KiB |                 3605 KiB |                320 KiB |          62.9x
+    -> Verified Result Row Parity    | rows=1232 | rows=1232 | rows=1232 |
+
+==================================================================================================================
+PROFILE: P2 template_dedup (4 KiB agent prompt/schema/attachment payloads, 20x content reuse)
+Scale: 100000 nodes, 400000 edges | Internal Cache: 16 MiB (both engines) | mmap=0 | F_NOCACHE fds: sq=3, lt=1
+==================================================================================================================
+  Metric                             |  SQLite 3 Inline WAL | SQLite 3 Normalized Blobs | LatticeDB (16B Span+BLOBS) | Inline/LT Ratio
+  -----------------------------------+----------------------+--------------------------+------------------------+---------------
+  Checkpointed DB File Size          |           472.03 MiB |                57.77 MiB |              80.18 MiB |          5.89x
+  Bulk Ingest + Checkpoint           |     152.8 MB/s ( 2.6s) |         428.8 MB/s ( 0.9s) |       205.5 MB/s ( 1.9s) |          1.34x
+  Cold SSD 2-Hop Filtered (p50/p95)  |     0.64 /   1.26 ms |         0.30 /   0.82 ms |       0.70 /   1.43 ms |  0.91x / 0.88x
+  16MiB Warmed F_NOCACHE 2-Hop       |     0.53 /   1.04 ms |         0.01 /   0.15 ms |       0.44 /   0.71 ms |  1.19x / 1.47x
+  Cold 1-Hop + Text Hydrate (p50/95) |     0.67 /   8.19 ms |         0.77 /   1.03 ms |       1.21 /   2.09 ms |  0.56x / 3.91x
+  5k Flag Updates (4 Open Readers)   |            743.82 ms |                 49.88 ms |               89.33 ms |          8.33x
+    -> WAL Bytes Appended            |            18122 KiB |                 3416 KiB |                320 KiB |          56.6x
+    -> Verified Result Row Parity    | rows=1232 | rows=1232 | rows=1232 |
+╔══════════════════════════════════════════════════════════════════════════════════════════════════╗
+║  Experiment E2: Native C11 + Prepared Statements + F_NOCACHE — LatticeDB Spans vs SQLite 3      ║
+║  SQLite 3.51.0 vs LatticeDB 0.24.0                                                          ║
+╚══════════════════════════════════════════════════════════════════════════════════════════════════╝
+
+==================================================================================================================
+PROFILE: P1 sliced_parent (~896 B symbol/section slices from 18 KiB parent files, 20 slices/parent)
+Scale: 100000 nodes, 400000 edges | Internal Cache: 64 MiB (both engines) | mmap=0 | F_NOCACHE fds: sq=3, lt=1
+==================================================================================================================
+  Metric                             |  SQLite 3 Inline WAL | SQLite 3 Normalized Blobs | LatticeDB (16B Span+BLOBS) | Inline/LT Ratio
+  -----------------------------------+----------------------+--------------------------+------------------------+---------------
+  Checkpointed DB File Size          |           130.35 MiB |               123.84 MiB |             110.71 MiB |          1.18x
+  Bulk Ingest + Checkpoint           |      69.7 MB/s ( 1.2s) |          69.4 MB/s ( 1.2s) |        72.7 MB/s ( 1.2s) |          1.04x
+  Cold SSD 2-Hop Filtered (p50/p95)  |     0.66 /   1.25 ms |         0.31 /   0.75 ms |       0.66 /   1.47 ms |  0.99x / 0.86x
+  16MiB Warmed F_NOCACHE 2-Hop       |     0.32 /   0.78 ms |         0.01 /   0.01 ms |       0.11 /   0.24 ms |  2.79x / 3.23x
+  Cold 1-Hop + Text Hydrate (p50/95) |     0.45 /   0.80 ms |         1.32 /   1.59 ms |       1.14 /   1.71 ms |  0.40x / 0.47x
+  5k Flag Updates (4 Open Readers)   |            447.47 ms |                 88.26 ms |               96.21 ms |          4.65x
+    -> WAL Bytes Appended            |            20117 KiB |                 3605 KiB |                320 KiB |          62.9x
+    -> Verified Result Row Parity    | rows=1232 | rows=1232 | rows=1232 |
+
+==================================================================================================================
+PROFILE: P2 template_dedup (4 KiB agent prompt/schema/attachment payloads, 20x content reuse)
+Scale: 100000 nodes, 400000 edges | Internal Cache: 64 MiB (both engines) | mmap=0 | F_NOCACHE fds: sq=3, lt=1
+==================================================================================================================
+  Metric                             |  SQLite 3 Inline WAL | SQLite 3 Normalized Blobs | LatticeDB (16B Span+BLOBS) | Inline/LT Ratio
+  -----------------------------------+----------------------+--------------------------+------------------------+---------------
+  Checkpointed DB File Size          |           472.03 MiB |                57.77 MiB |              80.18 MiB |          5.89x
+  Bulk Ingest + Checkpoint           |     156.0 MB/s ( 2.5s) |         441.0 MB/s ( 0.9s) |       204.0 MB/s ( 1.9s) |          1.31x
+  Cold SSD 2-Hop Filtered (p50/p95)  |     0.63 /   1.30 ms |         0.30 /   0.75 ms |       0.66 /   1.41 ms |  0.96x / 0.92x
+  16MiB Warmed F_NOCACHE 2-Hop       |     0.02 /   0.22 ms |         0.01 /   0.01 ms |       0.12 /   0.25 ms |  0.20x / 0.88x
+  Cold 1-Hop + Text Hydrate (p50/95) |     0.66 /  12.24 ms |         0.79 /   1.04 ms |       1.20 /   1.94 ms |  0.55x / 6.31x
+  5k Flag Updates (4 Open Readers)   |            741.99 ms |                 51.69 ms |               89.28 ms |          8.31x
+    -> WAL Bytes Appended            |            18122 KiB |                 3416 KiB |                320 KiB |          56.6x
+    -> Verified Result Row Parity    | rows=1232 | rows=1232 | rows=1232 |

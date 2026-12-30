@@ -93,9 +93,12 @@ const Variant = enum {
 const Config = struct {
     scale: usize = 100_000,
     cache_mb: usize = 24,
+    build_cache_mb: usize = 256,
     chunk_kb: usize = 32,
     only_c: bool = false,
+    skip_b: bool = false,
     storage_ablations: bool = false,
+    concurrency_and_fork_bench: bool = false,
     out_degree: usize = 4,
     traversal_queries: usize = 200,
     search_queries: usize = 50,
@@ -587,9 +590,9 @@ fn buildVariantDatabase(
 } {
     deleteDbFiles(path);
 
-    // Use a generous build buffer pool (256 MB) so population + checkpoint
-    // runs cleanly; cold/warm benchmarks reopen with the constrained `cfg.cache_mb`.
-    const build_pool_bytes: usize = @max(cfg.cache_mb, 256) * 1024 * 1024;
+    // Use a generous build buffer pool so population + checkpoint runs cleanly;
+    // cold/warm benchmarks reopen with the constrained `cfg.cache_mb`.
+    const build_pool_bytes: usize = @max(cfg.cache_mb, cfg.build_cache_mb) * 1024 * 1024;
     const db = try Database.open(allocator, path, .{
         .create = true,
         .config = .{
@@ -1055,7 +1058,7 @@ fn warmEntityTopology(allocator: Allocator, db: *Database, scale: usize) !void {
     var params = std.StringHashMap(PropertyValue).init(allocator);
     defer params.deinit();
 
-    const step: usize = 16;
+    const step: usize = @max(@as(usize, 16), scale / 16_384);
     var id: usize = 1;
     while (id <= scale) : (id += step) {
         var key_buf: [24]u8 = undefined;
@@ -2013,6 +2016,766 @@ fn runFragmentationGcAblation(allocator: Allocator, cfg: Config) !void {
     });
 }
 
+fn printACComparison(
+    cfg: Config,
+    profile: Profile,
+    a: VariantReport,
+    c: VariantReport,
+) void {
+    std.debug.print("\n==================================================================================================================\n", .{});
+    std.debug.print("SCALING PROFILE (A vs C): {s}\n", .{profile.name()});
+    std.debug.print("Scale: {d} entities, {d} LINKS_TO edges | Cache: {d} MB ({d:.1} B/entity) | Chunk: {d} KiB | F_NOCACHE={}\n", .{
+        cfg.scale,
+        cfg.scale * cfg.out_degree,
+        cfg.cache_mb,
+        (@as(f64, @floatFromInt(cfg.cache_mb)) * 1024.0 * 1024.0) / @as(f64, @floatFromInt(cfg.scale)),
+        cfg.chunk_kb,
+        builtin.os.tag == .macos,
+    });
+    std.debug.print("==================================================================================================================\n", .{});
+    std.debug.print("  File Size       : A={d:.1} MB (node={d:.1} MB) | C={d:.1} MB (node={d:.1} MB [{d:.1} B/ent], blobs={d:.1} MB, edge={d:.1} MB) -> {d:.2}x smaller\n", .{
+        a.space.total_file_mb,
+        a.space.node_tree_mb,
+        c.space.total_file_mb,
+        c.space.node_tree_mb,
+        c.space.node_bytes_per_entry,
+        c.space.blobs_tree_mb,
+        c.space.edge_tree_mb,
+        ratio(a.space.total_file_mb, c.space.total_file_mb),
+    });
+    std.debug.print("  Storage Ingest  : A={d:.1} MB/s ({d:.2}s) | C={d:.1} MB/s ({d:.2}s) -> {d:.2}x faster\n", .{
+        a.storage_mb_per_sec,
+        a.storage_load_secs,
+        c.storage_mb_per_sec,
+        c.storage_load_secs,
+        ratio(c.storage_mb_per_sec, a.storage_mb_per_sec),
+    });
+    std.debug.print("  T1 Cold 2-Hop ID: A={d:.2}/{d:.2} ms (hit {d:.1}%, {d:.1}m) | C={d:.2}/{d:.2} ms (hit {d:.1}%, {d:.1}m)\n", .{
+        a.t1_ids_cold.p50_us / 1000.0,
+        a.t1_ids_cold.p95_us / 1000.0,
+        a.t1_ids_cold.hitRatioPct(),
+        a.t1_ids_cold.missesPerOp(),
+        c.t1_ids_cold.p50_us / 1000.0,
+        c.t1_ids_cold.p95_us / 1000.0,
+        c.t1_ids_cold.hitRatioPct(),
+        c.t1_ids_cold.missesPerOp(),
+    });
+    std.debug.print("  T2 Cold Filtered: A={d:.2}/{d:.2} ms (hit {d:.1}%, {d:.1}m) | C={d:.2}/{d:.2} ms (hit {d:.1}%, {d:.1}m) -> {d:.2}x p50 / {d:.2}x p95\n", .{
+        a.t2_filtered_cold.p50_us / 1000.0,
+        a.t2_filtered_cold.p95_us / 1000.0,
+        a.t2_filtered_cold.hitRatioPct(),
+        a.t2_filtered_cold.missesPerOp(),
+        c.t2_filtered_cold.p50_us / 1000.0,
+        c.t2_filtered_cold.p95_us / 1000.0,
+        c.t2_filtered_cold.hitRatioPct(),
+        c.t2_filtered_cold.missesPerOp(),
+        ratio(a.t2_filtered_cold.p50_us, c.t2_filtered_cold.p50_us),
+        ratio(a.t2_filtered_cold.p95_us, c.t2_filtered_cold.p95_us),
+    });
+    std.debug.print("  T2 Warm Filtered: A={d:.2}/{d:.2} ms (hit {d:.1}%, {d:.1}m) | C={d:.2}/{d:.2} ms (hit {d:.1}%, {d:.1}m) -> {d:.2}x p50 / {d:.2}x p95\n", .{
+        a.t2_filtered_warm.p50_us / 1000.0,
+        a.t2_filtered_warm.p95_us / 1000.0,
+        a.t2_filtered_warm.hitRatioPct(),
+        a.t2_filtered_warm.missesPerOp(),
+        c.t2_filtered_warm.p50_us / 1000.0,
+        c.t2_filtered_warm.p95_us / 1000.0,
+        c.t2_filtered_warm.hitRatioPct(),
+        c.t2_filtered_warm.missesPerOp(),
+        ratio(a.t2_filtered_warm.p50_us, c.t2_filtered_warm.p50_us),
+        ratio(a.t2_filtered_warm.p95_us, c.t2_filtered_warm.p95_us),
+    });
+    std.debug.print("  T5 Update(0 rdr): A={d:.2} ms (+{d:.0} KB WAL) | C={d:.2} ms (+{d:.0} KB WAL) -> {d:.1}x faster, {d:.1}x smaller WAL\n", .{
+        a.t5_update_0readers_ms,
+        a.t5_wal_kb,
+        c.t5_update_0readers_ms,
+        c.t5_wal_kb,
+        ratio(a.t5_update_0readers_ms, c.t5_update_0readers_ms),
+        ratio(a.t5_wal_kb, @max(1.0, c.t5_wal_kb)),
+    });
+    std.debug.print("  T6 Update(4 rdr): A={d:.2} ms ({d:.2} MB RAM) | C={d:.2} ms ({d:.2} MB RAM) -> {d:.1}x faster, {d:.1}x less RAM\n", .{
+        a.t6_update_4readers_ms,
+        a.t6_reader_snapshot_mb,
+        c.t6_update_4readers_ms,
+        c.t6_reader_snapshot_mb,
+        ratio(a.t6_update_4readers_ms, c.t6_update_4readers_ms),
+        ratio(a.t6_reader_snapshot_mb, @max(0.001, c.t6_reader_snapshot_mb)),
+    });
+}
+
+// ============================================================================
+// E4a: db.fork() + mergeFork() vs macOS APFS clonefile(2) vs Full File Copy
+// E4b: 8-Thread Continuous Reader Tail-Latency Under Live Writer Commits
+// ============================================================================
+
+const macos_clone = struct {
+    extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
+};
+
+fn copyBufferedFile(allocator: Allocator, src_path: []const u8, dst_path: []const u8) !void {
+    deleteDbFiles(dst_path);
+    const cwd = compat.fs.cwd();
+    const src = try cwd.openFile(src_path, .{ .mode = .read_only });
+    defer src.close();
+    const dst = try cwd.createFile(dst_path, .{ .read = true, .truncate = true });
+    defer dst.close();
+
+    const chunk_size: usize = 1024 * 1024;
+    const buf = try allocator.alloc(u8, chunk_size);
+    defer allocator.free(buf);
+
+    const st = try src.stat();
+    const total: u64 = @intCast(st.size);
+    var offset: u64 = 0;
+    while (offset < total) {
+        const to_read: usize = @intCast(@min(@as(u64, chunk_size), total - offset));
+        const n = try src.preadAll(buf[0..to_read], offset);
+        if (n == 0) break;
+        try dst.pwriteAll(buf[0..n], offset);
+        offset += n;
+    }
+}
+
+fn mutateAndVerifyBranch(db: *Database, branch_idx: usize, base_scale: usize) !void {
+    const labels = [_][]const u8{"Entity"};
+    var payload_buf: [1024]u8 = undefined;
+    generatePayload(&payload_buf, 900_000 + branch_idx, branch_idx, false);
+
+    var first_created: NodeId = 0;
+    {
+        var txn = try db.beginTransaction(.read_write);
+        errdefer db.abortTransaction(&txn) catch {};
+        const sp = try db.putBlob(&txn, &payload_buf, true);
+        for (0..10) |j| {
+            var key_buf: [32]u8 = undefined;
+            const key_str = std.fmt.bufPrint(&key_buf, "fork_{d:0>3}_{d:0>3}", .{ branch_idx, j }) catch unreachable;
+            const props = [_]Database.PropertySpec{
+                .{ .key = "key", .value = .{ .string_val = key_str } },
+                .{ .key = "kind", .value = .{ .string_val = "branch" } },
+                .{ .key = "flag", .value = .{ .int_val = 7 } },
+                .{ .key = "payload", .value = .{ .span_val = sp } },
+            };
+            const nid = try db.createNodeWithProperties(&txn, &labels, &props);
+            if (j == 0) first_created = nid;
+            const target: NodeId = @intCast(((branch_idx * 131 + j * 17) % base_scale) + 1);
+            try db.createEdge(&txn, nid, target, "LINKS_TO");
+        }
+        try db.commitTransaction(&txn);
+    }
+
+    // Verify both newly created branch node + blob text AND shared parent node
+    var rtxn = try db.beginTransaction(.read_only);
+    defer db.abortTransaction(&rtxn) catch {};
+    const branch_val = (try db.getNodePropertyInTxn(&rtxn, first_created, "payload")) orelse return error.InvalidState;
+    var read_buf: [1024]u8 = undefined;
+    const read_res = try db.readSpanRange(&rtxn, branch_val.span_val, 0, &read_buf);
+    std.debug.assert(read_res.bytes_read == 1024);
+
+    const parent_probe: NodeId = @intCast(((branch_idx * 97) % base_scale) + 1);
+    const parent_flag = (try db.getNodePropertyInTxn(&rtxn, parent_probe, "flag")) orelse return error.InvalidState;
+    std.debug.assert(parent_flag.int_val >= 0);
+}
+
+fn runForkAndMergeBench(backing_allocator: Allocator, base_cfg: Config) !void {
+    var cfg = base_cfg;
+    cfg.enable_fts = false;
+    cfg.enable_vectors = false;
+    const profile: Profile = cfg.profile_filter orelse .sliced_parent;
+
+    var base_path_buf: [512]u8 = undefined;
+    const base_path = try std.fmt.bufPrint(&base_path_buf, "{s}/lattice_e4a_fork_base.ltdb", .{cfg.tmp_dir});
+    defer deleteDbFiles(base_path);
+
+    const built = try buildVariantDatabase(backing_allocator, base_path, cfg, profile, .spans_c);
+
+    std.debug.print("\n==================================================================================================================\n", .{});
+    std.debug.print("EXPERIMENT E4a: Writable Branching & Semantic Merge — db.fork() vs APFS clonefile(2) vs File Copy\n", .{});
+    std.debug.print("Base DB: {d} entities, {d} edges ({s}) | Checkpointed file: {d:.2} MiB | Pool per handle: {d} MiB\n", .{
+        cfg.scale,
+        cfg.scale * cfg.out_degree,
+        profile.slug(),
+        built.space.total_file_mb,
+        cfg.cache_mb,
+    });
+    std.debug.print("Each branch: create branch + commit 10 divergent nodes + 1 KiB blob + 10 edges + readback verify + cleanup\n", .{});
+    std.debug.print("==================================================================================================================\n", .{});
+
+    std.debug.print("\n  {s:>8} | {s:>24} | {s:>24} | {s:>24} | {s:>14}\n", .{
+        "Branches", "db.fork() (Spawn+Mut/All)", "APFS clonefile (Mut/All)", "Full Copy (Mut/All)", "Speedup vs APFS",
+    });
+    std.debug.print("  {s:->8}-+-{s:->24}-+-{s:->24}-+-{s:->24}-+-{s:->14}\n", .{ "", "", "", "", "" });
+
+    const branch_counts = [_]usize{ 1, 4, 16, 32 };
+    for (branch_counts) |bcount| {
+        // 1. db.fork() (MemoryVfs + SharedCowFile)
+        var fork_Counting = CountingAllocator{ .backing = backing_allocator };
+        const fork_alloc = fork_Counting.allocator();
+        var fork_mut_ms: f64 = 0;
+        var fork_all_ms: f64 = 0;
+        var fork_ram_mb: f64 = 0;
+        {
+            const parent = try Database.open(fork_alloc, base_path, .{
+                .config = .{
+                    .enable_wal = true,
+                    .sync_mode = .normal,
+                    .changefeed_retention = .off,
+                    .enable_fts = false,
+                    .enable_vector = false,
+                    .buffer_pool_size = cfg.cache_mb * 1024 * 1024,
+                },
+            });
+            defer parent.close();
+
+            const live_before = fork_Counting.live_bytes.load(.monotonic);
+            const forks = try backing_allocator.alloc(*Database, bcount);
+            defer backing_allocator.free(forks);
+
+            const t0 = compat.nanoTimestamp();
+            for (0..bcount) |b| {
+                forks[b] = try parent.fork(fork_alloc);
+                try mutateAndVerifyBranch(forks[b], b, cfg.scale);
+            }
+            const t_mut = compat.nanoTimestamp();
+            const live_after = fork_Counting.live_bytes.load(.monotonic);
+            fork_ram_mb = @as(f64, @floatFromInt(live_after -| live_before)) / (1024.0 * 1024.0);
+
+            for (0..bcount) |b| {
+                forks[b].close();
+            }
+            const t_all = compat.nanoTimestamp();
+            fork_mut_ms = @as(f64, @floatFromInt(@max(0, t_mut - t0))) / 1_000_000.0;
+            fork_all_ms = @as(f64, @floatFromInt(@max(0, t_all - t0))) / 1_000_000.0;
+        }
+
+        // 2. macOS APFS clonefile(2) + Database.open
+        var apfs_mut_ms: f64 = 0;
+        var apfs_all_ms: f64 = 0;
+        if (comptime builtin.os.tag == .macos) {
+            var src_z_buf: [512:0]u8 = undefined;
+            const src_z = try std.fmt.bufPrintZ(&src_z_buf, "{s}", .{base_path});
+            const dbs = try backing_allocator.alloc(*Database, bcount);
+            defer backing_allocator.free(dbs);
+
+            // Clean any stale clone paths prior to timed window
+            for (0..bcount) |b| {
+                var pbuf: [512]u8 = undefined;
+                const p = try std.fmt.bufPrint(&pbuf, "{s}/lattice_e4a_apfs_{d}.ltdb", .{ cfg.tmp_dir, b });
+                deleteDbFiles(p);
+            }
+
+            const t0 = compat.nanoTimestamp();
+            for (0..bcount) |b| {
+                var dst_z_buf: [512:0]u8 = undefined;
+                const dst_z = try std.fmt.bufPrintZ(&dst_z_buf, "{s}/lattice_e4a_apfs_{d}.ltdb", .{ cfg.tmp_dir, b });
+                const rc = macos_clone.clonefile(src_z.ptr, dst_z.ptr, 0);
+                if (rc != 0) return error.Unexpected;
+                dbs[b] = try Database.open(backing_allocator, dst_z, .{
+                    .config = .{
+                        .enable_wal = true,
+                        .sync_mode = .normal,
+                        .changefeed_retention = .off,
+                        .enable_fts = false,
+                        .enable_vector = false,
+                        .buffer_pool_size = cfg.cache_mb * 1024 * 1024,
+                    },
+                });
+                try mutateAndVerifyBranch(dbs[b], b, cfg.scale);
+            }
+            const t_mut = compat.nanoTimestamp();
+            for (0..bcount) |b| {
+                dbs[b].close();
+                var pbuf: [512]u8 = undefined;
+                const p = try std.fmt.bufPrint(&pbuf, "{s}/lattice_e4a_apfs_{d}.ltdb", .{ cfg.tmp_dir, b });
+                deleteDbFiles(p);
+            }
+            const t_all = compat.nanoTimestamp();
+            apfs_mut_ms = @as(f64, @floatFromInt(@max(0, t_mut - t0))) / 1_000_000.0;
+            apfs_all_ms = @as(f64, @floatFromInt(@max(0, t_all - t0))) / 1_000_000.0;
+        }
+
+        // 3. Standard Buffered Full File Copy + Database.open
+        var copy_mut_ms: f64 = 0;
+        var copy_all_ms: f64 = 0;
+        {
+            const dbs = try backing_allocator.alloc(*Database, bcount);
+            defer backing_allocator.free(dbs);
+
+            for (0..bcount) |b| {
+                var pbuf: [512]u8 = undefined;
+                const p = try std.fmt.bufPrint(&pbuf, "{s}/lattice_e4a_copy_{d}.ltdb", .{ cfg.tmp_dir, b });
+                deleteDbFiles(p);
+            }
+
+            const t0 = compat.nanoTimestamp();
+            for (0..bcount) |b| {
+                var pbuf: [512]u8 = undefined;
+                const p = try std.fmt.bufPrint(&pbuf, "{s}/lattice_e4a_copy_{d}.ltdb", .{ cfg.tmp_dir, b });
+                try copyBufferedFile(backing_allocator, base_path, p);
+                dbs[b] = try Database.open(backing_allocator, p, .{
+                    .config = .{
+                        .enable_wal = true,
+                        .sync_mode = .normal,
+                        .changefeed_retention = .off,
+                        .enable_fts = false,
+                        .enable_vector = false,
+                        .buffer_pool_size = cfg.cache_mb * 1024 * 1024,
+                    },
+                });
+                try mutateAndVerifyBranch(dbs[b], b, cfg.scale);
+            }
+            const t_mut = compat.nanoTimestamp();
+            for (0..bcount) |b| {
+                dbs[b].close();
+                var pbuf: [512]u8 = undefined;
+                const p = try std.fmt.bufPrint(&pbuf, "{s}/lattice_e4a_copy_{d}.ltdb", .{ cfg.tmp_dir, b });
+                deleteDbFiles(p);
+            }
+            const t_all = compat.nanoTimestamp();
+            copy_mut_ms = @as(f64, @floatFromInt(@max(0, t_mut - t0))) / 1_000_000.0;
+            copy_all_ms = @as(f64, @floatFromInt(@max(0, t_all - t0))) / 1_000_000.0;
+        }
+
+        std.debug.print(
+            "  {d:>8} | {d:>9.2} / {d:>8.2} ms | {d:>9.2} / {d:>8.2} ms | {d:>9.2} / {d:>8.2} ms | {d:>5.2}x / {d:.2}x (RAM {d:.1}MB)\n",
+            .{
+                bcount,
+                fork_mut_ms,
+                fork_all_ms,
+                apfs_mut_ms,
+                apfs_all_ms,
+                copy_mut_ms,
+                copy_all_ms,
+                ratio(apfs_mut_ms, fork_mut_ms),
+                ratio(apfs_all_ms, fork_all_ms),
+                fork_ram_mb,
+            },
+        );
+    }
+
+    // Part 2 of E4a: diffFrom() & mergeFork() scaling under concurrent parent writes
+    std.debug.print("\n  [Semantic Graph Diff & Atomic Fork Merge Scaling (+50 concurrent post-fork parent node+blob writes)]\n", .{});
+    std.debug.print("  {s:>12} | {s:>14} | {s:>14} | {s:>12} | {s:>12} | {s:>12} | {s:>12}\n", .{
+        "Branch Edits", "diffFrom (ms)", "mergeFork (ms)", "Nodes Added", "Nodes Mod", "Edges Added", "Blobs Check",
+    });
+    std.debug.print("  {s:->12}-+-{s:->14}-+-{s:->14}-+-{s:->12}-+-{s:->12}-+-{s:->12}-+-{s:->12}\n", .{
+        "", "", "", "", "", "", "",
+    });
+
+    const delta_sizes = [_]usize{ 10, 100, 1_000, 5_000 };
+    for (delta_sizes) |delta| {
+        var work_path_buf: [512]u8 = undefined;
+        const work_path = try std.fmt.bufPrint(&work_path_buf, "{s}/lattice_e4a_merge_{d}.ltdb", .{ cfg.tmp_dir, delta });
+        try copyBufferedFile(backing_allocator, base_path, work_path);
+        defer deleteDbFiles(work_path);
+
+        const parent = try Database.open(backing_allocator, work_path, .{
+            .config = .{
+                .enable_wal = true,
+                .sync_mode = .normal,
+                .changefeed_retention = .off,
+                .enable_fts = false,
+                .enable_vector = false,
+                .buffer_pool_size = 64 * 1024 * 1024,
+            },
+        });
+        defer parent.close();
+
+        const branch = try parent.fork(backing_allocator);
+        defer branch.close();
+
+        const labels = [_][]const u8{"Entity"};
+
+        // Concurrent post-fork parent mutations (allocating colliding post-horizon node IDs & blob IDs!)
+        {
+            var ptxn = try parent.beginTransaction(.read_write);
+            errdefer parent.abortTransaction(&ptxn) catch {};
+            var pbuf: [512]u8 = undefined;
+            for (0..50) |p_idx| {
+                generatePayload(&pbuf, 700_000 + delta + p_idx, p_idx, false);
+                const psp = try parent.putBlob(&ptxn, &pbuf, true);
+                var kbuf: [32]u8 = undefined;
+                const kstr = std.fmt.bufPrint(&kbuf, "parent_post_{d}_{d:0>3}", .{ delta, p_idx }) catch unreachable;
+                const props = [_]Database.PropertySpec{
+                    .{ .key = "key", .value = .{ .string_val = kstr } },
+                    .{ .key = "kind", .value = .{ .string_val = "parent_new" } },
+                    .{ .key = "flag", .value = .{ .int_val = 3 } },
+                    .{ .key = "payload", .value = .{ .span_val = psp } },
+                };
+                _ = try parent.createNodeWithProperties(&ptxn, &labels, &props);
+                const upd_id: NodeId = @intCast(((p_idx * 31) % cfg.scale) + 1);
+                try parent.setNodeProperty(&ptxn, upd_id, "flag", .{ .int_val = 9 });
+            }
+            try parent.commitTransaction(&ptxn);
+        }
+
+        // Divergent branch mutations: half new nodes+blobs+edges, half flag modifications
+        const added_target = delta / 2;
+        const mod_target = delta - added_target;
+        {
+            var btxn = try branch.beginTransaction(.read_write);
+            errdefer branch.abortTransaction(&btxn) catch {};
+            var bbuf: [512]u8 = undefined;
+            for (0..added_target) |j| {
+                generatePayload(&bbuf, 800_000 + delta + j, j, false);
+                const bsp = try branch.putBlob(&btxn, &bbuf, true);
+                var kbuf: [32]u8 = undefined;
+                const kstr = std.fmt.bufPrint(&kbuf, "branch_add_{d}_{d:0>5}", .{ delta, j }) catch unreachable;
+                const props = [_]Database.PropertySpec{
+                    .{ .key = "key", .value = .{ .string_val = kstr } },
+                    .{ .key = "kind", .value = .{ .string_val = "branch_new" } },
+                    .{ .key = "flag", .value = .{ .int_val = 5 } },
+                    .{ .key = "payload", .value = .{ .span_val = bsp } },
+                };
+                const nid = try branch.createNodeWithProperties(&btxn, &labels, &props);
+                const dst: NodeId = @intCast(((j * 73) % cfg.scale) + 1);
+                try branch.createEdge(&btxn, nid, dst, "LINKS_TO");
+            }
+            for (0..mod_target) |j| {
+                // Touch distinct base nodes disjoint from parent's 50 updates
+                const nid: NodeId = @intCast(((j * 7 + 2) % (cfg.scale - 100)) + 51);
+                try branch.setNodeProperty(&btxn, nid, "flag", .{ .int_val = 11 });
+            }
+            try branch.commitTransaction(&btxn);
+        }
+
+        const t_d0 = compat.nanoTimestamp();
+        var diff = try branch.diffFrom(backing_allocator, parent);
+        const t_d1 = compat.nanoTimestamp();
+        diff.deinit();
+
+        const t_m0 = compat.nanoTimestamp();
+        const mstats = try parent.mergeFork(backing_allocator, branch);
+        const t_m1 = compat.nanoTimestamp();
+
+        const integ = try parent.verifyBlobsIntegrity(false);
+        std.debug.assert(integ.blobs_checked > 0);
+
+        std.debug.print(
+            "  {d:>12} | {d:>11.2} ms | {d:>11.2} ms | {d:>12} | {d:>12} | {d:>12} | {s:>12}\n",
+            .{
+                delta,
+                @as(f64, @floatFromInt(@max(0, t_d1 - t_d0))) / 1_000_000.0,
+                @as(f64, @floatFromInt(@max(0, t_m1 - t_m0))) / 1_000_000.0,
+                mstats.nodes_added,
+                mstats.nodes_modified,
+                mstats.edges_added,
+                "OK (0 err)",
+            },
+        );
+    }
+}
+
+const ReaderWorkerCtx = struct {
+    thread_id: usize,
+    allocator: Allocator,
+    db: *Database,
+    rwlock: *compat.RwLock,
+    stop_flag: *std.atomic.Value(bool),
+    ready_count: *std.atomic.Value(usize),
+    scale: usize,
+    latencies_ns: std.ArrayListUnmanaged(u64) = .empty,
+    rows_read: usize = 0,
+};
+
+fn concurrentReaderWorker(ctx: *ReaderWorkerCtx) void {
+    const cypher_t2 =
+        "MATCH (a:Entity {key: $k})-[:LINKS_TO]->(b:Entity)-[:LINKS_TO]->(c:Entity) " ++
+        "WHERE b.kind = 'alpha' AND c.flag >= 0 RETURN c.key";
+
+    var params = std.StringHashMap(PropertyValue).init(ctx.allocator);
+    defer params.deinit();
+
+    var rtxn: lattice.transaction.manager.Transaction = undefined;
+    var has_txn = false;
+    defer {
+        if (has_txn) {
+            ctx.rwlock.lock();
+            ctx.db.abortTransaction(&rtxn) catch {};
+            ctx.rwlock.unlock();
+        }
+    }
+
+    var iter: usize = 0;
+    while (!ctx.stop_flag.load(.acquire)) : (iter += 1) {
+        if (!has_txn or (iter % 25) == 0) {
+            ctx.rwlock.lock();
+            if (has_txn) {
+                ctx.db.abortTransaction(&rtxn) catch {};
+                has_txn = false;
+            }
+            if (ctx.db.beginTransaction(.read_only)) |new_txn| {
+                rtxn = new_txn;
+                has_txn = true;
+                var touch = ctx.db.queryInTxn(&rtxn, "MATCH (e:Entity {key: 'ent_00000001'}) RETURN e.flag") catch null;
+                if (touch) |*t| t.deinit();
+            } else |_| {}
+            ctx.rwlock.unlock();
+            if (iter == 0) {
+                _ = ctx.ready_count.fetchAdd(1, .release);
+            }
+        }
+        if (!has_txn) break;
+
+        const anchor_id = @as(usize, @intCast(mix64((@as(u64, ctx.thread_id) << 32) ^ @as(u64, iter)) % @as(u64, ctx.scale))) + 1;
+        var key_buf: [24]u8 = undefined;
+        const key_str = formatEntityKey(&key_buf, anchor_id);
+        params.put("k", .{ .string_val = key_str }) catch break;
+
+        // Measure end-to-end client query latency INCLUDING any shared-lock wait behind writer commits!
+        const t0 = compat.nanoTimestamp();
+        ctx.rwlock.lockShared();
+        var qres = ctx.db.queryWithParamsInTxn(&rtxn, cypher_t2, &params) catch {
+            ctx.rwlock.unlockShared();
+            break;
+        };
+        const rcount = qres.rowCount();
+        qres.deinit();
+        ctx.rwlock.unlockShared();
+        const t1 = compat.nanoTimestamp();
+
+        ctx.rows_read += rcount;
+        ctx.latencies_ns.append(ctx.allocator, @intCast(@max(0, t1 - t0))) catch break;
+    }
+}
+
+const ConcurrentTailResult = struct {
+    variant: Variant,
+    total_queries: usize,
+    qps: f64,
+    reader_p50_ms: f64,
+    reader_p95_ms: f64,
+    reader_p99_ms: f64,
+    reader_max_ms: f64,
+    writer_p50_ms: f64,
+    writer_p95_ms: f64,
+    writer_total_ms: f64,
+    wal_mb: f64,
+    peak_delta_ram_mb: f64,
+    bp_hit_pct: f64,
+    bp_misses: u64,
+};
+
+fn evaluateConcurrentVariant(
+    backing_allocator: Allocator,
+    cfg: Config,
+    variant: Variant,
+) !ConcurrentTailResult {
+    const reader_threads: usize = 8;
+    const commit_batches: usize = 20;
+    const updates_per_batch: usize = 1_000;
+
+    var base_path_buf: [512]u8 = undefined;
+    const base_path = try std.fmt.bufPrint(
+        &base_path_buf,
+        "{s}/lattice_e4b_{s}_base.ltdb",
+        .{ cfg.tmp_dir, @tagName(variant) },
+    );
+    defer deleteDbFiles(base_path);
+
+    var work_path_buf: [512]u8 = undefined;
+    const work_path = try std.fmt.bufPrint(
+        &work_path_buf,
+        "{s}/lattice_e4b_{s}_work.ltdb",
+        .{ cfg.tmp_dir, @tagName(variant) },
+    );
+    defer deleteDbFiles(work_path);
+
+    _ = try buildVariantDatabase(backing_allocator, base_path, cfg, .high_dedup, variant);
+    try cloneUncachedFile(backing_allocator, base_path, work_path);
+
+    var counting = CountingAllocator{ .backing = backing_allocator };
+    const alloc = counting.allocator();
+    var nocache_vfs = NoCachePosixVfs.init(alloc);
+
+    const db = try Database.openWithVfs(alloc, work_path, .{
+        .read_only = false,
+        .lock = false,
+        .config = .{
+            .enable_wal = true,
+            .sync_mode = .normal,
+            .changefeed_retention = .off,
+            .enable_fts = false,
+            .enable_vector = false,
+            .buffer_pool_size = cfg.cache_mb * 1024 * 1024,
+            .blob_chunk_size = @intCast(cfg.chunk_kb * 1024),
+            .enable_query_cache = false,
+            .auto_checkpoint = null,
+        },
+    }, nocache_vfs.vfs());
+    defer db.close();
+
+    try warmEntityTopology(backing_allocator, db, cfg.scale);
+
+    var rwlock: compat.RwLock = .{};
+    var stop_flag = std.atomic.Value(bool).init(false);
+    var ready_count = std.atomic.Value(usize).init(0);
+
+    var ctxs: [reader_threads]ReaderWorkerCtx = undefined;
+    var threads: [reader_threads]std.Thread = undefined;
+    for (0..reader_threads) |t| {
+        ctxs[t] = .{
+            .thread_id = t + 1,
+            .allocator = backing_allocator,
+            .db = db,
+            .rwlock = &rwlock,
+            .stop_flag = &stop_flag,
+            .ready_count = &ready_count,
+            .scale = cfg.scale,
+        };
+        threads[t] = try std.Thread.spawn(.{}, concurrentReaderWorker, .{&ctxs[t]});
+    }
+
+    while (ready_count.load(.acquire) < reader_threads) {
+        compat.sleep(1 * std.time.ns_per_ms);
+    }
+    compat.sleep(20 * std.time.ns_per_ms);
+
+    // Reset peak tracker right before the concurrent read+write measurement window
+    const baseline_live = counting.live_bytes.load(.monotonic);
+    counting.peak_bytes.store(baseline_live, .monotonic);
+
+    var wal_path_buf: [512]u8 = undefined;
+    const wal_path = try std.fmt.bufPrint(&wal_path_buf, "{s}-wal", .{work_path});
+    const wal_before = nocache_vfs.inner.vfs().fileSizeOrZero(wal_path);
+    const bp_before = db.buffer_pool.metricsSnapshot();
+
+    var writer_samples_ns: [commit_batches]u64 = undefined;
+    var writer_total_ns: u64 = 0;
+    const window_t0 = compat.nanoTimestamp();
+
+    for (0..commit_batches) |b| {
+        compat.sleep(20 * std.time.ns_per_ms);
+
+        const w0 = compat.nanoTimestamp();
+        rwlock.lock();
+        var wtxn = try db.beginTransaction(.read_write);
+        errdefer db.abortTransaction(&wtxn) catch {};
+        for (0..updates_per_batch) |u| {
+            const idx = b * updates_per_batch + u;
+            const nid: NodeId = @intCast(((idx * 97 + 11) % cfg.scale) + 1);
+            try db.setNodeProperty(&wtxn, nid, "flag", .{ .int_val = @intCast(b + 1) });
+        }
+        try db.commitTransaction(&wtxn);
+        rwlock.unlock();
+        const w1 = compat.nanoTimestamp();
+
+        const elapsed: u64 = @intCast(@max(0, w1 - w0));
+        writer_samples_ns[b] = elapsed;
+        writer_total_ns += elapsed;
+    }
+
+    compat.sleep(20 * std.time.ns_per_ms);
+    stop_flag.store(true, .release);
+    for (0..reader_threads) |t| {
+        threads[t].join();
+    }
+    const window_t1 = compat.nanoTimestamp();
+    const bp_after = db.buffer_pool.metricsSnapshot();
+    const wal_after = nocache_vfs.inner.vfs().fileSizeOrZero(wal_path);
+    const peak_live = counting.peak_bytes.load(.monotonic);
+
+    var total_queries: usize = 0;
+    for (0..reader_threads) |t| total_queries += ctxs[t].latencies_ns.items.len;
+
+    const all_reader_ns = try backing_allocator.alloc(u64, total_queries);
+    defer backing_allocator.free(all_reader_ns);
+    var pos: usize = 0;
+    for (0..reader_threads) |t| {
+        const slice = ctxs[t].latencies_ns.items;
+        @memcpy(all_reader_ns[pos..][0..slice.len], slice);
+        pos += slice.len;
+        ctxs[t].latencies_ns.deinit(backing_allocator);
+    }
+    std.mem.sort(u64, all_reader_ns, {}, std.sort.asc(u64));
+    std.mem.sort(u64, &writer_samples_ns, {}, std.sort.asc(u64));
+
+    const r50 = if (total_queries > 0) all_reader_ns[((total_queries - 1) * 50) / 100] else 0;
+    const r95 = if (total_queries > 0) all_reader_ns[((total_queries - 1) * 95) / 100] else 0;
+    const r99 = if (total_queries > 0) all_reader_ns[((total_queries - 1) * 99) / 100] else 0;
+    const rmax = if (total_queries > 0) all_reader_ns[total_queries - 1] else 0;
+
+    const w50 = writer_samples_ns[((commit_batches - 1) * 50) / 100];
+    const w95 = writer_samples_ns[((commit_batches - 1) * 95) / 100];
+
+    const wall_secs = @as(f64, @floatFromInt(@max(1, window_t1 - window_t0))) / 1_000_000_000.0;
+    const hits = bp_after.hits_total -| bp_before.hits_total;
+    const misses = bp_after.misses_total -| bp_before.misses_total;
+    const hit_pct = if (hits + misses > 0)
+        (@as(f64, @floatFromInt(hits)) * 100.0) / @as(f64, @floatFromInt(hits + misses))
+    else
+        100.0;
+
+    return .{
+        .variant = variant,
+        .total_queries = total_queries,
+        .qps = @as(f64, @floatFromInt(total_queries)) / wall_secs,
+        .reader_p50_ms = @as(f64, @floatFromInt(r50)) / 1_000_000.0,
+        .reader_p95_ms = @as(f64, @floatFromInt(r95)) / 1_000_000.0,
+        .reader_p99_ms = @as(f64, @floatFromInt(r99)) / 1_000_000.0,
+        .reader_max_ms = @as(f64, @floatFromInt(rmax)) / 1_000_000.0,
+        .writer_p50_ms = @as(f64, @floatFromInt(w50)) / 1_000_000.0,
+        .writer_p95_ms = @as(f64, @floatFromInt(w95)) / 1_000_000.0,
+        .writer_total_ms = @as(f64, @floatFromInt(writer_total_ns)) / 1_000_000.0,
+        .wal_mb = @as(f64, @floatFromInt(wal_after -| wal_before)) / (1024.0 * 1024.0),
+        .peak_delta_ram_mb = @as(f64, @floatFromInt(peak_live -| baseline_live)) / (1024.0 * 1024.0),
+        .bp_hit_pct = hit_pct,
+        .bp_misses = misses,
+    };
+}
+
+fn runConcurrentTailLatencyBench(allocator: Allocator, base_cfg: Config) !void {
+    var cfg = base_cfg;
+    cfg.enable_fts = false;
+    cfg.enable_vectors = false;
+
+    std.debug.print("\n==================================================================================================================\n", .{});
+    std.debug.print("EXPERIMENT E4b: 8-Thread Concurrent Reader Tail-Latency Under Live Writer Flag Commits (F_NOCACHE)\n", .{});
+    std.debug.print("Scale: {d} entities (5 KiB high_dedup payloads) | Pool: {d} MiB | 8 Readers + 1 Writer (20 x 1,000 updates = 20k)\n", .{
+        cfg.scale,
+        cfg.cache_mb,
+    });
+    std.debug.print("==================================================================================================================\n", .{});
+
+    const res_a = try evaluateConcurrentVariant(allocator, cfg, .inline_a);
+    const res_c = try evaluateConcurrentVariant(allocator, cfg, .spans_c);
+
+    std.debug.print("\n  {s:<26} | {s:>18} | {s:>18} | {s:>16}\n", .{
+        "Metric", "Variant A (Inline)", "Variant C (Spans)", "Improvement",
+    });
+    std.debug.print("  {s:-<26}-+-{s:->18}-+-{s:->18}-+-{s:->16}\n", .{ "", "", "", "" });
+    std.debug.print("  {s:<26} | {d:>14.1} q/s | {d:>14.1} q/s | {d:>13.2}x\n", .{
+        "8-Reader Aggregate QPS", res_a.qps, res_c.qps, ratio(res_c.qps, res_a.qps),
+    });
+    std.debug.print("  {s:<26} | {d:>15.2} ms | {d:>15.2} ms | {d:>13.2}x\n", .{
+        "Reader p50 Latency", res_a.reader_p50_ms, res_c.reader_p50_ms, ratio(res_a.reader_p50_ms, res_c.reader_p50_ms),
+    });
+    std.debug.print("  {s:<26} | {d:>15.2} ms | {d:>15.2} ms | {d:>13.2}x\n", .{
+        "Reader p95 Latency", res_a.reader_p95_ms, res_c.reader_p95_ms, ratio(res_a.reader_p95_ms, res_c.reader_p95_ms),
+    });
+    std.debug.print("  {s:<26} | {d:>15.2} ms | {d:>15.2} ms | {d:>13.2}x\n", .{
+        "Reader p99 Tail Latency", res_a.reader_p99_ms, res_c.reader_p99_ms, ratio(res_a.reader_p99_ms, res_c.reader_p99_ms),
+    });
+    std.debug.print("  {s:<26} | {d:>15.2} ms | {d:>15.2} ms | {d:>13.2}x\n", .{
+        "Reader Max Stall", res_a.reader_max_ms, res_c.reader_max_ms, ratio(res_a.reader_max_ms, res_c.reader_max_ms),
+    });
+    std.debug.print("  {s:<26} | {d:>7.1}/{d:>7.1} ms | {d:>7.1}/{d:>7.1} ms | {d:>13.2}x\n", .{
+        "Writer 1k-Batch (p50/p95)",
+        res_a.writer_p50_ms,
+        res_a.writer_p95_ms,
+        res_c.writer_p50_ms,
+        res_c.writer_p95_ms,
+        ratio(res_a.writer_p95_ms, res_c.writer_p95_ms),
+    });
+    std.debug.print("  {s:<26} | {d:>14.2} MiB | {d:>14.2} MiB | {d:>13.1}x\n", .{
+        "WAL Bytes Written (20k)", res_a.wal_mb, res_c.wal_mb, ratio(res_a.wal_mb, @max(0.01, res_c.wal_mb)),
+    });
+    std.debug.print("  {s:<26} | {d:>14.2} MiB | {d:>14.2} MiB | {d:>13.1}x\n", .{
+        "Peak Snapshot RAM Delta", res_a.peak_delta_ram_mb, res_c.peak_delta_ram_mb, ratio(res_a.peak_delta_ram_mb, @max(0.01, res_c.peak_delta_ram_mb)),
+    });
+    std.debug.print("  {s:<26} | {d:>7.1}% ({d:>7}m) | {d:>7.1}% ({d:>7}m) |\n", .{
+        "BufferPool Hit% (Misses)", res_a.bp_hit_pct, res_a.bp_misses, res_c.bp_hit_pct, res_c.bp_misses,
+    });
+}
+
 // ============================================================================
 // CLI Entrypoint
 // ============================================================================
@@ -2030,12 +2793,20 @@ pub fn main(init: std.process.Init) !void {
             if (args.next()) |v| cfg.scale = try std.fmt.parseInt(usize, v, 10);
         } else if (std.mem.eql(u8, arg, "--cache-mb")) {
             if (args.next()) |v| cfg.cache_mb = try std.fmt.parseInt(usize, v, 10);
+        } else if (std.mem.eql(u8, arg, "--build-cache-mb")) {
+            if (args.next()) |v| cfg.build_cache_mb = try std.fmt.parseInt(usize, v, 10);
         } else if (std.mem.eql(u8, arg, "--chunk-kb")) {
             if (args.next()) |v| cfg.chunk_kb = try std.fmt.parseInt(usize, v, 10);
+        } else if (std.mem.eql(u8, arg, "--out-degree")) {
+            if (args.next()) |v| cfg.out_degree = try std.fmt.parseInt(usize, v, 10);
         } else if (std.mem.eql(u8, arg, "--only-c")) {
             cfg.only_c = true;
+        } else if (std.mem.eql(u8, arg, "--skip-b")) {
+            cfg.skip_b = true;
         } else if (std.mem.eql(u8, arg, "--storage-ablations")) {
             cfg.storage_ablations = true;
+        } else if (std.mem.eql(u8, arg, "--concurrency-and-fork-bench")) {
+            cfg.concurrency_and_fork_bench = true;
         } else if (std.mem.eql(u8, arg, "--queries")) {
             if (args.next()) |v| cfg.traversal_queries = try std.fmt.parseInt(usize, v, 10);
         } else if (std.mem.eql(u8, arg, "--flag-updates")) {
@@ -2078,6 +2849,12 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (cfg.concurrency_and_fork_bench) {
+        try runForkAndMergeBench(allocator, cfg);
+        try runConcurrentTailLatencyBench(allocator, cfg);
+        return;
+    }
+
     const profiles = [_]Profile{ .sliced_parent, .high_dedup, .heavy_tail };
     for (profiles) |profile| {
         if (cfg.profile_filter) |only| {
@@ -2086,6 +2863,12 @@ pub fn main(init: std.process.Init) !void {
         if (cfg.only_c) {
             const rep_c = try evaluateVariant(allocator, cfg, profile, .spans_c);
             printVariantCSingle(cfg, profile, rep_c);
+            continue;
+        }
+        if (cfg.skip_b) {
+            const rep_a = try evaluateVariant(allocator, cfg, profile, .inline_a);
+            const rep_c = try evaluateVariant(allocator, cfg, profile, .spans_c);
+            printACComparison(cfg, profile, rep_a, rep_c);
             continue;
         }
         const rep_a = try evaluateVariant(allocator, cfg, profile, .inline_a);

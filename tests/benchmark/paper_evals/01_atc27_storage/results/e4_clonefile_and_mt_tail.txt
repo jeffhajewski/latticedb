@@ -1,0 +1,42 @@
+
+╔══════════════════════════════════════════════════════════════════════════════════════════════════╗
+║     LatticeDB Generic Spans & Blobs Benchmark (Variant A Inline vs B Split vs C Spans+Blobs)     ║
+╚══════════════════════════════════════════════════════════════════════════════════════════════════╝
+
+==================================================================================================================
+EXPERIMENT E4a: Writable Branching & Semantic Merge — db.fork() vs APFS clonefile(2) vs File Copy
+Base DB: 50000 entities, 200000 edges (sliced_parent) | Checkpointed file: 55.34 MiB | Pool per handle: 24 MiB
+Each branch: create branch + commit 10 divergent nodes + 1 KiB blob + 10 edges + readback verify + cleanup
+==================================================================================================================
+
+  Branches | db.fork() (Spawn+Mut/All) | APFS clonefile (Mut/All) |      Full Copy (Mut/All) | Speedup vs APFS
+  ---------+--------------------------+--------------------------+--------------------------+---------------
+         1 |      0.61 /    10.55 ms |      2.79 /    28.47 ms |      7.28 /    14.79 ms |  4.56x / 2.70x (RAM 1.0MB)
+         4 |      0.66 /    30.32 ms |     13.37 /   108.09 ms |     33.38 /    65.83 ms | 20.33x / 3.57x (RAM 4.1MB)
+        16 |      2.32 /   115.75 ms |     49.21 /   443.27 ms |    168.58 /   551.08 ms | 21.20x / 3.83x (RAM 16.5MB)
+        32 |      4.84 /   238.49 ms |     96.19 /   891.91 ms |    315.15 /  1119.83 ms | 19.87x / 3.74x (RAM 33.1MB)
+
+  [Semantic Graph Diff & Atomic Fork Merge Scaling (+50 concurrent post-fork parent node+blob writes)]
+  Branch Edits |  diffFrom (ms) | mergeFork (ms) |  Nodes Added |    Nodes Mod |  Edges Added |  Blobs Check
+  -------------+----------------+----------------+--------------+--------------+--------------+-------------
+            10 |      146.81 ms |      131.21 ms |            5 |           55 |            5 |   OK (0 err)
+           100 |      133.33 ms |      132.88 ms |           50 |           99 |           50 |   OK (0 err)
+          1000 |      135.50 ms |      136.00 ms |          500 |          544 |          500 |   OK (0 err)
+          5000 |      136.48 ms |      153.86 ms |         2500 |         2544 |         2500 |   OK (0 err)
+
+==================================================================================================================
+EXPERIMENT E4b: 8-Thread Concurrent Reader Tail-Latency Under Live Writer Flag Commits (F_NOCACHE)
+Scale: 50000 entities (5 KiB high_dedup payloads) | Pool: 24 MiB | 8 Readers + 1 Writer (20 x 1,000 updates = 20k)
+==================================================================================================================
+
+  Metric                     | Variant A (Inline) |  Variant C (Spans) |      Improvement
+  ---------------------------+--------------------+--------------------+-----------------
+  8-Reader Aggregate QPS     |          544.0 q/s |        33441.8 q/s |         61.48x
+  Reader p50 Latency         |            1.29 ms |            0.20 ms |          6.63x
+  Reader p95 Latency         |           90.84 ms |            0.44 ms |        206.25x
+  Reader p99 Tail Latency    |          384.88 ms |            0.82 ms |        467.65x
+  Reader Max Stall           |          396.82 ms |            4.22 ms |         93.94x
+  Writer 1k-Batch (p50/p95)  |   111.1/  387.0 ms |     2.6/    2.9 ms |        132.05x
+  WAL Bytes Written (20k)    |           1.25 MiB |           1.25 MiB |           1.0x
+  Peak Snapshot RAM Delta    |          94.85 MiB |           3.56 MiB |          26.6x
+  BufferPool Hit% (Misses)   |    92.1% (  58474m) |    99.5% (  13996m) |

@@ -1,0 +1,84 @@
+
+╔══════════════════════════════════════════════════════════════════════════════════════════════════╗
+║     LatticeDB Generic Spans & Blobs Benchmark (Variant A Inline vs B Split vs C Spans+Blobs)     ║
+╚══════════════════════════════════════════════════════════════════════════════════════════════════╝
+  [built Variant A (Inline)      ] 68.9 MB file | storage=0.42s (100.7 MB/s) | fts=0.00s | vec=0.00s
+  [built Variant C (Spans+Blobs) ] 41.1 MB file | storage=0.38s (112.0 MB/s) | fts=0.00s | vec=0.00s
+
+==================================================================================================================
+SCALING PROFILE (A vs C): sliced_parent (~896 B slices, 16 KB parents)
+Scale: 50000 entities, 100000 LINKS_TO edges | Cache: 64 MB (1342.2 B/entity) | Chunk: 32 KiB | F_NOCACHE=true
+==================================================================================================================
+  File Size       : A=68.9 MB (node=51.9 MB) | C=41.1 MB (node=3.9 MB [82.3 B/ent], blobs=20.2 MB, edge=14.6 MB) -> 1.68x smaller
+  Storage Ingest  : A=100.7 MB/s (0.42s) | C=112.0 MB/s (0.38s) -> 1.11x faster
+  T1 Cold 2-Hop ID: A=0.32/0.51 ms (hit 79.2%, 5.2m) | C=0.31/0.48 ms (hit 80.7%, 4.9m)
+  T2 Cold Filtered: A=0.57/1.02 ms (hit 89.7%, 9.3m) | C=0.47/0.81 ms (hit 91.5%, 7.7m) -> 1.19x p50 / 1.26x p95
+  T2 Warm Filtered: A=0.11/0.28 ms (hit 98.4%, 1.5m) | C=0.02/0.09 ms (hit 99.9%, 0.1m) -> 4.64x p50 / 3.13x p95
+  T5 Update(0 rdr): A=335.91 ms (+320 KB WAL) | C=57.28 ms (+320 KB WAL) -> 5.9x faster, 1.0x smaller WAL
+  T6 Update(4 rdr): A=202.81 ms (21.42 MB RAM) | C=9.75 ms (4.33 MB RAM) -> 20.8x faster, 4.9x less RAM
+
+╔══════════════════════════════════════════════════════════════════════════════════════════════════╗
+║     LatticeDB Generic Spans & Blobs Benchmark (Variant A Inline vs B Split vs C Spans+Blobs)     ║
+╚══════════════════════════════════════════════════════════════════════════════════════════════════╝
+  [built Variant A (Inline)      ] 343.5 MB file | storage=2.08s (102.5 MB/s) | fts=0.00s | vec=0.00s
+  [built Variant C (Spans+Blobs) ] 204.5 MB file | storage=1.89s (112.9 MB/s) | fts=0.00s | vec=0.00s
+
+==================================================================================================================
+SCALING PROFILE (A vs C): sliced_parent (~896 B slices, 16 KB parents)
+Scale: 250000 entities, 500000 LINKS_TO edges | Cache: 64 MB (268.4 B/entity) | Chunk: 32 KiB | F_NOCACHE=true
+==================================================================================================================
+  File Size       : A=343.5 MB (node=259.4 MB) | C=204.5 MB (node=19.6 MB [82.3 B/ent], blobs=100.8 MB, edge=72.2 MB) -> 1.68x smaller
+  Storage Ingest  : A=102.5 MB/s (2.08s) | C=112.9 MB/s (1.89s) -> 1.10x faster
+  T1 Cold 2-Hop ID: A=0.44/0.73 ms (hit 77.3%, 6.9m) | C=0.39/0.63 ms (hit 78.0%, 6.2m)
+  T2 Cold Filtered: A=0.85/1.21 ms (hit 87.8%, 13.3m) | C=0.73/1.06 ms (hit 89.0%, 11.3m) -> 1.16x p50 / 1.14x p95
+  T2 Warm Filtered: A=0.46/0.79 ms (hit 93.7%, 6.9m) | C=0.11/0.32 ms (hit 98.5%, 1.5m) -> 4.17x p50 / 2.47x p95
+  T5 Update(0 rdr): A=395.02 ms (+320 KB WAL) | C=245.92 ms (+320 KB WAL) -> 1.6x faster, 1.0x smaller WAL
+  T6 Update(4 rdr): A=1116.27 ms (21.42 MB RAM) | C=46.28 ms (4.33 MB RAM) -> 24.1x faster, 4.9x less RAM
+
+╔══════════════════════════════════════════════════════════════════════════════════════════════════╗
+║     LatticeDB Generic Spans & Blobs Benchmark (Variant A Inline vs B Split vs C Spans+Blobs)     ║
+╚══════════════════════════════════════════════════════════════════════════════════════════════════╝
+  [built Variant A (Inline)      ] 1374.8 MB file | storage=9.56s (89.4 MB/s) | fts=0.00s | vec=0.00s
+  [built Variant C (Spans+Blobs) ] 818.8 MB file | storage=8.25s (103.6 MB/s) | fts=0.00s | vec=0.00s
+
+==================================================================================================================
+SCALING PROFILE (A vs C): sliced_parent (~896 B slices, 16 KB parents)
+Scale: 1000000 entities, 2000000 LINKS_TO edges | Cache: 64 MB (67.1 B/entity) | Chunk: 32 KiB | F_NOCACHE=true
+==================================================================================================================
+  File Size       : A=1374.8 MB (node=1037.6 MB) | C=818.8 MB (node=78.4 MB [82.2 B/ent], blobs=403.2 MB, edge=289.6 MB) -> 1.68x smaller
+  Storage Ingest  : A=89.4 MB/s (9.56s) | C=103.6 MB/s (8.25s) -> 1.16x faster
+  T1 Cold 2-Hop ID: A=0.52/3.39 ms (hit 73.4%, 8.0m) | C=0.47/9.31 ms (hit 73.3%, 7.5m)
+  T2 Cold Filtered: A=0.94/6.82 ms (hit 84.8%, 16.2m) | C=0.88/1.41 ms (hit 86.1%, 13.9m) -> 1.07x p50 / 4.83x p95
+  T2 Warm Filtered: A=0.67/0.97 ms (hit 90.0%, 11.0m) | C=0.55/0.86 ms (hit 91.9%, 8.4m) -> 1.23x p50 / 1.13x p95
+  T5 Update(0 rdr): A=519.97 ms (+320 KB WAL) | C=357.11 ms (+320 KB WAL) -> 1.5x faster, 1.0x smaller WAL
+  T6 Update(4 rdr): A=1126.97 ms (21.42 MB RAM) | C=79.67 ms (4.33 MB RAM) -> 14.1x faster, 4.9x less RAM
+
+╔══════════════════════════════════════════════════════════════════════════════════════════════════╗
+║     LatticeDB Generic Spans & Blobs Benchmark (Variant A Inline vs B Split vs C Spans+Blobs)     ║
+╚══════════════════════════════════════════════════════════════════════════════════════════════════╝
+  [built Variant A (Inline)      ] 3435.2 MB file | storage=29.19s (73.2 MB/s) | fts=0.00s | vec=0.00s
+  [built Variant C (Spans+Blobs) ] 2045.1 MB file | storage=27.63s (77.3 MB/s) | fts=0.00s | vec=0.00s
+
+==================================================================================================================
+SCALING PROFILE (A vs C): sliced_parent (~896 B slices, 16 KB parents)
+Scale: 2500000 entities, 5000000 LINKS_TO edges | Cache: 64 MB (26.8 B/entity) | Chunk: 32 KiB | F_NOCACHE=true
+==================================================================================================================
+  File Size       : A=3435.2 MB (node=2594.1 MB) | C=2045.1 MB (node=196.1 MB [82.2 B/ent], blobs=1007.9 MB, edge=722.3 MB) -> 1.68x smaller
+  Storage Ingest  : A=73.2 MB/s (29.19s) | C=77.3 MB/s (27.63s) -> 1.06x faster
+  T1 Cold 2-Hop ID: A=0.53/4.19 ms (hit 71.4%, 8.9m) | C=0.48/4.17 ms (hit 70.6%, 8.6m)
+  T2 Cold Filtered: A=0.99/7.74 ms (hit 83.8%, 17.6m) | C=0.83/1.54 ms (hit 84.8%, 15.6m) -> 1.19x p50 / 5.04x p95
+  T2 Warm Filtered: A=0.77/1.07 ms (hit 87.3%, 13.9m) | C=0.66/0.89 ms (hit 88.9%, 11.5m) -> 1.16x p50 / 1.20x p95
+  T5 Update(0 rdr): A=512.45 ms (+320 KB WAL) | C=312.49 ms (+320 KB WAL) -> 1.6x faster, 1.0x smaller WAL
+  T6 Update(4 rdr): A=1127.20 ms (21.42 MB RAM) | C=78.72 ms (4.33 MB RAM) -> 14.3x faster, 4.9x less RAM
+
+╔══════════════════════════════════════════════════════════════════════════════════════════════════╗
+║     LatticeDB Generic Spans & Blobs Benchmark (Variant A Inline vs B Split vs C Spans+Blobs)     ║
+╚══════════════════════════════════════════════════════════════════════════════════════════════════╝
+  [built Variant C (Spans+Blobs) ] 4090.0 MB file | storage=72.41s (59.0 MB/s) | fts=0.00s | vec=0.00s
+
+====================================================================================================
+PROFILE: sliced_parent (~896 B slices, 16 KB parents) | Variant C (32 KiB chunks)
+  File=4090.0 MB (node=392.2 MB, blobs=2015.9 MB, edge=1444.5 MB, fts=0.0 MB, other=0.0 MB)
+  Load: storage=72.41s (59.0 MB/s) | fts=0.00s | vec=0.00s
+  T2 Cold=1.04/1.62 ms | T2 Warm=0.87/1.19 ms | T3 FTS=0.00/0.00 ms | T4a FTS+Text=0.00/0.00 ms | T4b Vec+Text=0.00/0.00 ms
+  T5 Update(0 rdrs)=263.16 ms (WAL +320 KB) | T6 Update(4 rdrs)=85.80 ms (RAM 4.33 MB total)

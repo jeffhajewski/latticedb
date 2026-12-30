@@ -53,12 +53,14 @@ const Profile = enum {
     sliced_parent,
     high_dedup,
     heavy_tail,
+    unique_4k,
 
     pub fn name(self: Profile) []const u8 {
         return switch (self) {
             .sliced_parent => "sliced_parent (~896 B slices, 16 KB parents)",
             .high_dedup => "high_dedup (5 KB payloads, 50x reuse potential)",
             .heavy_tail => "heavy_tail (75% 256B, 20% 2KB, 4.5% 16KB, 0.5% 128KB)",
+            .unique_4k => "unique_4k (4 KB unique payloads, 1:1 zero-dedup isolation)",
         };
     }
 
@@ -67,6 +69,7 @@ const Profile = enum {
             .sliced_parent => "sliced_parent",
             .high_dedup => "high_dedup",
             .heavy_tail => "heavy_tail",
+            .unique_4k => "unique_4k",
         };
     }
 };
@@ -92,6 +95,7 @@ const Config = struct {
     cache_mb: usize = 24,
     chunk_kb: usize = 32,
     only_c: bool = false,
+    storage_ablations: bool = false,
     out_degree: usize = 4,
     traversal_queries: usize = 200,
     search_queries: usize = 50,
@@ -312,6 +316,7 @@ fn payloadLenFor(profile: Profile, idx: usize) usize {
     return switch (profile) {
         .sliced_parent => 768 + ((idx * 37) % 257), // 768..1024 B, mean ~896 B
         .high_dedup => 5120, // 5 KiB exact
+        .unique_4k => 4096, // 4 KiB exact unique payload
         .heavy_tail => blk: {
             const bucket = mix64(@intCast(idx)) % 1000;
             if (bucket < 750) break :blk 256;
@@ -428,6 +433,7 @@ const LatencyStats = struct {
     bp_hits: u64 = 0,
     bp_misses: u64 = 0,
     bp_evictions: u64 = 0,
+    bp_cold_recycles: u64 = 0,
 
     fn hitRatioPct(self: LatencyStats) f64 {
         const total = self.bp_hits + self.bp_misses;
@@ -471,6 +477,7 @@ fn computeLatencyStats(
         .bp_hits = after.hits_total -| before.hits_total,
         .bp_misses = after.misses_total -| before.misses_total,
         .bp_evictions = after.evictions_total -| before.evictions_total,
+        .bp_cold_recycles = after.cold_recycles_total -| before.cold_recycles_total,
     };
 }
 
@@ -821,7 +828,7 @@ fn buildVariantDatabase(
         const group_factor: usize = switch (profile) {
             .sliced_parent => 20,
             .high_dedup => 50,
-            .heavy_tail => 1,
+            .heavy_tail, .unique_4k => 1,
         };
         const unique_payloads = @max(@as(usize, 1), (cfg.scale + group_factor - 1) / group_factor);
 
@@ -866,7 +873,7 @@ fn buildVariantDatabase(
                 const plen: usize = switch (profile) {
                     .sliced_parent => 16384,
                     .high_dedup => 5120,
-                    .heavy_tail => payloadLenFor(profile, p_idx),
+                    .heavy_tail, .unique_4k => payloadLenFor(profile, p_idx),
                 };
                 generatePayload(payload_scratch[0..plen], p_idx, p_idx, false);
                 batch_bytes += plen;
@@ -1596,6 +1603,417 @@ fn printProfileComparison(
 }
 
 // ============================================================================
+// Storage Engine Micro-Ablations (T7 Cold-Read Cache Isolation & T8 GC Aging)
+// ============================================================================
+
+const CacheIsolationRow = struct {
+    variant: Variant,
+    file_mb: f64,
+    blobs_mb: f64,
+    pre_warm: LatencyStats,
+    payload_scan: LatencyStats,
+    post_scan: LatencyStats,
+};
+
+fn runCacheIsolationAblation(allocator: Allocator, base_cfg: Config) !void {
+    var cfg = base_cfg;
+    cfg.enable_fts = false;
+    cfg.enable_vectors = false;
+
+    const scan_count: usize = @min(cfg.scale, 10_000);
+    const probe_queries: usize = @max(cfg.traversal_queries, 300);
+
+    std.debug.print("\n==================================================================================================================\n", .{});
+    std.debug.print("ABLATION T7: Cold-Read Buffer-Pool Isolation (fetchPageCold vs Standard Clock Eviction)\n", .{});
+    std.debug.print("Scale: {d} entities (1:1 unique 4 KiB payloads, 0x dedup) | BufferPool: {d} MiB ({d} frames) | Scan: {d} payloads ({d:.1} MiB raw)\n", .{
+        cfg.scale,
+        cfg.cache_mb,
+        (cfg.cache_mb * 1024 * 1024) / 4096,
+        scan_count,
+        (@as(f64, @floatFromInt(scan_count * 4096))) / (1024.0 * 1024.0),
+    });
+    std.debug.print("==================================================================================================================\n", .{});
+
+    const variants = [_]Variant{ .inline_a, .split_b, .spans_c };
+    var rows: [3]CacheIsolationRow = undefined;
+    var nocache_vfs = NoCachePosixVfs.init(allocator);
+
+    const cypher_t2 =
+        "MATCH (a:Entity {key: $k})-[:LINKS_TO]->(b:Entity)-[:LINKS_TO]->(c:Entity) " ++
+        "WHERE b.kind = 'alpha' AND c.flag = 0 RETURN c.key";
+
+    for (variants, 0..) |variant, idx| {
+        var base_path_buf: [512]u8 = undefined;
+        const base_path = try std.fmt.bufPrint(
+            &base_path_buf,
+            "{s}/lattice_t7_iso_{s}.ltdb",
+            .{ cfg.tmp_dir, @tagName(variant) },
+        );
+        defer deleteDbFiles(base_path);
+
+        var cold_path_buf: [512]u8 = undefined;
+        const cold_path = try std.fmt.bufPrint(
+            &cold_path_buf,
+            "{s}/lattice_t7_iso_{s}_cold.ltdb",
+            .{ cfg.tmp_dir, @tagName(variant) },
+        );
+        defer deleteDbFiles(cold_path);
+
+        const built = try buildVariantDatabase(allocator, base_path, cfg, .unique_4k, variant);
+        try cloneUncachedFile(allocator, base_path, cold_path);
+
+        // Disable query cache so every traversal genuinely probes BufferPool pages
+        const db = try Database.openWithVfs(allocator, cold_path, .{
+            .read_only = true,
+            .lock = false,
+            .config = .{
+                .enable_wal = true,
+                .enable_fts = false,
+                .enable_vector = false,
+                .buffer_pool_size = cfg.cache_mb * 1024 * 1024,
+                .blob_chunk_size = @intCast(cfg.chunk_kb * 1024),
+                .enable_query_cache = false,
+            },
+        }, nocache_vfs.vfs());
+        defer db.close();
+
+        // Phase 1: Warm hot graph working set (:Entity + :LINKS_TO + key index)
+        try warmEntityTopology(allocator, db, cfg.scale);
+        const pre_warm = try runTraversalBench(allocator, db, cypher_t2, cfg.scale, probe_queries, 0x5151);
+
+        // Phase 2: Stream `scan_count` distinct 4 KiB payloads (> BufferPool & > ChunkCache)
+        const scan_cypher = switch (variant) {
+            .inline_a => "MATCH (e:Entity {key: $k}) RETURN e.payload",
+            .split_b => "MATCH (e:Entity {key: $k})-[:HAS_PAYLOAD]->(p:Payload) RETURN p.body",
+            .spans_c => "MATCH (e:Entity {key: $k}) RETURN text(e.payload)",
+            .shared_b => unreachable,
+        };
+        const scan_samples = try allocator.alloc(u64, scan_count);
+        defer allocator.free(scan_samples);
+        var params = std.StringHashMap(PropertyValue).init(allocator);
+        defer params.deinit();
+        const bp_scan_before = db.buffer_pool.metricsSnapshot();
+        var scan_rows: usize = 0;
+        for (0..scan_count) |s_idx| {
+            const target_id = ((s_idx * 5) % cfg.scale) + 1;
+            var key_buf: [24]u8 = undefined;
+            const key_str = formatEntityKey(&key_buf, target_id);
+            try params.put("k", .{ .string_val = key_str });
+            const t0 = compat.nanoTimestamp();
+            var res = try db.queryWithParams(scan_cypher, &params);
+            const t1 = compat.nanoTimestamp();
+            scan_rows += res.rowCount();
+            res.deinit();
+            scan_samples[s_idx] = @intCast(@max(0, t1 - t0));
+        }
+        const bp_scan_after = db.buffer_pool.metricsSnapshot();
+        const payload_scan = try computeLatencyStats(allocator, scan_samples, scan_rows, bp_scan_before, bp_scan_after);
+
+        // Phase 3: Re-measure 2-hop filtered graph traversal immediately after payload scan
+        const post_scan = try runTraversalBench(allocator, db, cypher_t2, cfg.scale, probe_queries, 0x6262);
+
+        rows[idx] = .{
+            .variant = variant,
+            .file_mb = built.space.total_file_mb,
+            .blobs_mb = built.space.blobs_tree_mb,
+            .pre_warm = pre_warm,
+            .payload_scan = payload_scan,
+            .post_scan = post_scan,
+        };
+    }
+
+    std.debug.print("\n  {s:<24} | {s:>19} | {s:>24} | {s:>22} | {s:>10}\n", .{
+        "Variant", "Pre-Scan p50/p95", "Scan Evict / ColdRecyc", "Post-Scan p50/p95", "Degradation",
+    });
+    std.debug.print("  {s:-<24}-+-{s:->19}-+-{s:->24}-+-{s:->22}-+-{s:->10}\n", .{ "", "", "", "", "" });
+    for (rows) |r| {
+        std.debug.print(
+            "  {s:<24} | {d:>7.2}/{d:>7.2} ms | {d:>10} / {d:>11} | {d:>8.2}/{d:>8.2} ms | {d:>8.2}x\n",
+            .{
+                r.variant.label(),
+                r.pre_warm.p50_us / 1000.0,
+                r.pre_warm.p95_us / 1000.0,
+                r.payload_scan.bp_evictions,
+                r.payload_scan.bp_cold_recycles,
+                r.post_scan.p50_us / 1000.0,
+                r.post_scan.p95_us / 1000.0,
+                ratio(r.post_scan.p95_us, r.pre_warm.p95_us),
+            },
+        );
+        std.debug.print(
+            "    {s:<22} | hit {d:>5.1}% ({d:>4.1}m) | scan misses {d:>12} | hit {d:>5.1}% ({d:>5.1}m) | file {d:.1}M\n",
+            .{
+                "-> BufferPool stats",
+                r.pre_warm.hitRatioPct(),
+                r.pre_warm.missesPerOp(),
+                r.payload_scan.bp_misses,
+                r.post_scan.hitRatioPct(),
+                r.post_scan.missesPerOp(),
+                r.file_mb,
+            },
+        );
+    }
+}
+
+fn measureSurvivorColdScan(
+    allocator: Allocator,
+    src_path: []const u8,
+    cold_path: []const u8,
+    nocache_vfs: *NoCachePosixVfs,
+    cfg: Config,
+    total_inserted: usize,
+) !struct { total_ms: f64, stats: LatencyStats, span_digest: u64 } {
+    try cloneUncachedFile(allocator, src_path, cold_path);
+    const db = try Database.openWithVfs(allocator, cold_path, .{
+        .read_only = true,
+        .lock = false,
+        .config = .{
+            .enable_wal = true,
+            .enable_fts = false,
+            .enable_vector = false,
+            .buffer_pool_size = cfg.cache_mb * 1024 * 1024,
+            .blob_chunk_size = @intCast(cfg.chunk_kb * 1024),
+            .enable_query_cache = false,
+        },
+    }, nocache_vfs.vfs());
+    defer db.close();
+
+    const survivors = total_inserted / 4;
+    const samples = try allocator.alloc(u64, survivors);
+    defer allocator.free(samples);
+
+    var params = std.StringHashMap(PropertyValue).init(allocator);
+    defer params.deinit();
+
+    const bp_before = db.buffer_pool.metricsSnapshot();
+    const wall_t0 = compat.nanoTimestamp();
+    var digest: u64 = 0;
+    var s_idx: usize = 0;
+    var i: usize = 0;
+    while (i < total_inserted) : (i += 4) {
+        var key_buf: [24]u8 = undefined;
+        const key_str = formatEntityKey(&key_buf, i + 1);
+        try params.put("k", .{ .string_val = key_str });
+
+        const t0 = compat.nanoTimestamp();
+        var res = try db.queryWithParams(
+            "MATCH (e:Entity {key: $k}) RETURN e.payload, text(e.payload)",
+            &params,
+        );
+        const t1 = compat.nanoTimestamp();
+        std.debug.assert(res.rows.len == 1);
+        const sp = res.rows[0].values[0].span_val;
+        const txt = res.rows[0].values[1].string_val;
+        std.debug.assert(txt.len == 1024);
+        digest ^= mix64(sp.blob_id ^ (@as(u64, sp.offset) << 16) ^ @as(u64, sp.length));
+        res.deinit();
+
+        samples[s_idx] = @intCast(@max(0, t1 - t0));
+        s_idx += 1;
+    }
+    const wall_t1 = compat.nanoTimestamp();
+    const bp_after = db.buffer_pool.metricsSnapshot();
+    const st = try computeLatencyStats(allocator, samples[0..s_idx], s_idx, bp_before, bp_after);
+    return .{
+        .total_ms = @as(f64, @floatFromInt(@max(0, wall_t1 - wall_t0))) / 1_000_000.0,
+        .stats = st,
+        .span_digest = digest,
+    };
+}
+
+fn runFragmentationGcAblation(allocator: Allocator, cfg: Config) !void {
+    const total_items: usize = 24_000; // 24,000 x 1 KiB -> ~750 packed 32-KiB chunks
+    const item_len: usize = 1024;
+
+    var db_path_buf: [512]u8 = undefined;
+    const db_path = try std.fmt.bufPrint(&db_path_buf, "{s}/lattice_t8_gc_aging.ltdb", .{cfg.tmp_dir});
+    defer deleteDbFiles(db_path);
+
+    var cold_path_buf: [512]u8 = undefined;
+    const cold_path = try std.fmt.bufPrint(&cold_path_buf, "{s}/lattice_t8_gc_aging_cold.ltdb", .{cfg.tmp_dir});
+    defer deleteDbFiles(cold_path);
+
+    deleteDbFiles(db_path);
+
+    std.debug.print("\n==================================================================================================================\n", .{});
+    std.debug.print("ABLATION T8: Small-Blob Packing Fragmentation Aging & Online blobsGc() Compaction\n", .{});
+    std.debug.print("Workload: {d} x {d} B packed blobs ({d} KiB chunks) -> delete 75% (25% live/chunk) -> online blobsGc()\n", .{
+        total_items,
+        item_len,
+        cfg.chunk_kb,
+    });
+    std.debug.print("==================================================================================================================\n", .{});
+
+    // Stage S0: Populate 24,000 x 1 KiB unique blobs packed into 32 KiB chunks
+    var s0_space: SpaceSummary = .{};
+    var s0_integrity: lattice.storage.blobs.IntegrityStats = .{};
+    {
+        const db = try Database.open(allocator, db_path, .{
+            .create = true,
+            .config = .{
+                .enable_wal = true,
+                .sync_mode = .normal,
+                .changefeed_retention = .off,
+                .enable_fts = false,
+                .enable_vector = false,
+                .buffer_pool_size = 128 * 1024 * 1024,
+                .blob_chunk_size = @intCast(cfg.chunk_kb * 1024),
+            },
+        });
+        defer db.close();
+
+        try db.createNodePropertyIndex("Entity", "key");
+        const labels = [_][]const u8{"Entity"};
+        var buf: [item_len]u8 = undefined;
+
+        var i: usize = 0;
+        while (i < total_items) {
+            var txn = try db.beginTransaction(.read_write);
+            errdefer db.abortTransaction(&txn) catch {};
+            var batch: usize = 0;
+            while (i < total_items and batch < 1_024) : ({
+                i += 1;
+                batch += 1;
+            }) {
+                generatePayload(&buf, i + 100_000, i, false);
+                const sp = try db.putBlob(&txn, &buf, true);
+                var key_buf: [24]u8 = undefined;
+                const key_str = formatEntityKey(&key_buf, i + 1);
+                const props = [_]Database.PropertySpec{
+                    .{ .key = "key", .value = .{ .string_val = key_str } },
+                    .{ .key = "payload", .value = .{ .span_val = sp } },
+                };
+                const nid = try db.createNodeWithProperties(&txn, &labels, &props);
+                std.debug.assert(nid == @as(NodeId, @intCast(i + 1)));
+            }
+            try db.commitTransaction(&txn);
+        }
+        _ = try db.checkpoint(.truncate);
+        s0_integrity = try db.verifyBlobsIntegrity(false);
+        s0_space = try inspectSpace(allocator, db);
+    }
+
+    var nocache_vfs = NoCachePosixVfs.init(allocator);
+    const s0_scan = try measureSurvivorColdScan(allocator, db_path, cold_path, &nocache_vfs, cfg, total_items);
+
+    // Stage S1: Delete 75% of entities (`idx % 4 != 0`), leaving ~25% live bytes in every packed chunk
+    var s1_space: SpaceSummary = .{};
+    var s1_integrity: lattice.storage.blobs.IntegrityStats = .{};
+    {
+        const db = try Database.open(allocator, db_path, .{
+            .config = .{
+                .enable_wal = true,
+                .sync_mode = .normal,
+                .changefeed_retention = .off,
+                .enable_fts = false,
+                .enable_vector = false,
+                .buffer_pool_size = 128 * 1024 * 1024,
+                .blob_chunk_size = @intCast(cfg.chunk_kb * 1024),
+            },
+        });
+        defer db.close();
+
+        var i: usize = 0;
+        while (i < total_items) {
+            var txn = try db.beginTransaction(.read_write);
+            errdefer db.abortTransaction(&txn) catch {};
+            var deleted: usize = 0;
+            while (i < total_items and deleted < 3_000) : (i += 1) {
+                if ((i & 3) != 0) {
+                    try db.deleteNode(&txn, @intCast(i + 1));
+                    deleted += 1;
+                }
+            }
+            try db.commitTransaction(&txn);
+        }
+        _ = try db.checkpoint(.truncate);
+        s1_integrity = try db.verifyBlobsIntegrity(false);
+        s1_space = try inspectSpace(allocator, db);
+    }
+    const s1_scan = try measureSurvivorColdScan(allocator, db_path, cold_path, &nocache_vfs, cfg, total_items);
+
+    // Stage S2: Run online `db.blobsGc()` -> repacks <50%-live chunks without touching any node record!
+    var s2_space: SpaceSummary = .{};
+    var s2_integrity: lattice.storage.blobs.IntegrityStats = .{};
+    var gc_stats: lattice.storage.blobs.GcStats = .{};
+    var gc_ms: f64 = 0;
+    {
+        const db = try Database.open(allocator, db_path, .{
+            .config = .{
+                .enable_wal = true,
+                .sync_mode = .normal,
+                .changefeed_retention = .off,
+                .enable_fts = false,
+                .enable_vector = false,
+                .buffer_pool_size = 128 * 1024 * 1024,
+                .blob_chunk_size = @intCast(cfg.chunk_kb * 1024),
+            },
+        });
+        defer db.close();
+
+        const t0 = compat.nanoTimestamp();
+        gc_stats = try db.blobsGc();
+        const t1 = compat.nanoTimestamp();
+        gc_ms = @as(f64, @floatFromInt(@max(0, t1 - t0))) / 1_000_000.0;
+
+        s2_integrity = try db.verifyBlobsIntegrity(true); // Full BLAKE3 verification!
+        s2_space = try inspectSpace(allocator, db);
+    }
+    const s2_scan = try measureSurvivorColdScan(allocator, db_path, cold_path, &nocache_vfs, cfg, total_items);
+    std.debug.assert(s1_scan.span_digest == s2_scan.span_digest);
+
+    std.debug.print("\n  blobsGc() completed in {d:.2} ms: scanned={d}, compacted={d}, relocated_blobs={d}, raw_dead_reclaimed={d:.2} MiB\n", .{
+        gc_ms,
+        gc_stats.chunks_scanned,
+        gc_stats.chunks_compacted,
+        gc_stats.blobs_relocated,
+        @as(f64, @floatFromInt(gc_stats.bytes_reclaimed)) / (1024.0 * 1024.0),
+    });
+    std.debug.print("  Node Span handle bit-digest unchanged across GC: 0x{x:0>16} == 0x{x:0>16} (0 node records rewritten)\n\n", .{
+        s1_scan.span_digest,
+        s2_scan.span_digest,
+    });
+
+    std.debug.print("  {s:<28} | {s:>10} | {s:>10} | {s:>14} | {s:>12} | {s:>16} | {s:>10}\n", .{
+        "Lifecycle Stage", "Live Blobs", "0x03 Chunks", "Compressed MB", "BLOBS Tree", "6k Cold Scan", "BP Misses",
+    });
+    std.debug.print("  {s:-<28}-+-{s:->10}-+-{s:->10}-+-{s:->14}-+-{s:->12}-+-{s:->16}-+-{s:->10}\n", .{
+        "", "", "", "", "", "", "",
+    });
+    const stages = [_]struct {
+        name: []const u8,
+        integ: lattice.storage.blobs.IntegrityStats,
+        sp: SpaceSummary,
+        total_ms: f64,
+        st: LatencyStats,
+    }{
+        .{ .name = "S0 Freshly Packed (100% live)", .integ = s0_integrity, .sp = s0_space, .total_ms = s0_scan.total_ms, .st = s0_scan.stats },
+        .{ .name = "S1 Aged 75% Del (25% live)", .integ = s1_integrity, .sp = s1_space, .total_ms = s1_scan.total_ms, .st = s1_scan.stats },
+        .{ .name = "S2 Post-blobsGc() Compacted", .integ = s2_integrity, .sp = s2_space, .total_ms = s2_scan.total_ms, .st = s2_scan.stats },
+    };
+    for (stages) |s| {
+        std.debug.print(
+            "  {s:<28} | {d:>10} | {d:>10} | {d:>11.2} MB | {d:>9.2} MB | {d:>13.1} ms | {d:>10}\n",
+            .{
+                s.name,
+                s.integ.blobs_checked,
+                s.integ.chunks_checked,
+                @as(f64, @floatFromInt(s.integ.total_compressed_bytes)) / (1024.0 * 1024.0),
+                s.sp.blobs_tree_mb,
+                s.total_ms,
+                s.st.bp_misses,
+            },
+        );
+    }
+    std.debug.print("  -> Compaction reduction: chunks {d:.2}x fewer, BLOBS B+Tree {d:.2}x smaller, 6k cold scan {d:.2}x faster ({d:.2}x fewer disk misses)\n", .{
+        ratio(@floatFromInt(s1_integrity.chunks_checked), @floatFromInt(s2_integrity.chunks_checked)),
+        ratio(s1_space.blobs_tree_mb, s2_space.blobs_tree_mb),
+        ratio(s1_scan.total_ms, s2_scan.total_ms),
+        ratio(@floatFromInt(s1_scan.stats.bp_misses), @floatFromInt(s2_scan.stats.bp_misses)),
+    });
+}
+
+// ============================================================================
 // CLI Entrypoint
 // ============================================================================
 
@@ -1616,6 +2034,8 @@ pub fn main(init: std.process.Init) !void {
             if (args.next()) |v| cfg.chunk_kb = try std.fmt.parseInt(usize, v, 10);
         } else if (std.mem.eql(u8, arg, "--only-c")) {
             cfg.only_c = true;
+        } else if (std.mem.eql(u8, arg, "--storage-ablations")) {
+            cfg.storage_ablations = true;
         } else if (std.mem.eql(u8, arg, "--queries")) {
             if (args.next()) |v| cfg.traversal_queries = try std.fmt.parseInt(usize, v, 10);
         } else if (std.mem.eql(u8, arg, "--flag-updates")) {
@@ -1636,6 +2056,8 @@ pub fn main(init: std.process.Init) !void {
                     cfg.profile_filter = .high_dedup;
                 } else if (std.mem.eql(u8, v, "heavy_tail")) {
                     cfg.profile_filter = .heavy_tail;
+                } else if (std.mem.eql(u8, v, "unique_4k")) {
+                    cfg.profile_filter = .unique_4k;
                 } else if (std.mem.eql(u8, v, "all")) {
                     cfg.profile_filter = null;
                 } else {
@@ -1649,6 +2071,12 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("\n╔══════════════════════════════════════════════════════════════════════════════════════════════════╗\n", .{});
     std.debug.print("║     LatticeDB Generic Spans & Blobs Benchmark (Variant A Inline vs B Split vs C Spans+Blobs)     ║\n", .{});
     std.debug.print("╚══════════════════════════════════════════════════════════════════════════════════════════════════╝\n", .{});
+
+    if (cfg.storage_ablations) {
+        try runCacheIsolationAblation(allocator, cfg);
+        try runFragmentationGcAblation(allocator, cfg);
+        return;
+    }
 
     const profiles = [_]Profile{ .sliced_parent, .high_dedup, .heavy_tail };
     for (profiles) |profile| {

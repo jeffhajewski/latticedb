@@ -6,7 +6,7 @@ import { Database } from './database';
 import { EmbeddingClient, LocalEmbedder, hashEmbed } from './embedding';
 import { LatticeError, LatticeErrorCode } from './ffi';
 import { Transaction } from './transaction';
-import { StreamRecord, VectorIndexOptions } from './types';
+import { Span, StreamRecord, VectorIndexOptions } from './types';
 import { ChangefeedWorker, OnTrimmedPolicy } from './worker';
 
 export type EmbedFunction = (
@@ -238,7 +238,10 @@ export class AutoEmbedder {
   private async extractText(txn: Transaction, nodeId: bigint): Promise<string> {
     const parts: string[] = [];
     for (const prop of this.sourceProperties) {
-      const val = await txn.getProperty(nodeId, prop);
+      let val = await txn.getProperty(nodeId, prop);
+      if (val instanceof Span) {
+        val = await txn.readSpanText(val);
+      }
       if (typeof val === 'string') {
         const trimmed = val.trim();
         if (trimmed.length > 0) {

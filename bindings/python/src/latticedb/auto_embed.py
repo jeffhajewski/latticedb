@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Sequence, 
 from latticedb._bindings import LatticeNotFoundError, LatticeUnsupportedError
 from latticedb.embedding import EmbeddingClient, LocalEmbedder, hash_embed
 from latticedb.transaction import Transaction
-from latticedb.types import StreamRecord
+from latticedb.types import Span, StreamRecord
 from latticedb.worker import ChangefeedWorker
 
 if TYPE_CHECKING:
@@ -205,6 +205,8 @@ class AutoEmbedder:
         parts: List[str] = []
         for prop in self._source_properties:
             val = txn.get_property(node_id, prop)
+            if isinstance(val, Span):
+                val = txn.read_span_text(val)
             if isinstance(val, str):
                 stripped = val.strip()
                 if stripped:

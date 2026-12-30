@@ -19,11 +19,18 @@ This directory houses the self-contained, reproducible benchmark, ablation, and 
 ## Quick Start (Existing Reproducible Runners)
 
 ```bash
-# Paper 1 (ATC '27): Variant A (Inline) vs B (Split) vs C (Span+BLOBS) + 16/32/64 KiB chunk sweep
+# Paper 1 (ATC '27): Variant A (Inline) vs B (Split) vs C (Span+BLOBS) + 4..128 KiB chunk sweep
 bash tests/benchmark/paper_evals/01_atc27_storage/run_span_blob_ablations.sh
 
-# Paper 1 (ATC '27): LENC encryption overhead + key-free LSD1 ciphertext delta vs zstd/rsync
-python3 tests/benchmark/paper_evals/01_atc27_storage/encrypted_delta_eval.py
+# Paper 1 (ATC '27): T7 cold-read BufferPool isolation & T8 small-blob packing GC aging
+zig build span-benchmark -- --scale 50000 --cache-mb 16 --storage-ablations
+
+# Paper 1 (ATC '27): Head-to-head vs SQLite 3 (Inline WAL & Split Zlib) + Git packfile + CoW fork()
+bindings/python/.venv/bin/python tests/benchmark/paper_evals/01_atc27_storage/sqlite_and_corpus_eval.py
+
+# Paper 1 (ATC '27): LENC page-AEAD overhead, 500-trial tamper audit, and key-free LSD1 deltas
+bindings/python/.venv/bin/python tests/benchmark/paper_evals/01_atc27_storage/lenc_overhead_and_tamper_eval.py --nodes 4000
+bindings/python/.venv/bin/python tests/benchmark/paper_evals/01_atc27_storage/encrypted_delta_eval.py --notes 10000
 
 # Paper 1 (ATC '27): Deterministic FaultVfs power-cut & write-reordering verification suite
 zig build crash-test

@@ -1,0 +1,10 @@
+Built LENC vault (10000 notes + blobs): 4.35 MiB in 2.88s
+  LSM1 key-free manifest size : 8.7 KiB
+  Re-salted backup 4KB match  : 0.00% (ciphertext indistinguishability)
+
+ Edited % | Notes Edited |  Full LENC |  Gzip LENC | LSD1 Delta | Bandwidth Saved | Apply+CRC32C
+----------------------------------------------------------------------------------------------
+    0.05% |            5 |   4455.1 K |   4456.5 K |    125.5 K |          97.18% |      5.24 ms
+    0.25% |           25 |   4459.2 K |   4460.6 K |    421.0 K |          90.56% |      5.10 ms
+    1.00% |          100 |   4475.3 K |   4476.7 K |   1153.7 K |          74.22% |      5.39 ms
+    5.00% |          500 |   4592.5 K |   4593.9 K |   2643.3 K |          42.44% |      6.06 ms

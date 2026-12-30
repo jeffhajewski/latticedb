@@ -1,0 +1,24 @@
+====================================================================================================
+PLAINTEXT vs LENC (XChaCha20-Poly1305 Page-AEAD) OVERHEAD (4000 nodes + Span blobs)
+====================================================================================================
+Metric                                   |    Plaintext |    LENC AEAD |  Ratio (Enc/Plain)
+--------------------------------------------------------------------------------------------
+Database File Size (MiB)                 |        19.63 |        19.82 |              1.01x
+Open / HKDF-SHA256 KDF Latency (ms)      |       116.02 |       125.93 |              1.09x
+Bulk Ingest + Checkpoint (ms)            |     10429.33 |     11892.39 |              1.14x
+Bulk Ingest Throughput (MiB/s)           |         0.40 |         0.35 |              0.88x
+2-Hop Filtered Traversal p50 (ms)        |         2.54 |         2.56 |              1.01x
+2-Hop Filtered Traversal p95 (ms)        |         2.78 |         2.85 |              1.03x
+BM25 FTS Top-20 Metadata p50 (ms)        |         4.88 |         4.94 |              1.01x
+BM25 FTS Top-20 + Span Text p50 (ms)     |         6.23 |         6.27 |              1.01x
+BM25 FTS Top-20 + Span Text p95 (ms)     |         6.69 |         7.16 |              1.07x
+2,000 Point Updates + Checkpoint (ms)    |       759.30 |       795.92 |              1.05x
+
+====================================================================================================
+ADVERSARIAL TAMPER-REJECTION AUDIT: Key-Free LSD1 Delta & LENC Page-AEAD (500 Trials)
+====================================================================================================
+  LSD1 Header / Magic / Metadata (bytes 0..48)         : 100 / 100 rejected without key (100.0%)
+  LSD1 Page-Index / Digest Directory (bytes 48..256)   : 100 / 100 rejected without key (100.0%)
+  LSD1 Encrypted Page Payload Region                   : 100 / 100 rejected without key (100.0%)
+  LSD1 CRC32C Trailer & Truncation                     : 100 / 100 rejected without key (100.0%)
+  On-Disk LENC XChaCha20-Poly1305 Bit-Flip Detection   : 100 / 100 rejected by AEAD (100.0%)

@@ -79,6 +79,55 @@ pub const DictionaryEntry = extern struct {
     }
 };
 
+/// Maximum encoded varint posting bytes stored inline inside an `fts_dict` leaf
+/// value before spilling to a 4 KB `fts_posting` page. At ~5-6 bytes per
+/// positional occurrence, 128 bytes packs ~20-25 rare/medium postings directly
+/// into the dictionary leaf (eliminating 1-per-token 4 KB posting pages).
+pub const MAX_INLINE_POSTING_BYTES: usize = 128;
+pub const INLINE_HEADER_SIZE: usize = @sizeOf(DictionaryEntry) + 1;
+pub const MAX_RECORD_BYTES: usize = INLINE_HEADER_SIZE + MAX_INLINE_POSTING_BYTES;
+pub const INLINE_FLAG_HAS_POSITIONS: u8 = 0x01;
+
+/// Full dictionary value view supporting both external posting-page chains
+/// (`entry.posting_page != 0`) and inline short posting lists (`entry.posting_page == 0`
+/// and `inline_len > 0`).
+pub const DictionaryRecord = struct {
+    entry: DictionaryEntry,
+    inline_has_positions: bool = false,
+    inline_len: u16 = 0,
+    inline_bytes: [MAX_INLINE_POSTING_BYTES]u8 = undefined,
+
+    pub fn isInline(self: *const DictionaryRecord) bool {
+        return self.entry.posting_page == 0 and self.inline_len > 0;
+    }
+
+    pub fn hasPostings(self: *const DictionaryRecord) bool {
+        return self.entry.posting_page != 0 or self.inline_len > 0;
+    }
+
+    pub fn inlineSlice(self: *const DictionaryRecord) []const u8 {
+        return self.inline_bytes[0..self.inline_len];
+    }
+
+    pub fn deserialize(buf: []const u8) DictionaryError!DictionaryRecord {
+        if (buf.len < @sizeOf(DictionaryEntry)) return DictionaryError.InvalidData;
+        const entry = DictionaryEntry.deserialize(buf);
+        if (entry.posting_page == 0 and buf.len > @sizeOf(DictionaryEntry)) {
+            if (buf.len < INLINE_HEADER_SIZE + 1) return DictionaryError.InvalidData;
+            const payload = buf[INLINE_HEADER_SIZE..];
+            if (payload.len > MAX_INLINE_POSTING_BYTES) return DictionaryError.InvalidData;
+            var rec = DictionaryRecord{
+                .entry = entry,
+                .inline_has_positions = (buf[@sizeOf(DictionaryEntry)] & INLINE_FLAG_HAS_POSITIONS) != 0,
+                .inline_len = @intCast(payload.len),
+            };
+            @memcpy(rec.inline_bytes[0..payload.len], payload);
+            return rec;
+        }
+        return .{ .entry = entry };
+    }
+};
+
 /// Term dictionary manager
 pub const Dictionary = struct {
     allocator: Allocator,
@@ -106,11 +155,40 @@ pub const Dictionary = struct {
         return DictionaryEntry.deserialize(borrowed.bytes);
     }
 
+    /// Get full dictionary record including any inline posting payload.
+    pub fn getRecord(self: *Self, token: []const u8) DictionaryError!?DictionaryRecord {
+        var borrowed = (self.tree.getBorrowed(token) catch |err| {
+            return mapBTreeError(err);
+        }) orelse return null;
+        defer borrowed.release();
+        return try DictionaryRecord.deserialize(borrowed.bytes);
+    }
+
     /// Write an entry, replacing any the token has: one tree descent.
     pub fn put(self: *Self, token: []const u8, entry: DictionaryEntry) DictionaryError!void {
         var buf: [@sizeOf(DictionaryEntry)]u8 = undefined;
         entry.serialize(&buf);
         self.tree.put(token, &buf) catch |err| {
+            return mapBTreeError(err);
+        };
+    }
+
+    /// Write a dictionary entry together with an inline short posting payload.
+    pub fn putInline(
+        self: *Self,
+        token: []const u8,
+        entry: DictionaryEntry,
+        has_positions: bool,
+        inline_payload: []const u8,
+    ) DictionaryError!void {
+        if (entry.posting_page != 0 or inline_payload.len == 0 or inline_payload.len > MAX_INLINE_POSTING_BYTES) {
+            return DictionaryError.InvalidData;
+        }
+        var buf: [MAX_RECORD_BYTES]u8 = undefined;
+        entry.serialize(buf[0..@sizeOf(DictionaryEntry)]);
+        buf[@sizeOf(DictionaryEntry)] = if (has_positions) INLINE_FLAG_HAS_POSITIONS else 0;
+        @memcpy(buf[INLINE_HEADER_SIZE..][0..inline_payload.len], inline_payload);
+        self.tree.put(token, buf[0 .. INLINE_HEADER_SIZE + inline_payload.len]) catch |err| {
             return mapBTreeError(err);
         };
     }
@@ -154,6 +232,7 @@ pub const Dictionary = struct {
         pub const Item = struct {
             term: []const u8,
             entry: DictionaryEntry,
+            record: DictionaryRecord,
         };
 
         /// Get next entry from dictionary
@@ -163,9 +242,7 @@ pub const Dictionary = struct {
             };
 
             if (tree_item) |item| {
-                if (item.value.len < @sizeOf(DictionaryEntry)) {
-                    return DictionaryError.InvalidData;
-                }
+                const record = try DictionaryRecord.deserialize(item.value);
                 // Keys come out of the tree carrying the prefix that scopes
                 // them to one index. Callers want the term, and one of them
                 // measures edit distance against it: four bytes of index
@@ -176,7 +253,8 @@ pub const Dictionary = struct {
                 };
                 return Item{
                     .term = term,
-                    .entry = DictionaryEntry.deserialize(item.value),
+                    .entry = record.entry,
+                    .record = record,
                 };
             }
 

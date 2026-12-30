@@ -51,9 +51,11 @@ pub const DEFAULT_PAGE_SIZE: u32 = 4096;
 /// and require a format-5 reader. A file created earlier keeps its
 /// little-endian keys and stays readable by format-4 releases.
 ///
-/// 6 adds content-addressed blobs (`FileHeader.blobs_root_page`) and the
-/// 16-byte `Span` property value type (`tag = 9`). Files that hold no blobs
-/// keep `min_reader_version` unchanged so older releases continue to read them.
+/// 6 adds content-addressed blobs (`FileHeader.blobs_root_page`), the 16-byte
+/// `Span` property value type (`tag = 9`), and inline short full-text posting
+/// lists inside `fts_dict` B+Tree leaves (`ReaderReason.inline_fts_postings`).
+/// Files that hold neither keep `min_reader_version` unchanged so older
+/// releases continue to read them.
 pub const FORMAT_VERSION: u16 = 6;
 
 /// The `min_reader_version` this release writes for a file that uses nothing
@@ -86,8 +88,15 @@ pub const ORDERED_ID_KEYS_READER_VERSION: u16 = 5;
 /// mismatch on open.
 pub const BLOBS_READER_VERSION: u16 = 6;
 
+/// The `min_reader_version` of a file whose `fts_dict` B+Tree leaves store
+/// short posting lists inline (`posting_page == 0` with inline varint payload).
+/// Earlier releases treat `posting_page == 0` as an empty term and would miss
+/// matches on inline terms unless prevented from opening the file.
+pub const INLINE_FTS_READER_VERSION: u16 = 6;
+
 comptime {
     std.debug.assert(MIN_READER_VERSION < REASONS_READER_VERSION);
+    std.debug.assert(INLINE_FTS_READER_VERSION <= FORMAT_VERSION);
     std.debug.assert(REASONS_READER_VERSION < ORDERED_ID_KEYS_READER_VERSION);
     std.debug.assert(ORDERED_ID_KEYS_READER_VERSION < BLOBS_READER_VERSION);
     std.debug.assert(BLOBS_READER_VERSION <= FORMAT_VERSION);

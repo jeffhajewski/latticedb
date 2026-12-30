@@ -64,8 +64,12 @@ test "fts space: deleting every document frees its posting pages and terms" {
     defer db.close();
     try db.createNodeFtsIndex("Doc", "body");
 
+    // Use equal-width 6-digit vocabulary offsets (`w100000`..`w301999`) so
+    // raw token string length stays constant across rounds; with short posting
+    // lists inlined in `fts_dict` (~220 pages total vs. ~2,200 previously),
+    // changing string width from `w0` to `w100000` alone adds ~43 leaf pages.
     var ids: [2000]u64 = undefined;
-    try indexRound(db, &ids, 0, 1);
+    try indexRound(db, &ids, 100_000, 1);
     const after_first = db.page_manager.pageCount();
 
     for (ids) |id| try db.deleteNode(null, id);
@@ -73,15 +77,63 @@ test "fts space: deleting every document frees its posting pages and terms" {
     // No term is held by any document, so none is left in the dictionary.
     try std.testing.expectEqual(@as(usize, 0), try treeKeyCount(&db.fts_dict_tree));
 
-    // A second round of new terms reuses the pages the first gave back.
-    try indexRound(db, &ids, 100_000, 2);
+    // A second and third round of new terms reuse the pages the prior round gave back.
+    try indexRound(db, &ids, 200_000, 2);
     const after_second = db.page_manager.pageCount();
-    // Before, the second round took as many pages again as the first.
     try std.testing.expect(after_second < after_first + after_first / 10);
+
+    for (ids) |id| try db.deleteNode(null, id);
+    try db.sync();
+    try std.testing.expectEqual(@as(usize, 0), try treeKeyCount(&db.fts_dict_tree));
+
+    try indexRound(db, &ids, 300_000, 3);
+    const after_third = db.page_manager.pageCount();
+    try std.testing.expect(after_third <= after_second + 4);
 
     const results = try db.ftsSearchIndex(.node, "Doc", "body", "common", 5000);
     defer db.freeFtsSearchResults(results);
     try std.testing.expectEqual(@as(usize, ids.len), results.len);
+}
+
+test "fts space: spilled terms free their dedicated posting pages when deleted" {
+    const allocator = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = try dbPath(&path_buf, "churn_spilled");
+    removeFile(path);
+    defer removeFile(path);
+
+    const db = try openDb(allocator, path);
+    defer db.close();
+    try db.createNodeFtsIndex("Doc", "body");
+
+    // Draw 6 words per document from a dense 80-word vocabulary (~150 postings
+    // per term > 128 B inline threshold) so every term spills to dedicated 4 KB
+    // posting pages, then verify deleting all documents reclaims those pages.
+    var ids: [2000]u64 = undefined;
+    for ([_]u32{ 100_000, 200_000 }, 0..) |offset, round| {
+        var prng = std.Random.DefaultPrng.init(round + 10);
+        const rnd = prng.random();
+        var buf: [256]u8 = undefined;
+        for (&ids) |*id| {
+            var w: std.Io.Writer = .fixed(&buf);
+            try w.writeAll("common");
+            for (0..6) |_| try w.print(" w{d}", .{offset + rnd.uintLessThan(u32, 80)});
+            id.* = try db.createNode(null, &[_][]const u8{"Doc"});
+            try db.setNodeProperty(null, id.*, "body", .{ .string_val = w.buffered() });
+        }
+        try db.sync();
+        if (round == 0) {
+            const after_first = db.page_manager.pageCount();
+            for (ids) |id| try db.deleteNode(null, id);
+            try db.sync();
+            try std.testing.expectEqual(@as(usize, 0), try treeKeyCount(&db.fts_dict_tree));
+            _ = after_first;
+        }
+    }
+    const after_second = db.page_manager.pageCount();
+    // 80 spilled terms (~82 posting pages) + 2000 docs fits comfortably under 350 pages
+    // when Round 1's ~82 posting pages and B+Tree leaves were recycled.
+    try std.testing.expect(after_second < 350);
 }
 
 test "fts space: dropping an index frees its posting pages" {

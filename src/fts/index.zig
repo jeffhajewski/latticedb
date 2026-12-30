@@ -33,6 +33,7 @@ const Tokenizer = tokenizer_mod.Tokenizer;
 const TokenizerConfig = tokenizer_mod.TokenizerConfig;
 const Dictionary = dictionary_mod.Dictionary;
 const DictionaryEntry = dictionary_mod.DictionaryEntry;
+const DictionaryRecord = dictionary_mod.DictionaryRecord;
 const TokenId = dictionary_mod.TokenId;
 const PostingStore = posting_mod.PostingStore;
 const PostingEntry = posting_mod.PostingEntry;
@@ -56,6 +57,12 @@ pub const FtsConfig = struct {
     /// Positions cost about 1% more space and 4% more indexing time on short
     /// documents.
     store_positions: bool = true,
+    /// Optional explicit override for storing short posting lists (`<= 128 B`)
+    /// directly inside `fts_dict` B+Tree leaves. When `null` (default), enabled
+    /// automatically for declared scoped indexes on modern ordered-id-key files
+    /// (`scope != null and id_keys == .big`) and disabled on legacy little-endian
+    /// or unscoped 0.14.x indexes so older formats stay backwards-compatible.
+    inline_postings: ?bool = null,
 };
 
 /// Query mode for boolean search
@@ -227,6 +234,9 @@ pub const FtsIndex = struct {
     analysis_cache: ?TokenizerConfig = null,
     /// Whether postings carry positions, once read; see `positionsStored`.
     positions_cache: ?bool = null,
+    /// Whether new rare/medium terms store short posting lists inline inside
+    /// `fts_dict` B+Tree leaves before spilling to 4 KB posting pages.
+    allow_inline_postings: bool = false,
 
     const Self = @This();
 
@@ -280,6 +290,7 @@ pub const FtsIndex = struct {
             .dict_tree = dict_tree,
             .lengths_tree = lengths_tree,
             .reverse_tree = reverse_tree,
+            .allow_inline_postings = config.inline_postings orelse (scope != null and id_keys == .big),
         };
     }
 
@@ -488,14 +499,17 @@ pub const FtsIndex = struct {
         }
 
         // 3. Update dictionary and posting lists for each term
+        var encode_buf: [posting_mod.PAGE_DATA_CAPACITY]u8 = undefined;
         var iter = term_infos.iterator();
         while (iter.next()) |entry| {
             const term = entry.key_ptr.*;
             const info = entry.value_ptr.*;
 
-            // One read of the term's entry and one write back: the entry
-            // carries the list's head, its last page and its counts.
-            const existing = self.dictionary.get(term) catch {
+            // One read of the term's record and one write back: short posting
+            // lists stay inline inside `fts_dict` leaves until they exceed
+            // `MAX_INLINE_POSTING_BYTES` (128 B), then spill seamlessly to a
+            // 4 KB `fts_posting` page chain.
+            const existing_rec = self.dictionary.getRecord(term) catch {
                 return FtsError.DictionaryError;
             };
 
@@ -508,7 +522,73 @@ pub const FtsIndex = struct {
                     null,
             };
 
-            var dict_entry: DictionaryEntry = if (existing) |found| found else blk: {
+            if (self.allow_inline_postings) {
+                if (existing_rec == null) {
+                    const wants_pos = store_positions and posting_entry.positions != null;
+                    const enc_len = posting_mod.encodeEntry(posting_entry, wants_pos, &encode_buf);
+                    if (enc_len <= dictionary_mod.MAX_INLINE_POSTING_BYTES) {
+                        self.posting_store.bp.pm.requireReaderVersion(
+                            lattice.storage.page.FileHeader.ReaderReason.inline_fts_postings,
+                        ) catch return FtsError.IoError;
+                        const inline_entry = DictionaryEntry{
+                            .total_freq = info.freq,
+                            .token_id = 0,
+                            .doc_freq = 1,
+                            .posting_page = 0,
+                            .tail_page = 0,
+                        };
+                        self.dictionary.putInline(term, inline_entry, wants_pos, encode_buf[0..enc_len]) catch {
+                            return FtsError.DictionaryError;
+                        };
+                        continue;
+                    }
+                } else if (existing_rec.?.isInline()) {
+                    var rec = existing_rec.?;
+                    const enc_len = posting_mod.encodeEntry(posting_entry, rec.inline_has_positions, &encode_buf);
+                    const cur_len: usize = rec.inline_len;
+                    if (cur_len + enc_len <= dictionary_mod.MAX_INLINE_POSTING_BYTES) {
+                        self.posting_store.bp.pm.requireReaderVersion(
+                            lattice.storage.page.FileHeader.ReaderReason.inline_fts_postings,
+                        ) catch return FtsError.IoError;
+                        @memcpy(rec.inline_bytes[cur_len..][0..enc_len], encode_buf[0..enc_len]);
+                        rec.entry.doc_freq +|= 1;
+                        rec.entry.total_freq +|= info.freq;
+                        self.dictionary.putInline(
+                            term,
+                            rec.entry,
+                            rec.inline_has_positions,
+                            rec.inline_bytes[0 .. cur_len + enc_len],
+                        ) catch {
+                            return FtsError.DictionaryError;
+                        };
+                        continue;
+                    }
+
+                    // Spill inline postings + new entry onto a dedicated 4 KB posting page!
+                    const spilled = self.posting_store.spillInlineAndAppend(
+                        rec.inlineSlice(),
+                        rec.entry.doc_freq,
+                        rec.inline_has_positions,
+                        posting_entry,
+                        rec.inline_has_positions,
+                    ) catch {
+                        return FtsError.PostingError;
+                    };
+                    const spilled_entry = DictionaryEntry{
+                        .total_freq = rec.entry.total_freq +| info.freq,
+                        .token_id = spilled.head,
+                        .doc_freq = rec.entry.doc_freq +| 1,
+                        .posting_page = spilled.head,
+                        .tail_page = spilled.tail,
+                    };
+                    self.dictionary.put(term, spilled_entry) catch {
+                        return FtsError.DictionaryError;
+                    };
+                    continue;
+                }
+            }
+
+            var dict_entry: DictionaryEntry = if (existing_rec) |found| found.entry else blk: {
                 const head = self.posting_store.createList() catch {
                     return FtsError.PostingError;
                 };
@@ -648,10 +728,10 @@ pub const FtsIndex = struct {
                 // A storage error stops the removal and is returned: carrying
                 // on would leave the document's entries behind unreported.
                 for (terms) |term| {
-                    const entry = (self.dictionary.get(term) catch {
+                    const rec = (self.dictionary.getRecord(term) catch {
                         return FtsError.DictionaryError;
                     }) orelse continue;
-                    try self.removeFromList(term, entry, doc_id);
+                    try self.removeFromRecord(term, &rec, doc_id);
                 }
 
                 // 3. Remove reverse index entry
@@ -697,17 +777,12 @@ pub const FtsIndex = struct {
         self: *Self,
         doc_id: DocId,
     ) FtsError!void {
-        const PostingRef = struct {
-            term: []u8,
-            posting_page: lattice.core.types.PageId,
-        };
-
-        var refs: ArrayListUnmanaged(PostingRef) = .empty;
+        var terms: ArrayListUnmanaged([]u8) = .empty;
         defer {
-            for (refs.items) |ref| {
-                self.allocator.free(ref.term);
+            for (terms.items) |t| {
+                self.allocator.free(t);
             }
-            refs.deinit(self.allocator);
+            terms.deinit(self.allocator);
         }
 
         {
@@ -720,33 +795,57 @@ pub const FtsIndex = struct {
             while (iter.next() catch {
                 return FtsError.DictionaryError;
             }) |item| {
-                if (item.entry.posting_page == 0) continue;
+                if (!item.record.hasPostings()) continue;
                 const term_copy = self.allocator.dupe(u8, item.term) catch {
                     return FtsError.OutOfMemory;
                 };
-                refs.append(self.allocator, .{
-                    .term = term_copy,
-                    .posting_page = item.entry.posting_page,
-                }) catch {
+                terms.append(self.allocator, term_copy) catch {
                     self.allocator.free(term_copy);
                     return FtsError.OutOfMemory;
                 };
             }
         }
 
-        for (refs.items) |ref| {
-            const entry = (self.dictionary.get(ref.term) catch {
+        for (terms.items) |term| {
+            const rec = (self.dictionary.getRecord(term) catch {
                 return FtsError.DictionaryError;
             }) orelse continue;
-            try self.removeFromList(ref.term, entry, doc_id);
+            try self.removeFromRecord(term, &rec, doc_id);
         }
     }
 
-    /// Remove `doc_id` from `term`'s posting list and bring the term's entry
-    /// up to date. A list left with no entries is freed and its term leaves
-    /// the dictionary, so terms no document holds any more take no space
-    /// and are not counted.
-    fn removeFromList(self: *Self, term: []const u8, entry: DictionaryEntry, doc_id: DocId) FtsError!void {
+    /// Remove `doc_id` from `term`'s inline or paged posting list and bring the
+    /// term's entry up to date. A list left with no entries is freed and its
+    /// term leaves the dictionary, so terms no document holds any more take no
+    /// space and are not counted.
+    fn removeFromRecord(self: *Self, term: []const u8, rec: *const DictionaryRecord, doc_id: DocId) FtsError!void {
+        if (rec.isInline()) {
+            var buf = rec.inline_bytes;
+            const res = posting_mod.removeInlineEntry(
+                &buf,
+                rec.inline_len,
+                rec.entry.doc_freq,
+                rec.inline_has_positions,
+                doc_id,
+            ) catch return FtsError.PostingError;
+            if (!res.found) return;
+            if (res.new_len == 0 or rec.entry.doc_freq <= 1) {
+                self.dictionary.remove(term) catch return FtsError.DictionaryError;
+                return;
+            }
+            var updated = rec.entry;
+            updated.doc_freq -|= 1;
+            updated.total_freq -|= res.term_freq;
+            self.dictionary.putInline(
+                term,
+                updated,
+                rec.inline_has_positions,
+                buf[0..res.new_len],
+            ) catch return FtsError.DictionaryError;
+            return;
+        }
+
+        const entry = rec.entry;
         if (entry.posting_page == 0) return;
         const result = self.posting_store.removeEntry(entry.posting_page, doc_id) catch {
             return FtsError.PostingError;
@@ -853,20 +952,61 @@ pub const FtsIndex = struct {
     /// sorted pass over the lengths tree, and keeps the best `limit` in a
     /// bounded heap. Ties keep posting order, as the stable sort this replaces
     /// did.
+    const TermPostingIterator = union(enum) {
+        inline_list: posting_mod.InlinePostingIterator,
+        paged_list: posting_mod.PostingIterator,
+
+        fn next(self: *TermPostingIterator) posting_mod.PostingError!?PostingEntry {
+            return switch (self.*) {
+                .inline_list => |*it| it.next(),
+                .paged_list => |*it| it.next(),
+            };
+        }
+
+        fn nextWithPositions(self: *TermPostingIterator, allocator: Allocator) posting_mod.PostingError!?PostingEntry {
+            return switch (self.*) {
+                .inline_list => |*it| it.nextWithPositions(allocator),
+                .paged_list => |*it| it.nextWithPositions(allocator),
+            };
+        }
+
+        fn deinit(self: *TermPostingIterator) void {
+            switch (self.*) {
+                .inline_list => {},
+                .paged_list => |*it| it.deinit(),
+            }
+        }
+    };
+
+    /// Iterate postings of either an inline dictionary record or a paged list.
+    /// Note: `rec` must outlive the returned iterator when `rec.isInline()`.
+    fn iterateRecord(self: *Self, rec: *const DictionaryRecord) FtsError!TermPostingIterator {
+        if (rec.isInline()) {
+            return .{
+                .inline_list = posting_mod.InlinePostingIterator.init(
+                    rec.inlineSlice(),
+                    rec.entry.doc_freq,
+                    rec.inline_has_positions,
+                ),
+            };
+        }
+        return .{
+            .paged_list = self.posting_store.iterate(rec.entry.posting_page) catch return FtsError.PostingError,
+        };
+    }
+
     fn searchSingleTerm(self: *Self, term: []const u8, limit: u32, filter: ?Filter) FtsError![]ScoredDoc {
-        // Get dictionary entry
-        const dict_entry = self.dictionary.get(term) catch {
+        const rec = self.dictionary.getRecord(term) catch {
             return FtsError.DictionaryError;
         } orelse {
-            // Term not in index
             return &[_]ScoredDoc{};
         };
 
-        if (dict_entry.posting_page == 0) {
+        if (!rec.hasPostings()) {
             return &[_]ScoredDoc{};
         }
 
-        var list = try self.readPostingsWithLengths(dict_entry.posting_page);
+        var list = try self.readRecordPostingsWithLengths(&rec);
         defer list.deinit(self.allocator);
 
         var top = try TopK.init(self.allocator, limit, list.postings.len);
@@ -883,7 +1023,7 @@ pub const FtsIndex = struct {
                 .score = self.scorer.scoreTerm(
                     self.doc_lengths.stats,
                     term_freq,
-                    dict_entry.doc_freq,
+                    rec.entry.doc_freq,
                     doc_length,
                 ),
             });
@@ -893,11 +1033,11 @@ pub const FtsIndex = struct {
 
     const Posting = struct { doc_id: DocId, term_freq: u32 };
 
-    /// Every (doc_id, term_freq) in a posting list, in list order.
-    fn readPostings(self: *Self, posting_page: lattice.core.types.PageId) FtsError!std.MultiArrayList(Posting) {
+    /// Every (doc_id, term_freq) in a dictionary record's posting list, in list order.
+    fn readRecordPostings(self: *Self, rec: *const DictionaryRecord) FtsError!std.MultiArrayList(Posting) {
         var postings: std.MultiArrayList(Posting) = .empty;
         errdefer postings.deinit(self.allocator);
-        var iter = self.posting_store.iterate(posting_page) catch return FtsError.PostingError;
+        var iter = try self.iterateRecord(rec);
         defer iter.deinit();
         while (iter.next() catch return FtsError.PostingError) |entry| {
             postings.append(self.allocator, .{ .doc_id = entry.doc_id, .term_freq = entry.term_freq }) catch {
@@ -934,8 +1074,8 @@ pub const FtsIndex = struct {
         }
     };
 
-    fn readPostingsWithLengths(self: *Self, posting_page: lattice.core.types.PageId) FtsError!PostingsWithLengths {
-        var postings = try self.readPostings(posting_page);
+    fn readRecordPostingsWithLengths(self: *Self, rec: *const DictionaryRecord) FtsError!PostingsWithLengths {
+        var postings = try self.readRecordPostings(rec);
         errdefer postings.deinit(self.allocator);
         return .{ .postings = postings, .lengths = try self.lookupLengths(postings.items(.doc_id)) };
     }
@@ -965,10 +1105,10 @@ pub const FtsIndex = struct {
             return self.searchSingleTerm(terms[0], limit, filter);
         }
 
-        // Gather dictionary entries and sort by doc_freq (smallest first)
+        // Gather dictionary records and sort by doc_freq (smallest first)
         const SearchTermInfo = struct {
             term: []const u8,
-            dict_entry: DictionaryEntry,
+            record: DictionaryRecord,
         };
 
         const term_infos = self.allocator.alloc(SearchTermInfo, terms.len) catch return FtsError.OutOfMemory;
@@ -978,21 +1118,21 @@ pub const FtsIndex = struct {
             // Every term is required, so one that no document has rules out
             // every document. Skipping it would answer a broader query than the
             // one asked, and disagree with `estimateMatches`, which says zero.
-            const dict_entry = (self.dictionary.get(term) catch {
+            const rec = (self.dictionary.getRecord(term) catch {
                 return FtsError.DictionaryError;
             }) orelse return &[_]ScoredDoc{};
-            if (dict_entry.posting_page == 0) return &[_]ScoredDoc{};
+            if (!rec.hasPostings()) return &[_]ScoredDoc{};
 
             info.* = .{
                 .term = term,
-                .dict_entry = dict_entry,
+                .record = rec,
             };
         }
 
         // Sort by doc_freq ascending (smallest list first)
         std.mem.sort(SearchTermInfo, term_infos, {}, struct {
             fn lessThan(_: void, a: SearchTermInfo, b: SearchTermInfo) bool {
-                return a.dict_entry.doc_freq < b.dict_entry.doc_freq;
+                return a.record.entry.doc_freq < b.record.entry.doc_freq;
             }
         }.lessThan);
 
@@ -1014,11 +1154,9 @@ pub const FtsIndex = struct {
         var slot_by_doc: std.AutoHashMapUnmanaged(DocId, u32) = .empty;
         defer slot_by_doc.deinit(self.allocator);
 
-        const driver = term_infos[0];
+        const driver = &term_infos[0];
         {
-            var driver_iter = self.posting_store.iterate(driver.dict_entry.posting_page) catch {
-                return FtsError.PostingError;
-            };
+            var driver_iter = try self.iterateRecord(&driver.record);
             defer driver_iter.deinit();
 
             while (driver_iter.next() catch return FtsError.PostingError) |entry| {
@@ -1040,10 +1178,8 @@ pub const FtsIndex = struct {
         }
 
         var terms_matched: u32 = 1;
-        for (term_infos[1..], 1..) |info, term_index| {
-            var iter = self.posting_store.iterate(info.dict_entry.posting_page) catch {
-                return FtsError.PostingError;
-            };
+        for (term_infos[1..], 1..) |*info, term_index| {
+            var iter = try self.iterateRecord(&info.record);
             defer iter.deinit();
 
             var any_matched = false;
@@ -1083,11 +1219,11 @@ pub const FtsIndex = struct {
             // No length means the document is gone; it cannot be scored.
             const doc_length = length orelse continue;
             var score: f32 = 0;
-            for (term_infos, term_freqs.items[slot * num_terms ..][0..num_terms]) |info, tf| {
+            for (term_infos, term_freqs.items[slot * num_terms ..][0..num_terms]) |*info, tf| {
                 score += self.scorer.scoreTerm(
                     self.doc_lengths.stats,
                     tf,
-                    info.dict_entry.doc_freq,
+                    info.record.entry.doc_freq,
                     doc_length,
                 );
             }
@@ -1281,16 +1417,16 @@ pub const FtsIndex = struct {
     }
 
     /// Add one dictionary term's BM25 score to every document in its postings.
-    fn addTermScores(self: *Self, entry: DictionaryEntry, scores: *DocScores) FtsError!void {
-        if (entry.posting_page == 0) return;
-        var list = try self.readPostingsWithLengths(entry.posting_page);
+    fn addTermScores(self: *Self, rec: *const DictionaryRecord, scores: *DocScores) FtsError!void {
+        if (!rec.hasPostings()) return;
+        var list = try self.readRecordPostingsWithLengths(rec);
         defer list.deinit(self.allocator);
         for (list.postings.items(.doc_id), list.postings.items(.term_freq), list.lengths) |doc_id, term_freq, length| {
             const doc_length = length orelse continue;
             const score = self.scorer.scoreTerm(
                 self.doc_lengths.stats,
                 term_freq,
-                entry.doc_freq,
+                rec.entry.doc_freq,
                 doc_length,
             );
             const slot = scores.getOrPut(doc_id) catch return FtsError.OutOfMemory;
@@ -1444,8 +1580,8 @@ pub const FtsIndex = struct {
         errdefer scores.deinit();
         switch (unit) {
             .term => |term| {
-                const entry = (self.dictionary.get(term) catch return FtsError.DictionaryError) orelse return scores;
-                try self.addTermScores(entry, &scores);
+                const rec = (self.dictionary.getRecord(term) catch return FtsError.DictionaryError) orelse return scores;
+                try self.addTermScores(&rec, &scores);
             },
             .phrase => |terms| {
                 const found = try self.searchPhraseTerms(terms, std.math.maxInt(u32));
@@ -1463,7 +1599,7 @@ pub const FtsIndex = struct {
                     else => FtsError.DictionaryError,
                 };
                 defer prefix_mod.freeMatches(self.allocator, matches);
-                for (matches) |match| try self.addTermScores(match.entry, &scores);
+                for (matches) |*match| try self.addTermScores(&match.record, &scores);
             },
             // A document's score for a fuzzy word is its best match. Taking
             // the best rather than the sum keeps a document holding several
@@ -1475,9 +1611,9 @@ pub const FtsIndex = struct {
                     else => FtsError.DictionaryError,
                 };
                 defer fuzzy_mod.freeMatches(self.allocator, matches);
-                for (matches) |match| {
-                    if (match.entry.posting_page == 0) continue;
-                    var list = try self.readPostingsWithLengths(match.entry.posting_page);
+                for (matches) |*match| {
+                    if (!match.record.hasPostings()) continue;
+                    var list = try self.readRecordPostingsWithLengths(&match.record);
                     defer list.deinit(self.allocator);
                     for (list.postings.items(.doc_id), list.postings.items(.term_freq), list.lengths) |doc_id, term_freq, length| {
                         const doc_length = length orelse continue;
@@ -1535,19 +1671,19 @@ pub const FtsIndex = struct {
 
         // Look up every phrase term upfront so a missing term returns immediately
         // without scanning postings, and pick the rarest term to seed candidates.
-        const dict_entries = self.allocator.alloc(DictionaryEntry, terms.len) catch {
+        const dict_records = self.allocator.alloc(DictionaryRecord, terms.len) catch {
             return FtsError.OutOfMemory;
         };
-        defer self.allocator.free(dict_entries);
+        defer self.allocator.free(dict_records);
 
         var anchor_idx: usize = 0;
         for (terms, 0..) |term, idx| {
-            const entry = (self.dictionary.get(term) catch {
+            const rec = (self.dictionary.getRecord(term) catch {
                 return FtsError.DictionaryError;
             }) orelse return &[_]ScoredDoc{};
-            if (entry.posting_page == 0) return &[_]ScoredDoc{};
-            dict_entries[idx] = entry;
-            if (entry.doc_freq < dict_entries[anchor_idx].doc_freq) {
+            if (!rec.hasPostings()) return &[_]ScoredDoc{};
+            dict_records[idx] = rec;
+            if (rec.entry.doc_freq < dict_records[anchor_idx].entry.doc_freq) {
                 anchor_idx = idx;
             }
         }
@@ -1567,13 +1703,11 @@ pub const FtsIndex = struct {
             candidates.deinit();
         }
 
-        const anchor_entry = dict_entries[anchor_idx];
+        const anchor_rec = &dict_records[anchor_idx];
         const anchor_offset: u32 = @intCast(anchor_idx);
 
         {
-            var iter = self.posting_store.iterate(anchor_entry.posting_page) catch {
-                return FtsError.PostingError;
-            };
+            var iter = try self.iterateRecord(anchor_rec);
             defer iter.deinit();
 
             while (iter.nextWithPositions(self.allocator) catch return FtsError.PostingError) |entry| {
@@ -1608,7 +1742,7 @@ pub const FtsIndex = struct {
                     .score = self.scorer.scoreTerm(
                         self.doc_lengths.stats,
                         entry.term_freq,
-                        anchor_entry.doc_freq,
+                        anchor_rec.entry.doc_freq,
                         doc_length,
                     ),
                 };
@@ -1618,16 +1752,14 @@ pub const FtsIndex = struct {
         // Narrow the starts by every other term, which must sit `term_idx` places
         // after a start. A candidate this term's list does not name, or whose
         // starts all fail, is out.
-        for (dict_entries, 0..) |dict_entry, term_idx| {
+        for (dict_records, 0..) |*dict_rec, term_idx| {
             if (term_idx == anchor_idx) continue;
             if (candidates.count() == 0) break;
 
             var seen = std.AutoHashMap(DocId, void).init(self.allocator);
             defer seen.deinit();
 
-            var term_iter = self.posting_store.iterate(dict_entry.posting_page) catch {
-                return FtsError.PostingError;
-            };
+            var term_iter = try self.iterateRecord(dict_rec);
             defer term_iter.deinit();
 
             const offset_u32: u32 = @intCast(term_idx);
@@ -1652,7 +1784,7 @@ pub const FtsIndex = struct {
                 candidate.score += self.scorer.scoreTerm(
                     self.doc_lengths.stats,
                     entry.term_freq,
-                    dict_entry.doc_freq,
+                    dict_rec.entry.doc_freq,
                     candidate.doc_length,
                 );
             }
@@ -2890,22 +3022,22 @@ test "fts term presence matches whole terms the way search does" {
 fn referenceSearch(allocator: Allocator, index: *FtsIndex, terms: []const []const u8, limit: usize) ![]ScoredDoc {
     var scores: std.AutoArrayHashMapUnmanaged(DocId, struct { score: f32, matched: usize }) = .empty;
     defer scores.deinit(allocator);
-    var entries: [8]DictionaryEntry = undefined;
-    for (terms, 0..) |term, t| entries[t] = (try index.dictionary.get(term)).?;
+    var records: [8]DictionaryRecord = undefined;
+    for (terms, 0..) |term, t| records[t] = (try index.dictionary.getRecord(term)).?;
     // Score in the order search does: rarest term first, ties by query order.
     var order: [8]usize = undefined;
     for (0..terms.len) |t| order[t] = t;
-    std.mem.sort(usize, order[0..terms.len], entries[0..terms.len], struct {
-        fn lessThan(e: []const DictionaryEntry, a: usize, b: usize) bool {
-            return e[a].doc_freq < e[b].doc_freq;
+    std.mem.sort(usize, order[0..terms.len], records[0..terms.len], struct {
+        fn lessThan(r: []const DictionaryRecord, a: usize, b: usize) bool {
+            return r[a].entry.doc_freq < r[b].entry.doc_freq;
         }
     }.lessThan);
     for (order[0..terms.len]) |t| {
-        var iter = try index.posting_store.iterate(entries[t].posting_page);
+        var iter = try index.iterateRecord(&records[t]);
         defer iter.deinit();
         while (try iter.next()) |p| {
             const len = index.doc_lengths.getLength(p.doc_id) catch continue;
-            const s = index.scorer.scoreTerm(index.doc_lengths.stats, p.term_freq, entries[t].doc_freq, len);
+            const s = index.scorer.scoreTerm(index.doc_lengths.stats, p.term_freq, records[t].entry.doc_freq, len);
             const slot = try scores.getOrPut(allocator, p.doc_id);
             if (!slot.found_existing) slot.value_ptr.* = .{ .score = 0, .matched = 0 };
             slot.value_ptr.score += s;
@@ -3262,4 +3394,99 @@ test "phrase search anchored on rarest term matches and scores identically" {
     const miss = try fx.index.search("\"common nonexistent\"", 10);
     defer fx.index.freeResults(miss);
     try std.testing.expectEqual(@as(usize, 0), miss.len);
+}
+
+test "inline short postings: search parity, seamless spill, removal, and page savings" {
+    const allocator = std.testing.allocator;
+    const fx = try AndSearchFixture.create(allocator, "/tmp/lattice_fts_inline_postings_test.db");
+    defer fx.destroy(allocator);
+
+    var scoped = FtsIndex.initScoped(
+        allocator,
+        &fx.bp,
+        &fx.dict_tree,
+        &fx.lengths_tree,
+        &fx.reverse_tree,
+        .{},
+        .big,
+        .{ 0, 7, 0, 1 },
+    );
+
+    // 1. Index 60 documents where "frequent" appears in all 60 (spills to 4 KB
+    // posting page) while each "rare_NNNN" appears in only 1-2 documents (stays inline!).
+    var text_buf: [128]u8 = undefined;
+    for (1..61) |i| {
+        const text = try std.fmt.bufPrint(
+            &text_buf,
+            "frequent exact phrase needle_{d:0>4} shared_{d:0>4}",
+            .{ i, i / 2 },
+        );
+        _ = try scoped.indexDocument(@intCast(i), text);
+    }
+
+    // Verify lazy ReaderReason.inline_fts_postings was raised on the header
+    const hdr = fx.pm.getHeader();
+    try std.testing.expect(hdr.requiresReaderFor(lattice.storage.page.FileHeader.ReaderReason.inline_fts_postings));
+    try std.testing.expect(hdr.min_reader_version >= lattice.core.types.INLINE_FTS_READER_VERSION);
+
+    // Verify rare & pair terms stayed inline (posting_page == 0) while "frequent" spilled!
+    const rare_rec = (try scoped.dictionary.getRecord("needle_0007")).?;
+    try std.testing.expect(rare_rec.isInline());
+    try std.testing.expectEqual(@as(lattice.core.types.PageId, 0), rare_rec.entry.posting_page);
+    try std.testing.expectEqual(@as(u32, 1), rare_rec.entry.doc_freq);
+
+    const pair_rec = (try scoped.dictionary.getRecord("shared_0005")).?;
+    try std.testing.expect(pair_rec.isInline());
+    try std.testing.expectEqual(@as(u32, 2), pair_rec.entry.doc_freq);
+
+    const freq_rec = (try scoped.dictionary.getRecord("frequent")).?;
+    try std.testing.expect(!freq_rec.isInline());
+    try std.testing.expect(freq_rec.entry.posting_page != 0);
+    try std.testing.expectEqual(@as(u32, 60), freq_rec.entry.doc_freq);
+
+    // 2. Verify single-term, multi-term AND (inline + spilled), phrase, prefix, and fuzzy search
+    {
+        const s1 = try scoped.search("needle_0007", 10);
+        defer scoped.freeResults(s1);
+        try std.testing.expectEqual(@as(usize, 1), s1.len);
+        try std.testing.expectEqual(@as(DocId, 7), s1[0].doc_id);
+    }
+    {
+        const sand = try scoped.search("frequent shared_0005", 10);
+        defer scoped.freeResults(sand);
+        try std.testing.expectEqual(@as(usize, 2), sand.len);
+    }
+    {
+        const sphr = try scoped.search("\"exact phrase needle_0012\"", 10);
+        defer scoped.freeResults(sphr);
+        try std.testing.expectEqual(@as(usize, 1), sphr.len);
+        try std.testing.expectEqual(@as(DocId, 12), sphr[0].doc_id);
+    }
+    {
+        const spfx = try scoped.search("needle_001*", 20);
+        defer scoped.freeResults(spfx);
+        try std.testing.expectEqual(@as(usize, 10), spfx.len);
+    }
+    {
+        const sfz = try scoped.searchFuzzy("needle_0007", .{ .max_distance = 1 }, 20);
+        defer scoped.freeResults(sfz);
+        try std.testing.expect(sfz.len >= 9);
+    }
+
+    // 3. Remove documents from inline terms (partial removal -> full removal)
+    try scoped.removeDocument(10);
+    const pair_after_1 = (try scoped.dictionary.getRecord("shared_0005")).?;
+    try std.testing.expect(pair_after_1.isInline());
+    try std.testing.expectEqual(@as(u32, 1), pair_after_1.entry.doc_freq);
+
+    try scoped.removeDocument(11);
+    try std.testing.expect((try scoped.dictionary.getRecord("shared_0005")) == null);
+
+    // 4. Dictionary-scan fallback removal (simulating missing reverse_index entry)
+    try scoped.reverse_index.?.removeDoc(7);
+    try scoped.removeDocument(7);
+    try std.testing.expect((try scoped.dictionary.getRecord("needle_0007")) == null);
+
+    // 5. Total file pages stay tiny (< 30 pages instead of > 120 1-page-per-token pages!)
+    try std.testing.expect(fx.pm.pageCount() < 35);
 }

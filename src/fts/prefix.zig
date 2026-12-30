@@ -11,6 +11,7 @@ const Allocator = std.mem.Allocator;
 const dictionary_mod = @import("dictionary.zig");
 const Dictionary = dictionary_mod.Dictionary;
 const DictionaryEntry = dictionary_mod.DictionaryEntry;
+const DictionaryRecord = dictionary_mod.DictionaryRecord;
 
 /// Maximum supported prefix length
 pub const MAX_PREFIX_LENGTH: usize = 64;
@@ -29,6 +30,8 @@ pub const PrefixMatch = struct {
     term: []const u8,
     /// Dictionary entry for the matched term
     entry: DictionaryEntry,
+    /// Full dictionary record (including any inline postings)
+    record: DictionaryRecord = .{ .entry = .{ .total_freq = 0, .token_id = 0, .doc_freq = 0, .posting_page = 0 } },
 };
 
 // ============================================================================
@@ -122,6 +125,7 @@ pub fn expandPrefixTerms(
         matches.append(allocator, .{
             .term = term,
             .entry = item.entry,
+            .record = item.record,
         }) catch |err| {
             allocator.free(term);
             return err;

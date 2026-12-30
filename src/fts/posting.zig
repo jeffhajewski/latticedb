@@ -418,6 +418,46 @@ pub const PostingStore = struct {
         return page_id;
     }
 
+    /// Spill an inline posting slice (`inline_bytes` holding `inline_entries`
+    /// varint postings encoded with `inline_has_positions`) into a newly
+    /// allocated v2 posting page, then append `new_entry`, returning both
+    /// `head` and `tail`.
+    pub fn spillInlineAndAppend(
+        self: *Self,
+        inline_bytes: []const u8,
+        inline_entries: u32,
+        inline_has_positions: bool,
+        new_entry: PostingEntry,
+        store_positions: bool,
+    ) PostingError!struct { head: PageId, tail: PageId } {
+        if (inline_bytes.len > PAGE_DATA_CAPACITY) return PostingError.InvalidData;
+        const head = try self.createList();
+        errdefer self.freeList(head) catch {};
+
+        {
+            const frame = self.bp.fetchPage(head, .exclusive) catch {
+                return PostingError.BufferPoolError;
+            };
+            var meta = self.readPageMeta(frame.data, false);
+            if (inline_bytes.len > 0) {
+                @memcpy(frame.data[DATA_OFFSET..][0..inline_bytes.len], inline_bytes);
+            }
+            meta.num_entries = inline_entries;
+            meta.data_start = @intCast(DATA_OFFSET);
+            meta.data_end = @intCast(DATA_OFFSET + inline_bytes.len);
+            if (inline_has_positions) {
+                meta.flags |= POSTING_ENTRY_FLAG_HAS_POSITIONS;
+            } else {
+                meta.flags &= ~POSTING_ENTRY_FLAG_HAS_POSITIONS;
+            }
+            meta.write(frame.data);
+            self.bp.unpinPage(frame, true);
+        }
+
+        const tail = try self.appendAt(head, head, head, new_entry, store_positions);
+        return .{ .head = head, .tail = tail };
+    }
+
     /// Append a posting entry to a list
     /// Returns the page ID where the entry was stored (may be different if overflow)
     pub fn append(self: *Self, page_id: PageId, entry: PostingEntry) PostingError!PageId {
@@ -981,12 +1021,130 @@ pub const PostingIterator = struct {
     }
 };
 
+/// Zero-I/O iterator over an inline posting slice stored inside an `fts_dict` leaf.
+pub const InlinePostingIterator = struct {
+    data: []const u8,
+    offset: usize = 0,
+    entries_read: u32 = 0,
+    total_entries: u32,
+    has_positions: bool,
+
+    const Self = @This();
+
+    pub fn init(data: []const u8, total_entries: u32, has_positions: bool) Self {
+        return .{
+            .data = data,
+            .total_entries = total_entries,
+            .has_positions = has_positions,
+        };
+    }
+
+    pub fn next(self: *Self) PostingError!?PostingEntry {
+        if (self.entries_read >= self.total_entries) return null;
+        if (self.offset >= self.data.len) return PostingError.InvalidData;
+        const doc_res = decodeVarint(self.data[self.offset..]);
+        self.offset += doc_res.bytes;
+        if (self.offset > self.data.len) return PostingError.InvalidData;
+        const freq_res = decodeVarint(self.data[self.offset..]);
+        self.offset += freq_res.bytes;
+        if (self.has_positions) {
+            if (self.offset >= self.data.len) return PostingError.InvalidData;
+            const pos_cnt = decodeVarint(self.data[self.offset..]);
+            self.offset += pos_cnt.bytes;
+            for (0..@intCast(pos_cnt.value)) |_| {
+                if (self.offset >= self.data.len) return PostingError.InvalidData;
+                self.offset += decodeVarint(self.data[self.offset..]).bytes;
+            }
+        }
+        self.entries_read += 1;
+        return .{
+            .doc_id = doc_res.value,
+            .term_freq = @intCast(freq_res.value),
+            .positions = null,
+        };
+    }
+
+    pub fn nextWithPositions(self: *Self, allocator: Allocator) PostingError!?PostingEntry {
+        if (self.entries_read >= self.total_entries) return null;
+        if (self.offset >= self.data.len) return PostingError.InvalidData;
+        const doc_res = decodeVarint(self.data[self.offset..]);
+        self.offset += doc_res.bytes;
+        if (self.offset > self.data.len) return PostingError.InvalidData;
+        const freq_res = decodeVarint(self.data[self.offset..]);
+        self.offset += freq_res.bytes;
+
+        var positions: ?[]u32 = null;
+        errdefer if (positions) |p| allocator.free(p);
+        if (self.has_positions) {
+            if (self.offset >= self.data.len) return PostingError.InvalidData;
+            const pos_cnt_res = decodeVarint(self.data[self.offset..]);
+            self.offset += pos_cnt_res.bytes;
+            const pos_count: usize = @intCast(pos_cnt_res.value);
+            if (pos_count > 0) {
+                positions = allocator.alloc(u32, pos_count) catch return PostingError.OutOfMemory;
+                for (0..pos_count) |i| {
+                    if (self.offset >= self.data.len) return PostingError.InvalidData;
+                    const p_res = decodeVarint(self.data[self.offset..]);
+                    self.offset += p_res.bytes;
+                    positions.?[i] = @intCast(p_res.value);
+                }
+            }
+        }
+        self.entries_read += 1;
+        return .{
+            .doc_id = doc_res.value,
+            .term_freq = @intCast(freq_res.value),
+            .positions = positions,
+        };
+    }
+};
+
+/// Remove `target_doc_id` in place from an inline posting slice `buf[0..used_len]`.
+pub fn removeInlineEntry(
+    buf: []u8,
+    used_len: usize,
+    num_entries: u32,
+    has_positions: bool,
+    target_doc_id: DocId,
+) PostingError!struct { found: bool, term_freq: u32, new_len: usize } {
+    var offset: usize = 0;
+    for (0..num_entries) |_| {
+        if (offset >= used_len) return PostingError.InvalidData;
+        const entry_start = offset;
+        const doc_res = decodeVarint(buf[offset..used_len]);
+        offset += doc_res.bytes;
+        if (offset > used_len) return PostingError.InvalidData;
+        const freq_res = decodeVarint(buf[offset..used_len]);
+        offset += freq_res.bytes;
+        if (has_positions) {
+            if (offset >= used_len) return PostingError.InvalidData;
+            const pos_cnt = decodeVarint(buf[offset..used_len]);
+            offset += pos_cnt.bytes;
+            for (0..@intCast(pos_cnt.value)) |_| {
+                if (offset >= used_len) return PostingError.InvalidData;
+                offset += decodeVarint(buf[offset..used_len]).bytes;
+            }
+        }
+        if (offset > used_len) return PostingError.InvalidData;
+        if (doc_res.value == target_doc_id) {
+            const width = offset - entry_start;
+            std.mem.copyForwards(u8, buf[entry_start .. used_len - width], buf[offset..used_len]);
+            return .{
+                .found = true,
+                .term_freq = @intCast(freq_res.value),
+                .new_len = used_len - width,
+            };
+        }
+    }
+    return .{ .found = false, .term_freq = 0, .new_len = used_len };
+}
+
 // ============================================================================
 // Variable-Length Integer Encoding (Varint)
 // ============================================================================
 
 /// Bytes of posting data one page can hold.
-const PAGE_DATA_CAPACITY: usize = PAGE_SIZE - DATA_OFFSET;
+pub const PAGE_DATA_CAPACITY: usize = PAGE_SIZE - DATA_OFFSET;
 
 /// Number of bytes `encodeVarint` writes for a value.
 pub fn varintLen(value: u64) usize {
@@ -1006,7 +1164,7 @@ pub fn varintLen(value: u64) usize {
 /// unaffected; only phrase matching past that point is lost. The alternative
 /// was an entry no page could hold, which used to overrun a 512-byte stack
 /// buffer long before reaching that size.
-fn encodeEntry(entry: PostingEntry, with_positions: bool, buf: *[PAGE_DATA_CAPACITY]u8) usize {
+pub fn encodeEntry(entry: PostingEntry, with_positions: bool, buf: *[PAGE_DATA_CAPACITY]u8) usize {
     var len: usize = 0;
     len += encodeVarint(entry.doc_id, buf[len..]);
     len += encodeVarint(entry.term_freq, buf[len..]);

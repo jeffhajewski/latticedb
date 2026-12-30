@@ -171,6 +171,10 @@ pub const FileHeader = extern struct {
         /// older releases do not know value tag 9 and would treat records with
         /// spans as corrupted data.
         pub const blobs: u16 = 0x20;
+        /// Short full-text posting lists stored directly inside `fts_dict`
+        /// B+Tree leaf entries (`posting_page == 0` + inline varint payload):
+        /// older releases treat `posting_page == 0` as an empty term.
+        pub const inline_fts_postings: u16 = 0x40;
 
         pub const all = [_]struct { bit: u16, name: []const u8, version: u16 }{
             .{ .bit = vector_index, .name = "vector index settings", .version = types.REASONS_READER_VERSION },
@@ -179,6 +183,7 @@ pub const FileHeader = extern struct {
             .{ .bit = fulltext_positions, .name = "full-text positions", .version = types.REASONS_READER_VERSION },
             .{ .bit = ordered_id_keys, .name = "ordered id keys", .version = types.ORDERED_ID_KEYS_READER_VERSION },
             .{ .bit = blobs, .name = "content-addressed blobs", .version = types.BLOBS_READER_VERSION },
+            .{ .bit = inline_fts_postings, .name = "inline full-text postings", .version = types.INLINE_FTS_READER_VERSION },
         };
 
         /// The reader version `reasons` (one bit or several) require: the

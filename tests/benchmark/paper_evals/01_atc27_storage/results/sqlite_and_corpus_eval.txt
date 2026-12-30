@@ -2,32 +2,32 @@
 ====================================================================================================
 WORKLOAD W1a: Real Multi-Language Codebase Graph (Zig, C, Python, TS, Rust, Go, Java, C#, Docs)
 ====================================================================================================
-Indexed 99 real source/doc files: docs=99, sections=2888, symbols=2585, edges=10940
-Raw source files = 2.55 MiB | Sum of Doc+Section+Symbol logical text = 7.43 MiB | Git packfile (no graph/FTS) = 0.56 MiB
+Indexed 99 real source/doc files: docs=99, sections=2891, symbols=2587, edges=10950
+Raw source files = 2.55 MiB | Sum of Doc+Section+Symbol logical text = 7.44 MiB | Git packfile (no graph/FTS) = 0.56 MiB
 
 Engine (Graph + FTS + Slices)  |  Disk MiB | Build (s) |   2-Hop p50/p95 |  FTS+Text p50/p95 | 1k Flag Upd
 --------------------------------------------------------------------------------------------------------
-LatticeDB (Span + BLOBS)       |     58.04 |     30.76 |   8.26/ 19.18ms |    6.27/   8.75ms |    728.58ms
-SQLite 3 Inline (WAL + FTS5)   |     12.43 |      0.09 |   0.01/  0.02ms |    4.14/  14.01ms |      2.35ms
-SQLite 3 Split (Zlib + FTS5)   |      9.70 |      0.09 |   0.02/  0.05ms |   48.66/  79.77ms |      4.30ms
+LatticeDB (Span + BLOBS)       |     11.55 |      0.23 |   0.04/  0.06ms |    0.04/   0.19ms |      2.85ms
+SQLite 3 Inline (WAL + FTS5)   |     12.42 |      0.08 |   0.01/  0.01ms |    3.64/   6.49ms |      1.98ms
+SQLite 3 Split (Zlib + FTS5)   |      9.71 |      0.08 |   0.01/  0.01ms |   45.19/  75.41ms |      0.81ms
 
 ====================================================================================================
 WORKLOAD W1b: Multi-Commit Code History (200 files, 5000 symbols, 20 commits = 100000 logical symbol snapshots, 20% file churn/commit)
 ====================================================================================================
 Logical symbol-commit payload = 80.29 MiB | Distinct SymbolVersion nodes needed = 8040 (vs 100000 snapshots)
-  LatticeDB (Span + BLOBS)    :    5.68 MiB ( 14.1x vs logical) | ingest  4.06s | AS-OF callers+text p50/p95 = 2.60/2.76 ms
-  SQLite 3 Snapshot Table     :  100.42 MiB ( 17.7x larger than LatticeDB) | ingest  0.53s | AS-OF callers+text p50/p95 = 0.00/0.01 ms
+  LatticeDB (Span + BLOBS)    :    5.68 MiB ( 14.1x vs logical) | ingest  0.30s | AS-OF callers+text p50/p95 = 0.03/0.04 ms
+  SQLite 3 Snapshot Table     :  100.42 MiB ( 17.7x larger than LatticeDB) | ingest  0.45s | AS-OF callers+text p50/p95 = 0.00/0.01 ms
 
 ====================================================================================================
 WORKLOAD W2: Agent Trace Lineage & Speculative CoW Sandboxes (12000 steps, 8 KiB system prompts + streamed tool outputs, 4-reader concurrent updates, 1..32 branches)
 ====================================================================================================
 Logical trace payload = 99.83 MiB
-  LatticeDB (Span + BLOBS) :   7.47 MiB | load   24.0 MiB/s | 2-hop p50/p95 2.55/2.65 ms | 2k flag upd 776.47 ms
-  SQLite 3 Inline (WAL)    : 101.50 MiB (13.6x larger) | load  411.7 MiB/s | 2-hop p50/p95 0.01/0.06 ms | 2k flag upd 96.93 ms
+  LatticeDB (Span + BLOBS) :   7.47 MiB | load  293.8 MiB/s | 2-hop p50/p95 0.03/0.03 ms | 2k flag upd 4.08 ms
+  SQLite 3 Inline (WAL)    : 101.50 MiB (13.6x larger) | load  375.4 MiB/s | 2-hop p50/p95 0.00/0.00 ms | 2k flag upd 39.95 ms
 
 Branches | LatticeDB CoW fork+10w |    SQLite backup()+10w |   File-Clone+10w | CoW Speedup vs SQLite
 ----------------------------------------------------------------------------------------------------
-       1 |               10.09 ms |              167.98 ms |        111.07 ms |                16.7x
-       4 |               29.09 ms |              544.29 ms |        427.36 ms |                18.7x
-      16 |              109.63 ms |             1924.08 ms |       1697.09 ms |                17.6x
-      32 |              212.71 ms |             4648.78 ms |       3784.81 ms |                21.9x
+       1 |                0.21 ms |              125.69 ms |          2.62 ms |               605.0x
+       4 |                0.52 ms |              486.40 ms |          9.78 ms |               931.3x
+      16 |                1.88 ms |             1682.90 ms |         62.50 ms |               894.1x
+      32 |                3.65 ms |             3487.64 ms |         98.85 ms |               956.7x

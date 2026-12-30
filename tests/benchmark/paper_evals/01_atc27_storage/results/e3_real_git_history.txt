@@ -1,71 +1,71 @@
-warning: fts: reverse_index too large for doc=4086, terms=2803; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=4086, terms=2803; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=4247, terms=2805; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=4247, terms=2805; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=4305, terms=2811; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=4305, terms=2811; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=4418, terms=2813; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=4418, terms=2813; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=4519, terms=2815; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=4519, terms=2815; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=4549, terms=2816; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=4549, terms=2816; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=4582, terms=2836; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=4582, terms=2836; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=4613, terms=2841; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=4613, terms=2841; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=4664, terms=2846; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=4664, terms=2846; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=4773, terms=2858; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=4773, terms=2858; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=4894, terms=2874; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=4894, terms=2874; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=5060, terms=2881; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=5060, terms=2881; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=5148, terms=2893; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=5148, terms=2893; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=5256, terms=2902; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=5256, terms=2902; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=5298, terms=2914; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=5298, terms=2914; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=5307, terms=2925; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=5307, terms=2925; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=5326, terms=2928; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=5326, terms=2928; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=5446, terms=2928; future removeDocument will fall back to dictionary scan
-warning: fts: reverse_index too large for doc=5446, terms=2928; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=4067, terms=2803; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=4067, terms=2803; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=4228, terms=2805; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=4228, terms=2805; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=4286, terms=2811; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=4286, terms=2811; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=4399, terms=2813; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=4399, terms=2813; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=4500, terms=2815; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=4500, terms=2815; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=4530, terms=2816; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=4530, terms=2816; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=4563, terms=2836; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=4563, terms=2836; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=4594, terms=2841; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=4594, terms=2841; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=4645, terms=2846; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=4645, terms=2846; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=4754, terms=2858; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=4754, terms=2858; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=4875, terms=2874; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=4875, terms=2874; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=5041, terms=2881; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=5041, terms=2881; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=5129, terms=2893; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=5129, terms=2893; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=5237, terms=2902; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=5237, terms=2902; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=5279, terms=2914; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=5279, terms=2914; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=5288, terms=2925; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=5288, terms=2925; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=5307, terms=2928; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=5307, terms=2928; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=5427, terms=2928; future removeDocument will fall back to dictionary scan
+warning: fts: reverse_index too large for doc=5427, terms=2928; future removeDocument will fall back to dictionary scan
 ========================================================================================================
-EXPERIMENT E3: Replaying 200 Real Git Commits (0abaf183..83ed5192) + Encrypted LSD1 Vault Deltas
+EXPERIMENT E3: Replaying 200 Real Git Commits (08b91908..0acc3aa9) + Encrypted LSD1 Vault Deltas
 ========================================================================================================
 
-[1. Corpus & Replay Summary (200 Real Commits Replayed in 475.2s)]
-  Active tracked source files at HEAD     : 391
-  Active symbols at HEAD                  : 3150
-  Distinct SymbolVersion nodes created    : 5454
-  Cumulative logical symbol snapshot text : 1296.75 MiB
+[1. Corpus & Replay Summary (200 Real Commits Replayed in 24.2s)]
+  Active tracked source files at HEAD     : 393
+  Active symbols at HEAD                  : 3169
+  Distinct SymbolVersion nodes created    : 5471
+  Cumulative logical symbol snapshot text : 1300.65 MiB
 
 [2. Real-World Moved-Symbol Invariance in Edited Files]
-  File-edit events analyzed               : 1122
-  Symbol occurrences inside edited files  : 20409
-    - Unchanged body, same byte offset    : 7871 (38.6%)
-    - Shifted byte offset, IDENTICAL body : 10323 (50.6% of all edited-file symbols; 56.7% of unchanged symbols)
-    - Total FTS re-index skipped          : 18194 / 20409 (89.1% skipped via span byte-equality check!)
-    - Modified body (new SymbolVersion)   : 1632 (8.0%)
-    - Newly added / deleted symbols       : +583 / -95
+  File-edit events analyzed               : 1117
+  Symbol occurrences inside edited files  : 20380
+    - Unchanged body, same byte offset    : 7833 (38.4%)
+    - Shifted byte offset, IDENTICAL body : 10327 (50.7% of all edited-file symbols; 56.9% of unchanged symbols)
+    - Total FTS re-index skipped          : 18160 / 20380 (89.1% skipped via span byte-equality check!)
+    - Modified body (new SymbolVersion)   : 1630 (8.0%)
+    - Newly added / deleted symbols       : +590 / -95
 
 [3. Cumulative On-Disk Storage After 200 Real Commits]
-  SQLite 3 Per-Commit Symbol Snapshot     :  1514.91 MiB  (1.00x baseline)
-  SQLite 3 SHA-256 Deduplicated Versions  :    41.75 MiB  (36.29x smaller)
-  LatticeDB History Graph + Live FTS      :   156.08 MiB  (9.71x smaller than SQLite Snapshot; 0.27x vs SQLite Dedup)
-  LatticeDB LENC Encrypted Vault + FTS    :   157.60 MiB  (1.010x vs plaintext)
-  git gc Packfile (raw files, no index)   :     2.68 MiB  (LatticeDB + graph + BM25 index is 58.21x of git packfile)
+  SQLite 3 Per-Commit Symbol Snapshot     :  1519.54 MiB  (1.00x baseline)
+  SQLite 3 SHA-256 Deduplicated Versions  :    41.86 MiB  (36.30x smaller)
+  LatticeDB History Graph + Live FTS      :    53.26 MiB  (28.53x smaller than SQLite Snapshot; 0.79x vs SQLite Dedup)
+  LatticeDB LENC Encrypted Vault + FTS    :    53.78 MiB  (1.010x vs plaintext)
+  git gc Packfile (raw files, no index)   :     2.71 MiB  (LatticeDB + graph + BM25 index is 19.68x of git packfile)
 
 [4. Temporal AS-OF & Live :Current BM25 Search Latency]
-  Temporal AS-OF version lookup (100x)    : p50=2.355 ms | p95=3.025 ms
-  Live :Current BM25 + text() top-10      : p50=4.100 ms | p95=5.300 ms
+  Temporal AS-OF version lookup (100x)    : p50=0.022 ms | p95=0.026 ms
+  Live :Current BM25 + text() top-10      : p50=0.054 ms | p95=0.176 ms
 
-[5. Key-Free Encrypted Vault Sync (LSD1) Across 30 Real Commit Checkpoints]
-  Full LENC Vault Size (median / final)   : 100.75 MiB / 157.60 MiB
-  LSD1 Ciphertext Delta (p50 / p95)       : 22704.5 KiB / 42996.3 KiB
-  Bandwidth Saved vs Full Upload (p50/min): 76.85% median (p05=69.29%)
+[5. Key-Free Encrypted Vault Sync (LSD1) Across 39 Real Commit Checkpoints]
+  Full LENC Vault Size (median / final)   : 27.02 MiB / 53.78 MiB
+  LSD1 Ciphertext Delta (p50 / p95)       : 8528.9 KiB / 12507.9 KiB
+  Bandwidth Saved vs Full Upload (p50/min): 70.39% median (p05=55.05%)
   Byte-exact key-free reconstructions     : 3/3 verified (100%)

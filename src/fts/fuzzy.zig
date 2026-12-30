@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const dictionary_mod = @import("dictionary.zig");
 const Dictionary = dictionary_mod.Dictionary;
 const DictionaryEntry = dictionary_mod.DictionaryEntry;
+const DictionaryRecord = dictionary_mod.DictionaryRecord;
 
 /// Maximum supported term length for fuzzy matching
 pub const MAX_TERM_LENGTH: usize = 64;
@@ -21,6 +22,8 @@ pub const FuzzyMatch = struct {
     distance: u32,
     /// Dictionary entry for the matched term
     entry: DictionaryEntry,
+    /// Full dictionary record (including any inline postings)
+    record: DictionaryRecord = .{ .entry = .{ .total_freq = 0, .token_id = 0, .doc_freq = 0, .posting_page = 0 } },
 };
 
 /// Configuration for fuzzy search
@@ -252,6 +255,7 @@ pub fn expandFuzzyTerms(
                 .term = term,
                 .distance = distance,
                 .entry = item.entry,
+                .record = item.record,
             }) catch |err| {
                 allocator.free(term);
                 return err;

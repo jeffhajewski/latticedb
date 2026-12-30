@@ -184,7 +184,7 @@ export async function runHeadToHeadSuite({
     const labelPtrArr = ex.lattice_wasm_alloc(4) >>> 0;
     new DataView(engine.memory.buffer).setUint32(labelPtrArr, lbl.ptr, true);
     const textPoolPtr = ex.lattice_wasm_alloc(Math.max(16, totalTextBytes)) >>> 0;
-    const propEntriesPtr = ex.lattice_wasm_alloc(data.nodeCount * 24) >>> 0; // sizeof(lattice_property_entry)=24
+    const propEntriesPtr = ex.lattice_wasm_alloc(data.nodeCount * 32) >>> 0; // sizeof(lattice_property_entry)=32
     const nodeSpecsPtr = ex.lattice_wasm_alloc(data.nodeCount * 16) >>> 0; // sizeof(lattice_node_spec)=16
     const nodeIdsOutPtr = ex.lattice_wasm_alloc(data.nodeCount * 8) >>> 0;
 
@@ -196,13 +196,15 @@ export async function runHeadToHeadSuite({
         const tb = encodedTexts[i];
         memU8.set(tb, strOff);
 
-        const pBase = propEntriesPtr + i * 24;
+        const pBase = propEntriesPtr + i * 32;
         dv.setUint32(pBase + 0, propText.ptr, true);
         dv.setUint32(pBase + 4, 0, true);
         dv.setInt32(pBase + 8, 4 /* LATTICE_VALUE_STRING */, true);
         dv.setUint32(pBase + 12, 0, true);
         dv.setUint32(pBase + 16, strOff, true);
         dv.setUint32(pBase + 20, tb.byteLength, true);
+        dv.setUint32(pBase + 24, 0, true);
+        dv.setUint32(pBase + 28, 0, true);
 
         const sBase = nodeSpecsPtr + i * 16;
         dv.setUint32(sBase + 0, labelPtrArr, true);
@@ -254,7 +256,7 @@ export async function runHeadToHeadSuite({
     ex.lattice_wasm_free(edgeSpecsPtr, EDGE_CHUNK * 32);
     ex.lattice_wasm_free(nodeIdsOutPtr, data.nodeCount * 8);
     ex.lattice_wasm_free(nodeSpecsPtr, data.nodeCount * 16);
-    ex.lattice_wasm_free(propEntriesPtr, data.nodeCount * 24);
+    ex.lattice_wasm_free(propEntriesPtr, data.nodeCount * 32);
     ex.lattice_wasm_free(textPoolPtr, Math.max(16, totalTextBytes));
     ex.lattice_wasm_free(labelPtrArr, 4);
 

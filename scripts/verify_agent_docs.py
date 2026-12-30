@@ -40,7 +40,7 @@ SKILL_DIR = REPO_ROOT / "skills" / "latticedb"
 PY_LLM_REF = REPO_ROOT / "bindings" / "python" / "src" / "latticedb" / "LLM_REFERENCE.md"
 TS_LLM_REF = REPO_ROOT / "bindings" / "typescript" / "LLM_REFERENCE.md"
 
-REF_SLUGS = ("cypher", "python", "typescript", "java", "go", "swift", "dotnet")
+REF_SLUGS = ("cypher", "zig", "python", "typescript", "java", "go", "swift", "dotnet")
 
 FRONTMATTER_RE = re.compile(r"\A---\n.*?\n---\n+", re.S)
 FENCE_RE = re.compile(r"```([a-zA-Z0-9_+-]*)\n(.*?)```", re.S)
@@ -185,6 +185,7 @@ def smoke_test_mdbook_seo(errors: list[str]) -> None:
             "llms.txt",
             "llms-full.txt",
             "llms-cypher.txt",
+            "llms-zig.txt",
             "llms-python.txt",
             "llms-typescript.txt",
             "llms-java.txt",

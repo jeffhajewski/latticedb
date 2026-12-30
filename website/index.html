@@ -13,7 +13,7 @@
 <meta property="og:url" content="https://latticedb.org/">
 <meta property="og:site_name" content="LatticeDB">
 <meta property="og:title" content="LatticeDB — The Single-File Embedded Graph Database">
-<meta property="og:description" content="Think SQLite, built for graphs. One portable .ltdb file with Cypher, traversal and Leiden/PPR algorithms, HNSW vector + BM25 search, on-device embeddings, and 8 native SDKs.">
+<meta property="og:description" content="Think SQLite, built for graphs. One portable .ltdb file with Cypher, traversal and Leiden/PPR algorithms, HNSW vector + BM25 search, on-device embeddings, and 9 native SDKs.">
 <meta property="og:image" content="https://latticedb.org/assets/og-card.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
@@ -22,7 +22,7 @@
 <!-- Twitter -->
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="LatticeDB — The Single-File Embedded Graph Database">
-<meta name="twitter:description" content="Think SQLite, built for graphs. One portable .ltdb file with Cypher, traversal algorithms, HNSW vector + BM25 search, local embeddings, and 8 native SDKs.">
+<meta name="twitter:description" content="Think SQLite, built for graphs. One portable .ltdb file with Cypher, traversal algorithms, HNSW vector + BM25 search, local embeddings, and 9 native SDKs.">
 <meta name="twitter:image" content="https://latticedb.org/assets/og-card.png">
 
 <script type="application/ld+json">
@@ -37,7 +37,7 @@
       "applicationSubCategory": "Graph Database",
       "operatingSystem": "macOS, iOS, Linux, Windows, WebAssembly",
       "url": "https://latticedb.org/",
-      "description": "Single-file embedded property-graph database written in Zig with Cypher querying, CSR graph algorithms (Leiden, PageRank, Personalized PageRank), built-in HNSW vector and BM25 full-text search, on-device GGUF embeddings, XChaCha20-Poly1305 page encryption, and native bindings for Swift, Java, .NET, TypeScript, Rust, Python, Go, and WebAssembly.",
+      "description": "Single-file embedded property-graph database written in Zig with Cypher querying, CSR graph algorithms (Leiden, PageRank, Personalized PageRank), built-in HNSW vector and BM25 full-text search, on-device GGUF embeddings, XChaCha20-Poly1305 page encryption, and native bindings for Zig, Swift, Java, .NET, TypeScript, Rust, Python, Go, and WebAssembly.",
       "programmingLanguage": "Zig",
       "codeRepository": "https://github.com/jeffhajewski/latticedb",
       "downloadUrl": "https://github.com/jeffhajewski/latticedb",
@@ -1416,7 +1416,7 @@ footer {
           </div>
           <div class="spec-cell">
             <div class="spec-k">Security &amp; Portability</div>
-            <div class="spec-v">XChaCha20-Poly1305 encryption &middot; 8 native SDKs + WASM</div>
+            <div class="spec-v">XChaCha20-Poly1305 encryption &middot; 9 native SDKs + WASM</div>
           </div>
         </div>
 
@@ -1425,6 +1425,7 @@ footer {
           <div class="install-tabs" role="tablist" aria-label="Install LatticeDB">
             <button class="active" type="button" onclick="selectLang('python')">Python</button>
             <button type="button" onclick="selectLang('npm')">TypeScript</button>
+            <button type="button" onclick="selectLang('zig')">Zig</button>
             <button type="button" onclick="selectLang('rust')">Rust</button>
             <button type="button" onclick="selectLang('swift')">Swift</button>
             <button type="button" onclick="selectLang('java')">Java</button>
@@ -1437,6 +1438,7 @@ footer {
             <div class="install-cmd">
               <code id="install-python" class="active">pip install latticedb</code>
               <code id="install-npm">npm install @hajewski/latticedb</code>
+              <code id="install-zig">zig fetch --save https://github.com/jeffhajewski/latticedb/archive/refs/tags/v0.25.0.tar.gz</code>
               <code id="install-rust">cargo add latticedb</code>
               <code id="install-swift">.package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.25.0")</code>
               <code id="install-java">implementation("org.latticedb:latticedb:0.25.0")</code>
@@ -1469,6 +1471,7 @@ footer {
         <div class="lang-strip" role="tablist" aria-label="Select SDK language">
           <button class="lang-tab active" type="button" data-lang="python" onclick="selectLang('python')">Python</button>
           <button class="lang-tab" type="button" data-lang="npm" onclick="selectLang('npm')">TypeScript</button>
+          <button class="lang-tab" type="button" data-lang="zig" onclick="selectLang('zig')">Zig</button>
           <button class="lang-tab" type="button" data-lang="rust" onclick="selectLang('rust')">Rust</button>
           <button class="lang-tab" type="button" data-lang="swift" onclick="selectLang('swift')">Swift 6</button>
           <button class="lang-tab" type="button" data-lang="java" onclick="selectLang('java')">Java</button>
@@ -1670,9 +1673,9 @@ branch.exec(<span class="str">"MATCH (s:Symbol {name: 'BufferPool'}) SET s.lock 
     <div class="shell">
       <div class="section-header">
         <div class="kicker">Client Libraries &amp; Developer Tooling</div>
-        <h2 class="section-title">Eight lockstep native SDKs, visual Studio, and first-class agent tooling.</h2>
+        <h2 class="section-title">Nine lockstep native SDKs, visual Studio, and first-class agent tooling.</h2>
         <p class="section-sub">
-          Every release ships prebuilt binaries across package managers with no Zig or C toolchain required. A <code>.ltdb</code> file built by a Python pipeline opens byte-for-byte unchanged on iOS in Swift, inside Java or .NET services, in Rust/Go binaries, or inside a browser WebWorker via WebAssembly.
+          Every release ships prebuilt binaries across package managers (plus a zero-FFI native Zig module via <code>zig fetch</code>) with no external setup required. A <code>.ltdb</code> file built by a Python pipeline opens byte-for-byte unchanged in Zig, on iOS in Swift, inside Java or .NET services, in Rust/Go binaries, or inside a browser WebWorker via WebAssembly.
         </p>
       </div>
 
@@ -1703,6 +1706,13 @@ branch.exec(<span class="str">"MATCH (s:Symbol {name: 'BufferPool'}) SET s.lock 
                 <td>macOS, Linux &amp; Windows native prebuilds + bundled <code>LLM_REFERENCE.md</code></td>
                 <td>Vercel AI SDK &amp; LangChain.js drop-in toolsets</td>
                 <td><a href="#" onclick="jumpToLang('npm'); return false;">Code &uarr;</a> &middot; <a href="https://docs.latticedb.org/api/typescript.html">Docs</a></td>
+              </tr>
+              <tr>
+                <td><strong>Zig 0.16+</strong></td>
+                <td><code>zig fetch --save ...</code></td>
+                <td>Zero-FFI native Zig module (<code>@import("lattice")</code> via <code>build.zig.zon</code>)</td>
+                <td>Direct <code>std.mem.Allocator</code> control, 16B <code>Span</code> + <code>BLOBS</code> &amp; CoW <code>fork()</code></td>
+                <td><a href="#" onclick="jumpToLang('zig'); return false;">Code &uarr;</a> &middot; <a href="https://docs.latticedb.org/api/zig">Docs</a></td>
               </tr>
               <tr>
                 <td><strong>Rust</strong></td>
@@ -1788,6 +1798,7 @@ $ lattice mcp --memory --watch . --embed-model=bge-small</pre>
               <div class="pill-links">
                 <a class="pill-link" href="https://docs.latticedb.org/llms.txt">/llms.txt</a>
                 <a class="pill-link" href="https://docs.latticedb.org/llms-cypher.txt">/llms-cypher.txt</a>
+                <a class="pill-link" href="https://docs.latticedb.org/llms-zig.txt">/llms-zig.txt</a>
                 <a class="pill-link" href="https://docs.latticedb.org/llms-python.txt">/llms-python.txt</a>
                 <a class="pill-link" href="https://docs.latticedb.org/llms-typescript.txt">/llms-typescript.txt</a>
                 <a class="pill-link" href="https://docs.latticedb.org/llms-swift.txt">/llms-swift.txt</a>
@@ -2156,6 +2167,24 @@ const LANG_SNIPPETS = {
    RETURN n.title, s.name, t.name ORDER BY n.vec &lt;=&gt; embed($q, 'bge-small') LIMIT 2\`</span>,
   { q: <span class="str">"what caused checkout connection timeouts?"</span> }
 );`
+  },
+  zig: {
+    file: 'src/main.zig → app.ltdb',
+    note: 'Zero-FFI native Zig 0.16+ package (@import("lattice") via build.zig.zon)',
+    docs: 'https://docs.latticedb.org/api/zig',
+    html: `<span class="kw">const</span> lattice = <span class="kw">@import</span>(<span class="str">"lattice"</span>);
+
+<span class="cm">// Open a single-file graph database directly in Zig (zero FFI overhead)</span>
+<span class="kw">const</span> db = <span class="kw">try</span> lattice.Database.open(alloc, <span class="str">"app.ltdb"</span>, .{ .create = <span class="kw">true</span> });
+<span class="kw">defer</span> db.close();
+
+<span class="kw">var</span> hits = <span class="kw">try</span> db.queryWithParams(
+    <span class="str">\\MATCH (n:Note)-[:PART_OF]-&gt;(s:Service)-[:OWNED_BY]-&gt;(t:Team)
+    \\WHERE n.vec &lt;=&gt; embed($q, 'bge-small') &lt; 0.35 AND n.body @@ 'retry storm'
+    \\RETURN n.title, s.name, t.name ORDER BY n.vec &lt;=&gt; embed($q, 'bge-small') LIMIT 2</span>,
+    &amp;params,
+);
+<span class="kw">defer</span> hits.deinit();`
   },
   rust: {
     file: 'src/main.rs → app.ltdb',

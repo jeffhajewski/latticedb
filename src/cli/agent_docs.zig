@@ -1,7 +1,7 @@
 //! Agent- and LLM-optimized reference guides compiled into the LatticeDB CLI & MCP server.
 //!
 //! Powers:
-//! - `lattice docs [overview|cypher|python|typescript|java|go|swift|dotnet|all|list]`
+//! - `lattice docs [overview|cypher|zig|python|typescript|java|go|swift|dotnet|all|list]`
 //! - `lattice docs install-skill [target_dir]`
 //! - `lattice mcp` resources (`lattice://docs/<topic>`) and `client-sdk-guide` prompt
 
@@ -11,6 +11,7 @@ const compat = @import("compat");
 pub const Topic = enum {
     overview,
     cypher,
+    zig,
     python,
     typescript,
     java,
@@ -21,6 +22,7 @@ pub const Topic = enum {
     pub const all = [_]Topic{
         .overview,
         .cypher,
+        .zig,
         .python,
         .typescript,
         .java,
@@ -31,6 +33,7 @@ pub const Topic = enum {
 
     pub const reference_topics = [_]Topic{
         .cypher,
+        .zig,
         .python,
         .typescript,
         .java,
@@ -43,6 +46,7 @@ pub const Topic = enum {
         return switch (self) {
             .overview => "overview",
             .cypher => "cypher",
+            .zig => "zig",
             .python => "python",
             .typescript => "typescript",
             .java => "java",
@@ -56,6 +60,7 @@ pub const Topic = enum {
         return switch (self) {
             .overview => "LatticeDB Agent Quick Reference & Neo4j Diff Guardrails",
             .cypher => "LatticeDB Cypher Dialect, Operators & Procedures",
+            .zig => "LatticeDB Native Zig 0.16+ Package Reference (@import(\"lattice\"))",
             .python => "LatticeDB Python SDK Reference (latticedb)",
             .typescript => "LatticeDB TypeScript / Node.js SDK Reference (@hajewski/latticedb)",
             .java => "LatticeDB Java 17+ SDK Reference (org.latticedb:latticedb)",
@@ -69,6 +74,7 @@ pub const Topic = enum {
         return switch (self) {
             .overview => "Architecture mental model, top Neo4j/SQL anti-hallucination guardrails (DO vs DON'T), and SDK routing.",
             .cypher => "Supported clauses, <=> vector distance, @@ BM25 search, embed()/rerank()/rrf(), MATCH ... AS OF, and CALL procedures.",
+            .zig => "Zig package manager setup (zig fetch / build.zig.zon), zero-FFI @import(\"lattice\"), Database, Spans/BLOBS, trigram FTS, and fork/mergeFork.",
             .python => "Exact Python imports, transactions, batch_insert_nodes, resolve_entity, LocalEmbedder, retrieve_context, and LatticeChatMemory.",
             .typescript => "Exact TypeScript async/await signatures, LocalEmbedder, retrieveContext, createVercelAiTools, and fork/mergeFork.",
             .java => "Maven/Gradle setup (Java 17+), try-with-resources transactions, NodeSpec/EdgeSpec, LocalEmbedder, retrieveContext, and LatticeChatMemory.",
@@ -82,6 +88,7 @@ pub const Topic = enum {
         return switch (self) {
             .overview => "lattice://docs/overview",
             .cypher => "lattice://docs/cypher",
+            .zig => "lattice://docs/zig",
             .python => "lattice://docs/python",
             .typescript => "lattice://docs/typescript",
             .java => "lattice://docs/java",
@@ -100,6 +107,9 @@ pub const Topic = enum {
             std.ascii.eqlIgnoreCase(s, "guardrails")) return .overview;
         if (std.ascii.eqlIgnoreCase(s, "cypher") or
             std.ascii.eqlIgnoreCase(s, "query")) return .cypher;
+        if (std.ascii.eqlIgnoreCase(s, "zig") or
+            std.ascii.eqlIgnoreCase(s, "zon") or
+            std.ascii.eqlIgnoreCase(s, "ziglang")) return .zig;
         if (std.ascii.eqlIgnoreCase(s, "python") or
             std.ascii.eqlIgnoreCase(s, "py")) return .python;
         if (std.ascii.eqlIgnoreCase(s, "typescript") or
@@ -139,6 +149,7 @@ pub const Topic = enum {
         return switch (self) {
             .overview => OVERVIEW_MD,
             .cypher => CYPHER_MD,
+            .zig => ZIG_MD,
             .python => PYTHON_MD,
             .typescript => TYPESCRIPT_MD,
             .java => JAVA_MD,
@@ -175,7 +186,7 @@ pub fn installSkill(target_dir: []const u8) !void {
 pub const SKILL_HEADER =
     \\---
     \\name: latticedb
-    \\description: "Write accurate client code, Cypher queries, GraphRAG retrieval pipelines, and local embedding workflows with LatticeDB (Python, TypeScript/Node.js, Browser/WASM, Java/Kotlin, .NET/C#, Go, Swift, Rust, and CLI/MCP). Activate whenever a project imports latticedb, @hajewski/latticedb, @hajewski/latticedb-wasm, io.latticedb, LatticeDB (.NET or Swift), .ltdb/.lattice files, or asks for an embedded graph + vector + BM25 database."
+    \\description: "Write accurate client code, Cypher queries, GraphRAG retrieval pipelines, and local embedding workflows with LatticeDB (Zig, Python, TypeScript/Node.js, Browser/WASM, Java/Kotlin, .NET/C#, Go, Swift, Rust, and CLI/MCP). Activate whenever a project imports @import(\"lattice\"), latticedb, @hajewski/latticedb, @hajewski/latticedb-wasm, io.latticedb, LatticeDB (.NET or Swift), .ltdb/.lattice files, or asks for an embedded graph + vector + BM25 database."
     \\---
     \\
     \\
@@ -207,6 +218,7 @@ pub const OVERVIEW_MD =
     \\
     \\## Package Coordinates & Offline Reference Commands
     \\
+    \\- **Zig (`0.16.0+`, zero-FFI native module):** `zig fetch --save https://github.com/jeffhajewski/latticedb/archive/refs/tags/v0.25.0.tar.gz` (`@import("lattice")`)
     \\- **Python (`3.9+`):** `pip install latticedb` (`uvx latticedb docs python`)
     \\- **TypeScript / Node (`18+`):** `npm install @hajewski/latticedb` (`npx @hajewski/latticedb docs typescript`)
     \\- **Browser / Edge WASM:** `npm install @hajewski/latticedb-wasm` (2.1 MB `wasm32-wasi` + SIMD128 with Memory, IndexedDB & OPFS persistence)
@@ -215,7 +227,7 @@ pub const OVERVIEW_MD =
     \\- **Swift (`Swift 6`, macOS 13+ / iOS 16+):** `.package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.25.0")`
     \\- **Go (`cgo`):** `go get github.com/jeffhajewski/latticedb/bindings/go@v0.25.0`
     \\- **Rust (`edition 2021`, zero external deps):** `latticedb = "0.25.0"` (`bindings/rust`, links `liblattice` for CLI/Tauri/desktop apps)
-    \\- **CLI / MCP / Studio / Snapshots / Blobs:** `lattice docs [cypher|python|typescript|java|go|swift|dotnet]`, `lattice mcp --memory --watch . --embed-model=bge-small --studio`, `lattice mcp --memory --watch . --print-config claude`, `lattice snapshot manifest|diff|apply|inspect`, `lattice blobs gc app.ltdb`, `lattice query app.ltdb --read-only`
+    \\- **CLI / MCP / Studio / Snapshots / Blobs:** `lattice docs [cypher|zig|python|typescript|java|go|swift|dotnet]`, `lattice mcp --memory --watch . --embed-model=bge-small --studio`, `lattice mcp --memory --watch . --print-config claude`, `lattice snapshot manifest|diff|apply|inspect`, `lattice blobs gc app.ltdb`, `lattice query app.ltdb --read-only`
     \\
 ;
 
@@ -226,6 +238,7 @@ pub const SKILL_MD = SKILL_HEADER ++ OVERVIEW_MD ++
     \\Load the specific reference matching the user's language or task:
     \\
     \\- [references/cypher.md](references/cypher.md) — Complete LatticeDB Cypher syntax, `<=>`, `@@`, `embed()`, `rerank()`, `rrf()`, `MATCH ... AS OF`, and `CALL` procedures
+    \\- [references/zig.md](references/zig.md) — Native Zig 0.16+ package (`build.zig.zon`, `@import("lattice")`) signatures and complete recipes
     \\- [references/python.md](references/python.md) — Python SDK (`latticedb`) signatures and complete recipes
     \\- [references/typescript.md](references/typescript.md) — TypeScript / Node.js SDK (`@hajewski/latticedb`) signatures and complete recipes
     \\- [references/java.md](references/java.md) — Java 17+ SDK (`org.latticedb:latticedb`) signatures and complete recipes
@@ -729,8 +742,80 @@ pub const DOTNET_MD =
     \\
 ;
 
+pub const ZIG_MD =
+    \\# LatticeDB Native Zig 0.16+ Package Reference (`@import("lattice")`)
+    \\
+    \\- **Install (`build.zig.zon`, Zig 0.16.0+):**
+    \\  ```bash
+    \\  zig fetch --save https://github.com/jeffhajewski/latticedb/archive/refs/tags/v0.25.0.tar.gz
+    \\  ```
+    \\- **Wire into `build.zig`:**
+    \\  ```zig
+    \\  const lattice_dep = b.dependency("lattice", .{ .target = target, .optimize = optimize });
+    \\  exe.root_module.addImport("lattice", lattice_dep.module("lattice"));
+    \\  ```
+    \\- **Gotchas:**
+    \\  1. Import `@import("lattice")` directly — do **not** go through `@cImport(@cInclude("lattice.h"))` from Zig.
+    \\  2. Always `defer db.close()` on opened/forked databases and `defer result.deinit()` on `QueryResult` / `QueryDetailedResult` / `ContextResult`.
+    \\  3. `lattice.hashEmbed(allocator, text, .{ .dimensions = 128 })` takes 3 arguments (`HashEmbedConfig` struct), and `db.setNodeVectorByKeyInTxn(&txn, node_id, "embedding", vec)` writes vectors to scoped `(Label, property)` HNSW indexes.
+    \\
+    \\## Core API Contract
+    \\
+    \\| Task | Exact Zig Call | Notes |
+    \\|---|---|---|
+    \\| Open file / memory | `const db = try lattice.Database.open(alloc, "app.ltdb", .{ .create = true }); defer db.close();` | Use `lattice.MEMORY_PATH` (`":memory:"`) for RAM; `.read_only = true` for WAL snapshot readers; `.encryption_key = "..."` for XChaCha20-Poly1305 vaults |
+    \\| Declare indexes | `try db.createNodePropertyIndex("File", "path");`<br>`try db.createNodeFtsIndex("Note", "body");`<br>`try db.createNodeFtsIndexWithOptions("Symbol", "qname", .{ .trigrams = true });`<br>`try db.createNodeVectorIndex("Symbol", "embedding", .{ .dimensions = 384, .metric = .cosine });` | FTS enables Porter stemming + `snake_case`/`camelCase` sub-tokens by default; `.trigrams = true` adds 3-byte code substring postings |
+    \\| Write transaction | `var txn = try db.beginTransaction(.read_write); errdefer db.abortTransaction(&txn) catch {}; ... try db.commitTransaction(&txn);` | Atomic MVCC write overlay with WAL redo durability |
+    \\| Spans & BLOBS | `const full = try db.putBlob(&txn, src, true);`<br>`const fn_span = try db.subspan(&txn, full, off, len);`<br>`try db.setNodeProperty(&txn, id, "body", .{ .span_val = fn_span });` | Content-addressed BLAKE3 + 32 KiB LZ4 chunks; `try db.blobsGc()` compacts fragmented chunks without rewriting nodes |
+    \\| Cypher query | `var res = try db.queryWithParams(cypher, &params); defer res.deinit();` | `params` is `std.StringHashMap(lattice.PropertyValue)`; rows in `res.rows` (`row.values[i]`) |
+    \\| GraphRAG context | `var ctx = try db.retrieveContext(alloc, .{ .query = "...", .use_local_embed = true, .max_hops = 2, .max_tokens = 1500 }); defer ctx.deinit();` | Fuses BM25 + HNSW + RRF + Forward-Push Local PPR |
+    \\| CoW fork & merge | `const branch = try db.fork(alloc); defer branch.close();`<br>`const stats = try db.mergeFork(alloc, branch);` | Zero-copy Copy-on-Write page overlay (`stats.nodes_modified`) |
+    \\
+    \\## Canonical End-to-End Recipe
+    \\
+    \\```zig
+    \\const std = @import("std");
+    \\const lattice = @import("lattice");
+    \\
+    \\pub fn main() !void {
+    \\    const allocator = std.heap.c_allocator;
+    \\    const db = try lattice.Database.open(allocator, lattice.MEMORY_PATH, .{ .create = true });
+    \\    defer db.close();
+    \\
+    \\    try db.createNodeFtsIndexWithOptions("Symbol", "qname", .{ .trigrams = true });
+    \\    try db.createNodeFtsIndex("Symbol", "body");
+    \\    try db.createNodeVectorIndex("Symbol", "embedding", .{ .dimensions = 64, .metric = .cosine });
+    \\
+    \\    {
+    \\        var txn = try db.beginTransaction(.read_write);
+    \\        errdefer db.abortTransaction(&txn) catch {};
+    \\
+    \\        const blob_span = try db.putBlob(&txn, "pub fn api_purchaseorder_2() void {} // persist purchase orders", true);
+    \\        const sym = try db.createNode(&txn, &.{"Symbol"});
+    \\        try db.setNodeProperty(&txn, sym, "qname", .{ .string_val = "orders.api_purchaseorder_2" });
+    \\        try db.setNodeProperty(&txn, sym, "body", .{ .span_val = blob_span });
+    \\
+    \\        const vec = try lattice.hashEmbed(allocator, "persist purchase orders", .{ .dimensions = 64 });
+    \\        defer allocator.free(vec);
+    \\        try db.setNodeVectorByKeyInTxn(&txn, sym, "embedding", vec);
+    \\        try db.commitTransaction(&txn);
+    \\    }
+    \\
+    \\    var res = try db.query(
+    \\        "MATCH (s:Symbol) WHERE s.qname @@ 'order' AND s.body @@ 'purchasing' RETURN s.qname, text(s.body)",
+    \\    );
+    \\    defer res.deinit();
+    \\    for (res.rows) |row| {
+    \\        std.debug.print("{s}: {s}\n", .{ row.values[0].string_val, row.values[1].string_val });
+    \\    }
+    \\}
+    \\```
+    \\
+;
+
 test "agent_docs topic lookup and skill installation" {
     try std.testing.expectEqual(Topic.overview, Topic.fromString("").?);
+    try std.testing.expectEqual(Topic.zig, Topic.fromString("zon").?);
     try std.testing.expectEqual(Topic.typescript, Topic.fromString("ts").?);
     try std.testing.expectEqual(Topic.java, Topic.fromString("gradle").?);
     try std.testing.expectEqual(Topic.swift, Topic.fromString("ios").?);

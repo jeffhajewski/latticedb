@@ -32,6 +32,14 @@ curl -fsSL https://raw.githubusercontent.com/jeffhajewski/latticedb/main/dist/in
 
 The installer runs on Linux and macOS. On Windows, download the `.zip` archive from the [releases page](https://github.com/jeffhajewski/latticedb/releases); it holds `lattice.exe` and `lattice.dll`.
 
+**Zig (`build.zig.zon`)**
+
+```bash
+zig fetch --save https://github.com/jeffhajewski/latticedb/archive/refs/tags/v0.25.0.tar.gz
+```
+
+Requires Zig `0.16.0+`. Consumes LatticeDB directly as a native Zig module (`@import("lattice")` via `dep.module("lattice")`) with zero C ABI marshaling overhead; see [book/src/api/zig.md](book/src/api/zig.md) and [examples/zig](examples/zig).
+
 **Python**
 
 ```bash
@@ -111,7 +119,7 @@ Version 0.5 moved embedding helpers into dedicated modules and subpackages. See 
 
 ## Start Here
 
-- **[Full Documentation (`docs.latticedb.org`)](https://docs.latticedb.org)** — Complete guides, Cypher reference, storage architecture, and API docs for Python, TypeScript, Browser/WASM, Java, .NET / C#, Go, Swift, Rust, and C.
+- **[Full Documentation (`docs.latticedb.org`)](https://docs.latticedb.org)** — Complete guides, Cypher reference, storage architecture, and API docs for Zig, Python, TypeScript, Browser/WASM, Java, .NET / C#, Go, Swift, Rust, and C.
 - **[Live Browser Playground (`latticedb.org/playground.html`)](https://latticedb.org/playground.html)** — Run Cypher, HNSW vector search, BM25, Personalized PageRank, and `EXPLAIN`/`PROFILE` client-side in your browser (`wasm32-wasi` + `simd128`, zero server).
 - **[For AI Coding Agents & LLMs](#for-ai-coding-agents-skills-cli-docs-mcp--llmstxt)** — Equip Claude Code, Cursor, Codex, Windsurf, or Antigravity in one command (`npx skills add jeffhajewski/latticedb` or `lattice docs install-skill`), query offline CLI/MCP docs (`lattice docs`), or point agents at [`docs.latticedb.org/llms.txt`](https://docs.latticedb.org/llms.txt) (every docs URL also serves a raw `.md` twin).
 - **[On-Disk AEAD Encryption](#on-disk-encryption-xchacha20-poly1305-vaults)** — Encrypt `.ltdb` and `-wal` files at rest with `--encryption-key` / `LATTICE_ENCRYPTION_KEY` / `encryption_key`.
@@ -372,6 +380,47 @@ foreach (var row in results.Rows)
 
 See [bindings/dotnet/README.md](bindings/dotnet/README.md) for the full .NET / C# API guide (`EncryptionKey` vaults, temporal `AS OF`, `Fork`/`MergeFork`, `RefreshHierarchy`, `RetrieveContext`, and `SnapshotDiff`).
 
+### Zig
+
+```zig
+const std = @import("std");
+const lattice = @import("lattice");
+
+pub fn main() !void {
+    const alloc = std.heap.c_allocator;
+    const db = try lattice.Database.open(alloc, "knowledge.ltdb", .{ .create = true });
+    defer db.close();
+
+    try db.createNodeFtsIndexWithOptions("Chunk", "text", .{ .trigrams = true });
+    try db.createNodeVectorIndex("Chunk", "embedding", .{ .dimensions = 128, .metric = .cosine });
+
+    {
+        var txn = try db.beginTransaction(.read_write);
+        errdefer db.abortTransaction(&txn) catch {};
+
+        const text = "The transformer architecture uses self-attention...";
+        const span = try db.putBlob(&txn, text, true);
+        const chunk = try db.createNode(&txn, &.{"Chunk"});
+        try db.setNodeProperty(&txn, chunk, "text", .{ .span_val = span });
+
+        const vec = try lattice.hashEmbed(alloc, text, .{ .dimensions = 128 });
+        defer alloc.free(vec);
+        try db.setNodeVectorByKeyInTxn(&txn, chunk, "embedding", vec);
+        try db.commitTransaction(&txn);
+    }
+
+    var res = try db.query(
+        "MATCH (c:Chunk) WHERE c.text @@ 'attention' RETURN byte_size(c.text), text(c.text)",
+    );
+    defer res.deinit();
+    for (res.rows) |row| {
+        std.debug.print("{d} B: {s}\n", .{ row.values[0].int_val, row.values[1].string_val });
+    }
+}
+```
+
+See [book/src/api/zig.md](book/src/api/zig.md) and [examples/zig](examples/zig) for `build.zig.zon` setup and full native Zig signatures.
+
 ## On-Disk Encryption (`XChaCha20-Poly1305` Vaults)
 
 LatticeDB builds **authenticated, page-level on-disk encryption (`EncryptedVfs`)** directly into `liblattice` with **zero external cryptographic dependencies** — no OpenSSL, no `libsodium`, and no separate SQLCipher build:
@@ -465,8 +514,9 @@ See [Competitive Analysis](book/src/performance/competitive-analysis.md) and the
 - Multi-core wave-parallel HNSW bulk vector construction for large transactional vector ingestion
 
 **Full-Text Search**
-- BM25-ranked inverted index; words split by Unicode, lowercased and accent-folded, with English stop words dropped
-- One query language everywhere: `OR`, `-exclusions`, `"phrases"`, `prefix*` and `fuzzy~`
+- BM25-ranked inverted index with Porter stemming and compound identifier sub-tokenization (`snake_case`, `camelCase`, `ACRONYMWord`, multi-letter/digit boundaries) enabled by default, plus inline `<= 128 B` posting lists packed directly in `fts_dict` B+Tree leaves
+- Opt-in 3-byte positionless trigram infix index (`trigrams = true` / `preset = "code"`) with zero-disk `fts_reverse` witness verification for sub-millisecond `*infix*` wildcards and unseparated substring queries
+- One query language everywhere: `OR`, `-exclusions`, `"phrases"`, `prefix*`, `*infix*`, and `fuzzy~`
 - Fuzzy search with configurable Unicode codepoint Levenshtein distance
 
 **Cypher Query Language**
@@ -573,7 +623,7 @@ uvx latticedb docs install-skill .claude/skills/latticedb
 
 # 2. Query offline, version-matched SDK & Cypher contracts straight from the binary
 lattice docs overview                         # Neo4j/SQL DO vs DON'T guardrails
-lattice docs python                           # or: cypher | typescript | java | go | swift | dotnet | all
+lattice docs python                           # or: cypher | zig | typescript | java | go | swift | dotnet | all
 
 # 3. Connect an MCP agent with live graph memory + lattice://docs/* reference resources
 lattice mcp memory.ltdb --embed-model=bge-small --studio
@@ -582,7 +632,7 @@ lattice mcp memory.ltdb --embed-model=bge-small --studio
 - **In-repo skill & bundled package references:** [`skills/latticedb/SKILL.md`](skills/latticedb/SKILL.md) (plus `LLM_REFERENCE.md` bundled inside the `latticedb` Python wheel and `@hajewski/latticedb` npm package, and [`context7.json`](context7.json) for Context7 MCP).
 - **Raw Markdown twins & single-file LLM bundles on `docs.latticedb.org`:** Append `.md` to any documentation URL (for example, `https://docs.latticedb.org/api/python.md` or `https://docs.latticedb.org/cypher/overview.md`), or fetch a single-file bundle:
   - Index & full book: [`llms.txt`](https://docs.latticedb.org/llms.txt) · [`llms-full.txt`](https://docs.latticedb.org/llms-full.txt)
-  - Language-scoped bundles: [`llms-cypher.txt`](https://docs.latticedb.org/llms-cypher.txt) · [`llms-python.txt`](https://docs.latticedb.org/llms-python.txt) · [`llms-typescript.txt`](https://docs.latticedb.org/llms-typescript.txt) · [`llms-java.txt`](https://docs.latticedb.org/llms-java.txt) · [`llms-dotnet.txt`](https://docs.latticedb.org/llms-dotnet.txt) · [`llms-go.txt`](https://docs.latticedb.org/llms-go.txt) · [`llms-swift.txt`](https://docs.latticedb.org/llms-swift.txt)
+  - Language-scoped bundles: [`llms-cypher.txt`](https://docs.latticedb.org/llms-cypher.txt) · [`llms-zig.txt`](https://docs.latticedb.org/llms-zig.txt) · [`llms-python.txt`](https://docs.latticedb.org/llms-python.txt) · [`llms-typescript.txt`](https://docs.latticedb.org/llms-typescript.txt) · [`llms-java.txt`](https://docs.latticedb.org/llms-java.txt) · [`llms-dotnet.txt`](https://docs.latticedb.org/llms-dotnet.txt) · [`llms-go.txt`](https://docs.latticedb.org/llms-go.txt) · [`llms-swift.txt`](https://docs.latticedb.org/llms-swift.txt)
 
 ## Documentation
 
@@ -630,6 +680,7 @@ The links below are the in-repo copies and design notes.
 - [0.8.2 Release Notes](docs/release_notes_0.8.2.md)
 - [0.8.0 Release Notes](docs/release_notes_0.8.0.md)
 - [Client API Migration Notes](docs/client_api_migration.md)
+- [Zig API Reference](book/src/api/zig.md)
 - [Python API Reference](bindings/python/README.md)
 - [TypeScript API Reference](bindings/typescript/README.md)
 - [WebAssembly API Reference](bindings/wasm/README.md)

@@ -55,6 +55,18 @@ jobs:
       - name: Compile benchmarks
         run: zig build benchmark-build
 
+      # Verify external `zig fetch` package consumers build & run cleanly against
+      # a pruned directory containing only `build.zig.zon` `.paths`.
+      - name: Smoke-test standalone Zig package consumer
+        run: |
+          pkg_tmp="$(mktemp -d)"
+          trap 'rm -rf "$pkg_tmp"' EXIT
+          mkdir -p "$pkg_tmp/lattice_pkg" "$pkg_tmp/consumer"
+          cp -R src include build.zig build.zig.zon LICENSE "$pkg_tmp/lattice_pkg/"
+          cp -R examples/zig/src examples/zig/build.zig examples/zig/build.zig.zon "$pkg_tmp/consumer/"
+          python3 -c 'import sys; from pathlib import Path; p = Path(sys.argv[1]); p.write_text(p.read_text().replace("../..", "../lattice_pkg"))' "$pkg_tmp/consumer/build.zig.zon"
+          (cd "$pkg_tmp/consumer" && zig build run)
+
       - name: Build shared and JNI libraries
         run: |
           case "${{ matrix.os }}-$(uname -m)" in

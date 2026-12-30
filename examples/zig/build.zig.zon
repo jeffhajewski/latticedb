@@ -1,0 +1,16 @@
+.{
+    .name = .lattice_zig_example,
+    .version = "0.25.0",
+    .fingerprint = 0xaa0713c2f6414860,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        .lattice = .{
+            .path = "../..",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

@@ -280,11 +280,57 @@ comptime {
     _ = &c_api.lattice_wasm_merge_json;
 }
 
-// Re-export common types at top level
+// Re-export common types & high-level Zig client surface at top level (`@import("lattice")`)
+pub const Database = storage.database.Database;
+pub const DatabaseConfig = storage.database.DatabaseConfig;
+pub const OpenOptions = storage.database.OpenOptions;
+pub const MEMORY_PATH = storage.database.MEMORY_PATH;
+pub const DatabaseError = storage.database.DatabaseError;
+pub const SpanOpError = storage.database.SpanOpError;
+pub const QueryError = storage.database.QueryError;
+pub const QueryResult = storage.database.QueryResult;
+pub const QueryDetailedResult = storage.database.QueryDetailedResult;
+pub const QueryFailure = storage.database.QueryFailure;
+pub const QueryFailureStage = storage.database.QueryFailureStage;
+pub const QueryFailureLocation = storage.database.QueryFailureLocation;
+pub const ResultRow = storage.database.ResultRow;
+pub const ResultValue = storage.database.ResultValue;
+pub const BackupStats = storage.database.BackupStats;
+pub const CompactStats = storage.database.CompactStats;
+pub const EdgeRef = storage.database.EdgeRef;
+pub const NodeVectorIndexConfig = Database.NodeVectorIndexConfig;
+pub const VectorSearchResult = storage.database.VectorSearchResult;
+pub const VectorMetric = storage.database.VectorMetric;
+pub const VectorFilter = storage.database.VectorFilter;
+pub const FtsIndexOptions = storage.database.FtsIndexOptions;
+pub const FtsSearchResult = storage.database.FtsSearchResult;
+
 pub const NodeId = core.types.NodeId;
 pub const EdgeId = core.types.EdgeId;
 pub const PageId = core.types.PageId;
 pub const PropertyValue = core.types.PropertyValue;
+pub const Span = core.types.Span;
+pub const BlobsGcStats = storage.blobs.GcStats;
+pub const BlobsIntegrityStats = storage.blobs.IntegrityStats;
+pub const SpanRangeRead = storage.blobs.SpanRangeRead;
+
+pub const ContextOptions = graph.context.ContextOptions;
+pub const ContextResult = graph.context.ContextResult;
+pub const PprSeed = graph.context.PprSeed;
+pub const PprOptions = graph.context.PprOptions;
+pub const PprNode = graph.context.PprNode;
+pub const GraphDiff = graph.diff.GraphDiff;
+pub const MergeStats = graph.diff.MergeStats;
+pub const EntityMatchKind = graph.entity_resolution.EntityMatchKind;
+pub const ResolveEntityOptions = graph.entity_resolution.ResolveEntityOptions;
+pub const ResolveEntityResult = graph.entity_resolution.ResolveEntityResult;
+pub const AssertTemporalEdgeOptions = graph.temporal_memory.AssertTemporalEdgeOptions;
+pub const AssertTemporalEdgeResult = graph.temporal_memory.AssertTemporalEdgeResult;
+pub const ForgetMode = graph.temporal_memory.ForgetMode;
+pub const ForgetClosureOptions = graph.temporal_memory.ForgetClosureOptions;
+pub const ForgetClosureStats = graph.temporal_memory.ForgetClosureStats;
+pub const local_embed = vector.local_embed;
+pub const snapshot_delta = storage.snapshot_delta;
 
 pub const PageType = storage.page.PageType;
 pub const PageHeader = storage.page.PageHeader;

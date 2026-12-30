@@ -21,6 +21,13 @@ This example uses a research-paper citation graph to show how graph traversal, v
 
 ## Running the Retrieval Demos
 
+### Zig (`build.zig.zon`)
+
+```bash
+cd examples/zig
+zig build run
+```
+
 ### Python
 
 ```bash

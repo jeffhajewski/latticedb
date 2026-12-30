@@ -13,6 +13,16 @@ Windows; Windows users take the `.zip` archive from the
 [GitHub releases](https://github.com/jeffhajewski/latticedb/releases) page, which
 holds `lattice.exe` and `lattice.dll`.
 
+## Zig (`build.zig.zon`)
+
+With Zig `0.16.0+`:
+
+```bash
+zig fetch --save https://github.com/jeffhajewski/latticedb/archive/refs/tags/v0.25.0.tar.gz
+```
+
+Import the `"lattice"` module in `build.zig` (`b.dependency("lattice", .{ .target = target, .optimize = optimize }).module("lattice")`) for zero-FFI in-process access via `@import("lattice")`; see [Zig](../api/zig.md).
+
 ## Python
 
 ```bash
@@ -55,7 +65,7 @@ Electron apps must unpack the native library from `app.asar`; see the
 <dependency>
   <groupId>org.latticedb</groupId>
   <artifactId>latticedb</artifactId>
-  <version>0.24.0</version>
+  <version>0.25.0</version>
 </dependency>
 ```
 
@@ -63,7 +73,7 @@ Electron apps must unpack the native library from `app.asar`; see the
 
 ```kotlin
 dependencies {
-    implementation("org.latticedb:latticedb:0.24.0")
+    implementation("org.latticedb:latticedb:0.25.0")
 }
 ```
 
@@ -76,7 +86,7 @@ and extracts the matching binary automatically on first load; see
 ## Go
 
 ```bash
-go get github.com/jeffhajewski/latticedb/bindings/go@v0.24.0
+go get github.com/jeffhajewski/latticedb/bindings/go@v0.25.0
 ```
 
 The Go binding links via `cgo` against an installed `liblattice` (`pkg-config`)
@@ -85,7 +95,7 @@ or a repo checkout (`-tags repolocal`); see [Go](../api/go.md).
 ## Swift (macOS & iOS)
 
 ```swift
-.package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.24.0")
+.package(url: "https://github.com/jeffhajewski/latticedb-swift.git", from: "0.25.0")
 ```
 
 Tagged Swift Package Manager releases download a prebuilt universal
@@ -97,7 +107,7 @@ Simulator (`arm64`, `x86_64`); see
 
 ```toml
 [dependencies]
-latticedb = "0.24.0"
+latticedb = "0.25.0"
 ```
 
 Safe, zero-dependency (`Send + Sync`) Rust bindings linking `liblattice` via

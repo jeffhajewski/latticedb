@@ -17,9 +17,12 @@
 - **Inline Short Full-Text Posting Lists (`<= 128 B`) in `fts_dict` B+Tree Leaves (`src/fts/`)**:
   - Varint-encoded positional BM25 posting lists up to `128 B` are packed directly inside `fts_dict` B+Tree leaves (`posting_page = 0`), spilling seamlessly to tail-tracked `4 KiB` posting pages above `128 B` (lazily gated by `ReaderReason.inline_fts_postings` = `0x40`, format 6).
   - Eliminates 1-page-per-rare-token bloat on source code and technical corpora: shrinks multi-language codebase graphs by **5.03x** (`58.04` $\rightarrow$ `11.55 MiB`, smaller than SQLite Inline WAL + FTS5) and 200-commit repository history graphs by **2.93x** (`156.08` $\rightarrow$ `53.26 MiB`).
-- **Zero-Copy `Span` Full-Text Search, Moved-Span Skip & Full 8-Language SDK Parity**:
+- **First-Class Native Zig Package Manager Client (`zig fetch` / `build.zig.zon` / `@import("lattice")`)**:
+  - `build.zig` now cleanly guards repo-only test, benchmark, JNI, and website targets so external Zig `0.16.0+` consumers can run `zig fetch --save https://github.com/jeffhajewski/latticedb/archive/refs/tags/v0.25.0.tar.gz` and import `dep.module("lattice")` directly with zero C ABI marshaling overhead.
+  - Re-exported the high-level client surface (`Database`, `OpenOptions`, `QueryResult`, `Span`, `BlobsGcStats`, `FtsIndexOptions`, `NodeVectorIndexConfig`, `ContextOptions`, `ContextResult`, `GraphDiff`, `MergeStats`, `local_embed`, `snapshot_delta`) at the root of `@import("lattice")`, added [`examples/zig`](../examples/zig), [`book/src/api/zig.md`](../book/src/api/zig.md), `lattice docs zig`, and `/llms-zig.txt`.
+- **Zero-Copy `Span` Full-Text Search, Moved-Span Skip & Full 9-Language SDK Parity**:
   - Declared FTS indexes (`@@`) index `Span` properties natively without storing duplicate text, skip re-tokenizing moved code symbols when old and new span slices have identical bytes (**89.1%** of BM25 re-indexing skipped across 200 real Git commits), and hydrate `fts_highlight()` / `retrieveContext` lazily for returned rows only.
-  - Full `Span`, `put_blob`/`putBlob`, `Span.slice`/`subspan`, `read_span`/`readSpan`, and `blobs_gc`/`blobsGc` parity across C, Python, TypeScript/Node.js, Browser/Edge WebAssembly, Rust, Go, Java, .NET, and Swift 6 (`latticedb-swift`).
+  - Full `Span`, `put_blob`/`putBlob`, `Span.slice`/`subspan`, `read_span`/`readSpan`, `blobs_gc`/`blobsGc`, and `FtsIndexOptions` (`trigrams` / `preset="code"`) parity across Zig, C, Python, TypeScript/Node.js, Browser/Edge WebAssembly, Rust, Go, Java, .NET, and Swift 6 (`latticedb-swift`).
 
 ## Cypher & API Additions
 
@@ -31,6 +34,7 @@
 - **C API (`include/lattice.h`, additive & ABI-compatible)**:
   - `LATTICE_VALUE_SPAN = 9`, `lattice_span`
   - `lattice_blob_put`, `lattice_span_read`, `lattice_blobs_gc`
+  - `lattice_fts_index_options`, `lattice_node_fts_index_create_with_options`, `lattice_edge_fts_index_create_with_options`
 - **CLI**:
   - `lattice blobs gc <db_path>` — online node-free chunk compaction
   - `lattice check <db_path>` — verifies `BLOBS` chunk integrity, BLAKE3 digests, and reference-count parity against all live node and edge spans

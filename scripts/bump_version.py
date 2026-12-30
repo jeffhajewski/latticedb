@@ -241,6 +241,11 @@ def _update_website(text: str, version: str, path: Path) -> str:
         rf"\g<1>{version}",
         text,
     )
+    text = re.sub(
+        r"(archive/refs/tags/v)[0-9]+\.[0-9]+\.[0-9]+(\.tar\.gz)",
+        rf"\g<1>{version}\g<2>",
+        text,
+    )
     return text
 
 
@@ -484,6 +489,19 @@ def _collect_version_observations(
     )
     observations.append(
         VersionObservation("Package manifest version", build_zon_path, build_zon_version)
+    )
+
+    # examples/zig/build.zig.zon
+    example_zig_zon_path = root / "examples/zig/build.zig.zon"
+    example_zig_zon = _load(example_zig_zon_path)
+    example_zig_zon_version = _extract_exactly_one(
+        example_zig_zon,
+        r'^    \.version = "([^"]+)",$',
+        example_zig_zon_path,
+        "examples/zig/build.zig.zon version field",
+    )
+    observations.append(
+        VersionObservation("Examples Zig manifest version", example_zig_zon_path, example_zig_zon_version)
     )
 
     # src/api/c_api.zig
@@ -870,6 +888,9 @@ def _compute_changes(root: Path, version: str) -> Tuple[FileChange, ...]:
         ),
         root / "build.zig.zon": lambda t: _update_build_zig_zon(
             t, version, root / "build.zig.zon"
+        ),
+        root / "examples/zig/build.zig.zon": lambda t: _update_build_zig_zon(
+            t, version, root / "examples/zig/build.zig.zon"
         ),
         root / "src/main.zig": lambda t: _update_main_zig(
             t, version, major, minor, patch, root / "src/main.zig"

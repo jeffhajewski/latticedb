@@ -63,6 +63,7 @@
 
 # API Reference
 
+- [Zig](./api/zig.md)
 - [C API](./api/c.md)
 - [Python](./api/python.md)
 - [TypeScript / Node.js](./api/typescript.md)

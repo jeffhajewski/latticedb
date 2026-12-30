@@ -201,6 +201,7 @@ const Exporter = struct {
                 break :blk .{ .literal = try self.jsonLiteral(value) };
             },
             .list_val => .{ .literal = try self.jsonLiteral(value) },
+            .span_val => .{ .literal = try self.jsonLiteral(value) },
         };
     }
 

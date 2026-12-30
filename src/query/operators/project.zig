@@ -168,6 +168,7 @@ fn resultToSlotValue(result: EvalResult, allocator: Allocator) Allocator.Error!S
         .string_val => |s| .{ .property = .{ .string_val = s } },
         .bytes_val => |b| .{ .property = .{ .bytes_val = b } },
         .vector_val => |v| .{ .property = .{ .vector_val = v } },
+        .span_val => |sp| .{ .property = .{ .span_val = sp } },
         .list_val, .map_val => try result.containerToSlotValue(allocator),
         .path_val => |p| .{ .path = p },
     };

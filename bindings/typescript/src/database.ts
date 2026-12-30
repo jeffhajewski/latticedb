@@ -1000,6 +1000,42 @@ export class Database {
   }
 
   /**
+   * Stream a byte sub-range of `span` without loading untouched chunks.
+   */
+  async readSpan(
+    span: import('./types').Span,
+    options: import('./types').ReadSpanOptions = {}
+  ): Promise<Uint8Array> {
+    this.ensureOpen();
+    return this.ffi!.spanRead(
+      this.dbHandle!,
+      null,
+      span,
+      options.offset ?? 0,
+      options.maxLength
+    );
+  }
+
+  /**
+   * Stream a UTF-8 sub-range of `span` without loading untouched chunks.
+   */
+  async readSpanText(
+    span: import('./types').Span,
+    options: import('./types').ReadSpanOptions = {}
+  ): Promise<string> {
+    const bytes = await this.readSpan(span, options);
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  }
+
+  /**
+   * Repack fragmented (<50% live) packed small-blob chunks without rewriting graph records.
+   */
+  async blobsGc(): Promise<import('./types').BlobsGcStats> {
+    this.ensureOpen();
+    return this.ffi!.blobsGc(this.dbHandle!);
+  }
+
+  /**
    * Get query cache statistics.
    *
    * @returns Object with entries count, hit count, and miss count.

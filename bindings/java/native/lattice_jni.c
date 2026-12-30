@@ -63,6 +63,11 @@ static jclass CLS_MAP_ENTRY = NULL;
 static jmethodID MID_MAP_ENTRY_GET_KEY = NULL;
 static jmethodID MID_MAP_ENTRY_GET_VALUE = NULL;
 static jclass CLS_OBJECT = NULL;
+static jclass CLS_SPAN = NULL;
+static jmethodID MID_SPAN_INIT = NULL;
+static jmethodID MID_SPAN_BLOB_ID = NULL;
+static jmethodID MID_SPAN_OFFSET = NULL;
+static jmethodID MID_SPAN_LENGTH = NULL;
 
 static void init_cache(JNIEnv *env) {
     if (CLS_LATTICE_EXCEPTION != NULL) {
@@ -155,6 +160,14 @@ static void init_cache(JNIEnv *env) {
         "getKey", "()Ljava/lang/Object;");
     MID_MAP_ENTRY_GET_VALUE = (*env)->GetMethodID(env, CLS_MAP_ENTRY,
         "getValue", "()Ljava/lang/Object;");
+
+    jclass sp = (*env)->FindClass(env, "io/latticedb/Span");
+    if (sp == NULL) return;
+    CLS_SPAN = (*env)->NewGlobalRef(env, sp);
+    MID_SPAN_INIT = (*env)->GetMethodID(env, sp, "<init>", "(JJJ)V");
+    MID_SPAN_BLOB_ID = (*env)->GetMethodID(env, sp, "blobId", "()J");
+    MID_SPAN_OFFSET = (*env)->GetMethodID(env, sp, "offset", "()J");
+    MID_SPAN_LENGTH = (*env)->GetMethodID(env, sp, "length", "()J");
 }
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
@@ -438,6 +451,24 @@ static int fill_value_inner(JNIEnv *env, lattice_value *dst, jobject value) {
         return 1;
     }
 
+    /* io.latticedb.Span -> SPAN */
+    if ((*env)->IsInstanceOf(env, value, CLS_SPAN)) {
+        jlong blob_id = (*env)->CallLongMethod(env, value, MID_SPAN_BLOB_ID);
+        jlong off = (*env)->CallLongMethod(env, value, MID_SPAN_OFFSET);
+        jlong len = (*env)->CallLongMethod(env, value, MID_SPAN_LENGTH);
+        if ((*env)->ExceptionCheck(env)) return 0;
+        if (off < 0 || off > 0xFFFFFFFFLL || len < 0 || len > 0xFFFFFFFFLL) {
+            throw_lattice(env, LATTICE_ERROR_INVALID_ARG);
+            return 0;
+        }
+        memset(dst, 0, sizeof(*dst));
+        dst->type = LATTICE_VALUE_SPAN;
+        dst->data.span_val.blob_id = (uint64_t)blob_id;
+        dst->data.span_val.offset = (uint32_t)off;
+        dst->data.span_val.length = (uint32_t)len;
+        return 1;
+    }
+
     /* java.util.List -> LIST */
     if ((*env)->IsInstanceOf(env, value, CLS_LIST)) {
         jobject iter = (*env)->CallObjectMethod(env, value, MID_COLLECTION_ITERATOR);
@@ -709,6 +740,11 @@ static jobject value_to_java(JNIEnv *env, const lattice_value *v) {
             }
             return out;
         }
+        case LATTICE_VALUE_SPAN:
+            return (*env)->NewObject(env, CLS_SPAN, MID_SPAN_INIT,
+                (jlong)v->data.span_val.blob_id,
+                (jlong)(uint64_t)v->data.span_val.offset,
+                (jlong)(uint64_t)v->data.span_val.length);
         default:
             throw_lattice(env, LATTICE_ERROR_UNSUPPORTED);
             return NULL;
@@ -4667,6 +4703,112 @@ Java_io_latticedb_Native_snapshotInspectDelta(JNIEnv *env, jclass cls, jbyteArra
         (*env)->SetObjectArrayElement(env, out, 1, j_dbid);
         (*env)->SetObjectArrayElement(env, out, 2, j_savings);
     }
+    return out;
+}
+
+/* ------------------------------------------------------------------ */
+/* Content-addressed immutable blobs and zero-copy spans               */
+/* ------------------------------------------------------------------ */
+
+JNIEXPORT jobject JNICALL
+Java_io_latticedb_Native_blobPut(JNIEnv *env, jclass cls, jlong txn_handle,
+                                 jbyteArray data, jboolean is_text) {
+    init_cache(env); (void)cls;
+    if (data == NULL) {
+        throw_lattice(env, LATTICE_ERROR_INVALID_ARG);
+        return NULL;
+    }
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    if (!copy_jbytearray_optional(env, data, &buf, &len)) {
+        return NULL;
+    }
+    lattice_span span;
+    memset(&span, 0, sizeof(span));
+    lattice_error rc = lattice_blob_put(
+        (lattice_txn *)(uintptr_t)txn_handle,
+        buf ? buf : (const uint8_t *)"",
+        len,
+        is_text == JNI_TRUE,
+        &span);
+    free(buf);
+    if (!check(env, rc)) return NULL;
+    return (*env)->NewObject(env, CLS_SPAN, MID_SPAN_INIT,
+        (jlong)span.blob_id,
+        (jlong)(uint64_t)span.offset,
+        (jlong)(uint64_t)span.length);
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_io_latticedb_Native_spanRead(JNIEnv *env, jclass cls, jlong db_handle, jlong txn_handle,
+                                  jlong blob_id, jlong offset, jlong length,
+                                  jlong slice_offset, jlong max_len) {
+    init_cache(env); (void)cls;
+    if (offset < 0 || offset > 0xFFFFFFFFLL ||
+        length < 0 || length > 0xFFFFFFFFLL ||
+        slice_offset < 0 || slice_offset > 0xFFFFFFFFLL) {
+        throw_lattice(env, LATTICE_ERROR_INVALID_ARG);
+        return NULL;
+    }
+    lattice_span span;
+    span.blob_id = (uint64_t)blob_id;
+    span.offset = (uint32_t)offset;
+    span.length = (uint32_t)length;
+
+    uint32_t u_slice_off = (uint32_t)slice_offset;
+    uint32_t remaining = u_slice_off <= span.length ? (span.length - u_slice_off) : 0;
+    uint32_t req_max = max_len < 0
+        ? remaining
+        : (max_len > 0xFFFFFFFFLL ? 0xFFFFFFFFU : (uint32_t)max_len);
+    size_t alloc_len = req_max < remaining ? (size_t)req_max : (size_t)remaining;
+    if (alloc_len > (size_t)0x7FFFFFFF) {
+        throw_lattice(env, LATTICE_ERROR_VALUE_TOO_LARGE);
+        return NULL;
+    }
+
+    uint8_t dummy = 0;
+    uint8_t *buf = alloc_len > 0 ? (uint8_t *)malloc(alloc_len) : &dummy;
+    if (buf == NULL) {
+        throw_lattice(env, LATTICE_ERROR_OUT_OF_MEMORY);
+        return NULL;
+    }
+
+    size_t bytes_read = 0;
+    lattice_error rc = lattice_span_read(
+        (lattice_database *)(uintptr_t)db_handle,
+        txn_handle != 0 ? (lattice_txn *)(uintptr_t)txn_handle : NULL,
+        span,
+        u_slice_off,
+        req_max,
+        buf,
+        &bytes_read,
+        NULL);
+    if (!check(env, rc)) {
+        if (alloc_len > 0) free(buf);
+        return NULL;
+    }
+    jbyteArray out = (*env)->NewByteArray(env, (jsize)bytes_read);
+    if (out != NULL && bytes_read > 0) {
+        (*env)->SetByteArrayRegion(env, out, 0, (jsize)bytes_read, (const jbyte *)buf);
+    }
+    if (alloc_len > 0) free(buf);
+    return out;
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_io_latticedb_Native_blobsGc(JNIEnv *env, jclass cls, jlong db_handle) {
+    init_cache(env); (void)cls;
+    uint64_t compacted = 0;
+    uint64_t reclaimed = 0;
+    lattice_error rc = lattice_blobs_gc(
+        (lattice_database *)(uintptr_t)db_handle,
+        &compacted,
+        &reclaimed);
+    if (!check(env, rc)) return NULL;
+    jlong vals[2] = { (jlong)compacted, (jlong)reclaimed };
+    jlongArray out = (*env)->NewLongArray(env, 2);
+    if (out == NULL) return NULL;
+    (*env)->SetLongArrayRegion(env, out, 0, 2, vals);
     return out;
 }
 

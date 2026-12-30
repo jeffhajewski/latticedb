@@ -104,6 +104,7 @@ pub const LATTICE_VALUE_BYTES: lattice_value_type = 5;
 pub const LATTICE_VALUE_VECTOR: lattice_value_type = 6;
 pub const LATTICE_VALUE_LIST: lattice_value_type = 7;
 pub const LATTICE_VALUE_MAP: lattice_value_type = 8;
+pub const LATTICE_VALUE_SPAN: lattice_value_type = 9;
 
 // Sync modes (`lattice_sync_mode`)
 pub const LATTICE_SYNC_MODE_DEFAULT: u8 = 0;
@@ -191,6 +192,14 @@ pub struct lattice_map {
 }
 
 #[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub struct lattice_span {
+    pub blob_id: u64,
+    pub offset: u32,
+    pub length: u32,
+}
+
+#[repr(C)]
 #[derive(Copy, Clone)]
 pub union lattice_value_data {
     pub bool_val: bool,
@@ -201,6 +210,7 @@ pub union lattice_value_data {
     pub vector_val: lattice_vector_val,
     pub list_val: *mut lattice_list,
     pub map_val: *mut lattice_map,
+    pub span_val: lattice_span,
 }
 
 #[repr(C)]
@@ -1161,6 +1171,30 @@ extern "C" {
         count: usize,
         model: *const c_char,
         scores_out: *mut f32,
+    ) -> lattice_error;
+
+    // Content-addressed blobs & zero-copy spans
+    pub fn lattice_blob_put(
+        txn: *mut lattice_txn,
+        data: *const u8,
+        len: usize,
+        is_text: bool,
+        span_out: *mut lattice_span,
+    ) -> lattice_error;
+    pub fn lattice_span_read(
+        db: *mut lattice_database,
+        txn: *mut lattice_txn,
+        span: lattice_span,
+        slice_offset: u32,
+        max_len: u32,
+        buf_out: *mut u8,
+        bytes_read_out: *mut usize,
+        is_text_out: *mut bool,
+    ) -> lattice_error;
+    pub fn lattice_blobs_gc(
+        db: *mut lattice_database,
+        chunks_compacted_out: *mut u64,
+        bytes_reclaimed_out: *mut u64,
     ) -> lattice_error;
 
     // Observability, CLI, version, error string

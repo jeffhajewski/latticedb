@@ -39,6 +39,7 @@ const wal_payload = lattice.transaction.wal_payload;
 const stream_store = lattice.stream.store;
 const stream_payload = lattice.stream.payload;
 const changefeed = lattice.stream.changefeed;
+const blobs_mod = lattice.storage.blobs;
 
 // ============================================================================
 // Types
@@ -133,6 +134,9 @@ pub const LogicalRecoveryContext = struct {
     /// The database's page manager, whose header a replayed changefeed run
     /// raises the reader version in (see `redoChangefeed`).
     page_manager: ?*PageManager = null,
+    /// Optional content-addressed blob store for replaying `blob_put` records
+    /// and keeping blob reference counts exact across WAL recovery.
+    blob_store: ?*blobs_mod.BlobStore = null,
 
     pub const Hook = struct {
         context: *anyopaque,
@@ -486,6 +490,7 @@ pub const RecoveryManager = struct {
                 .node_batch_insert => try self.redoNodeBatchInsert(ctx, payload),
                 .edge_insert => try self.redoEdgeInsert(ctx, payload),
                 .edge_batch_insert => try self.redoEdgeBatchInsert(ctx, payload),
+                .blob_put => try self.redoBlobPut(ctx, payload),
                 .stream_append => try self.redoStreamAppend(ctx, payload),
                 .changefeed_events => try self.redoChangefeed(ctx, payload),
                 else => return RecoveryError.InvalidRecord,
@@ -553,12 +558,42 @@ pub const RecoveryManager = struct {
     }
 
     /// Make the node exist with exactly these labels and properties.
-    fn putNode(ctx: LogicalRecoveryContext, node_id: u64, exists: bool, labels: []const symbols_mod.SymbolId, properties: []const node_mod.Property) RecoveryError!void {
+    fn putNode(self: *Self, ctx: LogicalRecoveryContext, node_id: u64, old_props: []const node_mod.Property, exists: bool, labels: []const symbols_mod.SymbolId, properties: []const node_mod.Property) RecoveryError!void {
         if (exists) {
             ctx.node_store.update(node_id, labels, properties) catch return RecoveryError.IoError;
         } else {
             ctx.node_store.createWithId(node_id, labels, properties) catch return RecoveryError.IoError;
         }
+        try self.applyPropertySpanDiff(ctx, old_props, properties);
+    }
+
+    fn applyPropertySpanDiff(
+        self: *Self,
+        ctx: LogicalRecoveryContext,
+        old_props: []const node_mod.Property,
+        new_props: []const node_mod.Property,
+    ) RecoveryError!void {
+        const bstore = ctx.blob_store orelse return;
+        var deltas = std.AutoHashMapUnmanaged(u64, i64).empty;
+        defer deltas.deinit(self.allocator);
+
+        for (old_props) |p| {
+            blobs_mod.collectValueSpanDeltas(self.allocator, &deltas, p.value, -1) catch return RecoveryError.OutOfMemory;
+        }
+        for (new_props) |p| {
+            blobs_mod.collectValueSpanDeltas(self.allocator, &deltas, p.value, 1) catch return RecoveryError.OutOfMemory;
+        }
+        if (deltas.count() == 0) return;
+
+        // Pass `active_readers = 1` during WAL replay so zero-ref blobs enter `0x04`
+        // rather than getting purged mid-log (in case a later transaction in the same
+        // log resurrected the same `blob_id`). `Database.open` drains `0x04` once
+        // replay finishes.
+        bstore.applyRefDeltas(&deltas, 1, 0, null) catch |err| return switch (err) {
+            error.OutOfMemory => RecoveryError.OutOfMemory,
+            error.Corruption => RecoveryError.InvalidRecord,
+            else => RecoveryError.IoError,
+        };
     }
 
     /// Make the edge exist with exactly these endpoints, type and properties.
@@ -567,11 +602,99 @@ pub const RecoveryManager = struct {
     /// that creates many edges writes their traversal keys before their
     /// records, and a flush or a crash in between leaves keys without a
     /// record. `ensureWithId` fills in whatever is missing.
-    fn putEdge(ctx: LogicalRecoveryContext, edge_id: u64, source: u64, target: u64, edge_type: symbols_mod.SymbolId, properties: []const node_mod.Property) RecoveryError!void {
+    fn putEdge(self: *Self, ctx: LogicalRecoveryContext, edge_id: u64, source: u64, target: u64, edge_type: symbols_mod.SymbolId, properties: []const node_mod.Property) RecoveryError!void {
+        var old_edge: ?edge_mod.Edge = if (ctx.blob_store != null) try getEdge(ctx, edge_id) else null;
+        defer if (old_edge) |*e| e.deinit(self.allocator);
+
         ctx.edge_store.ensureWithId(edge_id, source, target, edge_type, properties) catch |err| return switch (err) {
             error.OutOfMemory => RecoveryError.OutOfMemory,
             else => RecoveryError.IoError,
         };
+
+        const old_props: []const node_mod.Property = if (old_edge) |e| e.properties else &.{};
+        try self.applyPropertySpanDiff(ctx, old_props, properties);
+    }
+
+    fn redoBlobPut(self: *Self, ctx: LogicalRecoveryContext, payload: []const u8) RecoveryError!void {
+        if (payload.len < 26 or payload[0] != @intFromEnum(wal_payload.PayloadType.blob_put)) {
+            return RecoveryError.InvalidRecord;
+        }
+        if (payload[1] != wal_payload.BLOB_PUT_LOG_VERSION) return RecoveryError.InvalidRecord;
+        const bstore = ctx.blob_store orelse return RecoveryError.InvalidRecord;
+
+        if (ctx.page_manager) |pm| {
+            pm.raiseMinReaderVersionNow(page.FileHeader.ReaderReason.blobs) catch return RecoveryError.IoError;
+        }
+
+        var pos: usize = 2;
+        const next_blob_id = std.mem.readInt(u64, payload[pos..][0..8], .little);
+        pos += 8;
+        const next_chunk_id = std.mem.readInt(u64, payload[pos..][0..8], .little);
+        pos += 8;
+        const chunk_count = std.mem.readInt(u32, payload[pos..][0..4], .little);
+        pos += 4;
+        const blob_count = std.mem.readInt(u32, payload[pos..][0..4], .little);
+        pos += 4;
+
+        if (chunk_count > (payload.len - pos) / 12) return RecoveryError.InvalidRecord;
+
+        var chunks = self.allocator.alloc(blobs_mod.PackedChunkEntry, chunk_count) catch return RecoveryError.OutOfMemory;
+        var chunks_filled: usize = 0;
+        defer {
+            for (chunks[0..chunks_filled]) |c| self.allocator.free(c.encoded_record);
+            self.allocator.free(chunks);
+        }
+
+        var c_idx: usize = 0;
+        while (c_idx < chunk_count) : (c_idx += 1) {
+            if (pos + 12 > payload.len) return RecoveryError.InvalidRecord;
+            const cid = std.mem.readInt(u64, payload[pos..][0..8], .little);
+            pos += 8;
+            const rec_len: usize = std.mem.readInt(u32, payload[pos..][0..4], .little);
+            pos += 4;
+            if (rec_len < blobs_mod.ChunkHeader.SERIALIZED_SIZE or pos + rec_len > payload.len) {
+                return RecoveryError.InvalidRecord;
+            }
+            const rec_slice = payload[pos..][0..rec_len];
+            pos += rec_len;
+            const hdr = blobs_mod.ChunkHeader.deserialize(rec_slice) catch return RecoveryError.InvalidRecord;
+            const duped = self.allocator.dupe(u8, rec_slice) catch return RecoveryError.OutOfMemory;
+            chunks[c_idx] = .{
+                .chunk_id = cid,
+                .header = hdr,
+                .encoded_record = duped,
+            };
+            chunks_filled += 1;
+        }
+
+        if (pos + @as(usize, blob_count) * 72 != payload.len) return RecoveryError.InvalidRecord;
+        var blobs = self.allocator.alloc(blobs_mod.PackedBlobEntry, blob_count) catch return RecoveryError.OutOfMemory;
+        defer self.allocator.free(blobs);
+
+        var b_idx: usize = 0;
+        while (b_idx < blob_count) : (b_idx += 1) {
+            const bid = std.mem.readInt(u64, payload[pos..][0..8], .little);
+            pos += 8;
+            const meta = blobs_mod.BlobMeta.deserialize(payload[pos..][0..64]) catch return RecoveryError.InvalidRecord;
+            pos += 64;
+            blobs[b_idx] = .{ .blob_id = bid, .meta = meta };
+        }
+
+        const batch = blobs_mod.PackedBatch{
+            .blobs = blobs,
+            .chunks = chunks,
+            .next_blob_id = next_blob_id,
+            .next_chunk_id = next_chunk_id,
+        };
+        bstore.applyPackedBatch(&batch) catch |err| return switch (err) {
+            error.OutOfMemory => RecoveryError.OutOfMemory,
+            error.Corruption => RecoveryError.InvalidRecord,
+            else => RecoveryError.IoError,
+        };
+
+        if (ctx.page_manager) |pm| {
+            pm.header.setBlobsRootPage(bstore.rootPage());
+        }
     }
 
     fn redoNodeInsert(self: *Self, ctx: LogicalRecoveryContext, payload: []const u8) RecoveryError!void {
@@ -587,7 +710,8 @@ pub const RecoveryManager = struct {
                 if (!containsId(labels.items, label_id)) try labelIndexSet(ctx, label_id, p.node_id, false);
             }
         }
-        try putNode(ctx, p.node_id, existing != null, labels.items, &.{});
+        const old_props: []const node_mod.Property = if (existing) |node| node.properties else &.{};
+        try self.putNode(ctx, p.node_id, old_props, existing != null, labels.items, &.{});
         for (labels.items) |label_id| try labelIndexSet(ctx, label_id, p.node_id, true);
     }
 
@@ -667,7 +791,8 @@ pub const RecoveryManager = struct {
                     if (!containsId(labels.items, lid)) try labelIndexSet(ctx, lid, node_id, false);
                 }
             }
-            try putNode(ctx, node_id, existing != null, labels.items, props.items);
+            const old_props: []const node_mod.Property = if (existing) |node| node.properties else &.{};
+            try self.putNode(ctx, node_id, old_props, existing != null, labels.items, props.items);
             for (labels.items) |lid| try labelIndexSet(ctx, lid, node_id, true);
         }
         if (pos != payload.len) return RecoveryError.InvalidRecord;
@@ -734,7 +859,7 @@ pub const RecoveryManager = struct {
                 props.appendAssumeCapacity(.{ .key_id = mapped_kid, .value = decoded });
             }
 
-            try putEdge(ctx, edge_id, source, target, mapped_type, props.items);
+            try self.putEdge(ctx, edge_id, source, target, mapped_type, props.items);
         }
         if (pos != payload.len) return RecoveryError.InvalidRecord;
     }
@@ -745,6 +870,7 @@ pub const RecoveryManager = struct {
         defer existing.deinit(self.allocator);
         for (existing.labels) |label_id| try labelIndexSet(ctx, label_id, p.node_id, false);
         ctx.node_store.delete(p.node_id) catch return RecoveryError.IoError;
+        try self.applyPropertySpanDiff(ctx, existing.properties, &.{});
     }
 
     fn redoNodeProperty(self: *Self, ctx: LogicalRecoveryContext, deletes: *const Deletes, lsn: u64, payload: []const u8) RecoveryError!void {
@@ -761,7 +887,7 @@ pub const RecoveryManager = struct {
 
         const props = try self.withProperty(node.properties, key_id, new_value);
         defer self.allocator.free(props);
-        try putNode(ctx, p.node_id, true, node.labels, props);
+        try self.putNode(ctx, p.node_id, node.properties, true, node.labels, props);
     }
 
     /// `properties` with `key_id` set to `value`, or removed when it is null.
@@ -797,25 +923,29 @@ pub const RecoveryManager = struct {
                 if (existing != label_id) labels.append(self.allocator, existing) catch return RecoveryError.OutOfMemory;
             }
             if (add) labels.append(self.allocator, label_id) catch return RecoveryError.OutOfMemory;
-            try putNode(ctx, p.node_id, true, labels.items, node.properties);
+            try self.putNode(ctx, p.node_id, node.properties, true, labels.items, node.properties);
         }
         try labelIndexSet(ctx, label_id, p.node_id, add);
     }
 
     fn redoEdgeInsert(self: *Self, ctx: LogicalRecoveryContext, payload: []const u8) RecoveryError!void {
-        _ = self;
         const p = wal_payload.deserializeEdgeInsert(payload) catch return RecoveryError.InvalidRecord;
         const type_id = ctx.symbol_table.intern(p.edge_type) catch return RecoveryError.IoError;
-        try putEdge(ctx, p.edge_id, p.source, p.target, type_id, &.{});
+        try self.putEdge(ctx, p.edge_id, p.source, p.target, type_id, &.{});
     }
 
     fn redoEdgeDelete(self: *Self, ctx: LogicalRecoveryContext, payload: []const u8) RecoveryError!void {
-        _ = self;
         const p = wal_payload.deserializeEdgeDelete(payload) catch return RecoveryError.InvalidRecord;
+        var old_edge: ?edge_mod.Edge = if (ctx.blob_store != null) try getEdge(ctx, p.edge_id) else null;
+        defer if (old_edge) |*e| e.deinit(self.allocator);
+
         ctx.edge_store.deleteById(p.edge_id) catch |err| switch (err) {
-            error.NotFound => {},
+            error.NotFound => return,
             else => return RecoveryError.IoError,
         };
+        if (old_edge) |e| {
+            try self.applyPropertySpanDiff(ctx, e.properties, &.{});
+        }
     }
 
     /// An edge's whole state, logged as an update. Nothing since 0.16.0
@@ -837,10 +967,11 @@ pub const RecoveryManager = struct {
             // traversal keys stay as they are.
             if (edge.source == p.source and edge.target == p.target and edge.edge_type == p.type_id) {
                 ctx.edge_store.replaceProperties(p.edge_id, p.source, p.target, p.type_id, @ptrCast(properties)) catch return RecoveryError.IoError;
+                try self.applyPropertySpanDiff(ctx, edge.properties, @ptrCast(properties));
                 return;
             }
         }
-        try putEdge(ctx, p.edge_id, p.source, p.target, p.type_id, @ptrCast(properties));
+        try self.putEdge(ctx, p.edge_id, p.source, p.target, p.type_id, @ptrCast(properties));
     }
 
     fn redoEdgeProperty(self: *Self, ctx: LogicalRecoveryContext, deletes: *const Deletes, lsn: u64, payload: []const u8) RecoveryError!void {
@@ -861,6 +992,7 @@ pub const RecoveryManager = struct {
         // keys stay as they are. Logs from any version carry the same
         // record, and redoing it either way leaves the same edge.
         ctx.edge_store.replaceProperties(p.edge_id, edge.source, edge.target, edge.edge_type, props) catch return RecoveryError.IoError;
+        try self.applyPropertySpanDiff(ctx, edge.properties, props);
     }
 
     fn streamTrees(ctx: LogicalRecoveryContext) RecoveryError!stream_store.TreeSet {

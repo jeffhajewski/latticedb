@@ -12,7 +12,7 @@ use crate::db::{
 };
 use crate::error::{check, ErrorCode, LatticeError, Result};
 use crate::ffi;
-use crate::value::{Value, ValueArena};
+use crate::value::{Span, Value, ValueArena};
 
 /// 64-bit stable node identifier assigned by LatticeDB.
 pub type NodeId = u64;
@@ -1439,6 +1439,62 @@ impl<'db> Transaction<'db> {
             check(rc)
         })?;
         build_context_result(raw_res)
+    }
+
+    /// Store raw bytes (or UTF-8 text when `is_text == true`) as a BLAKE3-deduplicated immutable blob.
+    pub fn put_blob(&self, data: &[u8], is_text: bool) -> Result<Span> {
+        self.ensure_writable()?;
+        let ptr = if data.is_empty() {
+            core::ptr::null()
+        } else {
+            data.as_ptr()
+        };
+        let mut c_span = ffi::lattice_span::default();
+        let rc = unsafe { ffi::lattice_blob_put(self.raw, ptr, data.len(), is_text, &mut c_span) };
+        check(rc)?;
+        Ok(Span::new(c_span.blob_id, c_span.offset, c_span.length))
+    }
+
+    /// Store UTF-8 text as a BLAKE3-deduplicated immutable blob inside this write transaction.
+    pub fn put_text_blob(&self, text: &str) -> Result<Span> {
+        self.put_blob(text.as_bytes(), true)
+    }
+
+    /// Stream `[slice_offset .. slice_offset + max_len)` within `span` inside this transaction snapshot.
+    pub fn read_span(&self, span: Span, slice_offset: u32, max_len: u32) -> Result<Vec<u8>> {
+        self.ensure_active()?;
+        let remaining = span.length.saturating_sub(slice_offset);
+        let req_len = remaining.min(max_len);
+        let mut buf = vec![0u8; (req_len as usize).max(1)];
+        let mut bytes_read: usize = 0;
+        let mut is_text = false;
+        let c_span = ffi::lattice_span {
+            blob_id: span.blob_id,
+            offset: span.offset,
+            length: span.length,
+        };
+        let rc = unsafe {
+            ffi::lattice_span_read(
+                self.db_raw,
+                self.raw,
+                c_span,
+                slice_offset,
+                req_len,
+                buf.as_mut_ptr(),
+                &mut bytes_read,
+                &mut is_text,
+            )
+        };
+        check(rc)?;
+        buf.truncate(bytes_read);
+        Ok(buf)
+    }
+
+    /// Stream a UTF-8 sub-range of `span` inside this transaction snapshot.
+    pub fn read_span_text(&self, span: Span, slice_offset: u32, max_len: u32) -> Result<String> {
+        let bytes = self.read_span(span, slice_offset, max_len)?;
+        String::from_utf8(bytes)
+            .map_err(|e| LatticeError::new(ErrorCode::InvalidArg, format!("span slice is not valid UTF-8: {e}")))
     }
 }
 

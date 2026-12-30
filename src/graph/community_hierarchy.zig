@@ -210,6 +210,12 @@ fn hashPropertyValue(hasher: *std.hash.Wyhash, val: PropertyValue) void {
                 hashPropertyValue(hasher, entry.value);
             }
         },
+        .span_val => |sp| {
+            hasher.update(&.{9});
+            hasher.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, sp.blob_id)));
+            hasher.update(std.mem.asBytes(&std.mem.nativeToLittle(u32, sp.offset)));
+            hasher.update(std.mem.asBytes(&std.mem.nativeToLittle(u32, sp.length)));
+        },
     }
 }
 

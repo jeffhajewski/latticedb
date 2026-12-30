@@ -100,7 +100,7 @@ public sealed unsafe class Database : IDisposable
         EnsureOpen();
         nint txn = nint.Zero;
         Native.Check(Native.lattice_begin(Handle, 0 /* READ_ONLY */, &txn));
-        return new Transaction(txn, isReadOnly: true);
+        return new Transaction(Handle, txn, isReadOnly: true);
     }
 
     public Transaction BeginWrite()
@@ -108,7 +108,7 @@ public sealed unsafe class Database : IDisposable
         EnsureOpen();
         nint txn = nint.Zero;
         Native.Check(Native.lattice_begin(Handle, 1 /* READ_WRITE */, &txn));
-        return new Transaction(txn, isReadOnly: false);
+        return new Transaction(Handle, txn, isReadOnly: false);
     }
 
     public void Write(Action<Transaction> work)
@@ -725,5 +725,37 @@ public sealed unsafe class Database : IDisposable
         nuint len = 0;
         Native.Check(Native.lattice_database_metrics_prometheus(Handle, &ptr, &len));
         return Native.TakeOwnedString(ptr, len);
+    }
+
+    // ── Content-addressed immutable blobs and zero-copy spans ──
+
+    public byte[] ReadSpan(BlobSpan span, uint sliceOffset = 0, uint? maxLength = null)
+    {
+        EnsureOpen();
+        uint remaining = sliceOffset <= span.Length ? span.Length - sliceOffset : 0u;
+        uint reqMax = maxLength ?? remaining;
+        int allocLen = (int)Math.Min(reqMax, remaining);
+        byte[] buf = allocLen > 0 ? new byte[allocLen] : [];
+        byte dummy = 0;
+        nuint bytesRead = 0;
+        var nativeSpan = new Native.NativeSpan { BlobId = span.BlobId, Offset = span.Offset, Length = span.Length };
+        fixed (byte* bPtr = buf)
+        {
+            byte* effPtr = bPtr != null ? bPtr : &dummy;
+            Native.Check(Native.lattice_span_read(Handle, nint.Zero, nativeSpan, sliceOffset, reqMax, effPtr, &bytesRead, null));
+        }
+        return (int)bytesRead == buf.Length ? buf : buf[..(int)bytesRead];
+    }
+
+    public string ReadSpanText(BlobSpan span, uint sliceOffset = 0, uint? maxLength = null)
+        => Encoding.UTF8.GetString(ReadSpan(span, sliceOffset, maxLength));
+
+    public BlobsGcStats BlobsGc()
+    {
+        EnsureOpen();
+        ulong compacted = 0;
+        ulong reclaimed = 0;
+        Native.Check(Native.lattice_blobs_gc(Handle, &compacted, &reclaimed));
+        return new BlobsGcStats(compacted, reclaimed);
     }
 }

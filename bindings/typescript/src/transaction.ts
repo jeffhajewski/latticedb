@@ -26,6 +26,9 @@ import {
   TemporalEdgeResult,
   ForgetClosureOptions,
   ForgetClosureStats,
+  Span,
+  PutBlobOptions,
+  ReadSpanOptions,
 } from './types';
 import {
   LatticeFFI,
@@ -922,6 +925,46 @@ export class Transaction {
   async setCommunitySummary(communityNodeId: bigint, summary: string): Promise<void> {
     this.ensureWritable();
     this.ffi.setCommunitySummaryInTxn(this.txnHandle!, communityNodeId, summary);
+  }
+
+  /**
+   * Store UTF-8 text or raw bytes as a BLAKE3-deduplicated immutable blob inside this write transaction.
+   */
+  async putBlob(data: string | Uint8Array, options: PutBlobOptions = {}): Promise<Span> {
+    this.ensureWritable();
+    if (typeof data === 'string') {
+      const buf = Buffer.from(data, 'utf8');
+      return this.ffi.blobPut(this.txnHandle!, buf, options.isText ?? true);
+    }
+    if (data instanceof Uint8Array) {
+      return this.ffi.blobPut(this.txnHandle!, data, options.isText ?? false);
+    }
+    throw new TypeError('data must be a string or Uint8Array');
+  }
+
+  /**
+   * Stream a byte sub-range of `span` inside this transaction snapshot without loading untouched chunks.
+   */
+  async readSpan(span: Span, options: ReadSpanOptions = {}): Promise<Uint8Array> {
+    this.ensureActive();
+    if (!this.dbHandle) {
+      throw new Error('Transaction is missing parent database handle');
+    }
+    return this.ffi.spanRead(
+      this.dbHandle,
+      this.txnHandle!,
+      span,
+      options.offset ?? 0,
+      options.maxLength
+    );
+  }
+
+  /**
+   * Stream a UTF-8 sub-range of `span` inside this transaction snapshot.
+   */
+  async readSpanText(span: Span, options: ReadSpanOptions = {}): Promise<string> {
+    const bytes = await this.readSpan(span, options);
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   }
 
   /**

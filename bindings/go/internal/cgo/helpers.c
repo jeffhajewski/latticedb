@@ -56,6 +56,14 @@ void lattice_go_value_set_map(lattice_value* value, lattice_map* map_val) {
     value->data.map_val = map_val;
 }
 
+void lattice_go_value_set_span(lattice_value* value, uint64_t blob_id, uint32_t offset, uint32_t length) {
+    memset(value, 0, sizeof(*value));
+    value->type = LATTICE_VALUE_SPAN;
+    value->data.span_val.blob_id = blob_id;
+    value->data.span_val.offset = offset;
+    value->data.span_val.length = length;
+}
+
 lattice_value_type lattice_go_value_type(const lattice_value* value) {
     return value->type;
 }
@@ -102,6 +110,10 @@ lattice_list* lattice_go_value_list(const lattice_value* value) {
 
 lattice_map* lattice_go_value_map(const lattice_value* value) {
     return value->data.map_val;
+}
+
+lattice_span lattice_go_value_span(const lattice_value* value) {
+    return value->data.span_val;
 }
 
 lattice_value* lattice_go_list_items(lattice_list* list_val) {

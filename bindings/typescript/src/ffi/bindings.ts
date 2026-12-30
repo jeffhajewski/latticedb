@@ -394,6 +394,13 @@ const LatticeVectorValue = defineNamedType('lattice_vector_value', () => koffi.s
   dimensions: 'uint32',
 }));
 
+// Define struct for 16-byte span in value union
+const LatticeSpan = defineNamedType('lattice_span', () => koffi.struct('lattice_span', {
+  blob_id: 'uint64',
+  offset: 'uint32',
+  length: 'uint32',
+}));
+
 // Forward declarations for recursive nested value types
 const LatticeValue = defineNamedType('lattice_value', () => koffi.opaque('lattice_value'));
 const LatticeMapEntry = defineNamedType('lattice_map_entry', () => koffi.opaque('lattice_map_entry'));
@@ -419,6 +426,7 @@ const LatticeValueData = defineNamedType('lattice_value_data', () => koffi.union
   vector_val: LatticeVectorValue,
   list_val: koffi.pointer(LatticeList),
   map_val: koffi.pointer(LatticeMap),
+  span_val: LatticeSpan,
 }));
 
 // Define the full value struct
@@ -1495,6 +1503,30 @@ export interface LatticeBindings {
   ) => number;
   lattice_embedding_client_free: (client: unknown) => void;
 
+  // Content-addressed blobs & zero-copy spans
+  lattice_blob_put?: (
+    txn: unknown,
+    data: Uint8Array | Buffer | null,
+    len: number,
+    is_text: boolean,
+    span_out: Record<string, unknown>
+  ) => number;
+  lattice_span_read?: (
+    db: unknown,
+    txn: unknown,
+    span: Record<string, unknown>,
+    slice_offset: number,
+    max_len: number,
+    buf_out: Uint8Array | Buffer,
+    bytes_read_out: number[],
+    is_text_out: boolean[]
+  ) => number;
+  lattice_blobs_gc?: (
+    db: unknown,
+    chunks_compacted_out: Array<number | bigint>,
+    bytes_reclaimed_out: Array<number | bigint>
+  ) => number;
+
   // Utility
   lattice_version: () => string;
   lattice_error_message: (code: number) => string;
@@ -1583,6 +1615,7 @@ function createBindings(): LatticeBindings {
   const HierarchyOptionsPtr = koffi.pointer(LatticeHierarchyOptions);
   const HierarchyStatsPtr = koffi.pointer(LatticeHierarchyStats);
   const SnapshotDeltaInfoPtr = koffi.pointer(LatticeSnapshotDeltaInfo);
+  const SpanPtr = koffi.pointer(LatticeSpan);
 
   return {
     // Database operations
@@ -2684,6 +2717,30 @@ function createBindings(): LatticeBindings {
     ]),
     lattice_embedding_client_free: tryFunc(lib, 'lattice_embedding_client_free', 'void', [
       EmbeddingClientPtr, // client
+    ]),
+
+    // Content-addressed blobs & zero-copy spans
+    lattice_blob_put: tryOptionalFunc(lib, 'lattice_blob_put', 'int', [
+      TxnPtr,
+      'const uint8_t*',
+      'size_t',
+      'bool',
+      koffi.out(SpanPtr),
+    ]),
+    lattice_span_read: tryOptionalFunc(lib, 'lattice_span_read', 'int', [
+      DatabasePtr,
+      TxnPtr,
+      LatticeSpan,
+      'uint32',
+      'uint32',
+      koffi.out(koffi.pointer('uint8_t')),
+      koffi.out(koffi.pointer('size_t')),
+      koffi.out(koffi.pointer('bool')),
+    ]),
+    lattice_blobs_gc: tryOptionalFunc(lib, 'lattice_blobs_gc', 'int', [
+      DatabasePtr,
+      koffi.out(koffi.pointer('uint64')),
+      koffi.out(koffi.pointer('uint64')),
     ]),
 
     // Utility

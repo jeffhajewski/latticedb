@@ -883,6 +883,13 @@ pub const lattice_value_type = enum(c_int) {
     vector = 6,
     list = 7,
     map = 8,
+    span = 9,
+};
+
+pub const lattice_span = extern struct {
+    blob_id: u64 = 0,
+    offset: u32 = 0,
+    length: u32 = 0,
 };
 
 pub const lattice_list = extern struct {
@@ -910,8 +917,16 @@ pub const lattice_value = extern struct {
         },
         list_val: ?*lattice_list,
         map_val: ?*lattice_map,
+        span_val: lattice_span,
     },
 };
+
+comptime {
+    std.debug.assert(@sizeOf(lattice_span) == 16);
+    if (@sizeOf(usize) == 8) {
+        std.debug.assert(@sizeOf(lattice_value) == 24);
+    }
+}
 
 pub const lattice_map_entry = extern struct {
     key: [*c]const u8,
@@ -1316,6 +1331,14 @@ fn zigValueToOwnedCValue(zig_val: PropertyValue, c_val: *lattice_value) ValueCon
                 }
             }
         },
+        .span_val => |sp| {
+            c_val.value_type = .span;
+            c_val.data.span_val = .{
+                .blob_id = sp.blob_id,
+                .offset = sp.offset,
+                .length = sp.length,
+            };
+        },
     }
 }
 
@@ -1396,6 +1419,14 @@ fn resultValueToBorrowedCValue(result_val: ResultValue, c_val: *lattice_value, a
                 }
             }
         },
+        .span_val => |sp| {
+            c_val.value_type = .span;
+            c_val.data.span_val = .{
+                .blob_id = sp.blob_id,
+                .offset = sp.offset,
+                .length = sp.length,
+            };
+        },
     }
 }
 
@@ -1437,6 +1468,14 @@ fn cValueToReadOnlyZigValue(c_val: *const lattice_value, allocator: Allocator) V
         .list, .map => .{
             .value = try cValueToOwnedZigValue(c_val, allocator),
             .owns_heap = true,
+        },
+        .span => .{
+            .value = .{ .span_val = .{
+                .blob_id = c_val.data.span_val.blob_id,
+                .offset = c_val.data.span_val.offset,
+                .length = c_val.data.span_val.length,
+            } },
+            .owns_heap = false,
         },
     };
 }
@@ -1523,6 +1562,11 @@ fn cValueToOwnedZigValue(c_val: *const lattice_value, allocator: Allocator) Valu
 
             break :blk .{ .map_val = entries };
         },
+        .span => .{ .span_val = .{
+            .blob_id = c_val.data.span_val.blob_id,
+            .offset = c_val.data.span_val.offset,
+            .length = c_val.data.span_val.length,
+        } },
     };
 }
 
@@ -6140,6 +6184,7 @@ fn packedResultValueLen(val: ResultValue) PackedEncodeError!usize {
             }
             break :blk total;
         },
+        .span_val => 1 + 16,
     };
 }
 
@@ -6236,6 +6281,16 @@ fn writePackedValue(buf: []u8, cursor: *usize, val: ResultValue) void {
                 }
                 writePackedValue(buf, cursor, entry.value);
             }
+        },
+        .span_val => |sp| {
+            buf[cursor.*] = @intCast(@intFromEnum(lattice_value_type.span));
+            cursor.* += 1;
+            std.mem.writeInt(u64, buf[cursor.*..][0..8], sp.blob_id, .little);
+            cursor.* += 8;
+            std.mem.writeInt(u32, buf[cursor.*..][0..4], sp.offset, .little);
+            cursor.* += 4;
+            std.mem.writeInt(u32, buf[cursor.*..][0..4], sp.length, .little);
+            cursor.* += 4;
         },
     }
 }
@@ -8698,6 +8753,15 @@ fn wasmAppendPropertyValueJson(
             }
             try buf.append(alloc, '}');
         },
+        .span_val => |sp| {
+            var span_buf: [128]u8 = undefined;
+            const s = try std.fmt.bufPrint(
+                &span_buf,
+                "{{\"_type\":\"span\",\"blob_id\":{d},\"offset\":{d},\"length\":{d}}}",
+                .{ sp.blob_id, sp.offset, sp.length },
+            );
+            try buf.appendSlice(alloc, s);
+        },
     }
 }
 
@@ -8826,6 +8890,15 @@ fn wasmAppendResultValueJson(
                 try wasmAppendResultValueJson(buf, alloc, db, entry.value);
             }
             try buf.append(alloc, '}');
+        },
+        .span_val => |sp| {
+            var span_buf: [128]u8 = undefined;
+            const s = try std.fmt.bufPrint(
+                &span_buf,
+                "{{\"_type\":\"span\",\"blob_id\":{d},\"offset\":{d},\"length\":{d}}}",
+                .{ sp.blob_id, sp.offset, sp.length },
+            );
+            try buf.appendSlice(alloc, s);
         },
     }
 }
@@ -9122,6 +9195,122 @@ pub export fn lattice_wasm_merge_json(
     ) catch return .err_out_of_memory;
     p_out.* = json.ptr;
     l_out.* = json.len;
+    return .ok;
+}
+
+// ============================================================================
+// Content-Addressed Blobs & Spans C API
+// ============================================================================
+
+pub export fn lattice_blob_put(
+    txn: ?*lattice_txn,
+    data: [*c]const u8,
+    len: usize,
+    is_text: bool,
+    span_out: ?*lattice_span,
+) lattice_error {
+    const out = span_out orelse return .err_invalid_arg;
+    out.* = .{};
+    if (len > 0 and data == null) return .err_invalid_arg;
+
+    const txn_handle = acquireTxn(txn) orelse return .err_invalid_arg;
+    defer releaseTxn(txn_handle);
+
+    const active = lockActiveTxnDb(txn_handle);
+    if (active != .ok) return active;
+    defer unlockTxnDb(txn_handle);
+
+    const slice: []const u8 = if (len == 0) &[_]u8{} else data[0..len];
+    const sp = txn_handle.db_handle.db.putBlob(&txn_handle.txn, slice, is_text) catch |err| {
+        return mapDatabaseError(err);
+    };
+    out.* = .{
+        .blob_id = sp.blob_id,
+        .offset = sp.offset,
+        .length = sp.length,
+    };
+    return .ok;
+}
+
+pub export fn lattice_span_read(
+    db: ?*lattice_database,
+    txn: ?*lattice_txn,
+    span: lattice_span,
+    slice_offset: u32,
+    max_len: u32,
+    buf_out: [*c]u8,
+    bytes_read_out: ?*usize,
+    is_text_out: ?*bool,
+) lattice_error {
+    const n_out = bytes_read_out orelse return .err_invalid_arg;
+    n_out.* = 0;
+    if (is_text_out) |t_out| t_out.* = false;
+    if (max_len > 0 and buf_out == null) return .err_invalid_arg;
+
+    const out_slice: []u8 = if (max_len == 0) &[_]u8{} else buf_out[0..max_len];
+    const zspan = types.Span{
+        .blob_id = span.blob_id,
+        .offset = span.offset,
+        .length = span.length,
+    };
+
+    if (txn != null) {
+        const txn_handle = acquireTxn(txn) orelse return .err_invalid_arg;
+        defer releaseTxn(txn_handle);
+        if (db != null) {
+            const db_handle = acquireDb(db) orelse return .err_invalid_arg;
+            defer releaseDb(db_handle);
+            if (db_handle != txn_handle.db_handle) return .err_invalid_arg;
+        }
+        var lock_mode: DbLockMode = undefined;
+        const active_res = lockActiveTxnDbRead(txn_handle, &lock_mode);
+        if (active_res != .ok) return active_res;
+        defer unlockDb(txn_handle.db_handle, lock_mode);
+
+        const txn_ptr: ?*Transaction = if (txn_handle.txn.id != 0) &txn_handle.txn else null;
+        const res = txn_handle.db_handle.db.readSpanRange(txn_ptr, zspan, slice_offset, out_slice) catch |err| {
+            return mapDatabaseError(err);
+        };
+        n_out.* = res.bytes_read;
+        if (is_text_out) |t_out| t_out.* = res.is_text;
+        return .ok;
+    }
+
+    const db_handle = acquireDb(db) orelse return .err_invalid_arg;
+    defer releaseDb(db_handle);
+    db_handle.rwlock.lockShared();
+    defer db_handle.rwlock.unlockShared();
+    const active = ensureActiveDbLocked(db_handle);
+    if (active != .ok) return active;
+
+    const res = db_handle.db.readSpanRange(null, zspan, slice_offset, out_slice) catch |err| {
+        return mapDatabaseError(err);
+    };
+    n_out.* = res.bytes_read;
+    if (is_text_out) |t_out| t_out.* = res.is_text;
+    return .ok;
+}
+
+pub export fn lattice_blobs_gc(
+    db: ?*lattice_database,
+    chunks_compacted_out: ?*u64,
+    bytes_reclaimed_out: ?*u64,
+) lattice_error {
+    if (chunks_compacted_out) |c_out| c_out.* = 0;
+    if (bytes_reclaimed_out) |b_out| b_out.* = 0;
+
+    const db_handle = acquireDb(db) orelse return .err_invalid_arg;
+    defer releaseDb(db_handle);
+    db_handle.rwlock.lock();
+    defer db_handle.rwlock.unlock();
+    const active = ensureActiveDbLocked(db_handle);
+    if (active != .ok) return active;
+
+    const stats = db_handle.db.blobsGc() catch |err| {
+        return mapDatabaseError(err);
+    };
+    if (chunks_compacted_out) |c_out| c_out.* = stats.chunks_compacted;
+    if (bytes_reclaimed_out) |b_out| b_out.* = stats.bytes_reclaimed;
     return .ok;
 }
 

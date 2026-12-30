@@ -403,6 +403,7 @@ fn serializedValueSize(value: PropertyValue) usize {
             for (map) |entry| s += 4 + entry.key.len + serializedValueSize(entry.value);
             break :blk s;
         },
+        .span_val => 1 + 16,
     };
 }
 
@@ -491,6 +492,12 @@ fn serializeValue(writer: anytype, value: PropertyValue) !void {
                 // Write value (recursive)
                 try serializeValue(writer, entry.value);
             }
+        },
+        .span_val => |sp| {
+            try writer.writeByte(9);
+            try writer.writeInt(u64, sp.blob_id, .little);
+            try writer.writeInt(u32, sp.offset, .little);
+            try writer.writeInt(u32, sp.length, .little);
         },
     }
 }
@@ -623,6 +630,7 @@ fn skipValueDepth(stream: anytype, depth: usize) error{ EndOfStream, InvalidData
                 try skipValueDepth(stream, depth + 1);
             }
         },
+        9 => try skipBytes(stream, 16),
         else => return error.InvalidData,
     }
 }
@@ -736,6 +744,16 @@ fn deserializeValueDepth(allocator: Allocator, reader: anytype, depth: usize) !P
                 filled += 1;
             }
             break :blk PropertyValue{ .map_val = map };
+        },
+        9 => blk: {
+            const blob_id = try reader.readInt(u64, .little);
+            const offset = try reader.readInt(u32, .little);
+            const length = try reader.readInt(u32, .little);
+            break :blk PropertyValue{ .span_val = .{
+                .blob_id = blob_id,
+                .offset = offset,
+                .length = length,
+            } };
         },
         else => error.InvalidData,
     };

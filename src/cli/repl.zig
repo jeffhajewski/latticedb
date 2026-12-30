@@ -748,6 +748,7 @@ pub const Repl = struct {
             .edge_id => |id| 6 + countDigits(id), // "Edge(N)"
             .bytes_val => |b| 10 + countDigits(b.len), // "<bytes:N>"
             .vector_val => |v| 10 + countDigits(v.len), // "<vector:N>"
+            .span_val => |sp| 9 + countDigits(sp.blob_id) + countDigits(sp.offset) + countDigits(sp.length), // "<span:B:O+L>"
             .list_val => |list| blk: {
                 if (list.len == 0) break :blk 2; // "[]"
                 var len: usize = 2; // brackets
@@ -859,6 +860,12 @@ pub const Repl = struct {
                 try writer.writeByte('}');
                 total += 1;
                 return total;
+            },
+            .span_val => |sp| {
+                var buf: [64]u8 = undefined;
+                const slice = std.fmt.bufPrint(&buf, "<span:{d}:{d}+{d}>", .{ sp.blob_id, sp.offset, sp.length }) catch return 0;
+                try writer.writeAll(slice);
+                return slice.len;
             },
         }
     }
@@ -1101,6 +1108,10 @@ fn writeJsonValue(writer: anytype, val: ResultValue) !void {
             }
             try writer.writeByte('}');
         },
+        .span_val => |sp| try writer.print(
+            "{{\"$span\":{{\"blob_id\":{d},\"offset\":{d},\"length\":{d}}}}}",
+            .{ sp.blob_id, sp.offset, sp.length },
+        ),
     }
 }
 
@@ -1208,6 +1219,7 @@ fn writeCsvValue(allocator: std.mem.Allocator, writer: anytype, val: ResultValue
         .edge_id => |id| try writer.print("{d}", .{id}),
         .bytes_val => |b| try writer.print("<bytes:{d}>", .{b.len}),
         .vector_val => |v| try writer.print("<vector:{d}>", .{v.len}),
+        .span_val => |sp| try writer.print("<span:{d}:{d}+{d}>", .{ sp.blob_id, sp.offset, sp.length }),
         .list_val, .map_val => {
             // As JSON, whose quotes are doubled like any other: written
             // between quotes as they were, `{"k":"v"}` ended the field at

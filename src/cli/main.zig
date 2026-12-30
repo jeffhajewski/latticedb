@@ -81,6 +81,8 @@ const CheckStats = struct {
     /// A flush a crash cut short was finished from the journal, in memory.
     journal_applied: bool = false,
     wal_present: bool,
+    blobs_checked: u64 = 0,
+    blob_chunks_checked: u64 = 0,
 };
 
 /// The names of the `FileHeader.ReaderReason` bits in `reasons`, joined by
@@ -116,6 +118,7 @@ fn writeReaderVersionLine(writer: anytype, label: []const u8, version: u16, reas
 /// The releases a file with `min_reader_version` `version` (above 3) shuts
 /// out. Format 4 began with 0.17.0, format 5 after 0.18.
 fn refusedReleases(version: u16) []const u8 {
+    if (version >= lattice.core.types.BLOBS_READER_VERSION) return "0.23 and earlier";
     return if (version >= lattice.core.types.ORDERED_ID_KEYS_READER_VERSION) "0.18 and earlier" else "0.16.0";
 }
 
@@ -282,6 +285,7 @@ fn runCommand(
         .schema => try cmdSchema(allocator, stdout, stderr, parsed_args),
         .metrics => try cmdMetrics(allocator, stdout, stderr, parsed_args),
         .check => try cmdCheck(allocator, stdout, stderr, parsed_args),
+        .blobs => try cmdBlobs(allocator, stdout, stderr, parsed_args),
         .import => try cmdImport(allocator, stdout, stderr, parsed_args),
         .@"export" => try cmdExport(allocator, stdout, stderr, parsed_args),
         .dump => try cmdDump(allocator, stdout, stderr, parsed_args),
@@ -1748,6 +1752,9 @@ fn cmdCheck(
         .table => {
             output.printSuccess(stdout, "Database file checks passed", .{});
             try stdout.print("  Pages checked: {d}\n", .{stats.pages_checked});
+            if (stats.blobs_checked > 0 or stats.blob_chunks_checked > 0) {
+                try stdout.print("  Blobs checked: {d} ({d} chunks)\n", .{ stats.blobs_checked, stats.blob_chunks_checked });
+            }
             try writeReaderVersionLine(stdout, "  Min reader:    ", stats.min_reader_version, stats.min_reader_reasons);
             if (stats.blank_pages > 0) {
                 try stdout.print("  Blank pages:   {d} (never written; a crash can leave these unused)\n", .{stats.blank_pages});
@@ -1760,10 +1767,12 @@ fn cmdCheck(
             }
         },
         .json => {
-            try stdout.print("{{\"path\":{f},\"pages_checked\":{d},\"blank_pages\":{d},\"journal_applied\":{},\"wal_present\":{},\"wal_validated\":false,\"min_reader_version\":{d},\"min_reader_reasons\":[", .{
+            try stdout.print("{{\"path\":{f},\"pages_checked\":{d},\"blank_pages\":{d},\"blobs_checked\":{d},\"blob_chunks_checked\":{d},\"journal_applied\":{},\"wal_present\":{},\"wal_validated\":false,\"min_reader_version\":{d},\"min_reader_reasons\":[", .{
                 std.json.fmt(path, .{}),
                 stats.pages_checked,
                 stats.blank_pages,
+                stats.blobs_checked,
+                stats.blob_chunks_checked,
                 stats.journal_applied,
                 stats.wal_present,
                 stats.min_reader_version,
@@ -1776,6 +1785,8 @@ fn cmdCheck(
             try stdout.print("path,{s}\n", .{path});
             try stdout.print("pages_checked,{d}\n", .{stats.pages_checked});
             try stdout.print("blank_pages,{d}\n", .{stats.blank_pages});
+            try stdout.print("blobs_checked,{d}\n", .{stats.blobs_checked});
+            try stdout.print("blob_chunks_checked,{d}\n", .{stats.blob_chunks_checked});
             try stdout.print("journal_applied,{}\n", .{stats.journal_applied});
             try stdout.print("wal_present,{}\n", .{stats.wal_present});
             try stdout.writeAll("wal_validated,false\n");
@@ -1914,14 +1925,94 @@ fn checkDatabaseFileWithKey(
     try verifyDatabaseVectorTiers(allocator, &page_manager, page_buf);
     try verifyScopedVectorTiers(allocator, &page_manager);
 
+    const wal_present = hasWalSibling(path);
+    var blobs_checked: u64 = 0;
+    var blob_chunks_checked: u64 = 0;
+    if (!wal_present and page_manager.getHeader().storedBlobsRootPage() != lattice.core.types.NULL_PAGE) {
+        const ro_db = Database.openWithVfs(allocator, path, .{
+            .read_only = true,
+            .lock = false,
+            .config = .{
+                .enable_wal = false,
+                .enable_fts = false,
+            },
+        }, check_vfs) catch |err| return switch (err) {
+            error.OutOfMemory => CheckError.OutOfMemory,
+            else => CheckError.InvalidDatabase,
+        };
+        defer ro_db.close();
+        const bstats = ro_db.verifyBlobsIntegrity(true) catch |err| return switch (err) {
+            error.OutOfMemory => CheckError.OutOfMemory,
+            else => CheckError.InvalidDatabase,
+        };
+        blobs_checked = bstats.blobs_checked;
+        blob_chunks_checked = bstats.chunks_checked;
+    }
+
     return .{
         .blank_pages = blank_pages,
         .journal_applied = journal_applied,
         .min_reader_version = page_manager.getHeader().min_reader_version,
         .min_reader_reasons = page_manager.getHeader().readerReasons(),
         .pages_checked = page_count -| 1,
-        .wal_present = hasWalSibling(path),
+        .wal_present = wal_present,
+        .blobs_checked = blobs_checked,
+        .blob_chunks_checked = blob_chunks_checked,
     };
+}
+
+fn cmdBlobs(
+    allocator: std.mem.Allocator,
+    stdout: anytype,
+    stderr: anytype,
+    parsed_args: *const Args,
+) !void {
+    if (parsed_args.positional.len < 2 or !std.mem.eql(u8, parsed_args.positional[0], "gc")) {
+        return failCommand(stderr, "Usage: lattice blobs gc <path> [options]", .{});
+    }
+    const db_path = parsed_args.positional[1];
+    const db = Database.open(allocator, db_path, .{
+        .create = false,
+        .read_only = false,
+        .lock = !parsed_args.no_lock,
+        .encryption_key = parsed_args.encryption_key,
+        .config = .{ .enable_fts = false },
+    }) catch |err| return failOpen(stderr, db_path, err, false);
+    defer db.close();
+
+    const stats = db.blobsGc() catch |err| {
+        return failCommand(stderr, "Failed to compact blob chunks: {s}", .{@errorName(err)});
+    };
+
+    switch (parsed_args.format) {
+        .table => {
+            output.printSuccess(stdout, "Blob chunk compaction complete", .{});
+            try stdout.print("  Chunks scanned:   {d}\n", .{stats.chunks_scanned});
+            try stdout.print("  Chunks compacted: {d}\n", .{stats.chunks_compacted});
+            try stdout.print("  Blobs relocated:  {d}\n", .{stats.blobs_relocated});
+            try stdout.print("  Bytes reclaimed:  {d}\n", .{stats.bytes_reclaimed});
+        },
+        .json => {
+            try stdout.print(
+                "{{\"path\":{f},\"chunks_scanned\":{d},\"chunks_compacted\":{d},\"blobs_relocated\":{d},\"bytes_reclaimed\":{d}}}\n",
+                .{
+                    std.json.fmt(db_path, .{}),
+                    stats.chunks_scanned,
+                    stats.chunks_compacted,
+                    stats.blobs_relocated,
+                    stats.bytes_reclaimed,
+                },
+            );
+        },
+        .csv => {
+            try stdout.writeAll("property,value\n");
+            try stdout.print("path,{s}\n", .{db_path});
+            try stdout.print("chunks_scanned,{d}\n", .{stats.chunks_scanned});
+            try stdout.print("chunks_compacted,{d}\n", .{stats.chunks_compacted});
+            try stdout.print("blobs_relocated,{d}\n", .{stats.blobs_relocated});
+            try stdout.print("bytes_reclaimed,{d}\n", .{stats.bytes_reclaimed});
+        },
+    }
 }
 
 fn verifyDatabaseVectorTiers(
@@ -4062,7 +4153,7 @@ fn printCommandHelp(writer: anytype, command: Command) void {
             \\Usage: lattice check <path> [options]
             \\
             \\Open the main database file read-only and verify the stored
-            \\ per-page checksums.
+            \\ per-page checksums, vector tiers, and content-addressed blob integrity.
             \\
             \\Options:
             \\  --format=<fmt>        Output format: table, json, csv
@@ -4073,6 +4164,20 @@ fn printCommandHelp(writer: anytype, command: Command) void {
             \\
             \\Example:
             \\  lattice check mydb.lattice
+            \\
+        ) catch {},
+        .blobs => writer.writeAll(
+            \\Usage: lattice blobs gc <path> [options]
+            \\
+            \\Repack fragmented (<50% live) content-addressed blob chunks without
+            \\rewriting any graph node or edge records.
+            \\
+            \\Options:
+            \\  --format=<fmt>        Output format: table, json, csv
+            \\  --encryption-key=<k>  Vault passphrase (or LATTICE_ENCRYPTION_KEY)
+            \\
+            \\Example:
+            \\  lattice blobs gc mydb.lattice
             \\
         ) catch {},
         .exec => writer.writeAll(
@@ -4421,6 +4526,7 @@ fn runForTest(allocator: std.mem.Allocator, argv: []const []const u8, out: *std.
         .changefeed => try cmdChangefeed(allocator, &out.writer, &err_buf.writer, &parsed),
         .info => try cmdInfo(allocator, &out.writer, &err_buf.writer, &parsed),
         .check => try cmdCheck(allocator, &out.writer, &err_buf.writer, &parsed),
+        .blobs => try cmdBlobs(allocator, &out.writer, &err_buf.writer, &parsed),
         .checkpoint => try cmdCheckpoint(allocator, &out.writer, &err_buf.writer, &parsed),
         .backup => try cmdBackup(allocator, &out.writer, &err_buf.writer, &parsed),
         .snapshot => {

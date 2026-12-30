@@ -6,7 +6,7 @@ import ctypes
 import json
 import math
 import warnings
-from ctypes import POINTER, byref, c_char_p, c_size_t, c_ubyte, c_void_p
+from ctypes import POINTER, byref, c_bool, c_char_p, c_size_t, c_ubyte, c_uint64, c_void_p
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -50,6 +50,7 @@ from latticedb._bindings import (
     LatticeIndexStats,
     LatticeMergeStats,
     LatticeSnapshotDeltaInfo,
+    LatticeSpan,
     LATTICE_OK,
     LATTICE_ERROR_INVALID_ARG,
     LATTICE_ERROR_IO,
@@ -70,6 +71,7 @@ from latticedb._context import exec_personalized_pagerank, exec_retrieve_context
 from latticedb.transaction import Transaction
 from latticedb.types import (
     BackupStats,
+    BlobsGcStats,
     ChangefeedStatus,
     CheckpointStats,
     ContextResult,
@@ -81,6 +83,7 @@ from latticedb.types import (
     PropertyValue,
     QueryResult,
     SnapshotDeltaInfo,
+    Span,
     StreamRecord,
     VectorSearchResult,
 )
@@ -2216,6 +2219,82 @@ class Database:
         del _keep
         check_error(code)
         return _copy_and_free_bytes(lib, out, length)
+
+    def read_span(
+        self,
+        span: Span,
+        *,
+        offset: int = 0,
+        max_length: Optional[int] = None,
+    ) -> bytes:
+        """Stream a byte sub-range of ``span`` without loading untouched chunks."""
+        if self._handle is None:
+            raise RuntimeError("Database is not open")
+        if offset < 0:
+            raise ValueError("offset must be >= 0")
+
+        lib = get_lib()
+        if not getattr(lib, "_has_blobs", False):
+            raise LatticeUnsupportedError(
+                "lattice_span_read is not available in the native library",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+
+        remaining = max(0, int(span.length) - int(offset))
+        req_len = remaining if max_length is None else min(remaining, max(0, int(max_length)))
+        out_buf = (c_ubyte * max(1, req_len))()
+        bytes_read = c_size_t(0)
+        is_text = c_bool(False)
+        c_span = LatticeSpan(
+            blob_id=int(span.blob_id),
+            offset=int(span.offset),
+            length=int(span.length),
+        )
+        code = lib._lib.lattice_span_read(
+            self._handle,
+            c_void_p(),
+            c_span,
+            ctypes.c_uint32(offset),
+            ctypes.c_uint32(req_len),
+            ctypes.cast(out_buf, POINTER(c_ubyte)),
+            byref(bytes_read),
+            byref(is_text),
+        )
+        check_error(code)
+        return ctypes.string_at(out_buf, bytes_read.value)
+
+    def read_span_text(
+        self,
+        span: Span,
+        *,
+        offset: int = 0,
+        max_length: Optional[int] = None,
+    ) -> str:
+        """Stream a UTF-8 sub-range of ``span`` without loading untouched chunks."""
+        return self.read_span(span, offset=offset, max_length=max_length).decode("utf-8")
+
+    def blobs_gc(self) -> BlobsGcStats:
+        """Repack fragmented (<50% live) packed small-blob chunks without rewriting nodes."""
+        if self._handle is None:
+            raise RuntimeError("Database is not open")
+        lib = get_lib()
+        if not getattr(lib, "_has_blobs", False):
+            raise LatticeUnsupportedError(
+                "lattice_blobs_gc is not available in the native library",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+        compacted = c_uint64(0)
+        reclaimed = c_uint64(0)
+        code = lib._lib.lattice_blobs_gc(
+            self._handle,
+            byref(compacted),
+            byref(reclaimed),
+        )
+        check_error(code)
+        return BlobsGcStats(
+            chunks_compacted=int(compacted.value),
+            bytes_reclaimed=int(reclaimed.value),
+        )
 
     @staticmethod
     def snapshot_manifest_bytes(db_bytes: bytes) -> bytes:

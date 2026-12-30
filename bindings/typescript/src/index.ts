@@ -92,6 +92,10 @@ export {
 export {
   Node,
   Edge,
+  Span,
+  PutBlobOptions,
+  ReadSpanOptions,
+  BlobsGcStats,
   Value,
   QueryResult,
   StreamRecord,

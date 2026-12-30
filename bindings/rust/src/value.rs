@@ -6,6 +6,40 @@ use std::slice;
 use crate::error::{ErrorCode, LatticeError, Result};
 use crate::ffi;
 
+/// 16-byte zero-copy slice handle into a content-addressed immutable blob (`BLOBS` B+Tree).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Span {
+    pub blob_id: u64,
+    pub offset: u32,
+    pub length: u32,
+}
+
+impl Span {
+    pub const fn new(blob_id: u64, offset: u32, length: u32) -> Self {
+        Self {
+            blob_id,
+            offset,
+            length,
+        }
+    }
+
+    /// Derive a narrower zero-copy sub-span within this span's byte bounds.
+    pub fn slice(&self, sub_offset: u32, sub_length: u32) -> Result<Self> {
+        let end = (sub_offset as u64) + (sub_length as u64);
+        if end > (self.length as u64) {
+            return Err(LatticeError::new(
+                ErrorCode::InvalidArg,
+                "slice exceeds Span bounds",
+            ));
+        }
+        Ok(Self {
+            blob_id: self.blob_id,
+            offset: self.offset + sub_offset,
+            length: sub_length,
+        })
+    }
+}
+
 /// Property, parameter, or query cell value in LatticeDB.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum Value {
@@ -19,6 +53,7 @@ pub enum Value {
     Vector(Vec<f32>),
     List(Vec<Value>),
     Map(BTreeMap<String, Value>),
+    Span(Span),
 }
 
 impl Value {
@@ -78,6 +113,13 @@ impl Value {
     pub fn as_map(&self) -> Option<&BTreeMap<String, Value>> {
         match self {
             Self::Map(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn as_span(&self) -> Option<Span> {
+        match self {
+            Self::Span(sp) => Some(*sp),
             _ => None,
         }
     }
@@ -148,6 +190,10 @@ impl Value {
                 }
                 Self::Map(out)
             }
+            ffi::LATTICE_VALUE_SPAN => {
+                let sp = raw.data.span_val;
+                Self::Span(Span::new(sp.blob_id, sp.offset, sp.length))
+            }
             _ => Self::Null,
         }
     }
@@ -183,6 +229,7 @@ impl fmt::Display for Value {
                 }
                 write!(f, "}}")
             }
+            Self::Span(sp) => write!(f, "<span:{}:{}:{}>", sp.blob_id, sp.offset, sp.length),
         }
     }
 }
@@ -316,6 +363,12 @@ impl From<Vec<Value>> for Value {
 impl From<BTreeMap<String, Value>> for Value {
     fn from(v: BTreeMap<String, Value>) -> Self {
         Self::Map(v)
+    }
+}
+
+impl From<Span> for Value {
+    fn from(v: Span) -> Self {
+        Self::Span(v)
     }
 }
 
@@ -457,6 +510,16 @@ impl ValueArena {
                     data: ffi::lattice_value_data { map_val: map_ptr },
                 }
             }
+            Value::Span(sp) => ffi::lattice_value {
+                r#type: ffi::LATTICE_VALUE_SPAN,
+                data: ffi::lattice_value_data {
+                    span_val: ffi::lattice_span {
+                        blob_id: sp.blob_id,
+                        offset: sp.offset,
+                        length: sp.length,
+                    },
+                },
+            },
         }
     }
 }
@@ -581,6 +644,13 @@ fn decode_lpr1_value(buf: &[u8], pos: &mut usize) -> Result<Value> {
                 map.insert(key, val);
             }
             Ok(Value::Map(map))
+        }
+        ffi::LATTICE_VALUE_SPAN => {
+            let s = read_slice(buf, pos, 16)?;
+            let blob_id = u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+            let offset = u32::from_le_bytes([s[8], s[9], s[10], s[11]]);
+            let length = u32::from_le_bytes([s[12], s[13], s[14], s[15]]);
+            Ok(Value::Span(Span::new(blob_id, offset, length)))
         }
         other => Err(LatticeError::new(
             ErrorCode::Corruption,

@@ -39,6 +39,7 @@ pub const Command = enum {
     replicate,
     restore,
     check,
+    blobs,
 
     // Query
     query,
@@ -83,6 +84,7 @@ pub const Command = enum {
         if (std.mem.eql(u8, s, "replicate")) return .replicate;
         if (std.mem.eql(u8, s, "restore")) return .restore;
         if (std.mem.eql(u8, s, "check")) return .check;
+        if (std.mem.eql(u8, s, "blobs")) return .blobs;
         if (std.mem.eql(u8, s, "query")) return .query;
         if (std.mem.eql(u8, s, "exec")) return .exec;
         if (std.mem.eql(u8, s, "import")) return .import;
@@ -108,7 +110,7 @@ pub const Command = enum {
 
     pub fn requiresPath(self: Command) bool {
         return switch (self) {
-            .snapshot, .index, .mcp, .docs, .models, .embed, .rerank, .update, .version, .help => false,
+            .blobs, .snapshot, .index, .mcp, .docs, .models, .embed, .rerank, .update, .version, .help => false,
             else => true,
         };
     }
@@ -128,7 +130,8 @@ pub const Command = enum {
             .snapshot => "Create or apply zero-knowledge incremental snapshot manifests and binary deltas",
             .replicate => "Ship changes to a directory, once or continuously",
             .restore => "Rebuild a database from what replication shipped",
-            .check => "Verify main database file checksums",
+            .check => "Verify main database file checksums and blob integrity",
+            .blobs => "Manage content-addressed blobs (e.g. lattice blobs gc <path>)",
             .query => "Interactive Cypher REPL",
             .exec => "Execute a single query",
             .import => "Import data from JSON/CSV",

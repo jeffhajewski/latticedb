@@ -25,6 +25,7 @@ const model_registry = @import("../vector/model_registry.zig");
 const fts_ops = @import("operators/fts.zig");
 const tokenizer = @import("../fts/tokenizer.zig");
 const fts_query = @import("../fts/query.zig");
+const fts_highlight = @import("../fts/highlight.zig");
 
 const Row = executor.Row;
 
@@ -133,6 +134,12 @@ pub const builtin_functions = [_]FunctionSpec{
     .{ .name = "embed", .min_args = 1, .max_args = 2, .signature = "(text[, model])" },
     .{ .name = "rerank", .min_args = 2, .max_args = 3, .signature = "(query, text[, model])" },
     .{ .name = "hashEmbed", .min_args = 1, .max_args = 2, .signature = "(text[, dimensions])" },
+    .{ .name = "blob", .min_args = 1, .max_args = 1, .signature = "(string or bytes)" },
+    .{ .name = "subspan", .min_args = 3, .max_args = 3, .signature = "(span, offset, length)" },
+    .{ .name = "byte_size", .min_args = 1, .max_args = 1, .signature = "(span, string or bytes)" },
+    .{ .name = "text", .min_args = 1, .max_args = 1, .signature = "(span)" },
+    .{ .name = "bytes", .min_args = 1, .max_args = 1, .signature = "(span)" },
+    .{ .name = "fts_highlight", .min_args = 2, .max_args = 4, .signature = "(text_or_span, query[, start_tag, end_tag])" },
 };
 
 /// The built-in scalar function called `name`, ignoring case.
@@ -186,6 +193,7 @@ pub fn typeName(value: EvalResult) []const u8 {
         .vector_val => "vector",
         .map_val => "map",
         .path_val => "path",
+        .span_val => "span",
     };
 }
 
@@ -299,6 +307,8 @@ pub const EvalResult = union(enum) {
     map_val: []const MapEntry,
     /// A path, in memory that lasts as long as the query.
     path_val: *const executor.Path,
+    /// Content-addressed immutable blob slice descriptor (`16 B`).
+    span_val: types.Span,
 
     pub const MapEntry = struct {
         key: []const u8,
@@ -383,6 +393,7 @@ pub const EvalResult = union(enum) {
             .vector_val => |v| v.len > 0,
             .map_val => |m| m.len > 0,
             .path_val => true,
+            .span_val => |sp| sp.length > 0,
         };
     }
 
@@ -445,6 +456,7 @@ pub const EvalResult = union(enum) {
                 }
                 break :blk .{ .map_val = entries };
             },
+            .span_val => |sp| .{ .span_val = sp },
         };
     }
 
@@ -481,6 +493,7 @@ pub const EvalResult = union(enum) {
             // A property cannot hold a path, or the nodes and relationships
             // in it, so a path inside a list or map is kept as their ids.
             .path_val => |path| try pathToPropertyValue(path.*, allocator),
+            .span_val => |sp| .{ .span_val = sp },
         };
     }
 
@@ -1314,7 +1327,17 @@ pub const ExpressionEvaluator = struct {
             .xor => .{ .bool_val = left.isTruthy() != right.isTruthy() },
 
             // Arithmetic operators
-            .add => self.arithmeticAdd(left, right) catch |err| return self.binaryFailure(b, err, left, right, ctx),
+            .add => blk: {
+                if (left != .list_val and right != .list_val and (left == .span_val or right == .span_val)) {
+                    return ctx.fail(
+                        EvalError.TypeError,
+                        b.location,
+                        "Type error: + does not implicitly load a span; wrap with text(...) first",
+                        .{},
+                    );
+                }
+                break :blk self.arithmeticAdd(left, right) catch |err| return self.binaryFailure(b, err, left, right, ctx);
+            },
             .sub => self.arithmeticSub(left, right) catch |err| return self.binaryFailure(b, err, left, right, ctx),
             .mul => self.arithmeticMul(left, right) catch |err| return self.binaryFailure(b, err, left, right, ctx),
             .div => self.arithmeticDiv(left, right) catch |err| return self.binaryFailure(b, err, left, right, ctx),
@@ -1322,10 +1345,22 @@ pub const ExpressionEvaluator = struct {
             .pow => self.arithmeticPow(left, right),
 
             // String operators
-            .contains => self.stringContains(left, right),
-            .starts_with => self.stringStartsWith(left, right),
-            .ends_with => self.stringEndsWith(left, right),
-            .regex_match => try self.regexMatch(b, left, right, ctx),
+            .contains => if (left == .span_val or right == .span_val)
+                return ctx.fail(EvalError.TypeError, b.location, "CONTAINS expects a string, got span; wrap with text(...) to scan content explicitly", .{})
+            else
+                self.stringContains(left, right),
+            .starts_with => if (left == .span_val or right == .span_val)
+                return ctx.fail(EvalError.TypeError, b.location, "STARTS WITH expects a string, got span; wrap with text(...) to scan content explicitly", .{})
+            else
+                self.stringStartsWith(left, right),
+            .ends_with => if (left == .span_val or right == .span_val)
+                return ctx.fail(EvalError.TypeError, b.location, "ENDS WITH expects a string, got span; wrap with text(...) to scan content explicitly", .{})
+            else
+                self.stringEndsWith(left, right),
+            .regex_match => if (left == .span_val or right == .span_val)
+                return ctx.fail(EvalError.TypeError, b.location, "=~ expects a string, got span; wrap with text(...) to scan content explicitly", .{})
+            else
+                try self.regexMatch(b, left, right, ctx),
 
             // List operator
             .in_ => self.listContains(left, right),
@@ -1410,6 +1445,12 @@ pub const ExpressionEvaluator = struct {
                 .bytes_val => |b| .{ .int_val = @intCast(b.len) },
                 .list_val => |l| .{ .int_val = @intCast(l.len) },
                 .null_val => .{ .null_val = {} },
+                .span_val => return ctx.fail(
+                    EvalError.TypeError,
+                    f.location,
+                    "size() does not implicitly load a span; use byte_size(span) for byte length or size(text(span)) for character count",
+                    .{},
+                ),
                 else => EvalError.TypeError,
             };
         }
@@ -1469,6 +1510,7 @@ pub const ExpressionEvaluator = struct {
             return switch (arg) {
                 .string_val => |s| .{ .string_val = try self.mapCase(s, .lower) },
                 .null_val => .{ .null_val = {} },
+                .span_val => return ctx.fail(EvalError.TypeError, f.location, "toLower() expects a string, got span; wrap with text(...) explicitly", .{}),
                 else => EvalError.TypeError,
             };
         }
@@ -1479,6 +1521,7 @@ pub const ExpressionEvaluator = struct {
             return switch (arg) {
                 .string_val => |s| .{ .string_val = try self.mapCase(s, .upper) },
                 .null_val => .{ .null_val = {} },
+                .span_val => return ctx.fail(EvalError.TypeError, f.location, "toUpper() expects a string, got span; wrap with text(...) explicitly", .{}),
                 else => EvalError.TypeError,
             };
         }
@@ -1489,6 +1532,7 @@ pub const ExpressionEvaluator = struct {
             return switch (arg) {
                 .string_val => |s| .{ .string_val = std.mem.trim(u8, s, " \t\n\r") },
                 .null_val => .{ .null_val = {} },
+                .span_val => return ctx.fail(EvalError.TypeError, f.location, "trim() expects a string, got span; wrap with text(...) explicitly", .{}),
                 else => EvalError.TypeError,
             };
         }
@@ -1502,6 +1546,7 @@ pub const ExpressionEvaluator = struct {
             if (arg.isNull() or start_arg.isNull() or len_arg.isNull()) return .{ .null_val = {} };
             const s = switch (arg) {
                 .string_val => |sv| sv,
+                .span_val => return ctx.fail(EvalError.TypeError, f.location, "substring() expects a string, got span; use subspan() for byte-range slicing or wrap with text(...) explicitly", .{}),
                 else => return EvalError.TypeError,
             };
             const start_raw = start_arg.toInt() orelse return EvalError.TypeError;
@@ -1520,6 +1565,9 @@ pub const ExpressionEvaluator = struct {
             const replace_arg = try self.evaluate(f.arguments[2], row, ctx);
             // A null in any argument makes the answer null.
             if (arg.isNull() or search_arg.isNull() or replace_arg.isNull()) return .{ .null_val = {} };
+            if (arg == .span_val or search_arg == .span_val or replace_arg == .span_val) {
+                return ctx.fail(EvalError.TypeError, f.location, "replace() expects strings, got span; wrap with text(...) explicitly", .{});
+            }
             const s = switch (arg) {
                 .string_val => |sv| sv,
                 else => return EvalError.TypeError,
@@ -1556,6 +1604,9 @@ pub const ExpressionEvaluator = struct {
             const delim_arg = try self.evaluate(f.arguments[1], row, ctx);
             // A null in any argument makes the answer null.
             if (arg.isNull() or delim_arg.isNull()) return .{ .null_val = {} };
+            if (arg == .span_val or delim_arg == .span_val) {
+                return ctx.fail(EvalError.TypeError, f.location, "split() expects strings, got span; wrap with text(...) explicitly", .{});
+            }
             const s = switch (arg) {
                 .string_val => |sv| sv,
                 else => return EvalError.TypeError,
@@ -1898,6 +1949,287 @@ pub const ExpressionEvaluator = struct {
             return .{ .vector_val = vec };
         }
 
+        // blob(value): content-addressed immutable blob staging (`String` or `Bytes` -> `Span`)
+        if (std.ascii.eqlIgnoreCase(f.name, "blob")) {
+            if (f.arguments.len != 1) return EvalError.InvalidArgumentCount;
+            const val = try self.evaluate(f.arguments[0], row, ctx);
+            if (val.isNull()) return .{ .null_val = {} };
+
+            var is_text = false;
+            const raw: []const u8 = switch (val) {
+                .string_val => |s| blk: {
+                    is_text = true;
+                    break :blk s;
+                },
+                .bytes_val => |b| b,
+                else => return EvalError.TypeError,
+            };
+            const db = ctx.database orelse return ctx.fail(
+                EvalError.InvalidOperation,
+                f.location,
+                "blob() requires an active database execution context",
+                .{},
+            );
+            const txn = ctx.txn orelse return ctx.fail(
+                EvalError.InvalidOperation,
+                f.location,
+                "blob() writes to the database and requires a read-write transaction",
+                .{},
+            );
+            const sp = db.putBlobChecked(txn, raw, is_text) catch |err| return switch (err) {
+                error.OutOfMemory => EvalError.OutOfMemory,
+                error.ReadOnly, error.TransactionReadOnly => ctx.fail(
+                    EvalError.InvalidOperation,
+                    f.location,
+                    "blob() cannot write on a read-only database or read-only transaction",
+                    .{},
+                ),
+                error.InvalidUtf8 => ctx.fail(
+                    EvalError.InvalidOperation,
+                    f.location,
+                    "blob() text argument is not valid UTF-8; pass raw binary data as bytes instead",
+                    .{},
+                ),
+                error.ValueTooLarge => ctx.fail(
+                    EvalError.InvalidOperation,
+                    f.location,
+                    "blob() payload exceeds the 4 GiB single-blob limit",
+                    .{},
+                ),
+                else => readFailure(ctx, err, f.location, "storing blob", .{}),
+            };
+            return .{ .span_val = sp };
+        }
+
+        // subspan(span, offset, length): zero-copy byte-range slice over an existing `Span`
+        if (std.ascii.eqlIgnoreCase(f.name, "subspan")) {
+            if (f.arguments.len != 3) return EvalError.InvalidArgumentCount;
+            const span_arg = try self.evaluate(f.arguments[0], row, ctx);
+            const off_arg = try self.evaluate(f.arguments[1], row, ctx);
+            const len_arg = try self.evaluate(f.arguments[2], row, ctx);
+            if (span_arg.isNull() or off_arg.isNull() or len_arg.isNull()) return .{ .null_val = {} };
+
+            const parent = switch (span_arg) {
+                .span_val => |sp| sp,
+                else => return EvalError.TypeError,
+            };
+            const off_i = switch (off_arg) {
+                .int_val => |i| i,
+                else => return EvalError.TypeError,
+            };
+            const len_i = switch (len_arg) {
+                .int_val => |i| i,
+                else => return EvalError.TypeError,
+            };
+            if (off_i < 0 or len_i < 0 or off_i > std.math.maxInt(u32) or len_i > std.math.maxInt(u32)) {
+                return ctx.fail(
+                    EvalError.InvalidOperation,
+                    f.location,
+                    "subspan() offset ({d}) and length ({d}) must be non-negative 32-bit integers",
+                    .{ off_i, len_i },
+                );
+            }
+            const db = ctx.database orelse return ctx.fail(
+                EvalError.InvalidOperation,
+                f.location,
+                "subspan() requires an active database execution context",
+                .{},
+            );
+            const sub = db.subspanChecked(ctx.txn, parent, @intCast(off_i), @intCast(len_i)) catch |err| return switch (err) {
+                error.OutOfMemory => EvalError.OutOfMemory,
+                error.InvalidSpanRange => ctx.fail(
+                    EvalError.InvalidOperation,
+                    f.location,
+                    "subspan() range ({d} + {d}) exceeds parent span length ({d})",
+                    .{ off_i, len_i, parent.length },
+                ),
+                error.Utf8BoundarySplit => ctx.fail(
+                    EvalError.InvalidOperation,
+                    f.location,
+                    "subspan() range [{d}..{d}) splits a multi-byte UTF-8 character",
+                    .{ off_i, off_i + len_i },
+                ),
+                error.NotFound => ctx.fail(
+                    EvalError.InvalidOperation,
+                    f.location,
+                    "subspan() references blob {d}, which does not exist",
+                    .{parent.blob_id},
+                ),
+                else => readFailure(ctx, err, f.location, "validating subspan on blob {d}", .{parent.blob_id}),
+            };
+            return .{ .span_val = sub };
+        }
+
+        // byte_size(span_or_string_or_bytes): exact byte length without loading blob chunks
+        if (std.ascii.eqlIgnoreCase(f.name, "byte_size")) {
+            if (f.arguments.len != 1) return EvalError.InvalidArgumentCount;
+            const arg = try self.evaluate(f.arguments[0], row, ctx);
+            return switch (arg) {
+                .null_val => .{ .null_val = {} },
+                .span_val => |sp| .{ .int_val = @intCast(sp.length) },
+                .string_val => |s| .{ .int_val = @intCast(s.len) },
+                .bytes_val => |b| .{ .int_val = @intCast(b.len) },
+                else => EvalError.TypeError,
+            };
+        }
+
+        // text(span): explicitly materialize a `Span` as a UTF-8 `String`
+        if (std.ascii.eqlIgnoreCase(f.name, "text")) {
+            if (f.arguments.len != 1) return EvalError.InvalidArgumentCount;
+            const arg = try self.evaluate(f.arguments[0], row, ctx);
+            if (arg.isNull()) return .{ .null_val = {} };
+            const sp = switch (arg) {
+                .span_val => |s| s,
+                else => return EvalError.TypeError,
+            };
+            const db = ctx.database orelse return ctx.fail(
+                EvalError.InvalidOperation,
+                f.location,
+                "text() requires an active database execution context",
+                .{},
+            );
+            const slice = db.materializeSpanChecked(ctx.txn, self.allocator, sp, true) catch |err| return switch (err) {
+                error.OutOfMemory => EvalError.OutOfMemory,
+                error.NotTextBlob => ctx.fail(
+                    EvalError.TypeError,
+                    f.location,
+                    "text() requires valid UTF-8 content; use bytes() for binary spans",
+                    .{},
+                ),
+                error.InvalidSpanRange => ctx.fail(
+                    EvalError.InvalidOperation,
+                    f.location,
+                    "text() span ({d} + {d}) is out of bounds for blob {d}",
+                    .{ sp.offset, sp.length, sp.blob_id },
+                ),
+                error.NotFound => ctx.fail(
+                    EvalError.InvalidOperation,
+                    f.location,
+                    "text() span references blob {d}, which does not exist",
+                    .{sp.blob_id},
+                ),
+                else => readFailure(ctx, err, f.location, "reading blob {d}", .{sp.blob_id}),
+            };
+            return .{ .string_val = slice };
+        }
+
+        // bytes(span): explicitly materialize a `Span` as raw `Bytes`
+        if (std.ascii.eqlIgnoreCase(f.name, "bytes")) {
+            if (f.arguments.len != 1) return EvalError.InvalidArgumentCount;
+            const arg = try self.evaluate(f.arguments[0], row, ctx);
+            if (arg.isNull()) return .{ .null_val = {} };
+            const sp = switch (arg) {
+                .span_val => |s| s,
+                else => return EvalError.TypeError,
+            };
+            const db = ctx.database orelse return ctx.fail(
+                EvalError.InvalidOperation,
+                f.location,
+                "bytes() requires an active database execution context",
+                .{},
+            );
+            const slice = db.materializeSpanChecked(ctx.txn, self.allocator, sp, false) catch |err| return switch (err) {
+                error.OutOfMemory => EvalError.OutOfMemory,
+                error.InvalidSpanRange => ctx.fail(
+                    EvalError.InvalidOperation,
+                    f.location,
+                    "bytes() span ({d} + {d}) is out of bounds for blob {d}",
+                    .{ sp.offset, sp.length, sp.blob_id },
+                ),
+                error.NotFound => ctx.fail(
+                    EvalError.InvalidOperation,
+                    f.location,
+                    "bytes() span references blob {d}, which does not exist",
+                    .{sp.blob_id},
+                ),
+                else => readFailure(ctx, err, f.location, "reading blob {d}", .{sp.blob_id}),
+            };
+            return .{ .bytes_val = slice };
+        }
+
+        // fts_highlight(text_or_span, query[, start_tag, end_tag]): highlight BM25 query
+        // matches on projected rows, loading span chunks only for returned rows.
+        if (std.ascii.eqlIgnoreCase(f.name, "fts_highlight")) {
+            if (f.arguments.len < 2 or f.arguments.len > 4) return EvalError.InvalidArgumentCount;
+            const src_arg = try self.evaluate(f.arguments[0], row, ctx);
+            const q_arg = try self.evaluate(f.arguments[1], row, ctx);
+            if (src_arg.isNull() or q_arg.isNull()) return .{ .null_val = {} };
+
+            const query_str = switch (q_arg) {
+                .string_val => |s| s,
+                else => return EvalError.TypeError,
+            };
+            var start_tag: []const u8 = "<em>";
+            var end_tag: []const u8 = "</em>";
+            if (f.arguments.len >= 3) {
+                const st_arg = try self.evaluate(f.arguments[2], row, ctx);
+                if (st_arg.isNull()) return .{ .null_val = {} };
+                start_tag = switch (st_arg) {
+                    .string_val => |s| s,
+                    else => return EvalError.TypeError,
+                };
+            }
+            if (f.arguments.len == 4) {
+                const et_arg = try self.evaluate(f.arguments[3], row, ctx);
+                if (et_arg.isNull()) return .{ .null_val = {} };
+                end_tag = switch (et_arg) {
+                    .string_val => |s| s,
+                    else => return EvalError.TypeError,
+                };
+            }
+
+            const doc_text: []const u8 = switch (src_arg) {
+                .string_val => |s| s,
+                .span_val => |sp| blk: {
+                    const db = ctx.database orelse return ctx.fail(
+                        EvalError.InvalidOperation,
+                        f.location,
+                        "fts_highlight() on a span requires an active database execution context",
+                        .{},
+                    );
+                    break :blk db.materializeSpanChecked(ctx.txn, self.allocator, sp, true) catch |err| return switch (err) {
+                        error.OutOfMemory => EvalError.OutOfMemory,
+                        error.NotTextBlob => ctx.fail(EvalError.TypeError, f.location, "fts_highlight() requires a UTF-8 text span or string", .{}),
+                        error.NotFound => ctx.fail(EvalError.InvalidOperation, f.location, "fts_highlight() span references blob {d}, which does not exist", .{sp.blob_id}),
+                        else => readFailure(ctx, err, f.location, "reading blob {d} for fts_highlight", .{sp.blob_id}),
+                    };
+                },
+                else => return EvalError.TypeError,
+            };
+
+            const tok_cfg: tokenizer.TokenizerConfig = if (ctx.database) |db| db.config.fts_config.tokenizer else .{};
+            var q_arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer q_arena.deinit();
+            const parsed_q = fts_query.parse(q_arena.allocator(), query_str, .{ .analysis = tok_cfg }) catch |err| return switch (err) {
+                error.OutOfMemory => EvalError.OutOfMemory,
+                error.InvalidQuery => ctx.fail(EvalError.InvalidOperation, f.location, "fts_highlight() received an invalid full-text query '{s}'", .{query_str}),
+            };
+
+            const hl = fts_highlight.highlightQuery(
+                self.allocator,
+                doc_text,
+                parsed_q,
+                tok_cfg,
+                .{
+                    .prefix_marker = start_tag,
+                    .suffix_marker = end_tag,
+                    .context_chars = 80,
+                    .max_snippets = 3,
+                },
+            ) catch return EvalError.OutOfMemory;
+            defer fts_highlight.freeResult(self.allocator, hl);
+
+            if (hl.snippets.len == 0) {
+                return .{ .string_val = "" };
+            }
+            var joined: std.ArrayListUnmanaged(u8) = .empty;
+            for (hl.snippets, 0..) |snip, idx| {
+                if (idx > 0) joined.appendSlice(self.allocator, " ... ") catch return EvalError.OutOfMemory;
+                joined.appendSlice(self.allocator, snip.text) catch return EvalError.OutOfMemory;
+            }
+            return .{ .string_val = joined.toOwnedSlice(self.allocator) catch return EvalError.OutOfMemory };
+        }
+
         return EvalError.UnknownFunction;
     }
 
@@ -2199,6 +2531,10 @@ pub const ExpressionEvaluator = struct {
                 .path_val => |r| std.mem.eql(NodeId, l.nodes, r.nodes) and std.mem.eql(EdgeId, l.edges, r.edges),
                 else => false,
             },
+            .span_val => |l| switch (right) {
+                .span_val => |r| l.eql(r),
+                else => false,
+            },
             .null_val => return .{ .null_val = {} },
         };
         return .{ .bool_val = result };
@@ -2269,6 +2605,10 @@ pub const ExpressionEvaluator = struct {
             },
             .bytes_val => |l| switch (right) {
                 .bytes_val => |r| std.mem.order(u8, l, r) == .lt,
+                else => null,
+            },
+            .span_val => |l| switch (right) {
+                .span_val => |r| l.order(r) == .lt,
                 else => null,
             },
             else => null,

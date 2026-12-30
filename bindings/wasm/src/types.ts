@@ -91,6 +91,41 @@ export class LatticeQueryError extends LatticeError {
 }
 
 /**
+ * 16-byte zero-copy slice handle into a content-addressed immutable blob (`BLOBS` B+Tree).
+ */
+export class Span {
+  constructor(
+    public readonly blobId: bigint,
+    public readonly offset: number,
+    public readonly length: number
+  ) {}
+
+  slice(subOffset: number, subLength: number): Span {
+    if (subOffset < 0 || subLength < 0 || subOffset + subLength > this.length) {
+      throw new RangeError('slice exceeds Span bounds');
+    }
+    return new Span(this.blobId, this.offset + subOffset, subLength);
+  }
+
+  equals(other: unknown): boolean {
+    return (
+      other instanceof Span &&
+      this.blobId === other.blobId &&
+      this.offset === other.offset &&
+      this.length === other.length
+    );
+  }
+}
+
+/**
+ * Summary statistics returned by {@link Database.blobsGc}.
+ */
+export interface BlobsGcStats {
+  chunksCompacted: number;
+  bytesReclaimed: number;
+}
+
+/**
  * Property and parameter value types supported by LatticeDB.
  */
 export type PropertyValue =
@@ -101,6 +136,7 @@ export type PropertyValue =
   | string
   | Uint8Array
   | Float32Array
+  | Span
   | PropertyValue[]
   | { [key: string]: PropertyValue };
 
@@ -137,6 +173,10 @@ export class Value {
   }
 
   static bytes(v: Uint8Array): Value {
+    return new Value(v);
+  }
+
+  static span(v: Span): Value {
     return new Value(v);
   }
 

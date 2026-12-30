@@ -106,9 +106,23 @@ test "indexer: incrementally indexes Markdown vault + Zig repo, links symbols, e
         defer men_q.deinit();
         try std.testing.expectEqual(@as(usize, 1), men_q.rows.len);
         try std.testing.expectEqualStrings("WalManager", men_q.rows[0].values[0].string_val);
+
+        // Verify Document.content, Section.text, and Symbol.body share one content-addressed blob!
+        var span_q = try db.query(
+            "MATCH (d:Document {path: 'src/wal.zig'})-[:HAS_SECTION]->(sec:Section), (d)-[:DEFINES]->(sym:Symbol {name: 'WalManager'}) " ++
+                "RETURN d.content, sec.text, sym.body, text(sym.body) ORDER BY sec.ordinal LIMIT 1",
+        );
+        defer span_q.deinit();
+        try std.testing.expectEqual(@as(usize, 1), span_q.rows.len);
+        const doc_sp = span_q.rows[0].values[0].span_val;
+        const sec_sp = span_q.rows[0].values[1].span_val;
+        const sym_sp = span_q.rows[0].values[2].span_val;
+        try std.testing.expectEqual(doc_sp.blob_id, sec_sp.blob_id);
+        try std.testing.expectEqual(doc_sp.blob_id, sym_sp.blob_id);
+        try std.testing.expect(std.mem.indexOf(u8, span_q.rows[0].values[3].string_val, "frame_size: u32") != null);
     }
 
-    // Verify hybrid retrieveContext over the indexed repo graph!
+    // Verify hybrid retrieveContext over the indexed repo graph (hydrating finalist UTF-8 spans)!
     {
         var ctx = try db.retrieveContext(allocator, .{
             .query_text = "graph database vector search",
@@ -123,6 +137,7 @@ test "indexer: incrementally indexes Markdown vault + Zig repo, links symbols, e
         });
         defer ctx.deinit();
         try std.testing.expect(ctx.nodes.len >= 2);
+        try std.testing.expect(std.mem.indexOf(u8, ctx.rendered_text, "graph database vector search") != null);
     }
 
     // 2. Second pass with zero file modifications -> 100% O(1) SHA-256 skip!

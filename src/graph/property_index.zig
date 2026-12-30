@@ -104,6 +104,7 @@ pub const ORDERED_KEY_MAX = SCOPE_PREFIX_SIZE + ORDERED_VALUE_MAX + 8;
 pub const OrderedTag = struct {
     /// Lists, maps and vectors: a digest, so equality only.
     pub const other: u8 = 0x10;
+    pub const span: u8 = 0x18;
     pub const bytes: u8 = 0x20;
     pub const string: u8 = 0x30;
     pub const boolean: u8 = 0x40;
@@ -175,6 +176,13 @@ pub fn encodeOrderedValue(value: PropertyValue) ?OrderedValue {
         },
         .string_val => |s| writeEscaped(&out, OrderedTag.string, s),
         .bytes_val => |s| writeEscaped(&out, OrderedTag.bytes, s),
+        .span_val => |sp| {
+            out.buf[0] = OrderedTag.span;
+            std.mem.writeInt(u64, out.buf[1..9], sp.blob_id, .big);
+            std.mem.writeInt(u32, out.buf[9..13], sp.offset, .big);
+            std.mem.writeInt(u32, out.buf[13..17], sp.length, .big);
+            out.len = 17;
+        },
         .vector_val, .list_val, .map_val => {
             out.buf[0] = OrderedTag.other;
             hashPropertyValue(value, out.buf[1..][0..VALUE_DIGEST_SIZE]);
@@ -361,6 +369,7 @@ fn constrainOne(range: *ValueRange, op: RangeOp, bound: PropertyValue) void {
         .int_val, .float_val => .{ OrderedTag.number, OrderedTag.nan },
         .string_val => .{ OrderedTag.string, OrderedTag.string + 1 },
         .bytes_val => .{ OrderedTag.bytes, OrderedTag.bytes + 1 },
+        .span_val => .{ OrderedTag.span, OrderedTag.span + 1 },
         .bool_val => .{ OrderedTag.boolean, OrderedTag.boolean + 1 },
         else => {
             range.empty = true;
@@ -1018,6 +1027,11 @@ fn hashValue(hasher: *std.crypto.hash.sha2.Sha256, value: PropertyValue) void {
                 hashBytes(hasher, entry.key);
                 hashValue(hasher, entry.value);
             }
+        },
+        .span_val => |sp| {
+            hashInt(hasher, u64, sp.blob_id);
+            hashInt(hasher, u32, sp.offset);
+            hashInt(hasher, u32, sp.length);
         },
     }
 }

@@ -50,7 +50,11 @@ pub const DEFAULT_PAGE_SIZE: u32 = 4096;
 /// that layout, and they say so in the header (`FileFlags.ORDERED_ID_KEYS`)
 /// and require a format-5 reader. A file created earlier keeps its
 /// little-endian keys and stays readable by format-4 releases.
-pub const FORMAT_VERSION: u16 = 5;
+///
+/// 6 adds content-addressed blobs (`FileHeader.blobs_root_page`) and the
+/// 16-byte `Span` property value type (`tag = 9`). Files that hold no blobs
+/// keep `min_reader_version` unchanged so older releases continue to read them.
+pub const FORMAT_VERSION: u16 = 6;
 
 /// The `min_reader_version` this release writes for a file that uses nothing
 /// a format-3 reader (0.16.0) would misread. Such a reader ignores the
@@ -76,11 +80,44 @@ pub const REASONS_READER_VERSION: u16 = 4;
 /// nothing where it looked, so it has to refuse the file.
 pub const ORDERED_ID_KEYS_READER_VERSION: u16 = 5;
 
+/// The `min_reader_version` of a file that stores `Span` values and a `BLOBS`
+/// B+Tree. Earlier releases do not know value tag 9 and would reject node or
+/// edge records holding a span as corrupted data instead of reporting a version
+/// mismatch on open.
+pub const BLOBS_READER_VERSION: u16 = 6;
+
 comptime {
     std.debug.assert(MIN_READER_VERSION < REASONS_READER_VERSION);
     std.debug.assert(REASONS_READER_VERSION < ORDERED_ID_KEYS_READER_VERSION);
-    std.debug.assert(ORDERED_ID_KEYS_READER_VERSION <= FORMAT_VERSION);
+    std.debug.assert(ORDERED_ID_KEYS_READER_VERSION < BLOBS_READER_VERSION);
+    std.debug.assert(BLOBS_READER_VERSION <= FORMAT_VERSION);
 }
+
+/// A 16-byte byte-range slice into an immutable content-addressed blob stored
+/// in the database's `BLOBS` B+Tree. Fits inside the existing 16-byte union
+/// payload of `PropertyValue`, `ResultValue`, and `lattice_value` without
+/// growing in-memory value size.
+pub const Span = extern struct {
+    blob_id: u64,
+    offset: u32,
+    length: u32,
+
+    pub fn eql(a: Span, b: Span) bool {
+        return a.blob_id == b.blob_id and a.offset == b.offset and a.length == b.length;
+    }
+
+    pub fn order(a: Span, b: Span) std.math.Order {
+        const c1 = std.math.order(a.blob_id, b.blob_id);
+        if (c1 != .eq) return c1;
+        const c2 = std.math.order(a.offset, b.offset);
+        if (c2 != .eq) return c2;
+        return std.math.order(a.length, b.length);
+    }
+
+    comptime {
+        std.debug.assert(@sizeOf(Span) == 16);
+    }
+};
 
 /// Property value - a tagged union supporting multiple types
 pub const PropertyValue = union(enum) {
@@ -93,6 +130,7 @@ pub const PropertyValue = union(enum) {
     vector_val: []const f32,
     list_val: []const PropertyValue,
     map_val: []const MapEntry,
+    span_val: Span,
 
     pub const MapEntry = struct {
         key: []const u8,
@@ -156,6 +194,7 @@ pub const PropertyValue = union(enum) {
 
                 break :blk .{ .map_val = cloned_map };
             },
+            .span_val => |sp| .{ .span_val = sp },
         };
     }
 

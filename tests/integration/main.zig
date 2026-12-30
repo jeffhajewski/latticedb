@@ -49,6 +49,7 @@ const procedure_algo_test = @import("procedure_algo_test.zig");
 const graph_analytics_test = @import("graph_analytics_test.zig");
 const concurrent_readers_test = @import("concurrent_readers_test.zig");
 const temporal_memory_test = @import("temporal_memory_test.zig");
+const spans_blobs_test = @import("spans_blobs_test.zig");
 
 // Re-export tests from all modules
 test {
@@ -119,6 +120,7 @@ test {
     _ = graph_analytics_test;
     _ = concurrent_readers_test;
     _ = temporal_memory_test;
+    _ = spans_blobs_test;
 }
 
 test "integration test runner initialized" {

@@ -498,6 +498,12 @@ pub const BTree = struct {
     /// `chooseInsertSplit`). Memory only; a stale entry costs at most one
     /// split in the wrong place.
     recent_inserts: [RECENT_INSERTS]RecentInsert = [_]RecentInsert{.{}} ** RECENT_INSERTS,
+    /// Skip generic B+Tree overflow LZ4 compression when caller already manages
+    /// per-chunk codecs (such as `BLOBS`).
+    skip_overflow_lz4: bool = false,
+    /// Fetch overflow chain pages via `BufferPool.fetchPageCold` so cold blob
+    /// chunk reads do not sweep hot graph pages from the Clock pool.
+    cold_overflow_reads: bool = false,
 
     const Self = @This();
 
@@ -710,7 +716,10 @@ pub const BTree = struct {
         while (pages_read < page_count) : (pages_read += 1) {
             if (page_id == NULL_PAGE) return BTreeError.InvalidPage;
 
-            const frame = self.bp.fetchPage(page_id, .shared) catch return BTreeError.BufferPoolFull;
+            const frame = (if (self.cold_overflow_reads)
+                self.bp.fetchPageCold(page_id, .shared)
+            else
+                self.bp.fetchPage(page_id, .shared)) catch return BTreeError.BufferPoolFull;
 
             const header: *const PageHeader = @ptrCast(@alignCast(frame.data.ptr));
             if (header.page_type != .overflow) {
@@ -761,7 +770,10 @@ pub const BTree = struct {
         while (pages_read < page_count) : (pages_read += 1) {
             if (page_id == NULL_PAGE) return BTreeError.InvalidPage;
 
-            const frame = self.bp.fetchPage(page_id, .shared) catch return BTreeError.BufferPoolFull;
+            const frame = (if (self.cold_overflow_reads)
+                self.bp.fetchPageCold(page_id, .shared)
+            else
+                self.bp.fetchPage(page_id, .shared)) catch return BTreeError.BufferPoolFull;
 
             const header: *const PageHeader = @ptrCast(@alignCast(frame.data.ptr));
             if (header.page_type != .overflow) {
@@ -837,7 +849,7 @@ pub const BTree = struct {
         var comp_buf: ?[]u8 = null;
         defer if (comp_buf) |buf| self.allocator.free(buf);
 
-        if (remaining_len >= OVERFLOW_LZ4_MIN_LEN) {
+        if (!self.skip_overflow_lz4 and remaining_len >= OVERFLOW_LZ4_MIN_LEN) {
             if (lz4.maxCompressedLen(remaining_len)) |max_comp| {
                 const allocated = self.allocator.alloc(u8, max_comp) catch return BTreeError.OutOfMemory;
                 comp_buf = allocated;
@@ -2883,7 +2895,10 @@ pub const BTree = struct {
         var seen: u32 = 0;
         while (seen < page_count) : (seen += 1) {
             if (page_id == NULL_PAGE) return BTreeError.InvalidPage;
-            const frame = self.bp.fetchPage(page_id, .shared) catch return BTreeError.BufferPoolFull;
+            const frame = (if (self.cold_overflow_reads)
+                self.bp.fetchPageCold(page_id, .shared)
+            else
+                self.bp.fetchPage(page_id, .shared)) catch return BTreeError.BufferPoolFull;
             const header: *const PageHeader = @ptrCast(@alignCast(frame.data.ptr));
             const magic = std.mem.readInt(u32, frame.data[@sizeOf(PageHeader)..][0..4], .little);
             const next_page = std.mem.readInt(u32, frame.data[@sizeOf(PageHeader) + 4 ..][0..4], .little);

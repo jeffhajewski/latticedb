@@ -1,5 +1,6 @@
 package io.latticedb;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -994,6 +995,45 @@ public final class Database implements AutoCloseable {
                 f[10],
                 f[11],
                 savingsRatio);
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Content-addressed immutable blobs and zero-copy spans               */
+    /* ------------------------------------------------------------------ */
+
+    /** Reads the entire committed byte slice referenced by {@code span}. */
+    public byte[] readSpan(Span span) {
+        return readSpan(span, 0L, -1L);
+    }
+
+    /**
+     * Reads {@code [offset .. offset + maxLength)} within committed {@code span}
+     * without loading untouched chunks. Pass {@code maxLength < 0} to read through
+     * the end of {@code span}.
+     */
+    public byte[] readSpan(Span span, long offset, long maxLength) {
+        Objects.requireNonNull(span, "span");
+        return Native.spanRead(handle(), 0L, span.blobId(), span.offset(), span.length(),
+                offset, maxLength);
+    }
+
+    /** Reads committed {@code span} decoded as UTF-8 text. */
+    public String readSpanText(Span span) {
+        return new String(readSpan(span), StandardCharsets.UTF_8);
+    }
+
+    /** Reads {@code [offset .. offset + maxLength)} within committed {@code span} decoded as UTF-8 text. */
+    public String readSpanText(Span span, long offset, long maxLength) {
+        return new String(readSpan(span, offset, maxLength), StandardCharsets.UTF_8);
+    }
+
+    /**
+     * Repacks fragmented ({@code < 50%} live) packed small-blob chunks without rewriting
+     * any graph node or relationship records.
+     */
+    public BlobsGcStats blobsGc() {
+        long[] raw = Native.blobsGc(handle());
+        return new BlobsGcStats(raw[0], raw[1]);
     }
 
     static List<PprNode> zipPprResults(Object[] raw) {

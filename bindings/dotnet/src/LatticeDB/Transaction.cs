@@ -8,11 +8,13 @@ namespace LatticeDB;
 public sealed unsafe class Transaction : IDisposable
 {
     internal nint Handle { get; private set; }
+    internal nint DbHandle { get; }
     public bool IsReadOnly { get; }
     private bool _finished;
 
-    internal Transaction(nint handle, bool isReadOnly)
+    internal Transaction(nint dbHandle, nint handle, bool isReadOnly)
     {
+        DbHandle = dbHandle;
         Handle = handle;
         IsReadOnly = isReadOnly;
     }
@@ -463,6 +465,48 @@ public sealed unsafe class Transaction : IDisposable
 
     public EdgeRecord[] GetOutgoingEdges(ulong nodeId) => ReadEdgeList(nodeId, outgoing: true);
     public EdgeRecord[] GetIncomingEdges(ulong nodeId) => ReadEdgeList(nodeId, outgoing: false);
+
+    // ── Content-addressed immutable blobs and zero-copy spans ──
+
+    public BlobSpan PutBlob(ReadOnlySpan<byte> data, bool isText = false)
+    {
+        EnsureActive();
+        Native.NativeSpan spanOut = default;
+        byte dummy = 0;
+        fixed (byte* ptr = data)
+        {
+            byte* effPtr = ptr != null ? ptr : &dummy;
+            Native.Check(Native.lattice_blob_put(Handle, effPtr, (nuint)data.Length, isText ? (byte)1 : (byte)0, &spanOut));
+        }
+        return new BlobSpan(spanOut.BlobId, spanOut.Offset, spanOut.Length);
+    }
+
+    public BlobSpan PutTextBlob(string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        return PutBlob(Encoding.UTF8.GetBytes(text), isText: true);
+    }
+
+    public byte[] ReadSpan(BlobSpan span, uint sliceOffset = 0, uint? maxLength = null)
+    {
+        EnsureActive();
+        uint remaining = sliceOffset <= span.Length ? span.Length - sliceOffset : 0u;
+        uint reqMax = maxLength ?? remaining;
+        int allocLen = (int)Math.Min(reqMax, remaining);
+        byte[] buf = allocLen > 0 ? new byte[allocLen] : [];
+        byte dummy = 0;
+        nuint bytesRead = 0;
+        var nativeSpan = new Native.NativeSpan { BlobId = span.BlobId, Offset = span.Offset, Length = span.Length };
+        fixed (byte* bPtr = buf)
+        {
+            byte* effPtr = bPtr != null ? bPtr : &dummy;
+            Native.Check(Native.lattice_span_read(DbHandle, Handle, nativeSpan, sliceOffset, reqMax, effPtr, &bytesRead, null));
+        }
+        return (int)bytesRead == buf.Length ? buf : buf[..(int)bytesRead];
+    }
+
+    public string ReadSpanText(BlobSpan span, uint sliceOffset = 0, uint? maxLength = null)
+        => Encoding.UTF8.GetString(ReadSpan(span, sliceOffset, maxLength));
 
     private EdgeRecord[] ReadEdgeList(ulong nodeId, bool outgoing)
     {

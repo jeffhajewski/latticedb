@@ -1,5 +1,6 @@
 package io.latticedb;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -857,5 +858,57 @@ public final class Transaction implements AutoCloseable {
             throw new LatticeException(ErrorCode.INVALID_ARG, "summary must not be null");
         }
         Native.setCommunitySummaryTxn(handle, communityNodeId, summary);
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* Content-addressed immutable blobs and zero-copy spans               */
+    /* ------------------------------------------------------------------ */
+
+    /**
+     * Stages {@code data} as a BLAKE3-deduplicated immutable blob inside this
+     * write transaction and returns a {@link Span} covering the full payload.
+     */
+    public Span putBlob(byte[] data, boolean isText) {
+        ensureWritable();
+        Objects.requireNonNull(data, "data");
+        return Native.blobPut(handle, data, isText);
+    }
+
+    /** Stages raw binary {@code data} as a content-addressed blob. */
+    public Span putBlob(byte[] data) {
+        return putBlob(data, false);
+    }
+
+    /** Stages UTF-8 {@code text} as a validated text blob. */
+    public Span putTextBlob(String text) {
+        Objects.requireNonNull(text, "text");
+        return putBlob(text.getBytes(StandardCharsets.UTF_8), true);
+    }
+
+    /** Reads the entire byte slice referenced by {@code span} inside this transaction's snapshot. */
+    public byte[] readSpan(Span span) {
+        return readSpan(span, 0L, -1L);
+    }
+
+    /**
+     * Reads {@code [offset .. offset + maxLength)} within {@code span} inside this
+     * transaction's snapshot (including uncommitted blobs staged in this transaction).
+     * Pass {@code maxLength < 0} to read through the end of {@code span}.
+     */
+    public byte[] readSpan(Span span, long offset, long maxLength) {
+        ensureActive();
+        Objects.requireNonNull(span, "span");
+        return Native.spanRead(db.handle(), handle, span.blobId(), span.offset(), span.length(),
+                offset, maxLength);
+    }
+
+    /** Reads {@code span} decoded as UTF-8 text inside this transaction's snapshot. */
+    public String readSpanText(Span span) {
+        return new String(readSpan(span), StandardCharsets.UTF_8);
+    }
+
+    /** Reads {@code [offset .. offset + maxLength)} within {@code span} decoded as UTF-8 text. */
+    public String readSpanText(Span span, long offset, long maxLength) {
+        return new String(readSpan(span, offset, maxLength), StandardCharsets.UTF_8);
     }
 }

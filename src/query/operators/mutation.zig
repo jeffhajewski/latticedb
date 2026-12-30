@@ -1483,6 +1483,7 @@ fn propertyTypeName(value: PropertyValue) []const u8 {
         .vector_val => "vector",
         .list_val => "list",
         .map_val => "map",
+        .span_val => "span",
     };
 }
 
@@ -1496,6 +1497,7 @@ fn evalResultToPropertyValue(result: EvalResult, allocator: Allocator) Allocator
         .string_val => |s| .{ .string_val = s },
         .bytes_val => |b| .{ .bytes_val = b },
         .vector_val => |v| .{ .vector_val = v },
+        .span_val => |sp| .{ .span_val = sp },
         .node_ref, .edge_ref, .path_val => null, // Can't convert refs to property
         .list_val, .map_val => try result.toPropertyValue(allocator),
     };
@@ -1991,6 +1993,7 @@ fn mergeValuesEqual(a: PropertyValue, b: PropertyValue) bool {
             return true;
         },
         .bytes_val => |v| return b == .bytes_val and std.mem.eql(u8, b.bytes_val, v),
+        .span_val => |sp| return b == .span_val and sp.eql(b.span_val),
         .vector_val => |v| return switch (b) {
             .vector_val => |rhs_vec| std.mem.eql(f32, rhs_vec, v),
             .list_val => |rhs_list| listEqualsVector(rhs_list, v),

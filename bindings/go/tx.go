@@ -801,6 +801,47 @@ func (tx *Tx) SetCommunitySummary(communityNodeID NodeID, summary string) error 
 	return wrapError(tx.raw.SetCommunitySummary(uint64(communityNodeID), summary))
 }
 
+// PutBlob stores raw bytes as a BLAKE3-deduplicated immutable blob in this write transaction.
+func (tx *Tx) PutBlob(data []byte, isText bool) (Span, error) {
+	if err := tx.ensureWritable(); err != nil {
+		return Span{}, err
+	}
+	sp, err := tx.raw.PutBlob(data, isText)
+	if err != nil {
+		return Span{}, wrapError(err)
+	}
+	return sp, nil
+}
+
+// PutTextBlob stores UTF-8 text as a BLAKE3-deduplicated immutable blob in this write transaction.
+func (tx *Tx) PutTextBlob(text string) (Span, error) {
+	return tx.PutBlob([]byte(text), true)
+}
+
+// ReadSpan streams [sliceOffset .. sliceOffset + maxLen) within span inside this transaction snapshot.
+func (tx *Tx) ReadSpan(span Span, sliceOffset, maxLen uint32) ([]byte, error) {
+	if err := tx.ensureActive(); err != nil {
+		return nil, err
+	}
+	if tx.db == nil || tx.db.raw == nil {
+		return nil, ErrDatabaseClosed
+	}
+	data, _, err := tx.raw.ReadSpan(tx.db.raw, span, sliceOffset, maxLen)
+	if err != nil {
+		return nil, wrapError(err)
+	}
+	return data, nil
+}
+
+// ReadSpanText streams a UTF-8 slice of span inside this transaction snapshot.
+func (tx *Tx) ReadSpanText(span Span, sliceOffset, maxLen uint32) (string, error) {
+	data, err := tx.ReadSpan(span, sliceOffset, maxLen)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
 func (tx *Tx) ensureWritable() error {
 	if err := tx.ensureActive(); err != nil {
 		return err

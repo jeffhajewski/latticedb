@@ -275,6 +275,7 @@ fn skipValue(bytes: []const u8, pos: *usize, depth: usize) Error!void {
                 try skipValue(bytes, pos, depth + 1);
             }
         },
+        9 => try skip(bytes, pos, 16),
         else => return Error.InvalidRecord,
     }
 }

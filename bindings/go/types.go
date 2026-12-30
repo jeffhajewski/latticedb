@@ -559,3 +559,12 @@ type SnapshotDeltaInfo struct {
 func (i SnapshotDeltaInfo) DBIDHex() string {
 	return hex.EncodeToString(i.DBID[:])
 }
+
+// Span is a 16-byte zero-copy slice handle into a content-addressed immutable blob.
+type Span = cgobridge.Span
+
+// BlobsGCStats summarizes fragmented chunk compaction performed by DB.BlobsGC.
+type BlobsGCStats struct {
+	ChunksCompacted uint64
+	BytesReclaimed  uint64
+}

@@ -75,12 +75,14 @@ const Variant = enum {
     inline_a,
     split_b,
     shared_b,
+    spans_c,
 
     pub fn label(self: Variant) []const u8 {
         return switch (self) {
             .inline_a => "Variant A (Inline)",
             .split_b => "Variant B (Split 1:1)",
             .shared_b => "Variant B (Shared/Dedup)",
+            .spans_c => "Variant C (Spans+Blobs)",
         };
     }
 };
@@ -88,6 +90,8 @@ const Variant = enum {
 const Config = struct {
     scale: usize = 100_000,
     cache_mb: usize = 24,
+    chunk_kb: usize = 32,
+    only_c: bool = false,
     out_degree: usize = 4,
     traversal_queries: usize = 200,
     search_queries: usize = 50,
@@ -474,6 +478,7 @@ const SpaceSummary = struct {
     total_file_mb: f64 = 0,
     node_tree_mb: f64 = 0,
     node_bytes_per_entry: f64 = 0,
+    blobs_tree_mb: f64 = 0,
     edge_tree_mb: f64 = 0,
     fts_trees_mb: f64 = 0,
     prop_idx_mb: f64 = 0,
@@ -512,6 +517,14 @@ fn inspectSpace(allocator: Allocator, db: *Database) !SpaceSummary {
                 else => {},
             }
         }
+    }
+    const blobs_root = header.storedBlobsRootPage();
+    if (blobs_root != types.NULL_PAGE) {
+        var blobs_tree = BTree.open(allocator, &db.buffer_pool, blobs_root);
+        const s = try blobs_tree.spaceStats();
+        const pages = s.pages();
+        accounted_pages += pages;
+        out.blobs_tree_mb = @as(f64, @floatFromInt(pages * page_size)) / (1024.0 * 1024.0);
     }
     const rem_pages = file_pages -| accounted_pages;
     out.other_mb = @as(f64, @floatFromInt(rem_pages * page_size)) / (1024.0 * 1024.0);
@@ -582,6 +595,7 @@ fn buildVariantDatabase(
             .vector_m = 16,
             .vector_ef_construction = 64,
             .buffer_pool_size = build_pool_bytes,
+            .blob_chunk_size = @intCast(cfg.chunk_kb * 1024),
         },
     });
     errdefer db.close();
@@ -624,7 +638,11 @@ fn buildVariantDatabase(
                     .high_dedup => i % @max(1, cfg.scale / 50),
                     else => i,
                 };
-                generatePayload(payload_scratch[0..plen], seed_id, i, true);
+                const probe_seed = switch (profile) {
+                    .high_dedup => seed_id,
+                    else => i,
+                };
+                generatePayload(payload_scratch[0..plen], seed_id, probe_seed, true);
                 raw_bytes_total += plen;
                 batch_bytes += plen;
                 batch_count += 1;
@@ -683,7 +701,11 @@ fn buildVariantDatabase(
                     .high_dedup => j % @max(1, cfg.scale / 50),
                     else => j,
                 };
-                generatePayload(payload_scratch[0..plen], seed_id, j, true);
+                const probe_seed = switch (profile) {
+                    .high_dedup => seed_id,
+                    else => j,
+                };
+                generatePayload(payload_scratch[0..plen], seed_id, probe_seed, true);
                 raw_bytes_total += plen;
                 batch_bytes += plen;
                 batch_count += 1;
@@ -696,6 +718,101 @@ fn buildVariantDatabase(
                 try db.createEdge(&txn, eid, pid, "HAS_PAYLOAD");
             }
             try db.commitTransaction(&txn);
+        }
+    } else if (variant == .spans_c) {
+        if (profile == .sliced_parent) {
+            const group_size: usize = 20;
+            const parent_scratch = try allocator.alloc(u8, group_size * 1024);
+            defer allocator.free(parent_scratch);
+
+            var i: usize = 0;
+            while (i < cfg.scale) {
+                var txn = try db.beginTransaction(.read_write);
+                errdefer db.abortTransaction(&txn) catch {};
+
+                var batch_bytes: usize = 0;
+                var batch_count: usize = 0;
+                while (i < cfg.scale and batch_count + group_size <= max_batch_nodes and batch_bytes < max_batch_raw_bytes) {
+                    const count_in_group = @min(group_size, cfg.scale - i);
+                    var slice_offs: [group_size]u32 = undefined;
+                    var slice_lens: [group_size]u32 = undefined;
+                    var parent_pos: usize = 0;
+
+                    for (0..count_in_group) |k| {
+                        const idx = i + k;
+                        const plen = payloadLenFor(profile, idx);
+                        generatePayload(parent_scratch[parent_pos..][0..plen], idx, idx, true);
+                        slice_offs[k] = @intCast(parent_pos);
+                        slice_lens[k] = @intCast(plen);
+                        parent_pos += plen;
+                    }
+
+                    const parent_span = try db.putBlob(&txn, parent_scratch[0..parent_pos], true);
+                    raw_bytes_total += parent_pos;
+                    batch_bytes += parent_pos;
+
+                    for (0..count_in_group) |k| {
+                        const idx = i + k;
+                        const one_based = idx + 1;
+                        var key_buf: [24]u8 = undefined;
+                        const key_str = formatEntityKey(&key_buf, one_based);
+                        const kind_str = KINDS[idx & 3];
+                        const child_span = try db.subspan(&txn, parent_span, slice_offs[k], slice_lens[k]);
+
+                        const props = [_]Database.PropertySpec{
+                            .{ .key = "key", .value = .{ .string_val = key_str } },
+                            .{ .key = "kind", .value = .{ .string_val = kind_str } },
+                            .{ .key = "flag", .value = .{ .int_val = 0 } },
+                            .{ .key = "payload", .value = .{ .span_val = child_span } },
+                        };
+                        const nid = try db.createNodeWithProperties(&txn, &entity_labels, &props);
+                        std.debug.assert(nid == @as(NodeId, @intCast(one_based)));
+                        batch_count += 1;
+                    }
+                    i += count_in_group;
+                }
+                try db.commitTransaction(&txn);
+            }
+        } else {
+            var i: usize = 0;
+            while (i < cfg.scale) {
+                var txn = try db.beginTransaction(.read_write);
+                errdefer db.abortTransaction(&txn) catch {};
+
+                var batch_bytes: usize = 0;
+                var batch_count: usize = 0;
+                while (i < cfg.scale and batch_count < max_batch_nodes and batch_bytes < max_batch_raw_bytes) : (i += 1) {
+                    const one_based = i + 1;
+                    var key_buf: [24]u8 = undefined;
+                    const key_str = formatEntityKey(&key_buf, one_based);
+                    const kind_str = KINDS[i & 3];
+
+                    const plen = payloadLenFor(profile, i);
+                    const seed_id = switch (profile) {
+                        .high_dedup => i % @max(1, cfg.scale / 50),
+                        else => i,
+                    };
+                    const probe_seed = switch (profile) {
+                        .high_dedup => seed_id,
+                        else => i,
+                    };
+                    generatePayload(payload_scratch[0..plen], seed_id, probe_seed, true);
+                    raw_bytes_total += plen;
+                    batch_bytes += plen;
+                    batch_count += 1;
+
+                    const sp = try db.putBlob(&txn, payload_scratch[0..plen], true);
+                    const props = [_]Database.PropertySpec{
+                        .{ .key = "key", .value = .{ .string_val = key_str } },
+                        .{ .key = "kind", .value = .{ .string_val = kind_str } },
+                        .{ .key = "flag", .value = .{ .int_val = 0 } },
+                        .{ .key = "payload", .value = .{ .span_val = sp } },
+                    };
+                    const nid = try db.createNodeWithProperties(&txn, &entity_labels, &props);
+                    std.debug.assert(nid == @as(NodeId, @intCast(one_based)));
+                }
+                try db.commitTransaction(&txn);
+            }
         }
     } else {
         // `shared_b`: Models content-addressed deduplication / parent sharing!
@@ -817,7 +934,7 @@ fn buildVariantDatabase(
     if (cfg.enable_fts) {
         const fts_t0 = compat.nanoTimestamp();
         switch (variant) {
-            .inline_a => try db.createNodeFtsIndex("Entity", "payload"),
+            .inline_a, .spans_c => try db.createNodeFtsIndex("Entity", "payload"),
             .split_b, .shared_b => try db.createNodeFtsIndex("Payload", "body"),
         }
         _ = try db.checkpoint(.truncate);
@@ -881,6 +998,7 @@ fn openColdReadOnly(
             .enable_vector = cfg.enable_vectors,
             .vector_dimensions = cfg.vector_dims,
             .buffer_pool_size = cfg.cache_mb * 1024 * 1024,
+            .blob_chunk_size = @intCast(cfg.chunk_kb * 1024),
             .enable_query_cache = true,
         },
     }, nocache_vfs.vfs());
@@ -1038,6 +1156,7 @@ fn runWriteAndReaderSnapshotBench(
             .enable_vector = cfg.enable_vectors,
             .vector_dimensions = cfg.vector_dims,
             .buffer_pool_size = cfg.cache_mb * 1024 * 1024,
+            .blob_chunk_size = @intCast(cfg.chunk_kb * 1024),
             .auto_checkpoint = null, // keep WAL intact so we measure exact WAL growth
         },
     }, nocache_vfs.vfs());
@@ -1216,13 +1335,14 @@ fn evaluateVariant(
     // 3. T3 & T4a FTS Top-20 (Return Names Only vs. Return Names + Text)
     if (cfg.enable_fts) {
         const cypher_fts_names = switch (variant) {
-            .inline_a => "MATCH (e:Entity) WHERE e.payload @@ $q RETURN e.key LIMIT 20",
+            .inline_a, .spans_c => "MATCH (e:Entity) WHERE e.payload @@ $q RETURN e.key LIMIT 20",
             .split_b => "MATCH (p:Payload) WHERE p.body @@ $q WITH p LIMIT 20 MATCH (e:Entity)-[:HAS_PAYLOAD]->(p) RETURN e.key",
             .shared_b => unreachable,
         };
         const cypher_fts_text = switch (variant) {
             .inline_a => "MATCH (e:Entity) WHERE e.payload @@ $q RETURN e.key, e.payload LIMIT 20",
             .split_b => "MATCH (p:Payload) WHERE p.body @@ $q WITH p LIMIT 20 MATCH (e:Entity)-[:HAS_PAYLOAD]->(p) RETURN e.key, p.body",
+            .spans_c => "MATCH (e:Entity) WHERE e.payload @@ $q RETURN e.key, text(e.payload) LIMIT 20",
             .shared_b => unreachable,
         };
 
@@ -1251,6 +1371,8 @@ fn evaluateVariant(
             .split_b => "MATCH (e:Entity) WHERE e.embedding <=> $qvec " ++
                 "WITH e, e.embedding <=> $qvec AS dist ORDER BY dist LIMIT 20 " ++
                 "MATCH (e)-[:HAS_PAYLOAD]->(p:Payload) RETURN e.key, p.body",
+            .spans_c => "MATCH (e:Entity) WHERE e.embedding <=> $qvec " ++
+                "RETURN e.key, text(e.payload) ORDER BY e.embedding <=> $qvec LIMIT 20",
             .shared_b => unreachable,
         };
 
@@ -1281,117 +1403,166 @@ fn ratio(a: f64, b: f64) f64 {
     return a / b;
 }
 
+fn printVariantCSingle(
+    cfg: Config,
+    profile: Profile,
+    c: VariantReport,
+) void {
+    std.debug.print("\n====================================================================================================\n", .{});
+    std.debug.print("PROFILE: {s} | Variant C ({d} KiB chunks)\n", .{ profile.name(), cfg.chunk_kb });
+    std.debug.print("  File={d:.1} MB (node={d:.1} MB, blobs={d:.1} MB, edge={d:.1} MB, fts={d:.1} MB, other={d:.1} MB)\n", .{
+        c.space.total_file_mb,
+        c.space.node_tree_mb,
+        c.space.blobs_tree_mb,
+        c.space.edge_tree_mb,
+        c.space.fts_trees_mb,
+        c.space.other_mb,
+    });
+    std.debug.print("  Load: storage={d:.2}s ({d:.1} MB/s) | fts={d:.2}s | vec={d:.2}s\n", .{
+        c.storage_load_secs,
+        c.storage_mb_per_sec,
+        c.fts_build_secs,
+        c.vec_build_secs,
+    });
+    std.debug.print("  T2 Cold={d:.2}/{d:.2} ms | T2 Warm={d:.2}/{d:.2} ms | T3 FTS={d:.2}/{d:.2} ms | T4a FTS+Text={d:.2}/{d:.2} ms | T4b Vec+Text={d:.2}/{d:.2} ms\n", .{
+        c.t2_filtered_cold.p50_us / 1000.0,
+        c.t2_filtered_cold.p95_us / 1000.0,
+        c.t2_filtered_warm.p50_us / 1000.0,
+        c.t2_filtered_warm.p95_us / 1000.0,
+        c.t3_fts_names_cold.p50_us / 1000.0,
+        c.t3_fts_names_cold.p95_us / 1000.0,
+        c.t4a_fts_text_cold.p50_us / 1000.0,
+        c.t4a_fts_text_cold.p95_us / 1000.0,
+        c.t4b_vec_text_cold.p50_us / 1000.0,
+        c.t4b_vec_text_cold.p95_us / 1000.0,
+    });
+    std.debug.print("  T5 Update(0 rdrs)={d:.2} ms (WAL +{d:.0} KB) | T6 Update(4 rdrs)={d:.2} ms (RAM {d:.2} MB total)\n", .{
+        c.t5_update_0readers_ms,
+        c.t5_wal_kb,
+        c.t6_update_4readers_ms,
+        c.t6_reader_snapshot_mb,
+    });
+}
+
 fn printProfileComparison(
     cfg: Config,
     profile: Profile,
     a: VariantReport,
     b: VariantReport,
-    shared_opt: ?VariantReport,
+    c: VariantReport,
 ) void {
-    std.debug.print("\n====================================================================================================\n", .{});
+    std.debug.print("\n==================================================================================================================\n", .{});
     std.debug.print("PROFILE: {s}\n", .{profile.name()});
-    std.debug.print("Scale: {d} entities, {d} LINKS_TO edges | Constrained Cache: {d} MB ({d:.0} B/entity) | F_NOCACHE={}\n", .{
+    std.debug.print("Scale: {d} entities, {d} LINKS_TO edges | Cache: {d} MB ({d:.0} B/entity) | Chunk: {d} KiB | F_NOCACHE={}\n", .{
         cfg.scale,
         cfg.scale * cfg.out_degree,
         cfg.cache_mb,
         (@as(f64, @floatFromInt(cfg.cache_mb)) * 1024.0 * 1024.0) / @as(f64, @floatFromInt(cfg.scale)),
+        cfg.chunk_kb,
         builtin.os.tag == .macos,
     });
-    std.debug.print("====================================================================================================\n", .{});
+    std.debug.print("==================================================================================================================\n", .{});
 
     std.debug.print("\n[Storage & Bulk Load]\n", .{});
-    std.debug.print("  {s:<32} {s:>16} {s:>18} {s:>18}\n", .{
-        "Metric", "Variant A (Inline)", "Variant B (Split)", "B-Shared / Ratio",
+    std.debug.print("  {s:<32} {s:>16} {s:>16} {s:>18} {s:>18}\n", .{
+        "Metric", "Variant A", "Variant B", "Variant C (Spans)", "A/C & B/C Ratio",
     });
-    std.debug.print("  {s:-<32} {s:->16} {s:->18} {s:->18}\n", .{ "", "", "", "" });
-    std.debug.print("  {s:<32} {d:>13.1} MB {d:>15.1} MB {d:>17.2}x\n", .{
-        "Raw logical payload", a.raw_payload_mb, b.raw_payload_mb, ratio(a.raw_payload_mb, b.raw_payload_mb),
+    std.debug.print("  {s:-<32} {s:->16} {s:->16} {s:->18} {s:->18}\n", .{ "", "", "", "", "" });
+    std.debug.print("  {s:<32} {d:>13.1} MB {d:>13.1} MB {d:>15.1} MB\n", .{
+        "Raw logical payload", a.raw_payload_mb, b.raw_payload_mb, c.raw_payload_mb,
     });
-    if (shared_opt) |sh| {
-        std.debug.print("  {s:<32} {d:>13.1} MB {d:>15.1} MB {d:>12.1} MB ({d:.2}x)\n", .{
-            "Total .ltdb file size", a.space.total_file_mb, b.space.total_file_mb, sh.space.total_file_mb, ratio(a.space.total_file_mb, sh.space.total_file_mb),
-        });
-    } else {
-        std.debug.print("  {s:<32} {d:>13.1} MB {d:>15.1} MB {d:>17.2}x\n", .{
-            "Total .ltdb file size", a.space.total_file_mb, b.space.total_file_mb, ratio(a.space.total_file_mb, b.space.total_file_mb),
-        });
-    }
-    std.debug.print("  {s:<32} {d:>13.1} MB {d:>15.1} MB {d:>14.1} B/entry\n", .{
-        "  - node B+Tree (incl overflow)", a.space.node_tree_mb, b.space.node_tree_mb, b.space.node_bytes_per_entry,
+    std.debug.print("  {s:<32} {d:>13.1} MB {d:>13.1} MB {d:>15.1} MB {d:>7.2}x / {d:.2}x\n", .{
+        "Total .ltdb file size",
+        a.space.total_file_mb,
+        b.space.total_file_mb,
+        c.space.total_file_mb,
+        ratio(a.space.total_file_mb, c.space.total_file_mb),
+        ratio(b.space.total_file_mb, c.space.total_file_mb),
     });
-    std.debug.print("  {s:<32} {d:>13.1} MB {d:>15.1} MB\n", .{
-        "  - edge + edge_id B+Trees", a.space.edge_tree_mb, b.space.edge_tree_mb,
+    std.debug.print("  {s:<32} {d:>13.1} MB {d:>13.1} MB {d:>15.1} MB {d:>13.1} B/ent\n", .{
+        "  - node B+Tree (incl overflow)",
+        a.space.node_tree_mb,
+        b.space.node_tree_mb,
+        c.space.node_tree_mb,
+        c.space.node_bytes_per_entry,
     });
-    std.debug.print("  {s:<32} {d:>13.1} MB {d:>15.1} MB\n", .{
-        "  - FTS B+Trees (dict/len/rev)", a.space.fts_trees_mb, b.space.fts_trees_mb,
+    std.debug.print("  {s:<32} {d:>13.1} MB {d:>13.1} MB {d:>15.1} MB\n", .{
+        "  - BLOBS B+Tree (LZ4+BLAKE3)", a.space.blobs_tree_mb, b.space.blobs_tree_mb, c.space.blobs_tree_mb,
     });
-    std.debug.print("  {s:<32} {d:>13.1} MB {d:>15.1} MB\n", .{
-        "  - vectors / FTS postings / free", a.space.other_mb, b.space.other_mb,
+    std.debug.print("  {s:<32} {d:>13.1} MB {d:>13.1} MB {d:>15.1} MB\n", .{
+        "  - edge + edge_id B+Trees", a.space.edge_tree_mb, b.space.edge_tree_mb, c.space.edge_tree_mb,
     });
-    std.debug.print("  {s:<32} {d:>11.1} MB/s {d:>13.1} MB/s {d:>12.1} s -> {d:.1} s\n", .{
-        "Storage load (WAL+BTree+chkpt)", a.storage_mb_per_sec, b.storage_mb_per_sec, a.storage_load_secs, b.storage_load_secs,
+    std.debug.print("  {s:<32} {d:>13.1} MB {d:>13.1} MB {d:>15.1} MB\n", .{
+        "  - FTS B+Trees (dict/len/rev)", a.space.fts_trees_mb, b.space.fts_trees_mb, c.space.fts_trees_mb,
+    });
+    std.debug.print("  {s:<32} {d:>13.1} MB {d:>13.1} MB {d:>15.1} MB\n", .{
+        "  - vectors / FTS postings / free", a.space.other_mb, b.space.other_mb, c.space.other_mb,
+    });
+    std.debug.print("  {s:<32} {d:>11.1} MB/s {d:>11.1} MB/s {d:>13.1} MB/s {d:>13.2} s\n", .{
+        "Storage load (WAL+BTree+chkpt)", a.storage_mb_per_sec, b.storage_mb_per_sec, c.storage_mb_per_sec, c.storage_load_secs,
     });
     if (cfg.enable_fts) {
-        std.debug.print("  {s:<32} {d:>13.2} s {d:>15.2} s\n", .{
-            "FTS index build + checkpoint", a.fts_build_secs, b.fts_build_secs,
+        std.debug.print("  {s:<32} {d:>14.2} s {d:>14.2} s {d:>16.2} s\n", .{
+            "FTS index build + checkpoint", a.fts_build_secs, b.fts_build_secs, c.fts_build_secs,
         });
     }
     if (cfg.enable_vectors) {
-        std.debug.print("  {s:<32} {d:>13.2} s {d:>15.2} s\n", .{
-            "Vector HNSW build + checkpoint", a.vec_build_secs, b.vec_build_secs,
-        });
-    }
-    if (shared_opt) |sh| {
-        std.debug.print("  {s:<32} {d:>13.2} s {d:>15.2} s {d:>12.2} s ({d:.1} MB/s)\n", .{
-            "Storage load w/ dedup/sharing", a.storage_load_secs, b.storage_load_secs, sh.storage_load_secs, sh.storage_mb_per_sec,
+        std.debug.print("  {s:<32} {d:>14.2} s {d:>14.2} s {d:>16.2} s\n", .{
+            "Vector HNSW build + checkpoint", a.vec_build_secs, b.vec_build_secs, c.vec_build_secs,
         });
     }
 
-    std.debug.print("\n[Query Latency (p50 / p95) & BufferPool Hit Ratio]\n", .{});
-    std.debug.print("  {s:<34} | {s:>23} | {s:>23} | {s:>10}\n", .{
-        "Benchmark", "Variant A (p50 / p95)", "Variant B (p50 / p95)", "Speedup p95",
+    std.debug.print("\n[Query Latency (p50 / p95 ms) & Speedups]\n", .{});
+    std.debug.print("  {s:<34} | {s:>19} | {s:>19} | {s:>19} | {s:>14}\n", .{
+        "Benchmark", "Variant A (p50/p95)", "Variant B (p50/p95)", "Variant C (p50/p95)", "A/C & B/C p95",
     });
-    std.debug.print("  {s:-<34}-+-{s:->23}-+-{s:->23}-+-{s:->10}\n", .{ "", "", "", "" });
+    std.debug.print("  {s:-<34}-+-{s:->19}-+-{s:->19}-+-{s:->19}-+-{s:->14}\n", .{ "", "", "", "", "" });
 
     const rows = [_]struct {
         title: []const u8,
         sa: LatencyStats,
         sb: LatencyStats,
+        sc: LatencyStats,
     }{
-        .{ .title = "T1 2-hop IDs (Cold SSD, control)", .sa = a.t1_ids_cold, .sb = b.t1_ids_cold },
-        .{ .title = "T1 2-hop IDs (Warmed cache)", .sa = a.t1_ids_warm, .sb = b.t1_ids_warm },
-        .{ .title = "T2 2-hop Filtered Names (Cold SSD)", .sa = a.t2_filtered_cold, .sb = b.t2_filtered_cold },
-        .{ .title = "T2 2-hop Filtered Names (Warmed)", .sa = a.t2_filtered_warm, .sb = b.t2_filtered_warm },
-        .{ .title = "T3 FTS Top-20 Names (Cold SSD)", .sa = a.t3_fts_names_cold, .sb = b.t3_fts_names_cold },
-        .{ .title = "T3 FTS Top-20 Names (Warm)", .sa = a.t3_fts_names_warm, .sb = b.t3_fts_names_warm },
-        .{ .title = "T4a FTS Top-20 + Text (Cold SSD)", .sa = a.t4a_fts_text_cold, .sb = b.t4a_fts_text_cold },
-        .{ .title = "T4a FTS Top-20 + Text (Warm)", .sa = a.t4a_fts_text_warm, .sb = b.t4a_fts_text_warm },
-        .{ .title = "T4b Vector Top-20 Names (Cold SSD)", .sa = a.t4b_vec_names_cold, .sb = b.t4b_vec_names_cold },
-        .{ .title = "T4b Vector Top-20 + Text (Cold SSD)", .sa = a.t4b_vec_text_cold, .sb = b.t4b_vec_text_cold },
+        .{ .title = "T1 2-hop IDs (Cold SSD, control)", .sa = a.t1_ids_cold, .sb = b.t1_ids_cold, .sc = c.t1_ids_cold },
+        .{ .title = "T1 2-hop IDs (Warmed cache)", .sa = a.t1_ids_warm, .sb = b.t1_ids_warm, .sc = c.t1_ids_warm },
+        .{ .title = "T2 2-hop Filtered Names (Cold SSD)", .sa = a.t2_filtered_cold, .sb = b.t2_filtered_cold, .sc = c.t2_filtered_cold },
+        .{ .title = "T2 2-hop Filtered Names (Warmed)", .sa = a.t2_filtered_warm, .sb = b.t2_filtered_warm, .sc = c.t2_filtered_warm },
+        .{ .title = "T3 FTS Top-20 Names (Cold SSD)", .sa = a.t3_fts_names_cold, .sb = b.t3_fts_names_cold, .sc = c.t3_fts_names_cold },
+        .{ .title = "T3 FTS Top-20 Names (Warm)", .sa = a.t3_fts_names_warm, .sb = b.t3_fts_names_warm, .sc = c.t3_fts_names_warm },
+        .{ .title = "T4a FTS Top-20 + Text (Cold SSD)", .sa = a.t4a_fts_text_cold, .sb = b.t4a_fts_text_cold, .sc = c.t4a_fts_text_cold },
+        .{ .title = "T4a FTS Top-20 + Text (Warm)", .sa = a.t4a_fts_text_warm, .sb = b.t4a_fts_text_warm, .sc = c.t4a_fts_text_warm },
+        .{ .title = "T4b Vector Top-20 Names (Cold SSD)", .sa = a.t4b_vec_names_cold, .sb = b.t4b_vec_names_cold, .sc = c.t4b_vec_names_cold },
+        .{ .title = "T4b Vector Top-20 + Text (Cold)", .sa = a.t4b_vec_text_cold, .sb = b.t4b_vec_text_cold, .sc = c.t4b_vec_text_cold },
     };
 
     for (rows) |r| {
         if (r.sa.ops == 0) continue;
         std.debug.print(
-            "  {s:<34} | {d:>8.2} / {d:>8.2} ms | {d:>8.2} / {d:>8.2} ms | {d:>9.2}x\n",
+            "  {s:<34} | {d:>7.2} / {d:>7.2} | {d:>7.2} / {d:>7.2} | {d:>7.2} / {d:>7.2} | {d:>5.2}x / {d:.2}x\n",
             .{
                 r.title,
                 r.sa.p50_us / 1000.0,
                 r.sa.p95_us / 1000.0,
                 r.sb.p50_us / 1000.0,
                 r.sb.p95_us / 1000.0,
-                ratio(r.sa.p95_us, r.sb.p95_us),
+                r.sc.p50_us / 1000.0,
+                r.sc.p95_us / 1000.0,
+                ratio(r.sa.p95_us, r.sc.p95_us),
+                ratio(r.sb.p95_us, r.sc.p95_us),
             },
         );
         std.debug.print(
-            "    {s:<32} | hit {d:>5.1}% ({d:>5.1} m/op) | hit {d:>5.1}% ({d:>5.1} m/op) | rows={d}\n",
+            "    {s:<32} | hit {d:>5.1}% ({d:>4.1}m) | hit {d:>5.1}% ({d:>4.1}m) | hit {d:>5.1}% ({d:>4.1}m) | rows={d}\n",
             .{
                 "  -> BufferPool telemetry",
                 r.sa.hitRatioPct(),
                 r.sa.missesPerOp(),
                 r.sb.hitRatioPct(),
                 r.sb.missesPerOp(),
-                r.sb.rows_total,
+                r.sc.hitRatioPct(),
+                r.sc.missesPerOp(),
+                r.sc.rows_total,
             },
         );
     }
@@ -1399,24 +1570,28 @@ fn printProfileComparison(
     std.debug.print("\n[Metadata Write Amplification & Reader Snapshot Memory ({d} flag updates)]\n", .{
         @min(cfg.flag_updates, cfg.scale),
     });
-    std.debug.print("  T5 Commit latency (0 readers)      : A = {d:>8.2} ms (WAL +{d:.0} KB)  |  B = {d:>8.2} ms (WAL +{d:.0} KB)  -> {d:.2}x faster\n", .{
+    std.debug.print("  T5 Commit latency (0 readers)      : A={d:>8.2} ms (+{d:.0} KB) | B={d:>7.2} ms (+{d:.0} KB) | C={d:>7.2} ms (+{d:.0} KB) -> {d:.1}x vs A\n", .{
         a.t5_update_0readers_ms,
         a.t5_wal_kb,
         b.t5_update_0readers_ms,
         b.t5_wal_kb,
-        ratio(a.t5_update_0readers_ms, b.t5_update_0readers_ms),
+        c.t5_update_0readers_ms,
+        c.t5_wal_kb,
+        ratio(a.t5_update_0readers_ms, c.t5_update_0readers_ms),
     });
-    std.debug.print("  T6 Commit latency (4 open readers) : A = {d:>8.2} ms                |  B = {d:>8.2} ms                -> {d:.2}x faster\n", .{
+    std.debug.print("  T6 Commit latency (4 open readers) : A={d:>8.2} ms | B={d:>7.2} ms | C={d:>7.2} ms -> {d:.1}x vs A\n", .{
         a.t6_update_4readers_ms,
         b.t6_update_4readers_ms,
-        ratio(a.t6_update_4readers_ms, b.t6_update_4readers_ms),
+        c.t6_update_4readers_ms,
+        ratio(a.t6_update_4readers_ms, c.t6_update_4readers_ms),
     });
-    std.debug.print("  T6 Snapshot RAM copied (4 readers) : A = {d:>8.2} MB ({d:.2} MB/rdr)  |  B = {d:>8.2} MB ({d:.2} MB/rdr)  -> {d:.1}x less RAM\n", .{
+    std.debug.print("  T6 Snapshot RAM copied (4 readers) : A={d:>7.2} MB ({d:.2}/rdr) | B={d:>6.2} MB | C={d:>6.2} MB ({d:.2}/rdr) -> {d:.1}x less RAM\n", .{
         a.t6_reader_snapshot_mb,
         a.t6_per_reader_mb,
         b.t6_reader_snapshot_mb,
-        b.t6_per_reader_mb,
-        ratio(a.t6_reader_snapshot_mb, @max(0.001, b.t6_reader_snapshot_mb)),
+        c.t6_reader_snapshot_mb,
+        c.t6_per_reader_mb,
+        ratio(a.t6_reader_snapshot_mb, @max(0.001, c.t6_reader_snapshot_mb)),
     });
 }
 
@@ -1437,6 +1612,10 @@ pub fn main(init: std.process.Init) !void {
             if (args.next()) |v| cfg.scale = try std.fmt.parseInt(usize, v, 10);
         } else if (std.mem.eql(u8, arg, "--cache-mb")) {
             if (args.next()) |v| cfg.cache_mb = try std.fmt.parseInt(usize, v, 10);
+        } else if (std.mem.eql(u8, arg, "--chunk-kb")) {
+            if (args.next()) |v| cfg.chunk_kb = try std.fmt.parseInt(usize, v, 10);
+        } else if (std.mem.eql(u8, arg, "--only-c")) {
+            cfg.only_c = true;
         } else if (std.mem.eql(u8, arg, "--queries")) {
             if (args.next()) |v| cfg.traversal_queries = try std.fmt.parseInt(usize, v, 10);
         } else if (std.mem.eql(u8, arg, "--flag-updates")) {
@@ -1468,7 +1647,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     std.debug.print("\n╔══════════════════════════════════════════════════════════════════════════════════════════════════╗\n", .{});
-    std.debug.print("║          LatticeDB Generic Spans & Blobs Go/No-Go Benchmark (Variant A vs. Variant B)           ║\n", .{});
+    std.debug.print("║     LatticeDB Generic Spans & Blobs Benchmark (Variant A Inline vs B Split vs C Spans+Blobs)     ║\n", .{});
     std.debug.print("╚══════════════════════════════════════════════════════════════════════════════════════════════════╝\n", .{});
 
     const profiles = [_]Profile{ .sliced_parent, .high_dedup, .heavy_tail };
@@ -1476,13 +1655,15 @@ pub fn main(init: std.process.Init) !void {
         if (cfg.profile_filter) |only| {
             if (only != profile) continue;
         }
+        if (cfg.only_c) {
+            const rep_c = try evaluateVariant(allocator, cfg, profile, .spans_c);
+            printVariantCSingle(cfg, profile, rep_c);
+            continue;
+        }
         const rep_a = try evaluateVariant(allocator, cfg, profile, .inline_a);
         const rep_b = try evaluateVariant(allocator, cfg, profile, .split_b);
-        const rep_shared: ?VariantReport = if (profile != .heavy_tail)
-            try evaluateVariant(allocator, cfg, profile, .shared_b)
-        else
-            null;
+        const rep_c = try evaluateVariant(allocator, cfg, profile, .spans_c);
 
-        printProfileComparison(cfg, profile, rep_a, rep_b, rep_shared);
+        printProfileComparison(cfg, profile, rep_a, rep_b, rep_c);
     }
 }

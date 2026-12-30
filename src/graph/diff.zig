@@ -18,6 +18,7 @@ const Database = database_mod.Database;
 const DatabaseError = database_mod.DatabaseError;
 const PropertyEntry = Database.PropertyEntry;
 const EdgeRef = database_mod.EdgeRef;
+const blobs_mod = lattice.storage.blobs;
 
 pub const PropertyUpdate = struct {
     key: []const u8,
@@ -146,6 +147,72 @@ pub fn propertyValueEql(a: PropertyValue, b: PropertyValue) bool {
             }
             return true;
         },
+        .span_val => |av| av.eql(b.span_val),
+    };
+}
+
+fn spansEqualAcrossDbs(
+    base_db: *Database,
+    a: types.Span,
+    branch_db: *Database,
+    b: types.Span,
+    blob_horizon: ?u64,
+) bool {
+    if (a.offset != b.offset or a.length != b.length) return false;
+    if (blob_horizon) |h| {
+        if (a.blob_id < h and b.blob_id < h) {
+            return a.blob_id == b.blob_id;
+        }
+    }
+    const ma = (base_db.blob_store.getMeta(a.blob_id) catch null) orelse return false;
+    const mb = (branch_db.blob_store.getMeta(b.blob_id) catch null) orelse return false;
+    if (ma.isText() != mb.isText()) return false;
+    if (ma.byte_length == mb.byte_length and std.mem.eql(u8, &ma.blake3_hash, &mb.blake3_hash)) {
+        return true;
+    }
+    if (a.length == 0) return true;
+    const slice_a = base_db.blob_store.materializeCommittedSpan(base_db.allocator, a, false) catch return false;
+    defer base_db.allocator.free(slice_a);
+    const slice_b = branch_db.blob_store.materializeCommittedSpan(branch_db.allocator, b, false) catch return false;
+    defer branch_db.allocator.free(slice_b);
+    return std.mem.eql(u8, slice_a, slice_b);
+}
+
+fn propertyValueEqlAcrossDbs(
+    base_db: *Database,
+    a: PropertyValue,
+    branch_db: *Database,
+    b: PropertyValue,
+    blob_horizon: ?u64,
+) bool {
+    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+    return switch (a) {
+        .span_val => |av| spansEqualAcrossDbs(base_db, av, branch_db, b.span_val, blob_horizon),
+        .list_val => |av| {
+            const bv = b.list_val;
+            if (av.len != bv.len) return false;
+            for (av, bv) |ae, be| {
+                if (!propertyValueEqlAcrossDbs(base_db, ae, branch_db, be, blob_horizon)) return false;
+            }
+            return true;
+        },
+        .map_val => |av| {
+            const bv = b.map_val;
+            if (av.len != bv.len) return false;
+            for (av) |ae| {
+                var matched = false;
+                for (bv) |be| {
+                    if (std.mem.eql(u8, ae.key, be.key)) {
+                        if (!propertyValueEqlAcrossDbs(base_db, ae.value, branch_db, be.value, blob_horizon)) return false;
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) return false;
+            }
+            return true;
+        },
+        else => propertyValueEql(a, b),
     };
 }
 
@@ -185,6 +252,9 @@ fn clonePropsSorted(arena: Allocator, props: []const PropertyEntry) DatabaseErro
 
 fn diffPropertySlices(
     arena: Allocator,
+    base_db: *Database,
+    branch_db: *Database,
+    blob_horizon: ?u64,
     base_sorted: []const PropertyEntry,
     branch_sorted: []const PropertyEntry,
     set_out: *[]const PropertyUpdate,
@@ -199,7 +269,7 @@ fn diffPropertySlices(
         if (i < base_sorted.len and j < branch_sorted.len) {
             switch (std.mem.order(u8, base_sorted[i].key, branch_sorted[j].key)) {
                 .eq => {
-                    if (!propertyValueEql(base_sorted[i].value, branch_sorted[j].value)) {
+                    if (!propertyValueEqlAcrossDbs(base_db, base_sorted[i].value, branch_db, branch_sorted[j].value, blob_horizon)) {
                         set_list.append(arena, .{
                             .key = branch_sorted[j].key,
                             .old_value = base_sorted[i].value,
@@ -279,6 +349,7 @@ pub fn diffFrom(
 
     const node_horizon = branch_db.fork_horizon_node_id orelse std.math.maxInt(NodeId);
     const edge_horizon = branch_db.fork_horizon_edge_id orelse std.math.maxInt(EdgeId);
+    const blob_horizon = branch_db.fork_horizon_blob_id;
     const has_node_horizon = branch_db.fork_horizon_node_id != null;
     const has_edge_horizon = branch_db.fork_horizon_edge_id != null;
 
@@ -406,7 +477,7 @@ pub fn diffFrom(
 
                 var p_set: []const PropertyUpdate = &.{};
                 var p_rem: []const PropertyRemoval = &.{};
-                try diffPropertySlices(a, base_props, branch_props, &p_set, &p_rem);
+                try diffPropertySlices(a, base_db, branch_db, blob_horizon, base_props, branch_props, &p_set, &p_rem);
 
                 const base_vec = try base_db.getNodeVectorInTxn(null, base_id);
                 defer if (base_vec) |v| base_db.allocator.free(v);
@@ -527,7 +598,7 @@ pub fn diffFrom(
 
                     var p_set: []const PropertyUpdate = &.{};
                     var p_rem: []const PropertyRemoval = &.{};
-                    try diffPropertySlices(a, base_props, branch_props, &p_set, &p_rem);
+                    try diffPropertySlices(a, base_db, branch_db, blob_horizon, base_props, branch_props, &p_set, &p_rem);
 
                     if (p_set.len > 0 or p_rem.len > 0) {
                         edges_modified.append(a, .{
@@ -614,6 +685,10 @@ fn writePropertyValueJson(writer: anytype, val: PropertyValue) !void {
             }
             try writer.writeByte('}');
         },
+        .span_val => |sp| try writer.print(
+            "{{\"$span\":{{\"blob_id\":{d},\"offset\":{d},\"length\":{d}}}}}",
+            .{ sp.blob_id, sp.offset, sp.length },
+        ),
     }
 }
 
@@ -767,6 +842,71 @@ fn mapMergeErr(err: anyerror) DatabaseError {
     };
 }
 
+fn remapPropertyValueForMerge(
+    arena: Allocator,
+    target_db: *Database,
+    txn: *lattice.transaction.manager.Transaction,
+    fork_db: *Database,
+    blob_horizon: ?u64,
+    blob_remap: *std.AutoHashMap(u64, u64),
+    val: PropertyValue,
+) DatabaseError!PropertyValue {
+    if (!blobs_mod.valueContainsSpan(val)) return val;
+    return switch (val) {
+        .span_val => |sp| {
+            if (blob_remap.get(sp.blob_id)) |mapped_id| {
+                return .{ .span_val = .{ .blob_id = mapped_id, .offset = sp.offset, .length = sp.length } };
+            }
+            const fork_meta = (fork_db.blob_store.getMeta(sp.blob_id) catch return DatabaseError.IoError) orelse return DatabaseError.IoError;
+            if (blob_horizon) |h| {
+                if (sp.blob_id < h) {
+                    if (target_db.blob_store.getMeta(sp.blob_id) catch return DatabaseError.IoError) |target_meta| {
+                        if (target_meta.isText() == fork_meta.isText() and
+                            target_meta.byte_length == fork_meta.byte_length and
+                            std.mem.eql(u8, &target_meta.blake3_hash, &fork_meta.blake3_hash))
+                        {
+                            blob_remap.put(sp.blob_id, sp.blob_id) catch return DatabaseError.OutOfMemory;
+                            return .{ .span_val = sp };
+                        }
+                    }
+                }
+            }
+            const full_bytes = fork_db.blob_store.materializeCommittedSpan(
+                fork_db.allocator,
+                .{ .blob_id = sp.blob_id, .offset = 0, .length = fork_meta.byte_length },
+                false,
+            ) catch return DatabaseError.IoError;
+            defer fork_db.allocator.free(full_bytes);
+
+            const target_full = try target_db.putBlob(txn, full_bytes, fork_meta.isText());
+            blob_remap.put(sp.blob_id, target_full.blob_id) catch return DatabaseError.OutOfMemory;
+            return .{ .span_val = .{
+                .blob_id = target_full.blob_id,
+                .offset = sp.offset,
+                .length = sp.length,
+            } };
+        },
+        .list_val => |items| {
+            const out = arena.alloc(PropertyValue, items.len) catch return DatabaseError.OutOfMemory;
+            for (items, 0..) |item, i| {
+                out[i] = try remapPropertyValueForMerge(arena, target_db, txn, fork_db, blob_horizon, blob_remap, item);
+            }
+            return .{ .list_val = out };
+        },
+        .map_val => |entries| {
+            const out = arena.alloc(PropertyValue.MapEntry, entries.len) catch return DatabaseError.OutOfMemory;
+            for (entries, 0..) |entry, i| {
+                out[i] = .{
+                    .key = entry.key,
+                    .value = try remapPropertyValueForMerge(arena, target_db, txn, fork_db, blob_horizon, blob_remap, entry.value),
+                };
+            }
+            return .{ .map_val = out };
+        },
+        else => val,
+    };
+}
+
 /// Atomically apply the delta of `fork_db` relative to `target_db` onto `target_db`
 /// inside a single ACID `read_write` transaction.
 pub fn mergeFork(
@@ -787,6 +927,11 @@ pub fn mergeFork(
 
     var id_map = std.AutoHashMap(NodeId, NodeId).init(allocator);
     defer id_map.deinit();
+
+    var blob_remap = std.AutoHashMap(u64, u64).init(allocator);
+    defer blob_remap.deinit();
+    const merge_arena = diff.arena.allocator();
+    const blob_horizon = fork_db.fork_horizon_blob_id;
 
     var txn = try target_db.beginTransaction(.read_write);
     var committed = false;
@@ -820,7 +965,8 @@ pub fn mergeFork(
         const new_nid = target_db.createNode(&txn, add_n.labels) catch |err| return mapMergeErr(err);
         id_map.put(add_n.node_id, new_nid) catch return DatabaseError.OutOfMemory;
         for (add_n.properties) |p| {
-            target_db.setNodeProperty(&txn, new_nid, p.key, p.value) catch |err| return mapMergeErr(err);
+            const mapped_val = try remapPropertyValueForMerge(merge_arena, target_db, &txn, fork_db, blob_horizon, &blob_remap, p.value);
+            target_db.setNodeProperty(&txn, new_nid, p.key, mapped_val) catch |err| return mapMergeErr(err);
         }
         if (add_n.vector) |vec| {
             if (target_db.hasPersistedVectorIndex() or target_db.hnsw_index != null) {
@@ -849,7 +995,8 @@ pub fn mergeFork(
             };
         }
         for (mod_n.properties_set) |set_p| {
-            target_db.setNodeProperty(&txn, mod_n.node_id, set_p.key, set_p.new_value) catch |err| return mapMergeErr(err);
+            const mapped_val = try remapPropertyValueForMerge(merge_arena, target_db, &txn, fork_db, blob_horizon, &blob_remap, set_p.new_value);
+            target_db.setNodeProperty(&txn, mod_n.node_id, set_p.key, mapped_val) catch |err| return mapMergeErr(err);
         }
         if (mod_n.vector_changed) {
             if (mod_n.new_vector) |vec| {
@@ -885,7 +1032,8 @@ pub fn mergeFork(
 
         const new_eid = target_db.createEdgeAndGetId(&txn, mapped_src, mapped_dst, add_e.edge_type) catch |err| return mapMergeErr(err);
         for (add_e.properties) |p| {
-            target_db.setEdgePropertyById(&txn, new_eid, p.key, p.value) catch |err| return mapMergeErr(err);
+            const mapped_val = try remapPropertyValueForMerge(merge_arena, target_db, &txn, fork_db, blob_horizon, &blob_remap, p.value);
+            target_db.setEdgePropertyById(&txn, new_eid, p.key, mapped_val) catch |err| return mapMergeErr(err);
         }
         stats.edges_added += 1;
     }
@@ -905,7 +1053,8 @@ pub fn mergeFork(
             };
         }
         for (mod_e.properties_set) |set_p| {
-            target_db.setEdgePropertyById(&txn, mod_e.edge_id, set_p.key, set_p.new_value) catch |err| return mapMergeErr(err);
+            const mapped_val = try remapPropertyValueForMerge(merge_arena, target_db, &txn, fork_db, blob_horizon, &blob_remap, set_p.new_value);
+            target_db.setEdgePropertyById(&txn, mod_e.edge_id, set_p.key, mapped_val) catch |err| return mapMergeErr(err);
         }
         stats.edges_modified += 1;
     }

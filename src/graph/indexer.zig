@@ -1053,6 +1053,41 @@ fn populateDocumentGraph(
 
     const title = fm.title orelse detected_h1 orelse defaultTitleFromPath(rel_path);
 
+    const doc_is_text = std.unicode.utf8ValidateSlice(content);
+    const doc_span_opt: ?types.Span = if (content.len <= std.math.maxInt(u32))
+        try db.putBlob(txn, content, doc_is_text)
+    else
+        null;
+
+    // Build 1-based line -> byte offset table once per file so Section and Symbol
+    // spans slice directly into `doc_span` with zero duplicate copies in `BLOBS`.
+    var line_starts: std.ArrayList(usize) = .empty;
+    line_starts.append(allocator, 0) catch return DatabaseError.OutOfMemory;
+    for (content, 0..) |ch, byte_idx| {
+        if (ch == '\n') {
+            line_starts.append(allocator, byte_idx + 1) catch return DatabaseError.OutOfMemory;
+        }
+    }
+    const total_lines: i64 = @intCast(line_starts.items.len);
+    const sliceLinesInContent = struct {
+        fn slice(
+            buf: []const u8,
+            starts: []const usize,
+            start_line_1: i64,
+            end_line_1: i64,
+        ) ?struct { off: u32, len: u32 } {
+            if (starts.len == 0 or buf.len > std.math.maxInt(u32)) return null;
+            const s_idx: usize = @intCast(@min(@as(usize, @intCast(@max(@as(i64, 1), start_line_1) - 1)), starts.len - 1));
+            const e_idx: usize = @intCast(@min(@as(usize, @intCast(@max(@as(i64, 1), end_line_1) - 1)), starts.len - 1));
+            const b_start = starts[s_idx];
+            const b_end = if (e_idx + 1 < starts.len) starts[e_idx + 1] else buf.len;
+            if (b_end < b_start) return null;
+            const trimmed = std.mem.trim(u8, buf[b_start..b_end], " \t\r\n");
+            const off: usize = @intFromPtr(trimmed.ptr) - @intFromPtr(buf.ptr);
+            return .{ .off = @intCast(off), .len = @intCast(trimmed.len) };
+        }
+    }.slice;
+
     try db.setNodeProperty(txn, doc_id, "path", .{ .string_val = rel_path });
     try db.setNodeProperty(txn, doc_id, "title", .{ .string_val = title });
     try db.setNodeProperty(txn, doc_id, "kind", .{ .string_val = cls.kind });
@@ -1060,6 +1095,9 @@ fn populateDocumentGraph(
     try db.setNodeProperty(txn, doc_id, "sha256", .{ .string_val = sha_hex });
     try db.setNodeProperty(txn, doc_id, "mtime_ms", .{ .int_val = mtime_ms });
     try db.setNodeProperty(txn, doc_id, "size_bytes", .{ .int_val = size_bytes });
+    if (doc_span_opt) |doc_span| {
+        try db.setNodeProperty(txn, doc_id, "content", .{ .span_val = doc_span });
+    }
 
     if (fm.tags.len > 0) {
         const tag_vals = allocator.alloc(PropertyValue, fm.tags.len) catch return DatabaseError.OutOfMemory;
@@ -1079,7 +1117,22 @@ fn populateDocumentGraph(
         section_ids[ordinal] = sec_id;
         try db.setNodeProperty(txn, sec_id, "doc_path", .{ .string_val = rel_path });
         try db.setNodeProperty(txn, sec_id, "heading", .{ .string_val = sec.heading });
-        try db.setNodeProperty(txn, sec_id, "text", .{ .string_val = sec.full_text });
+
+        var stored_sec_span = false;
+        if (doc_span_opt) |doc_span| {
+            if (sliceLinesInContent(content, line_starts.items, sec.start_line, sec.end_line)) |rng| {
+                if (rng.len > 0) {
+                    if (db.subspan(txn, doc_span, rng.off, rng.len)) |sec_span| {
+                        try db.setNodeProperty(txn, sec_id, "text", .{ .span_val = sec_span });
+                        stored_sec_span = true;
+                    } else |_| {}
+                }
+            }
+        }
+        if (!stored_sec_span) {
+            try db.setNodeProperty(txn, sec_id, "text", .{ .string_val = sec.full_text });
+        }
+
         try db.setNodeProperty(txn, sec_id, "ordinal", .{ .int_val = @intCast(ordinal) });
         try db.setNodeProperty(txn, sec_id, "start_line", .{ .int_val = sec.start_line });
 
@@ -1106,7 +1159,7 @@ fn populateDocumentGraph(
 
     // Materialize `(:Symbol)` nodes with `(:Document)-[:DEFINES]->(:Symbol)` and `(:Symbol)-[:DEFINED_IN]->(:Section)`.
     const sym_labels = [_][]const u8{"Symbol"};
-    for (symbols.items) |sym| {
+    for (symbols.items, 0..) |sym, sym_i| {
         const sym_id = try db.createNode(txn, &sym_labels);
         try db.setNodeProperty(txn, sym_id, "name", .{ .string_val = sym.name });
         try db.setNodeProperty(txn, sym_id, "kind", .{ .string_val = sym.kind });
@@ -1114,6 +1167,19 @@ fn populateDocumentGraph(
         try db.setNodeProperty(txn, sym_id, "doc_path", .{ .string_val = rel_path });
         try db.setNodeProperty(txn, sym_id, "signature", .{ .string_val = sym.signature });
         try db.setNodeProperty(txn, sym_id, "start_line", .{ .int_val = sym.start_line });
+        if (doc_span_opt) |doc_span| {
+            const sym_end_line: i64 = if (sym_i + 1 < symbols.items.len)
+                @max(sym.start_line, symbols.items[sym_i + 1].start_line - 1)
+            else
+                @max(sym.start_line, total_lines);
+            if (sliceLinesInContent(content, line_starts.items, sym.start_line, sym_end_line)) |rng| {
+                if (rng.len > 0) {
+                    if (db.subspan(txn, doc_span, rng.off, rng.len)) |sym_span| {
+                        try db.setNodeProperty(txn, sym_id, "body", .{ .span_val = sym_span });
+                    } else |_| {}
+                }
+            }
+        }
 
         _ = try db.createEdgeAndGetId(txn, doc_id, sym_id, "DEFINES");
         stats.symbols_created += 1;

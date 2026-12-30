@@ -30,6 +30,8 @@ from ctypes import (
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from latticedb.types import Span
+
 
 def _get_lib_name() -> str:
     """Get the library filename for the current platform."""
@@ -364,6 +366,7 @@ LATTICE_VALUE_BYTES = 5
 LATTICE_VALUE_VECTOR = 6
 LATTICE_VALUE_LIST = 7
 LATTICE_VALUE_MAP = 8
+LATTICE_VALUE_SPAN = 9
 
 
 class StringValue(Structure):
@@ -384,6 +387,14 @@ class VectorValue(Structure):
     _fields_ = [
         ("ptr", POINTER(ctypes.c_float)),
         ("dimensions", c_uint32),
+    ]
+
+
+class LatticeSpan(Structure):
+    _fields_ = [
+        ("blob_id", c_uint64),
+        ("offset", c_uint32),
+        ("length", c_uint32),
     ]
 
 
@@ -421,6 +432,7 @@ ValueData._fields_ = [
     ("vector_val", VectorValue),
     ("list_val", POINTER(LatticeList)),
     ("map_val", POINTER(LatticeMap)),
+    ("span_val", LatticeSpan),
 ]
 
 LatticeValue._fields_ = [
@@ -2356,6 +2368,36 @@ class LatticeLib:
             ]
             self._lib.lattice_snapshot_inspect_delta.restype = c_int
 
+        self._has_blobs = hasattr(self._lib, "lattice_blob_put")
+        if self._has_blobs:
+            self._lib.lattice_blob_put.argtypes = [
+                c_void_p,
+                POINTER(c_ubyte),
+                c_size_t,
+                c_bool,
+                POINTER(LatticeSpan),
+            ]
+            self._lib.lattice_blob_put.restype = c_int
+
+            self._lib.lattice_span_read.argtypes = [
+                c_void_p,
+                c_void_p,
+                LatticeSpan,
+                c_uint32,
+                c_uint32,
+                POINTER(c_ubyte),
+                POINTER(c_size_t),
+                POINTER(c_bool),
+            ]
+            self._lib.lattice_span_read.restype = c_int
+
+            self._lib.lattice_blobs_gc.argtypes = [
+                c_void_p,
+                POINTER(c_uint64),
+                POINTER(c_uint64),
+            ]
+            self._lib.lattice_blobs_gc.restype = c_int
+
 
 # Global library instance (lazy loaded)
 _lib: Optional[LatticeLib] = None
@@ -2499,6 +2541,7 @@ _PACKED_HEADER = struct.Struct("<IIII").unpack_from
 _PACKED_U32 = struct.Struct("<I").unpack_from
 _PACKED_I64 = struct.Struct("<q").unpack_from
 _PACKED_F64 = struct.Struct("<d").unpack_from
+_PACKED_SPAN = struct.Struct("<QII").unpack_from
 
 
 def check_packed_result_error(code: int, packed_ptr: Any) -> None:
@@ -2611,6 +2654,9 @@ def _decode_packed_cell(raw: bytes, offset: int) -> Tuple[Any, int]:
             val, offset = _decode_packed_cell(raw, offset)
             mapping[key] = val
         return mapping, offset
+    if tag == LATTICE_VALUE_SPAN:
+        bid, off, length = _PACKED_SPAN(raw, offset)
+        return Span(int(bid), int(off), int(length)), offset + 16
     raise LatticeUnsupportedError(
         f"Unsupported packed value type: {tag}",
         LATTICE_ERROR_UNSUPPORTED,
@@ -2710,6 +2756,9 @@ def value_to_python(c_value: LatticeValue) -> Any:
             key = ctypes.string_at(entry.key, entry.key_len).decode("utf-8") if entry.key_len > 0 else ""
             result[key] = value_to_python(entry.value)
         return result
+    elif value_type == LATTICE_VALUE_SPAN:
+        sp = c_value.data.span_val
+        return Span(int(sp.blob_id), int(sp.offset), int(sp.length))
     else:
         raise LatticeUnsupportedError(
             f"Unsupported native value type: {value_type}",
@@ -2821,5 +2870,12 @@ def _python_to_value(py_val: Any, c_value: LatticeValue, refs: list[Any]) -> Non
             map_struct.entries = POINTER(LatticeMapEntry)()
             map_struct.len = 0
         c_value.data.map_val = ctypes.pointer(map_struct)
+    elif isinstance(py_val, Span):
+        c_value.type = LATTICE_VALUE_SPAN
+        c_value.data.span_val = LatticeSpan(
+            blob_id=int(py_val.blob_id),
+            offset=int(py_val.offset),
+            length=int(py_val.length),
+        )
     else:
         raise TypeError(f"Unsupported value type: {type(py_val).__name__}")

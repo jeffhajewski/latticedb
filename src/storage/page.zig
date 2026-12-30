@@ -138,6 +138,9 @@ pub const FileHeader = extern struct {
     vector_sq8_sync_tag: u16,
     /// First page of the hot SQ8 vector tier, or `NULL_PAGE` when absent.
     vector_sq8_segment_page: PageId,
+    /// Root page of the content-addressed `BLOBS` B+Tree, or `NULL_PAGE` when
+    /// the database holds no blobs.
+    blobs_root_page: PageId,
 
     /// What can raise `min_reader_version`, as bits of `min_reader_reasons`.
     /// Each is something an older release would read wrongly rather than
@@ -164,6 +167,10 @@ pub const FileHeader = extern struct {
         /// Set with the flag: when the file is created, or by the id key
         /// upgrade on its converted copy.
         pub const ordered_id_keys: u16 = 0x10;
+        /// Content-addressed `BLOBS` B+Tree and `Span` property values (tag 9):
+        /// older releases do not know value tag 9 and would treat records with
+        /// spans as corrupted data.
+        pub const blobs: u16 = 0x20;
 
         pub const all = [_]struct { bit: u16, name: []const u8, version: u16 }{
             .{ .bit = vector_index, .name = "vector index settings", .version = types.REASONS_READER_VERSION },
@@ -171,6 +178,7 @@ pub const FileHeader = extern struct {
             .{ .bit = changefeed_events, .name = "changefeed events", .version = types.REASONS_READER_VERSION },
             .{ .bit = fulltext_positions, .name = "full-text positions", .version = types.REASONS_READER_VERSION },
             .{ .bit = ordered_id_keys, .name = "ordered id keys", .version = types.ORDERED_ID_KEYS_READER_VERSION },
+            .{ .bit = blobs, .name = "content-addressed blobs", .version = types.BLOBS_READER_VERSION },
         };
 
         /// The reader version `reasons` (one bit or several) require: the
@@ -268,6 +276,18 @@ pub const FileHeader = extern struct {
         self.min_reader_reasons = 0;
         self.vector_sq8_sync_tag = 0;
         self.vector_sq8_segment_page = types.NULL_PAGE;
+        self.blobs_root_page = types.NULL_PAGE;
+    }
+
+    /// Root page of the persisted `BLOBS` B+Tree, or `NULL_PAGE` when absent.
+    pub fn storedBlobsRootPage(self: *const FileHeader) PageId {
+        if (!self.hasExtension()) return types.NULL_PAGE;
+        return self.blobs_root_page;
+    }
+
+    pub fn setBlobsRootPage(self: *FileHeader, page_id: PageId) void {
+        if (!self.hasExtension()) self.resetExtension();
+        self.blobs_root_page = page_id;
     }
 
     /// Non-zero sync tag tying `vector_sq8_segment_page` to structural header
@@ -277,6 +297,7 @@ pub const FileHeader = extern struct {
         var h: u32 = self.checkpoint_seq ^
             self.vector_segment_page ^
             self.vector_sq8_segment_page ^
+            self.blobs_root_page ^
             self.freelist_page ^
             self.getTreeRoot(.hnsw_node) ^
             self.getTreeRoot(.node);
@@ -416,6 +437,7 @@ pub const FileHeader = extern struct {
             .min_reader_reasons = 0,
             .vector_sq8_sync_tag = 0,
             .vector_sq8_segment_page = types.NULL_PAGE,
+            .blobs_root_page = types.NULL_PAGE,
         };
     }
 
@@ -507,7 +529,8 @@ test "file header keeps 0.16.0's layout and puts the format-4 fields after it" {
     try std.testing.expectEqual(@as(usize, 220), @offsetOf(FileHeader, "vector_ef_construction"));
     try std.testing.expectEqual(@as(usize, 222), @offsetOf(FileHeader, "min_writer_version"));
     try std.testing.expectEqual(@as(usize, 224), @offsetOf(FileHeader, "min_reader_reasons"));
-    try std.testing.expectEqual(@as(usize, 232), @sizeOf(FileHeader));
+    try std.testing.expectEqual(@as(usize, 232), @offsetOf(FileHeader, "blobs_root_page"));
+    try std.testing.expectEqual(@as(usize, 240), @sizeOf(FileHeader));
     try std.testing.expect(@sizeOf(FileHeader) <= DEFAULT_PAGE_SIZE);
 }
 

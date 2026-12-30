@@ -71,6 +71,24 @@ pub fn main(init: std.process.Init) !void {
             });
         }
     }
+    const blobs_root = header.storedBlobsRootPage();
+    if (blobs_root != types.NULL_PAGE) {
+        var btree = BTree.open(allocator, &db.buffer_pool, blobs_root);
+        const s = try btree.spaceStats();
+        tree_pages += s.pages();
+        const per_entry: f64 = if (s.entries == 0) 0 else @as(f64, @floatFromInt(s.pages() * page_size)) / @as(f64, @floatFromInt(s.entries));
+        print("{s:<24} {d:>8} {d:>9.2} {d:>9} {d:>10} {d:>10} {d:>6.1} {d:>6.1} {d:>9.1}\n", .{
+            "blobs",
+            s.pages(),
+            mb(s.pages() * page_size),
+            s.entries,
+            s.key_bytes,
+            s.value_bytes,
+            s.leafFill() * 100,
+            s.internalFill() * 100,
+            per_entry,
+        });
+    }
     print("{s:<24} {d:>8} {d:>9.2}\n", .{ "other (vectors, free, header)", file_pages - @min(file_pages, tree_pages), mb((file_pages - @min(file_pages, tree_pages)) * page_size) });
 
     // The events tree, split by the stream each entry belongs to. The key

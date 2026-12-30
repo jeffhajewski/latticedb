@@ -251,6 +251,7 @@ pub fn valueEql(a: PropertyValue, b: PropertyValue) bool {
             }
             break :blk true;
         },
+        .span_val => |x| x.eql(b.span_val),
     };
 }
 

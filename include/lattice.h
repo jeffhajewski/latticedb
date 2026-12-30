@@ -97,8 +97,17 @@ typedef enum {
     LATTICE_VALUE_BYTES = 5,
     LATTICE_VALUE_VECTOR = 6,
     LATTICE_VALUE_LIST = 7,
-    LATTICE_VALUE_MAP = 8
+    LATTICE_VALUE_MAP = 8,
+    LATTICE_VALUE_SPAN = 9
 } lattice_value_type;
+
+/* 16-byte slice handle into a content-addressed immutable blob (`BLOBS` B+Tree).
+ * Preserves sizeof(lattice_value) == 24 on 64-bit platforms. */
+typedef struct {
+    uint64_t blob_id;
+    uint32_t offset;
+    uint32_t length;
+} lattice_span;
 
 typedef struct lattice_value lattice_value;
 typedef struct lattice_list lattice_list;
@@ -139,6 +148,7 @@ struct lattice_value {
         } vector_val;
         lattice_list* list_val;
         lattice_map* map_val;
+        lattice_span span_val;
     } data;
 };
 
@@ -1941,6 +1951,7 @@ void lattice_result_free(lattice_result* result);
  *       6 (VECTOR): [dims: u32][f32 LE * dims]
  *       7 (LIST):   [count: u32][encoded_value * count]
  *       8 (MAP):    [count: u32]([key_len: u32][key_utf8: key_len][encoded_value]) * count
+ *       9 (SPAN):   [blob_id: u64 LE][offset: u32 LE][length: u32 LE]
  */
 #define LATTICE_PACKED_RESULT_MAGIC 0x4C505231u
 #define LATTICE_PACKED_RESULT_VERSION 1u
@@ -2523,6 +2534,48 @@ lattice_error lattice_database_set_slow_query_threshold_us(
 
 /* Clear all entries currently held in the slow-query flight recorder. */
 lattice_error lattice_database_clear_slow_queries(lattice_database* db);
+
+/*
+ * Content-addressed immutable blobs and zero-copy spans
+ */
+
+/* Store bytes or UTF-8 text as a BLAKE3-deduplicated immutable blob inside an
+ * active read-write transaction and write its full span (`offset = 0`,
+ * `length = len`) to `*span_out`. When `is_text` is true, `data[0..len]` must
+ * be valid UTF-8. Unreferenced staged blobs are discarded if not attached to a
+ * committed node or relationship. */
+lattice_error lattice_blob_put(
+    lattice_txn* txn,
+    const uint8_t* data,
+    size_t len,
+    bool is_text,
+    lattice_span* span_out
+);
+
+/* Read `[slice_offset .. slice_offset + max_len)` within `span` into `buf_out`
+ * without loading untouched chunks. Pass `txn = NULL` for a committed snapshot
+ * read, or an active transaction handle to read staged uncommitted blobs too.
+ * `bytes_read_out` receives the clamped byte count copied; `is_text_out` may be
+ * NULL. */
+lattice_error lattice_span_read(
+    lattice_database* db,
+    lattice_txn* txn,
+    lattice_span span,
+    uint32_t slice_offset,
+    uint32_t max_len,
+    uint8_t* buf_out,
+    size_t* bytes_read_out,
+    bool* is_text_out
+);
+
+/* Repack fragmented (<50% live) packed small-blob chunks without rewriting any
+ * graph node or relationship records. `chunks_compacted_out` and
+ * `bytes_reclaimed_out` may each be NULL. */
+lattice_error lattice_blobs_gc(
+    lattice_database* db,
+    uint64_t* chunks_compacted_out,
+    uint64_t* bytes_reclaimed_out
+);
 
 /*
  * Utility functions

@@ -39,6 +39,8 @@ from latticedb.worker import ChangefeedWorker
 from latticedb.types import (
     Node,
     Edge,
+    Span,
+    BlobsGcStats,
     QueryResult,
     Value,
     VectorSearchResult,
@@ -156,6 +158,8 @@ __all__ = [
     "sync_snapshot",
     "Node",
     "Edge",
+    "Span",
+    "BlobsGcStats",
     "QueryResult",
     "Value",
     "VectorSearchResult",

@@ -4,7 +4,7 @@ Transaction class for Lattice Python bindings.
 
 import ctypes
 import warnings
-from ctypes import byref, c_uint64, c_void_p
+from ctypes import byref, c_bool, c_size_t, c_ubyte, c_uint32, c_uint64, c_void_p
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Sequence, Union, cast
 
 from latticedb._bindings import (
@@ -24,6 +24,7 @@ from latticedb._bindings import (
     LatticePropertyEntry,
     LatticeResolveEntityOptions,
     LatticeResolveEntityResult,
+    LatticeSpan,
     LatticeTemporalEdgeOptions,
     LatticeUnsupportedError,
     LatticeValue,
@@ -48,6 +49,7 @@ from latticedb.types import (
     PprNode,
     PropertyValue,
     QueryResult,
+    Span,
     TemporalEdgeResult,
     UpsertNodeResult,
     VectorSearchResult,
@@ -2245,6 +2247,106 @@ class Transaction:
             filter_property=filter_property,
             filter_value=filter_value,
         )
+
+    def put_blob(
+        self,
+        data: Union[str, bytes],
+        *,
+        is_text: Optional[bool] = None,
+    ) -> Span:
+        """Store UTF-8 text or raw bytes as a BLAKE3-deduplicated immutable blob."""
+        if self._read_only:
+            raise RuntimeError("Cannot store blob in read-only transaction")
+        if self._handle is None:
+            raise RuntimeError("Transaction not started")
+
+        lib = get_lib()
+        if not getattr(lib, "_has_blobs", False):
+            raise LatticeUnsupportedError(
+                "lattice_blob_put is not available in the native library",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+
+        if isinstance(data, str):
+            raw = data.encode("utf-8")
+            text_flag = True if is_text is None else bool(is_text)
+        elif isinstance(data, (bytes, bytearray)):
+            raw = bytes(data)
+            text_flag = False if is_text is None else bool(is_text)
+        else:
+            raise TypeError(f"data must be str or bytes, not {type(data).__name__}")
+
+        if raw:
+            buf = (c_ubyte * len(raw)).from_buffer_copy(raw)
+            ptr = ctypes.cast(buf, ctypes.POINTER(c_ubyte))
+        else:
+            buf = None
+            ptr = ctypes.POINTER(c_ubyte)()
+
+        c_span = LatticeSpan()
+        code = lib._lib.lattice_blob_put(
+            self._handle,
+            ptr,
+            len(raw),
+            text_flag,
+            byref(c_span),
+        )
+        del buf
+        check_error(code)
+        return Span(int(c_span.blob_id), int(c_span.offset), int(c_span.length))
+
+    def read_span(
+        self,
+        span: Span,
+        *,
+        offset: int = 0,
+        max_length: Optional[int] = None,
+    ) -> bytes:
+        """Stream a byte sub-range of ``span`` inside this transaction snapshot."""
+        if self._handle is None or self._db._handle is None:
+            raise RuntimeError("Transaction not started")
+        if offset < 0:
+            raise ValueError("offset must be >= 0")
+
+        lib = get_lib()
+        if not getattr(lib, "_has_blobs", False):
+            raise LatticeUnsupportedError(
+                "lattice_span_read is not available in the native library",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+
+        remaining = max(0, int(span.length) - int(offset))
+        req_len = remaining if max_length is None else min(remaining, max(0, int(max_length)))
+        out_buf = (c_ubyte * max(1, req_len))()
+        bytes_read = c_size_t(0)
+        is_text = c_bool(False)
+        c_span = LatticeSpan(
+            blob_id=int(span.blob_id),
+            offset=int(span.offset),
+            length=int(span.length),
+        )
+        code = lib._lib.lattice_span_read(
+            self._db._handle,
+            self._handle,
+            c_span,
+            c_uint32(offset),
+            c_uint32(req_len),
+            ctypes.cast(out_buf, ctypes.POINTER(c_ubyte)),
+            byref(bytes_read),
+            byref(is_text),
+        )
+        check_error(code)
+        return ctypes.string_at(out_buf, bytes_read.value)
+
+    def read_span_text(
+        self,
+        span: Span,
+        *,
+        offset: int = 0,
+        max_length: Optional[int] = None,
+    ) -> str:
+        """Stream a UTF-8 sub-range of ``span`` inside this transaction snapshot."""
+        return self.read_span(span, offset=offset, max_length=max_length).decode("utf-8")
 
     @property
     def is_read_only(self) -> bool:

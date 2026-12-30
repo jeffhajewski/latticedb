@@ -540,11 +540,12 @@ fn typeRank(value: EvalResult) u8 {
         .list_val => 3,
         .path_val => 4,
         .vector_val => 5,
-        .bytes_val => 6,
-        .string_val => 7,
-        .bool_val => 8,
-        .int_val, .float_val => 9,
-        .null_val => 10,
+        .span_val => 6,
+        .bytes_val => 7,
+        .string_val => 8,
+        .bool_val => 9,
+        .int_val, .float_val => 10,
+        .null_val => 11,
     };
 }
 
@@ -582,6 +583,7 @@ pub fn orderValues(a: EvalResult, b: EvalResult) std.math.Order {
         },
         .string_val => |av| std.mem.order(u8, av, b.string_val),
         .bytes_val => |av| std.mem.order(u8, av, b.bytes_val),
+        .span_val => |av| av.order(b.span_val),
         .node_ref => |av| std.math.order(av, b.node_ref),
         .edge_ref => |av| std.math.order(av, b.edge_ref),
         .vector_val => |av| blk: {

@@ -31,6 +31,7 @@ pub const PayloadType = enum(u8) {
     vector_remove = 0x0a,
     node_batch_insert = 0x0b,
     edge_batch_insert = 0x0c,
+    blob_put = 0x0d,
     stream_append = 0x20,
     stream_offset_set = 0x21,
     stream_trim = 0x22,
@@ -751,6 +752,7 @@ pub fn propertyValueSize(value: PropertyValue) usize {
             }
             break :blk s;
         },
+        .span_val => 1 + 16,
     };
 }
 
@@ -803,6 +805,12 @@ fn serializePropertyValue(writer: anytype, value: PropertyValue) !void {
                 try writer.writeAll(entry.key);
                 try serializePropertyValue(writer, entry.value);
             }
+        },
+        .span_val => |sp| {
+            try writer.writeByte(9);
+            try writer.writeInt(u64, sp.blob_id, .little);
+            try writer.writeInt(u32, sp.offset, .little);
+            try writer.writeInt(u32, sp.length, .little);
         },
     }
 }
@@ -902,8 +910,88 @@ fn deserializePropertyValueDepth(allocator: Allocator, reader: anytype, depth: u
             }
             break :blk PropertyValue{ .map_val = map };
         },
+        9 => blk: {
+            const blob_id = try reader.readInt(u64, .little);
+            const offset = try reader.readInt(u32, .little);
+            const length = try reader.readInt(u32, .little);
+            break :blk PropertyValue{ .span_val = .{
+                .blob_id = blob_id,
+                .offset = offset,
+                .length = length,
+            } };
+        },
         else => error.InvalidPayload,
     };
+}
+
+// ============================================================================
+// Blob Batch Payload (`PayloadType.blob_put = 0x0d`)
+// ============================================================================
+
+pub const BLOB_PUT_LOG_VERSION: u8 = 1;
+pub const BLOB_PUT_SLICE_TARGET_BYTES: usize = 4 * 1024 * 1024;
+
+pub const WalChunkSlice = struct {
+    chunk_id: u64,
+    encoded_record: []const u8,
+};
+
+pub const WalBlobSlice = struct {
+    blob_id: u64,
+    serialized_meta: [64]u8,
+};
+
+pub fn blobPutPayloadSize(chunks: []const WalChunkSlice, blobs_count: usize) usize {
+    // type(1) + version(1) + next_blob_id(8) + next_chunk_id(8) + chunk_count(4) + blob_count(4)
+    var total: usize = 26 + blobs_count * (8 + 64);
+    for (chunks) |c| {
+        total += 8 + 4 + c.encoded_record.len;
+    }
+    return total;
+}
+
+pub fn serializeBlobPut(
+    buf: []u8,
+    next_blob_id: u64,
+    next_chunk_id: u64,
+    chunks: []const WalChunkSlice,
+    blobs: []const WalBlobSlice,
+) PayloadError![]u8 {
+    const needed = blobPutPayloadSize(chunks, blobs.len);
+    if (buf.len < needed) return PayloadError.BufferTooSmall;
+
+    var pos: usize = 0;
+    buf[pos] = @intFromEnum(PayloadType.blob_put);
+    pos += 1;
+    buf[pos] = BLOB_PUT_LOG_VERSION;
+    pos += 1;
+    std.mem.writeInt(u64, buf[pos..][0..8], next_blob_id, .little);
+    pos += 8;
+    std.mem.writeInt(u64, buf[pos..][0..8], next_chunk_id, .little);
+    pos += 8;
+    std.mem.writeInt(u32, buf[pos..][0..4], @intCast(chunks.len), .little);
+    pos += 4;
+    std.mem.writeInt(u32, buf[pos..][0..4], @intCast(blobs.len), .little);
+    pos += 4;
+
+    for (chunks) |c| {
+        std.mem.writeInt(u64, buf[pos..][0..8], c.chunk_id, .little);
+        pos += 8;
+        std.mem.writeInt(u32, buf[pos..][0..4], @intCast(c.encoded_record.len), .little);
+        pos += 4;
+        @memcpy(buf[pos..][0..c.encoded_record.len], c.encoded_record);
+        pos += c.encoded_record.len;
+    }
+
+    for (blobs) |b| {
+        std.mem.writeInt(u64, buf[pos..][0..8], b.blob_id, .little);
+        pos += 8;
+        @memcpy(buf[pos..][0..64], &b.serialized_meta);
+        pos += 64;
+    }
+
+    std.debug.assert(pos == needed);
+    return buf[0..pos];
 }
 
 // ============================================================================

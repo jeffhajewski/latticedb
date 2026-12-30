@@ -1097,6 +1097,10 @@ pub fn writePropertyValueJson(writer: anytype, val: PropertyValue, include_vecto
             }
             try writer.writeByte('}');
         },
+        .span_val => |sp| try writer.print(
+            "{{\"_type\":\"span\",\"blob_id\":{d},\"offset\":{d},\"length\":{d}}}",
+            .{ sp.blob_id, sp.offset, sp.length },
+        ),
     }
 }
 
@@ -1219,6 +1223,10 @@ pub fn writeResultValueJson(
             }
             try writer.writeByte('}');
         },
+        .span_val => |sp| try writer.print(
+            "{{\"_type\":\"span\",\"blob_id\":{d},\"offset\":{d},\"length\":{d}}}",
+            .{ sp.blob_id, sp.offset, sp.length },
+        ),
     }
 }
 

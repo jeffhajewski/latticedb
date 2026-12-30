@@ -117,6 +117,9 @@ func fillValue(dst *C.lattice_value, value any, alloc *cAlloc) error {
 		}
 		C.lattice_go_value_set_vector(dst, (*C.float)(ptr), C.uint32_t(len(v)))
 		return nil
+	case Span:
+		C.lattice_go_value_set_span(dst, C.uint64_t(v.BlobID), C.uint32_t(v.Offset), C.uint32_t(v.Length))
+		return nil
 	case []any:
 		listPtr, err := alloc.malloc(C.sizeof_struct_lattice_list)
 		if err != nil {
@@ -216,6 +219,13 @@ func normalizeValue(value any) (any, error) {
 		return append([]byte(nil), v...), nil
 	case []float32:
 		return append([]float32(nil), v...), nil
+	case Span:
+		return v, nil
+	case *Span:
+		if v == nil {
+			return nil, nil
+		}
+		return *v, nil
 	case []any:
 		out := make([]any, len(v))
 		for i, item := range v {
@@ -387,6 +397,13 @@ func decodeValue(value *C.lattice_value) (any, error) {
 			out[key] = decoded
 		}
 		return out, nil
+	case ErrorCode(C.LATTICE_VALUE_SPAN):
+		sp := C.lattice_go_value_span(value)
+		return Span{
+			BlobID: uint64(sp.blob_id),
+			Offset: uint32(sp.offset),
+			Length: uint32(sp.length),
+		}, nil
 	default:
 		return nil, &Error{
 			Code:    ErrorUnsupported,

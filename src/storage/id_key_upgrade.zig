@@ -258,6 +258,7 @@ pub fn rekey(shape: KeyShape, key: []const u8, from: IdKeyOrder, to: IdKeyOrder,
 const OWNER_NONE: u8 = 0xFF;
 const OWNER_FREE: u8 = 0xFE;
 const OWNER_HEADER: u8 = 0xFD;
+const OWNER_BLOBS: u8 = 0xFC;
 
 /// Who owns each page of a file: a tree (by `TreeIndex`), the freelist, the
 /// header, or nothing a B-tree walk can see.
@@ -265,6 +266,7 @@ pub const PageAccount = struct {
     allocator: Allocator,
     owners: []u8,
     tree_pages: [MAX_TREES]u64 = [_]u64{0} ** MAX_TREES,
+    blobs_pages: u64 = 0,
     free_pages: u64 = 0,
     /// Pages no B-tree and not the freelist claims: vector data, HNSW
     /// neighbour lists, full-text postings, and pages a crash leaked.
@@ -278,6 +280,7 @@ pub const PageAccount = struct {
 fn treeName(owner: u8) []const u8 {
     if (owner == OWNER_FREE) return "the freelist";
     if (owner == OWNER_HEADER) return "the header";
+    if (owner == OWNER_BLOBS) return "blobs";
     if (owner >= MAX_TREES) return "nothing";
     return @tagName(@as(TreeIndex, @enumFromInt(owner)));
 }
@@ -340,6 +343,25 @@ pub fn accountPages(
         account.tree_pages[i] = visitor.count;
     }
 
+    const blobs_root = header.storedBlobsRootPage();
+    if (blobs_root != NULL_PAGE) {
+        var btree = BTree.open(allocator, bp, blobs_root);
+        var visitor = MarkVisitor{ .owners = owners, .owner = OWNER_BLOBS };
+        btree.forEachPage(&visitor) catch |err| {
+            if (visitor.clash) |c| {
+                Diagnostic.set(diag, "page {d} belongs to both {s} and blobs", .{ c.page, treeName(c.other) });
+                return error.PagesOwnedTwice;
+            }
+            if (err == BTreeError.InvalidPage) {
+                Diagnostic.set(diag, "the blobs tree reaches a page that is not one of its own", .{});
+                return error.PagesOwnedTwice;
+            }
+            Diagnostic.set(diag, "the blobs tree could not be walked: {s}", .{@errorName(err)});
+            return mapBTreeError(err);
+        };
+        account.blobs_pages = visitor.count;
+    }
+
     // The freelist as the file has it. It ends where the engine would stop
     // following it: at a page that is not free or does not read back.
     var page_id = header.freelist_page;
@@ -373,7 +395,7 @@ pub fn accountPages(
         account.free_pages += 1;
     }
 
-    var owned: u64 = 0;
+    var owned: u64 = account.blobs_pages;
     for (account.tree_pages) |n| owned += n;
     account.other_pages = (count -| 1) -| owned -| account.free_pages;
     return account;
@@ -642,7 +664,7 @@ fn convertFile(
 /// pages the conversion may reuse) and the five trees it rebuilds.
 fn mustBeUnchanged(owner: u8) bool {
     if (owner == OWNER_HEADER or owner == OWNER_FREE) return false;
-    if (owner == OWNER_NONE) return true;
+    if (owner == OWNER_NONE or owner == OWNER_BLOBS) return true;
     for (IdTree.all) |tree| {
         if (owner == @intFromEnum(tree.treeIndex())) return false;
     }
@@ -713,6 +735,7 @@ fn valueEql(a: PropertyValue, b: PropertyValue) bool {
             }
             break :blk true;
         },
+        .span_val => |v| v.eql(b.span_val),
     };
 }
 
@@ -918,6 +941,9 @@ fn verifyCopy(src: *Database, dst: *Database, owners_before: []const u8, stats: 
         if (src_header.tree_roots[i] != header.tree_roots[i]) {
             return mismatch(diag, "the {s} tree moved in the copy", .{@tagName(index)});
         }
+    }
+    if (src_header.storedBlobsRootPage() != header.storedBlobsRootPage()) {
+        return mismatch(diag, "the blobs tree moved in the copy", .{});
     }
 
     // Pages that hold vector data, neighbour lists, postings, or belong to

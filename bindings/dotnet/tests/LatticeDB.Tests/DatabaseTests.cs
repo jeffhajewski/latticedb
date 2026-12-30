@@ -305,4 +305,71 @@ public sealed class DatabaseTests
             }
         }
     }
+
+    [Fact]
+    public void Spans_And_ContentAddressedBlobs_Dedup_Fts_RangedReads_And_Gc_Work()
+    {
+        using var db = Database.OpenMemory();
+        db.CreateNodeFtsIndex("Chunk", "body");
+
+        const string docText =
+            "# Architecture\n" +
+            "Content-addressed BLAKE3 blobs keep graph nodes compact.\n" +
+            "## Streaming\n" +
+            "Ranged span reads load only touched chunks.\n";
+        const string sec1 = "Content-addressed BLAKE3 blobs keep graph nodes compact.";
+        const string sec2 = "Ranged span reads load only touched chunks.";
+        byte[] rawBin = [0x00, 0xFF, 0x42, 0x80, 0x13];
+
+        var (span1, span2, binSpan, binNodeId) = db.Write(tx =>
+        {
+            BlobSpan full = tx.PutTextBlob(docText);
+            BlobSpan dup = tx.PutBlob(Encoding.UTF8.GetBytes(docText), isText: true);
+            Assert.Equal(full, dup);
+            Assert.Equal("# Architecture", tx.ReadSpanText(full, sliceOffset: 0, maxLength: 14));
+
+            BlobSpan s1 = full.Slice((uint)docText.IndexOf(sec1, StringComparison.Ordinal), (uint)sec1.Length);
+            BlobSpan s2 = full.Slice((uint)docText.IndexOf(sec2, StringComparison.Ordinal), (uint)sec2.Length);
+
+            ulong docId = tx.CreateNode("Doc", new Dictionary<string, Value> { ["content"] = full });
+            ulong c1 = tx.CreateNode("Chunk", new Dictionary<string, Value> { ["idx"] = 1, ["body"] = s1 });
+            ulong c2 = tx.CreateNode("Chunk", new Dictionary<string, Value>
+            {
+                ["idx"] = 2,
+                ["body"] = s2,
+                ["pieces"] = Value.FromList([s1, s2]),
+            });
+            tx.CreateEdge(docId, c1, "HAS_CHUNK");
+            tx.CreateEdge(docId, c2, "HAS_CHUNK");
+
+            BlobSpan bSpan = tx.PutBlob(rawBin, isText: false);
+            ulong bNode = tx.CreateNode("Binary", new Dictionary<string, Value> { ["payload"] = bSpan });
+            return (s1, s2, bSpan, bNode);
+        });
+
+        var qr = db.Query(
+            "MATCH (c:Chunk) WHERE c.body @@ 'BLAKE3' " +
+            "RETURN c.idx AS idx, c.body AS sp, byte_size(c.body) AS sz, text(c.body) AS txt");
+        Assert.Single(qr.Rows);
+        Assert.Equal(span1, qr.Rows[0]["sp"].AsSpan());
+        Assert.Equal(sec1.Length, qr.Rows[0]["sz"].AsInt());
+        Assert.Equal(sec1, qr.Rows[0]["txt"].AsString());
+
+        var paramQr = db.Query(
+            "RETURN $sp AS sp, text(subspan($sp, 0, 6)) AS prefix",
+            new Dictionary<string, Value> { ["sp"] = span2 });
+        Assert.Equal(span2, paramQr.Rows[0]["sp"].AsSpan());
+        Assert.Equal("Ranged", paramQr.Rows[0]["prefix"].AsString());
+
+        Assert.Equal("span reads", db.ReadSpanText(span2, sliceOffset: 7, maxLength: 10));
+        Assert.Equal(rawBin, db.ReadSpan(binSpan));
+        Assert.Equal(binSpan, db.Read(tx => tx.GetNodeProperty(binNodeId, "payload")!.Value.AsSpan()));
+
+        var badContains = Assert.Throws<LatticeQueryException>(() =>
+            db.Query("MATCH (c:Chunk) WHERE c.body CONTAINS 'BLAKE3' RETURN c"));
+        Assert.Contains("text(", badContains.Message);
+
+        BlobsGcStats gc = db.BlobsGc();
+        Assert.True(gc.ChunksCompacted >= 0);
+    }
 }

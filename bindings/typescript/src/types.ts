@@ -3,6 +3,59 @@
  */
 
 /**
+ * 16-byte zero-copy slice handle into a content-addressed immutable blob (`BLOBS` B+Tree).
+ */
+export class Span {
+  constructor(
+    public readonly blobId: bigint,
+    public readonly offset: number,
+    public readonly length: number
+  ) {}
+
+  slice(subOffset: number, subLength: number): Span {
+    if (subOffset < 0 || subLength < 0 || subOffset + subLength > this.length) {
+      throw new RangeError('slice exceeds Span bounds');
+    }
+    return new Span(this.blobId, this.offset + subOffset, subLength);
+  }
+
+  equals(other: unknown): boolean {
+    return (
+      other instanceof Span &&
+      this.blobId === other.blobId &&
+      this.offset === other.offset &&
+      this.length === other.length
+    );
+  }
+}
+
+/**
+ * Options for {@link Transaction.putBlob}.
+ */
+export interface PutBlobOptions {
+  /** Whether the payload is UTF-8 text (defaults to `true` for strings, `false` for `Uint8Array`). */
+  isText?: boolean;
+}
+
+/**
+ * Options for ranged streaming reads via {@link Database.readSpan} / {@link Transaction.readSpan}.
+ */
+export interface ReadSpanOptions {
+  /** Byte offset relative to the start of the span (default: 0). */
+  offset?: number;
+  /** Maximum number of bytes to read (default: remaining bytes in span). */
+  maxLength?: number;
+}
+
+/**
+ * Summary statistics returned by {@link Database.blobsGc}.
+ */
+export interface BlobsGcStats {
+  chunksCompacted: number;
+  bytesReclaimed: number;
+}
+
+/**
  * Property value types supported by Lattice.
  */
 export type PropertyValue =
@@ -13,6 +66,7 @@ export type PropertyValue =
   | string
   | Uint8Array
   | Float32Array
+  | Span
   | PropertyValue[]
   | { [key: string]: PropertyValue };
 
@@ -75,6 +129,10 @@ export class Value {
   }
 
   static vector(v: Float32Array): Value {
+    return new Value(v);
+  }
+
+  static span(v: Span): Value {
     return new Value(v);
   }
 }

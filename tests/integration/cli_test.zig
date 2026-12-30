@@ -517,7 +517,7 @@ test "cli: info and check say when and why 0.16.0 cannot open a database" {
     }
     const info = try runCli(allocator, &.{ "info", path, "--format=json" });
     defer info.deinit(allocator);
-    if (std.mem.indexOf(u8, info.stdout, "\"format_version\":5,\"id_keys\":\"little-endian\"") == null) {
+    if (std.mem.indexOf(u8, info.stdout, "\"format_version\":6,\"id_keys\":\"little-endian\"") == null) {
         std.debug.print("info: {s}\n", .{info.stdout});
         return error.TestUnexpectedResult;
     }
@@ -556,7 +556,7 @@ test "cli: info and check say a format-5 file is closed to 0.18 and earlier, and
     defer table.deinit(allocator);
     const csv = try runCli(allocator, &.{ "info", path, "--format=csv" });
     defer csv.deinit(allocator);
-    if (std.mem.indexOf(u8, json.stdout, "\"format_version\":5,\"id_keys\":\"big-endian\"") == null or
+    if (std.mem.indexOf(u8, json.stdout, "\"format_version\":6,\"id_keys\":\"big-endian\"") == null or
         std.mem.indexOf(u8, table.stdout, "Id keys:      big-endian") == null or
         std.mem.indexOf(u8, csv.stdout, "id_keys,big-endian") == null)
     {

@@ -758,6 +758,13 @@ pub struct BackupStats {
     pub duration_ns: u64,
 }
 
+/// Summary statistics returned by [`Database::blobs_gc`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BlobsGcStats {
+    pub chunks_compacted: u64,
+    pub bytes_reclaimed: u64,
+}
+
 /// Summary statistics returned by [`Database::checkpoint`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CheckpointStats {
@@ -1576,6 +1583,54 @@ impl Database {
         let rc = unsafe { ffi::lattice_database_metrics_prometheus(self.raw, &mut ptr, &mut len) };
         check(rc)?;
         take_owned_string(ptr, len)
+    }
+
+    /// Stream `[slice_offset .. slice_offset + max_len)` within `span` without loading untouched chunks.
+    pub fn read_span(&self, span: crate::value::Span, slice_offset: u32, max_len: u32) -> Result<Vec<u8>> {
+        let remaining = span.length.saturating_sub(slice_offset);
+        let req_len = remaining.min(max_len);
+        let mut buf = vec![0u8; (req_len as usize).max(1)];
+        let mut bytes_read: usize = 0;
+        let mut is_text = false;
+        let c_span = ffi::lattice_span {
+            blob_id: span.blob_id,
+            offset: span.offset,
+            length: span.length,
+        };
+        let rc = unsafe {
+            ffi::lattice_span_read(
+                self.raw,
+                core::ptr::null_mut(),
+                c_span,
+                slice_offset,
+                req_len,
+                buf.as_mut_ptr(),
+                &mut bytes_read,
+                &mut is_text,
+            )
+        };
+        check(rc)?;
+        buf.truncate(bytes_read);
+        Ok(buf)
+    }
+
+    /// Stream a UTF-8 sub-range of `span` without loading untouched chunks.
+    pub fn read_span_text(&self, span: crate::value::Span, slice_offset: u32, max_len: u32) -> Result<String> {
+        let bytes = self.read_span(span, slice_offset, max_len)?;
+        String::from_utf8(bytes)
+            .map_err(|e| LatticeError::new(crate::ErrorCode::InvalidArg, format!("span slice is not valid UTF-8: {e}")))
+    }
+
+    /// Repack fragmented (<50% live) packed small-blob chunks without rewriting graph records.
+    pub fn blobs_gc(&self) -> Result<BlobsGcStats> {
+        let mut compacted: u64 = 0;
+        let mut reclaimed: u64 = 0;
+        let rc = unsafe { ffi::lattice_blobs_gc(self.raw, &mut compacted, &mut reclaimed) };
+        check(rc)?;
+        Ok(BlobsGcStats {
+            chunks_compacted: compacted,
+            bytes_reclaimed: reclaimed,
+        })
     }
 }
 

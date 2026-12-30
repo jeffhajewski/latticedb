@@ -10,8 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use latticedb::{
     embedding, params, run_cli, version, ContextOptions, Database, EdgeSpec, EntityMatchKind,
     ErrorCode, ForgetClosureOptions, ForgetMode, FtsHit, HierarchyOptions, IndexOptions,
-    LatticeError, NodeSpec, OpenOptions, QueryStage, ResolveOptions, TemporalEdgeOptions, Value,
-    VectorHit, VectorMetric,
+    LatticeError, NodeSpec, OpenOptions, QueryStage, ResolveOptions, Span, TemporalEdgeOptions,
+    Value, VectorHit, VectorMetric,
 };
 
 fn unique_temp_dir(prefix: &str) -> PathBuf {
@@ -1496,4 +1496,107 @@ fn snapshot_manifest_diff_inspect_and_apply_plaintext_and_encrypted() {
     replica_db.close().unwrap();
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn spans_and_content_addressed_blobs_dedup_fts_ranged_reads_and_gc() {
+    let db = Database::in_memory().unwrap();
+    db.create_node_fts_index("Chunk", "body").unwrap();
+
+    let doc_text = "# Architecture\n\
+                    Content-addressed BLAKE3 blobs keep graph nodes compact.\n\
+                    ## Streaming\n\
+                    Ranged span reads load only touched chunks.\n";
+    let sec1 = "Content-addressed BLAKE3 blobs keep graph nodes compact.";
+    let sec2 = "Ranged span reads load only touched chunks.";
+    let raw_bin: Vec<u8> = vec![0x00, 0xFF, 0x42, 0x80, 0x13];
+
+    let (span1, span2, bin_span, bin_node_id) = db
+        .write(|tx| {
+            let full = tx.put_text_blob(doc_text)?;
+            let dup = tx.put_blob(doc_text.as_bytes(), true)?;
+            assert_eq!(full, dup);
+            assert_eq!(
+                tx.read_span_text(full, 0, 14)?,
+                "# Architecture".to_owned()
+            );
+
+            let s1 = full
+                .slice(doc_text.find(sec1).unwrap() as u32, sec1.len() as u32)
+                .unwrap();
+            let s2 = full
+                .slice(doc_text.find(sec2).unwrap() as u32, sec2.len() as u32)
+                .unwrap();
+
+            let doc_id = tx.create_node(Some("Doc"))?;
+            tx.set_property(doc_id, "content", full)?;
+
+            let c1 = tx.create_node(Some("Chunk"))?;
+            tx.set_property(c1, "idx", 1i64)?;
+            tx.set_property(c1, "body", s1)?;
+
+            let c2 = tx.create_node(Some("Chunk"))?;
+            tx.set_property(c2, "idx", 2i64)?;
+            tx.set_property(c2, "body", s2)?;
+            tx.set_property(
+                c2,
+                "pieces",
+                vec![Value::Span(s1), Value::Span(s2)],
+            )?;
+
+            tx.create_edge(doc_id, c1, "HAS_CHUNK")?;
+            tx.create_edge(doc_id, c2, "HAS_CHUNK")?;
+
+            let bspan = tx.put_blob(&raw_bin, false)?;
+            let bnode = tx.create_node(Some("Binary"))?;
+            tx.set_property(bnode, "payload", bspan)?;
+
+            Ok((s1, s2, bspan, bnode))
+        })
+        .unwrap();
+
+    let qr = db
+        .query(
+            "MATCH (c:Chunk) WHERE c.body @@ 'BLAKE3' \
+             RETURN c.idx AS idx, c.body AS sp, byte_size(c.body) AS sz, text(c.body) AS txt",
+            (),
+        )
+        .unwrap();
+    assert_eq!(qr.rows.len(), 1);
+    assert_eq!(qr.rows[0]["sp"].as_span(), Some(span1));
+    assert_eq!(qr.rows[0]["sz"].as_int(), Some(sec1.len() as i64));
+    assert_eq!(qr.rows[0]["txt"].as_str(), Some(sec1));
+
+    let param_qr = db
+        .query(
+            "RETURN $sp AS sp, text(subspan($sp, 0, 6)) AS prefix",
+            params! { "sp" => span2 },
+        )
+        .unwrap();
+    assert_eq!(param_qr.rows[0]["sp"].as_span(), Some(span2));
+    assert_eq!(param_qr.rows[0]["prefix"].as_str(), Some("Ranged"));
+
+    assert_eq!(
+        db.read_span_text(span2, 7, 10).unwrap(),
+        "span reads".to_owned()
+    );
+    assert_eq!(db.read_span(span2, 0, u32::MAX).unwrap(), sec2.as_bytes());
+    assert_eq!(db.read_span(bin_span, 0, u32::MAX).unwrap(), raw_bin);
+
+    db.read(|tx| {
+        assert_eq!(
+            tx.get_property(bin_node_id, "payload")?.unwrap().as_span(),
+            Some(bin_span)
+        );
+        Ok(())
+    })
+    .unwrap();
+
+    let bad_contains = db.query("MATCH (c:Chunk) WHERE c.body CONTAINS 'BLAKE3' RETURN c", ());
+    assert!(bad_contains.is_err());
+    assert!(bad_contains.unwrap_err().to_string().contains("text("));
+
+    let _gc: Span = span1;
+    let gc_stats = db.blobs_gc().unwrap();
+    let _ = (gc_stats.chunks_compacted, gc_stats.bytes_reclaimed);
 }

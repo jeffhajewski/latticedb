@@ -19,6 +19,8 @@ const node_key_size = @sizeOf(NodeId);
 const wal_path_buffer_size = 512;
 const decimal_base = 10;
 
+const json_field_blobs = "blobs";
+const json_field_bytes = "bytes";
 const json_field_edges = "edges";
 const json_field_id = "id";
 const json_field_kind = "kind";
@@ -27,7 +29,9 @@ const json_field_nodes = "nodes";
 const json_field_properties = "properties";
 const json_field_source = "source";
 const json_field_target = "target";
+const json_field_text = "text";
 const json_field_type = "type";
+const json_record_kind_blob = "blob";
 const json_record_kind_edge = "edge";
 const json_record_kind_node = "node";
 const json_field_vector = "vector";
@@ -310,6 +314,112 @@ pub fn importJson(
     return importJsonContent(allocator, db, content, options);
 }
 
+const ExportedBlobPayload = struct {
+    bytes: []const u8,
+    is_text: bool,
+};
+
+const ExportedBlobMap = std.AutoHashMap(u64, ExportedBlobPayload);
+
+fn parseExportedBlobEntry(
+    arena: std.mem.Allocator,
+    entry_val: std.json.Value,
+    blob_map: *ExportedBlobMap,
+) ImportExportError!void {
+    if (entry_val != .object) return ImportExportError.InvalidFormat;
+    const obj = entry_val.object;
+    const id_v = obj.get(json_field_id) orelse return ImportExportError.InvalidFormat;
+    const blob_id: u64 = if (jsonNumberText(id_v)) |t|
+        (std.fmt.parseInt(u64, t, 10) catch return ImportExportError.InvalidFormat)
+    else if (id_v == .integer and id_v.integer > 0)
+        @intCast(id_v.integer)
+    else
+        return ImportExportError.InvalidFormat;
+    if (blob_id == 0) return ImportExportError.InvalidFormat;
+
+    if (obj.get(json_field_text)) |tv| {
+        if (tv != .string) return ImportExportError.InvalidFormat;
+        const duped = arena.dupe(u8, tv.string) catch return ImportExportError.OutOfMemory;
+        blob_map.put(blob_id, .{ .bytes = duped, .is_text = true }) catch return ImportExportError.OutOfMemory;
+        return;
+    }
+    if (obj.get(json_field_bytes)) |bv| {
+        if (bv != .string) return ImportExportError.InvalidFormat;
+        const decoded = decodeBase64(arena, bv.string) catch |err| return switch (err) {
+            error.OutOfMemory => ImportExportError.OutOfMemory,
+            else => ImportExportError.InvalidFormat,
+        };
+        blob_map.put(blob_id, .{ .bytes = decoded, .is_text = false }) catch return ImportExportError.OutOfMemory;
+        return;
+    }
+    return ImportExportError.InvalidFormat;
+}
+
+fn valueContainsSpan(val: PropertyValue) bool {
+    return switch (val) {
+        .span_val => true,
+        .list_val => |items| blk: {
+            for (items) |it| {
+                if (valueContainsSpan(it)) break :blk true;
+            }
+            break :blk false;
+        },
+        .map_val => |entries| blk: {
+            for (entries) |e| {
+                if (valueContainsSpan(e.value)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+fn remapValueSpansInPlace(
+    db: *Database,
+    txn: ?*Transaction,
+    val: *PropertyValue,
+    blob_map: ?*const ExportedBlobMap,
+    problem: *Problem,
+) !void {
+    switch (val.*) {
+        .span_val => |*sp| {
+            if (blob_map) |bmap| {
+                if (bmap.get(sp.blob_id)) |payload| {
+                    const active_txn = txn orelse return problem.fail(
+                        error.DatabaseError,
+                        "importing spans requires transactions to be enabled",
+                        .{},
+                    );
+                    const full_sp = db.putBlob(active_txn, payload.bytes, payload.is_text) catch |err| {
+                        return problem.fail(error.DatabaseError, "storing imported blob failed: {s}", .{@errorName(err)});
+                    };
+                    if (@as(u64, sp.offset) + @as(u64, sp.length) > @as(u64, full_sp.length)) {
+                        return problem.fail(error.InvalidFormat, "span slice exceeds imported blob length", .{});
+                    }
+                    const sliced = db.subspan(active_txn, full_sp, sp.offset, sp.length) catch |err| {
+                        return problem.fail(error.InvalidFormat, "invalid imported span slice: {s}", .{@errorName(err)});
+                    };
+                    sp.* = sliced;
+                }
+            }
+        },
+        .list_val => |items| {
+            // Mutate cloned PropertyValue elements in place
+            const mut_items: []PropertyValue = @constCast(items);
+            for (mut_items) |*it| {
+                try remapValueSpansInPlace(db, txn, it, blob_map, problem);
+            }
+        },
+        .map_val => |entries| {
+            const mut_entries: []PropertyValue.MapEntry = @constCast(entries);
+            for (mut_entries) |*e| {
+                try remapValueSpansInPlace(db, txn, &e.value, blob_map, problem);
+            }
+        },
+        else => {},
+    }
+}
+
 /// Import JSON from a string content
 pub fn importJsonContent(
     allocator: std.mem.Allocator,
@@ -337,6 +447,16 @@ pub fn importJsonContent(
     };
     try checkVectorsCanBeImported(db, root.object);
 
+    var blob_arena = std.heap.ArenaAllocator.init(allocator);
+    defer blob_arena.deinit();
+    var blob_map = ExportedBlobMap.init(blob_arena.allocator());
+    if (root.object.get(json_field_blobs)) |blobs_val| {
+        if (blobs_val != .array) return ImportExportError.InvalidFormat;
+        for (blobs_val.array.items) |b_entry| {
+            try parseExportedBlobEntry(blob_arena.allocator(), b_entry, &blob_map);
+        }
+    }
+
     // Map from string IDs to NodeIds
     var id_map = std.StringHashMap(NodeId).init(allocator);
     defer id_map.deinit();
@@ -347,7 +467,7 @@ pub fn importJsonContent(
             for (nodes_val.array.items, 0..) |node_val, index| {
                 const txn = try batcher.transaction();
                 var problem = Problem{};
-                if (importNode(allocator, db, txn, node_val, &id_map, null, version, &problem)) |_| {
+                if (importNode(allocator, db, txn, node_val, &id_map, null, version, &blob_map, &problem)) |_| {
                     try batcher.recordSuccess(&stats, .node);
                 } else |err| {
                     try batcher.recordFailure(&stats, .node);
@@ -368,7 +488,7 @@ pub fn importJsonContent(
             for (edges_val.array.items, 0..) |edge_val, index| {
                 const txn = try batcher.transaction();
                 var problem = Problem{};
-                if (importEdge(allocator, db, txn, edge_val, &id_map, version, &problem)) |_| {
+                if (importEdge(allocator, db, txn, edge_val, &id_map, version, &blob_map, &problem)) |_| {
                     try batcher.recordSuccess(&stats, .edge);
                 } else |err| {
                     try batcher.recordFailure(&stats, .edge);
@@ -416,6 +536,9 @@ pub fn importJsonlContent(
     defer line_arena.deinit();
     var id_arena = std.heap.ArenaAllocator.init(allocator);
     defer id_arena.deinit();
+    var blob_arena = std.heap.ArenaAllocator.init(allocator);
+    defer blob_arena.deinit();
+    var blob_map = ExportedBlobMap.init(blob_arena.allocator());
     var id_map = std.StringHashMap(NodeId).init(allocator);
     defer id_map.deinit();
 
@@ -429,11 +552,14 @@ pub fn importJsonlContent(
 
         const txn = try batcher.transaction();
         var problem = Problem{};
-        var kind: ImportItemKind = .node;
-        if (importJsonlRecord(allocator, line_arena.allocator(), id_arena.allocator(), db, txn, line, &id_map, &kind, &problem)) |_| {
-            try batcher.recordSuccess(&stats, kind);
+        var kind: ?ImportItemKind = .node;
+        if (importJsonlRecord(allocator, line_arena.allocator(), id_arena.allocator(), blob_arena.allocator(), db, txn, line, &id_map, &blob_map, &kind, &problem)) |_| {
+            if (kind) |item_kind| {
+                try batcher.recordSuccess(&stats, item_kind);
+            }
         } else |err| {
-            try batcher.recordFailure(&stats, kind);
+            const fail_kind = kind orelse .node;
+            try batcher.recordFailure(&stats, fail_kind);
             noteFailure(options, &stats, &problem, err, "line {d}", .{line_number});
             if (!options.on_error_skip) {
                 return ImportExportError.DatabaseError;
@@ -449,25 +575,33 @@ fn importJsonlRecord(
     allocator: std.mem.Allocator,
     arena: std.mem.Allocator,
     id_allocator: std.mem.Allocator,
+    blob_allocator: std.mem.Allocator,
     db: *Database,
     txn: ?*Transaction,
     line: []const u8,
     id_map: *std.StringHashMap(NodeId),
-    kind: *ImportItemKind,
+    blob_map: *ExportedBlobMap,
+    kind: *?ImportItemKind,
     problem: *Problem,
 ) !void {
     const parsed = parseJson(arena, line) catch return problem.fail(error.ParseError, "it is not valid JSON", .{});
     if (parsed.value != .object) return problem.fail(error.InvalidFormat, "it is not an object", .{});
     const kind_name = try jsonStringField(parsed.value.object, json_field_kind, problem);
+    if (std.mem.eql(u8, kind_name, json_record_kind_blob)) {
+        kind.* = null;
+        return parseExportedBlobEntry(blob_allocator, parsed.value, blob_map) catch |err| {
+            return problem.fail(err, "invalid blob record", .{});
+        };
+    }
     if (std.mem.eql(u8, kind_name, json_record_kind_node)) {
         kind.* = .node;
-        return importNode(allocator, db, txn, parsed.value, id_map, id_allocator, .v2, problem);
+        return importNode(allocator, db, txn, parsed.value, id_map, id_allocator, .v2, blob_map, problem);
     }
     if (std.mem.eql(u8, kind_name, json_record_kind_edge)) {
         kind.* = .edge;
-        return importEdge(allocator, db, txn, parsed.value, id_map, .v2, problem);
+        return importEdge(allocator, db, txn, parsed.value, id_map, .v2, blob_map, problem);
     }
-    return problem.fail(error.InvalidFormat, "its \"kind\" is \"{s}\", not \"node\" or \"edge\"", .{kind_name});
+    return problem.fail(error.InvalidFormat, "its \"kind\" is \"{s}\", not \"node\", \"edge\", or \"blob\"", .{kind_name});
 }
 
 /// Refuse, before anything is written, a file whose vectors this handle cannot store.
@@ -506,6 +640,7 @@ fn importNode(
     id_map: *std.StringHashMap(NodeId),
     id_allocator: ?std.mem.Allocator,
     version: FormatVersion,
+    blob_map: ?*const ExportedBlobMap,
     problem: *Problem,
 ) !void {
     if (node_val != .object) return problem.fail(error.InvalidFormat, "it is not an object", .{});
@@ -538,7 +673,7 @@ fn importNode(
     };
 
     if (obj.get(json_field_properties)) |props_val| {
-        try importJsonProperties(allocator, db, txn, .{ .node = node_id }, props_val, version, problem);
+        try importJsonProperties(allocator, db, txn, .{ .node = node_id }, props_val, version, blob_map, problem);
     }
 
     if (obj.get(json_field_vector)) |vector_val| {
@@ -564,6 +699,7 @@ fn importJsonProperties(
     owner: PropertyOwner,
     props_val: std.json.Value,
     version: FormatVersion,
+    blob_map: ?*const ExportedBlobMap,
     problem: *Problem,
 ) !void {
     if (props_val != .object) return problem.fail(error.InvalidFormat, "its \"properties\" is not an object", .{});
@@ -574,6 +710,9 @@ fn importJsonProperties(
             return problem.fail(err, "property \"{s}\" does not hold a value lattice can store", .{key});
         };
         defer prop_val.deinit(allocator);
+        if (valueContainsSpan(prop_val)) {
+            try remapValueSpansInPlace(db, txn, &prop_val, blob_map, problem);
+        }
         try setImportedProperty(db, txn, owner, key, prop_val, problem);
     }
 }
@@ -640,6 +779,7 @@ fn importEdge(
     edge_val: std.json.Value,
     id_map: *const std.StringHashMap(NodeId),
     version: FormatVersion,
+    blob_map: ?*const ExportedBlobMap,
     problem: *Problem,
 ) !void {
     if (edge_val != .object) return problem.fail(error.InvalidFormat, "it is not an object", .{});
@@ -667,7 +807,7 @@ fn importEdge(
     };
 
     if (obj.get(json_field_properties)) |props_val| {
-        try importJsonProperties(allocator, db, txn, .{ .edge = edge_id }, props_val, version, problem);
+        try importJsonProperties(allocator, db, txn, .{ .edge = edge_id }, props_val, version, blob_map, problem);
     }
 }
 
@@ -701,6 +841,7 @@ const tag_bytes = "$bytes";
 const tag_vector = "$vector";
 const tag_float = "$float";
 const tag_map = "$map";
+const tag_span = "$span";
 
 /// Read the "version" field of an export, defaulting to 1 when it is absent.
 fn formatVersionOf(root: std.json.ObjectMap) !FormatVersion {
@@ -808,6 +949,31 @@ fn decodeTaggedValue(
     if (std.mem.eql(u8, tag, tag_map)) {
         if (value != .object) return error.InvalidFormat;
         return .{ .map_val = try jsonToMap(allocator, value.object, version) };
+    }
+    if (std.mem.eql(u8, tag, tag_span)) {
+        if (value != .object) return error.InvalidFormat;
+        const bid_v = value.object.get("blob_id") orelse return error.InvalidFormat;
+        const off_v = value.object.get("offset") orelse return error.InvalidFormat;
+        const len_v = value.object.get("length") orelse return error.InvalidFormat;
+        const bid = if (jsonNumberText(bid_v)) |t|
+            (std.fmt.parseInt(u64, t, 10) catch return error.InvalidFormat)
+        else if (bid_v == .integer and bid_v.integer >= 0)
+            @as(u64, @intCast(bid_v.integer))
+        else
+            return error.InvalidFormat;
+        const off = if (jsonNumberText(off_v)) |t|
+            (std.fmt.parseInt(u32, t, 10) catch return error.InvalidFormat)
+        else if (off_v == .integer and off_v.integer >= 0 and off_v.integer <= std.math.maxInt(u32))
+            @as(u32, @intCast(off_v.integer))
+        else
+            return error.InvalidFormat;
+        const len = if (jsonNumberText(len_v)) |t|
+            (std.fmt.parseInt(u32, t, 10) catch return error.InvalidFormat)
+        else if (len_v == .integer and len_v.integer >= 0 and len_v.integer <= std.math.maxInt(u32))
+            @as(u32, @intCast(len_v.integer))
+        else
+            return error.InvalidFormat;
+        return .{ .span_val = .{ .blob_id = bid, .offset = off, .length = len } };
     }
     return error.InvalidFormat;
 }
@@ -929,6 +1095,127 @@ pub const ImportExportError = error{
     LabelNotRepresentable,
 };
 
+fn collectValueBlobIds(val: PropertyValue, seen: *std.AutoHashMap(u64, void)) !void {
+    switch (val) {
+        .span_val => |sp| {
+            if (sp.blob_id != 0) try seen.put(sp.blob_id, {});
+        },
+        .list_val => |items| {
+            for (items) |it| try collectValueBlobIds(it, seen);
+        },
+        .map_val => |entries| {
+            for (entries) |e| try collectValueBlobIds(e.value, seen);
+        },
+        else => {},
+    }
+}
+
+fn collectSelectedBlobIds(
+    allocator: std.mem.Allocator,
+    db: *Database,
+    selection: *const Selection,
+) ![]u64 {
+    if (db.blob_store.tree == null) {
+        return allocator.alloc(u64, 0);
+    }
+    var seen = std.AutoHashMap(u64, void).init(allocator);
+    defer seen.deinit();
+
+    for (selection.node_ids) |node_id| {
+        const props = db.getNodeProperties(node_id) catch |err| return mapDatabaseError(err);
+        defer db.freePropertyEntries(props);
+        for (props) |p| try collectValueBlobIds(p.value, &seen);
+
+        const edges = db.getOutgoingEdges(node_id) catch |err| return mapDatabaseError(err);
+        defer db.freeEdgeInfos(edges);
+        for (edges) |edge| {
+            if (!selection.includesEdge(edge)) continue;
+            const eprops = db.getEdgeProperties(edge.id) catch |err| return mapDatabaseError(err);
+            defer db.freePropertyEntries(eprops);
+            for (eprops) |ep| try collectValueBlobIds(ep.value, &seen);
+        }
+    }
+
+    var ids = try allocator.alloc(u64, seen.count());
+    var idx: usize = 0;
+    var it = seen.keyIterator();
+    while (it.next()) |bid| : (idx += 1) {
+        ids[idx] = bid.*;
+    }
+    std.mem.sort(u64, ids, {}, std.sort.asc(u64));
+    return ids;
+}
+
+fn writeExportedBlobsArrayTail(
+    allocator: std.mem.Allocator,
+    db: *Database,
+    writer: anytype,
+    blob_ids: []const u64,
+) !void {
+    if (blob_ids.len == 0) {
+        try writer.writeAll("]}\n");
+        return;
+    }
+    try writer.writeAll("],\"" ++ json_field_blobs ++ "\":[");
+    for (blob_ids, 0..) |bid, idx| {
+        if (idx > 0) try writer.writeByte(',');
+        const meta = (db.blob_store.getMeta(bid) catch return ImportExportError.DatabaseError) orelse {
+            return ImportExportError.DatabaseError;
+        };
+        const bytes = db.materializeSpan(null, allocator, .{
+            .blob_id = bid,
+            .offset = 0,
+            .length = meta.byte_length,
+        }, false) catch |err| return mapDatabaseError(err);
+        defer allocator.free(bytes);
+
+        try writer.print("{{\"" ++ json_field_id ++ "\":{d},", .{bid});
+        if (meta.isText()) {
+            try writer.writeAll("\"" ++ json_field_text ++ "\":");
+            try writeJsonString(writer, bytes);
+        } else {
+            try writer.writeAll("\"" ++ json_field_bytes ++ "\":\"");
+            try writeBase64(writer, bytes);
+            try writer.writeByte('"');
+        }
+        try writer.writeByte('}');
+    }
+    try writer.writeAll("]}\n");
+}
+
+fn writeExportedBlobsJsonlRecords(
+    allocator: std.mem.Allocator,
+    db: *Database,
+    writer: anytype,
+    blob_ids: []const u64,
+) !void {
+    for (blob_ids) |bid| {
+        const meta = (db.blob_store.getMeta(bid) catch return ImportExportError.DatabaseError) orelse {
+            return ImportExportError.DatabaseError;
+        };
+        const bytes = db.materializeSpan(null, allocator, .{
+            .blob_id = bid,
+            .offset = 0,
+            .length = meta.byte_length,
+        }, false) catch |err| return mapDatabaseError(err);
+        defer allocator.free(bytes);
+
+        try writer.print(
+            "{{\"" ++ json_field_kind ++ "\":\"" ++ json_record_kind_blob ++ "\",\"" ++ json_field_id ++ "\":{d},",
+            .{bid},
+        );
+        if (meta.isText()) {
+            try writer.writeAll("\"" ++ json_field_text ++ "\":");
+            try writeJsonString(writer, bytes);
+        } else {
+            try writer.writeAll("\"" ++ json_field_bytes ++ "\":\"");
+            try writeBase64(writer, bytes);
+            try writer.writeByte('"');
+        }
+        try writer.writeAll("}\n");
+    }
+}
+
 /// Export database to JSON format
 pub fn exportJson(
     allocator: std.mem.Allocator,
@@ -940,6 +1227,8 @@ pub fn exportJson(
     var selection = try Selection.init(allocator, db, scope);
     defer selection.deinit();
     const node_ids = selection.node_ids;
+    const blob_ids = try collectSelectedBlobIds(allocator, db, &selection);
+    defer allocator.free(blob_ids);
 
     try writeJsonHeader(db, writer);
 
@@ -973,7 +1262,7 @@ pub fn exportJson(
         }
     }
 
-    try writer.writeAll("]}\n");
+    try writeExportedBlobsArrayTail(allocator, db, writer, blob_ids);
 
     return stats;
 }
@@ -999,6 +1288,8 @@ pub fn dumpCanonicalJson(
     var selection = try Selection.init(allocator, db, scope);
     defer selection.deinit();
     const node_ids = selection.node_ids;
+    const blob_ids = try collectSelectedBlobIds(allocator, db, &selection);
+    defer allocator.free(blob_ids);
 
     try writeJsonHeader(db, writer);
     for (node_ids, 0..) |node_id, i| {
@@ -1032,7 +1323,7 @@ pub fn dumpCanonicalJson(
         }
     }
 
-    try writer.writeAll("]}\n");
+    try writeExportedBlobsArrayTail(allocator, db, writer, blob_ids);
     return stats;
 }
 
@@ -1047,6 +1338,10 @@ pub fn exportJsonl(
     var selection = try Selection.init(allocator, db, scope);
     defer selection.deinit();
     const node_ids = selection.node_ids;
+    const blob_ids = try collectSelectedBlobIds(allocator, db, &selection);
+    defer allocator.free(blob_ids);
+
+    try writeExportedBlobsJsonlRecords(allocator, db, writer, blob_ids);
 
     for (node_ids) |node_id| {
         try writeNodeJsonlRecord(allocator, db, writer, node_id);
@@ -1541,6 +1836,10 @@ fn writeValueJson(sort_allocator: ?std.mem.Allocator, writer: anytype, val: Prop
 
             if (wrap) try writer.writeByte('}');
         },
+        .span_val => |sp| try writer.print(
+            "{{\"" ++ tag_span ++ "\":{{\"blob_id\":{d},\"offset\":{d},\"length\":{d}}}}}",
+            .{ sp.blob_id, sp.offset, sp.length },
+        ),
     }
 }
 

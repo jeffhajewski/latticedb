@@ -333,6 +333,29 @@ pub const TxnManager = struct {
         self.committed_count += 1;
     }
 
+    /// Count active transactions (excluding `exclude_txn_id`) and report the
+    /// oldest active `start_ts`, used for deferred zero-ref blob reclamation.
+    pub const ReaderHorizon = struct {
+        count: usize,
+        oldest_start_ts: ?u64,
+    };
+
+    pub fn readerHorizon(self: *Self, exclude_txn_id: u64) ReaderHorizon {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        var count: usize = 0;
+        var oldest: ?u64 = null;
+        var iter = self.active_txns.iterator();
+        while (iter.next()) |entry| {
+            if (entry.key_ptr.* == exclude_txn_id) continue;
+            count += 1;
+            const ts = entry.value_ptr.txn.start_ts;
+            oldest = if (oldest) |prev| @min(prev, ts) else ts;
+        }
+        return .{ .count = count, .oldest_start_ts = oldest };
+    }
+
     /// Abort a transaction (rollback all changes)
     pub fn abort(self: *Self, txn: *Transaction) TxnError!void {
         self.mutex.lock();

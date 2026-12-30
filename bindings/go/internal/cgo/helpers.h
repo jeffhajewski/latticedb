@@ -18,6 +18,7 @@ void lattice_go_value_set_bytes(lattice_value* value, const uint8_t* ptr, size_t
 void lattice_go_value_set_vector(lattice_value* value, const float* ptr, uint32_t dimensions);
 void lattice_go_value_set_list(lattice_value* value, lattice_list* list_val);
 void lattice_go_value_set_map(lattice_value* value, lattice_map* map_val);
+void lattice_go_value_set_span(lattice_value* value, uint64_t blob_id, uint32_t offset, uint32_t length);
 
 lattice_value_type lattice_go_value_type(const lattice_value* value);
 bool lattice_go_value_bool(const lattice_value* value);
@@ -31,6 +32,7 @@ const float* lattice_go_value_vector_ptr(const lattice_value* value);
 uint32_t lattice_go_value_vector_dimensions(const lattice_value* value);
 lattice_list* lattice_go_value_list(const lattice_value* value);
 lattice_map* lattice_go_value_map(const lattice_value* value);
+lattice_span lattice_go_value_span(const lattice_value* value);
 
 lattice_value* lattice_go_list_items(lattice_list* list_val);
 size_t lattice_go_list_len(lattice_list* list_val);

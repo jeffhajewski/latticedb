@@ -21,10 +21,38 @@ PropertyValue = Union[
     float,
     str,
     bytes,
+    "Span",
     "NDArray[np.float32]",
     List["PropertyValue"],
     Dict[str, "PropertyValue"],
 ]
+
+
+@dataclass(frozen=True)
+class Span:
+    """16-byte zero-copy slice handle into a content-addressed immutable blob."""
+
+    blob_id: int
+    offset: int
+    length: int
+
+    def slice(self, sub_offset: int, sub_length: int) -> "Span":
+        """Derive a narrower zero-copy sub-span within this span's byte bounds."""
+        if sub_offset < 0 or sub_length < 0 or sub_offset + sub_length > self.length:
+            raise ValueError("slice exceeds Span bounds")
+        return Span(
+            blob_id=self.blob_id,
+            offset=self.offset + sub_offset,
+            length=sub_length,
+        )
+
+
+@dataclass(frozen=True)
+class BlobsGcStats:
+    """Summary statistics returned by :meth:`Database.blobs_gc`."""
+
+    chunks_compacted: int
+    bytes_reclaimed: int
 
 
 @dataclass
@@ -138,6 +166,11 @@ class Value:
     @classmethod
     def bytes_(cls, v: bytes) -> "Value":
         """Create a bytes value."""
+        return cls(v)
+
+    @classmethod
+    def span(cls, v: Span) -> "Value":
+        """Create a span value."""
         return cls(v)
 
 

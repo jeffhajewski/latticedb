@@ -63,6 +63,7 @@ fn writeValue(out: *std.ArrayList(u8), value: ResultValue) !void {
             }
             try out.append(a, '}');
         },
+        .span_val => |sp| try out.print(a, "<span:{d}:{d}:{d}>", .{ sp.blob_id, sp.offset, sp.length }),
     }
 }
 

@@ -1266,3 +1266,40 @@ func convertStreamRecords(records []cgobridge.StreamRecord) []StreamRecord {
 	}
 	return out
 }
+
+// ReadSpan streams [sliceOffset .. sliceOffset + maxLen) within span without loading untouched chunks.
+// Pass math.MaxUint32 for maxLen to read the remainder of the span from sliceOffset.
+func (db *DB) ReadSpan(span Span, sliceOffset, maxLen uint32) ([]byte, error) {
+	if db == nil || db.raw == nil {
+		return nil, ErrDatabaseClosed
+	}
+	data, _, err := db.raw.ReadSpan(span, sliceOffset, maxLen)
+	if err != nil {
+		return nil, wrapError(err)
+	}
+	return data, nil
+}
+
+// ReadSpanText streams a UTF-8 slice of span without loading untouched chunks.
+func (db *DB) ReadSpanText(span Span, sliceOffset, maxLen uint32) (string, error) {
+	data, err := db.ReadSpan(span, sliceOffset, maxLen)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+// BlobsGC repacks fragmented (<50% live) packed small-blob chunks without rewriting graph records.
+func (db *DB) BlobsGC() (BlobsGCStats, error) {
+	if db == nil || db.raw == nil {
+		return BlobsGCStats{}, ErrDatabaseClosed
+	}
+	raw, err := db.raw.BlobsGC()
+	if err != nil {
+		return BlobsGCStats{}, wrapError(err)
+	}
+	return BlobsGCStats{
+		ChunksCompacted: raw.ChunksCompacted,
+		BytesReclaimed:  raw.BytesReclaimed,
+	}, nil
+}

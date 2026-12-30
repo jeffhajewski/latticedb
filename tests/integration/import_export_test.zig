@@ -1348,7 +1348,7 @@ test "import_export: JSONL import names the line of a bad record" {
     try std.testing.expectEqual(@as(u64, 1), stats.edges_imported);
     try std.testing.expectEqual(@as(usize, 2), diagnostics.messages.items.len);
     try std.testing.expectEqualStrings(
-        "line 3: its \"kind\" is \"vertex\", not \"node\" or \"edge\"",
+        "line 3: its \"kind\" is \"vertex\", not \"node\", \"edge\", or \"blob\"",
         diagnostics.messages.items[0],
     );
     try std.testing.expectEqualStrings(

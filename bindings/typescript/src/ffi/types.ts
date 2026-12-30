@@ -102,6 +102,7 @@ export const enum LatticeValueType {
   Vector = 6,
   List = 7,
   Map = 8,
+  Span = 9,
 }
 
 /**

@@ -12,9 +12,11 @@ import {
   LatticeErrorCode,
   LatticeQueryError,
   QueryErrorStage,
+  Span,
   Value,
 } from './types.js';
 import type {
+  BlobsGcStats,
   ChangefeedRetention,
   CheckpointMode,
   CheckpointStats,
@@ -69,12 +71,14 @@ export {
   MemoryStorageAdapter,
   OpfsStorageAdapter,
   QueryErrorStage,
+  Span,
   Value,
   VirtualFileSystem,
   normalizeVfsPath,
 };
 
 export type {
+  BlobsGcStats,
   ChangefeedRetention,
   CheckpointMode,
   CheckpointStats,
@@ -127,6 +131,7 @@ const VALUE_BYTES = 5;
 const VALUE_VECTOR = 6;
 const VALUE_LIST = 7;
 const VALUE_MAP = 8;
+const VALUE_SPAN = 9;
 
 const I64_MIN = -(1n << 63n);
 const I64_MAX = (1n << 63n) - 1n;
@@ -144,11 +149,11 @@ const DURATION_UNITS: Array<[string, bigint]> = [
 
 // Struct sizes on 32-bit `wasm32-wasi`
 const SIZEOF_OPEN_OPTIONS_V5 = 40;
-const SIZEOF_LATTICE_VALUE = 16;
+const SIZEOF_LATTICE_VALUE = 24;
 const SIZEOF_LATTICE_LIST = 8;
 const SIZEOF_LATTICE_MAP = 8;
-const SIZEOF_LATTICE_MAP_ENTRY = 24;
-const SIZEOF_QUERY_PARAM = 24;
+const SIZEOF_LATTICE_MAP_ENTRY = 32;
+const SIZEOF_QUERY_PARAM = 32;
 const SIZEOF_CHECKPOINT_STATS = 32;
 const SIZEOF_MERGE_STATS = 48;
 const SIZEOF_CONTEXT_OPTIONS_V2 = 128;
@@ -317,6 +322,7 @@ interface WasmExports {
     isSeedOutPtr: number
   ): number;
   lattice_ppr_result_free(result: number): void;
+  lattice_blobs_gc?(db: number, compactedOutPtr: number, reclaimedOutPtr: number): number;
   lattice_retrieve_context_v2(db: number, optsPtr: number, resultOutPtr: number): number;
   lattice_context_result_node_count(result: number): number;
   lattice_context_result_get_node(
@@ -1141,6 +1147,15 @@ function writeLatticeValue(
     return;
   }
 
+  if (value instanceof Span) {
+    const view = new DataView(runtime.memory.buffer, targetPtr, SIZEOF_LATTICE_VALUE);
+    view.setInt32(0, VALUE_SPAN, true);
+    view.setBigUint64(8, value.blobId, true);
+    view.setUint32(16, value.offset >>> 0, true);
+    view.setUint32(20, value.length >>> 0, true);
+    return;
+  }
+
   if (Array.isArray(value)) {
     const listStructPtr = runtime.allocZeroed(SIZEOF_LATTICE_LIST, allocs);
     const itemsPtr =
@@ -1304,6 +1319,15 @@ function decodePackedLpr1<TRow>(
           obj[key] = readCell();
         }
         return obj;
+      }
+      case VALUE_SPAN: {
+        const blobId = view.getBigUint64(cursor, true);
+        cursor += 8;
+        const off = view.getUint32(cursor, true);
+        cursor += 4;
+        const len = view.getUint32(cursor, true);
+        cursor += 4;
+        return new Span(blobId, off, len);
       }
       default:
         throw new LatticeError(
@@ -2748,6 +2772,32 @@ export class LatticeDatabase {
         durationNs: v.getBigUint64(8, true),
         checkpointLsn: v.getBigUint64(16, true),
         walTruncated: v.getUint8(24) !== 0,
+      };
+    } finally {
+      this.runtime.freeAll(allocs);
+    }
+  }
+
+  /**
+   * Repack fragmented (<50% live) packed small-blob chunks without rewriting graph records.
+   */
+  blobsGc(): BlobsGcStats {
+    this.ensureOpen();
+    if (!this.runtime.exports.lattice_blobs_gc) {
+      throw new LatticeError(
+        'lattice_blobs_gc is not exported by the loaded WASM module',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    const allocs: Allocation[] = [];
+    const scratch = this.runtime.allocZeroed(16, allocs);
+    try {
+      const rc = this.runtime.exports.lattice_blobs_gc(this.handle, scratch, scratch + 8);
+      this.runtime.checkError(rc);
+      const v = new DataView(this.runtime.memory.buffer, scratch, 16);
+      return {
+        chunksCompacted: Number(v.getBigUint64(0, true)),
+        bytesReclaimed: Number(v.getBigUint64(8, true)),
       };
     } finally {
       this.runtime.freeAll(allocs);

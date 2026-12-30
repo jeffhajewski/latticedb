@@ -50,10 +50,10 @@ use core::ffi::{c_char, c_int, CStr};
 use std::ffi::CString;
 
 pub use db::{
-    BackupStats, ChangefeedRetention, CheckpointMode, CheckpointStats, ContextEdge, ContextNode,
-    ContextOptions, ContextResult, Database, FtsHit, FtsMatch, FullFsync, HierarchyOptions,
-    HierarchyStats, IndexOptions, IndexStats, IntoParams, MergeStats, OpenOptions, QueryResult,
-    SnapshotDeltaInfo, SyncMode, VectorHit, VectorMatch, VectorMetric,
+    BackupStats, BlobsGcStats, ChangefeedRetention, CheckpointMode, CheckpointStats, ContextEdge,
+    ContextNode, ContextOptions, ContextResult, Database, FtsHit, FtsMatch, FullFsync,
+    HierarchyOptions, HierarchyStats, IndexOptions, IndexStats, IntoParams, MergeStats,
+    OpenOptions, QueryResult, SnapshotDeltaInfo, SyncMode, VectorHit, VectorMatch, VectorMetric,
 };
 pub use error::{ErrorCode, ErrorLocation, LatticeError, QueryStage, Result};
 pub use txn::{
@@ -61,7 +61,7 @@ pub use txn::{
     ForgetMode, NodeId, NodeSpec, ResolveOptions, TemporalEdgeOptions, TemporalEdgeResult,
     Transaction, UpsertResult,
 };
-pub use value::Value;
+pub use value::{Span, Value};
 
 /// Construct a parameter list for [`Database::query`] or [`Transaction::query`].
 ///

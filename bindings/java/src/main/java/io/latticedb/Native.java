@@ -405,6 +405,15 @@ final class Native {
     /** Returns Object[3]: long[12] fields, byte[16] dbId, Double savingsRatio. */
     static native Object[] snapshotInspectDelta(byte[] deltaBytes);
 
+    /* Content-addressed immutable blobs and zero-copy spans */
+    static native Span blobPut(long txn, byte[] data, boolean isText);
+
+    static native byte[] spanRead(long db, long txn, long blobId, long offset, long length,
+                                  long sliceOffset, long maxLen);
+
+    /** Returns long[2]: chunksCompacted, bytesReclaimed. */
+    static native long[] blobsGc(long db);
+
     /* Embedded CLI entrypoint */
     static native int cliRun(String[] argv);
 }

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"runtime"
 	"strings"
 	"unsafe"
 )
@@ -3049,6 +3050,15 @@ func decodePackedResultBytes(buf []byte) (QueryResult, error) {
 				out[key] = val
 			}
 			return out, nil
+		case 9: // LATTICE_VALUE_SPAN
+			if off+16 > len(buf) {
+				return nil, &Error{Code: ErrorCorruption, Message: "truncated packed span"}
+			}
+			bid := binary.LittleEndian.Uint64(buf[off : off+8])
+			spOff := binary.LittleEndian.Uint32(buf[off+8 : off+12])
+			spLen := binary.LittleEndian.Uint32(buf[off+12 : off+16])
+			off += 16
+			return Span{BlobID: bid, Offset: spOff, Length: spLen}, nil
 		default:
 			return nil, &Error{
 				Code:    ErrorCorruption,
@@ -4168,6 +4178,118 @@ func SnapshotInspectDelta(deltaBytes []byte) (SnapshotDeltaInfo, error) {
 		ExpectedTargetCRC32C: uint32(cInfo.expected_target_crc32c),
 		DeltaCRC32C:          uint32(cInfo.delta_crc32c),
 		SavingsRatio:         float64(cInfo.savings_ratio),
+	}, nil
+}
+
+type Span struct {
+	BlobID uint64
+	Offset uint32
+	Length uint32
+}
+
+func (s Span) Slice(subOffset, subLength uint32) (Span, error) {
+	if uint64(subOffset)+uint64(subLength) > uint64(s.Length) {
+		return Span{}, &Error{Code: ErrorInvalidArg, Message: "slice exceeds Span bounds"}
+	}
+	return Span{
+		BlobID: s.BlobID,
+		Offset: s.Offset + subOffset,
+		Length: subLength,
+	}, nil
+}
+
+type BlobsGCStats struct {
+	ChunksCompacted uint64
+	BytesReclaimed  uint64
+}
+
+func (tx *Tx) PutBlob(data []byte, isText bool) (Span, error) {
+	if tx == nil || tx.ptr == nil {
+		return Span{}, &Error{Code: ErrorInvalidArg, Message: "transaction is closed"}
+	}
+	var dataPtr *C.uint8_t
+	if len(data) > 0 {
+		dataPtr = (*C.uint8_t)(unsafe.Pointer(&data[0]))
+	}
+	var cSpan C.lattice_span
+	rc := C.lattice_blob_put(tx.ptr, dataPtr, C.size_t(len(data)), C.bool(isText), &cSpan)
+	runtime.KeepAlive(data)
+	if err := errorFromCode(ErrorCode(rc)); err != nil {
+		return Span{}, err
+	}
+	return Span{
+		BlobID: uint64(cSpan.blob_id),
+		Offset: uint32(cSpan.offset),
+		Length: uint32(cSpan.length),
+	}, nil
+}
+
+func readSpanCommon(dbPtr *C.lattice_database, txnPtr *C.lattice_txn, span Span, sliceOffset, maxLen uint32) ([]byte, bool, error) {
+	if dbPtr == nil {
+		return nil, false, &Error{Code: ErrorInvalidArg, Message: "database is closed"}
+	}
+	var remaining uint32
+	if sliceOffset < span.Length {
+		remaining = span.Length - sliceOffset
+	}
+	reqLen := remaining
+	if maxLen < reqLen {
+		reqLen = maxLen
+	}
+	out := make([]byte, max(1, int(reqLen)))
+	cSpan := C.lattice_span{
+		blob_id: C.uint64_t(span.BlobID),
+		offset:  C.uint32_t(span.Offset),
+		length:  C.uint32_t(span.Length),
+	}
+	var bytesRead C.size_t
+	var isText C.bool
+	rc := C.lattice_span_read(
+		dbPtr,
+		txnPtr,
+		cSpan,
+		C.uint32_t(sliceOffset),
+		C.uint32_t(reqLen),
+		(*C.uint8_t)(unsafe.Pointer(&out[0])),
+		&bytesRead,
+		&isText,
+	)
+	if err := errorFromCode(ErrorCode(rc)); err != nil {
+		return nil, false, err
+	}
+	return out[:int(bytesRead)], bool(isText), nil
+}
+
+func (db *DB) ReadSpan(span Span, sliceOffset, maxLen uint32) ([]byte, bool, error) {
+	if db == nil || db.ptr == nil {
+		return nil, false, &Error{Code: ErrorInvalidArg, Message: "database is closed"}
+	}
+	return readSpanCommon(db.ptr, nil, span, sliceOffset, maxLen)
+}
+
+func (tx *Tx) ReadSpan(db *DB, span Span, sliceOffset, maxLen uint32) ([]byte, bool, error) {
+	if tx == nil || tx.ptr == nil {
+		return nil, false, &Error{Code: ErrorInvalidArg, Message: "transaction is closed"}
+	}
+	if db == nil || db.ptr == nil {
+		return nil, false, &Error{Code: ErrorInvalidArg, Message: "database is closed"}
+	}
+	return readSpanCommon(db.ptr, tx.ptr, span, sliceOffset, maxLen)
+}
+
+func (db *DB) BlobsGC() (BlobsGCStats, error) {
+	if db == nil || db.ptr == nil {
+		return BlobsGCStats{}, &Error{Code: ErrorInvalidArg, Message: "database is closed"}
+	}
+	var compacted C.uint64_t
+	var reclaimed C.uint64_t
+	rc := C.lattice_blobs_gc(db.ptr, &compacted, &reclaimed)
+	if err := errorFromCode(ErrorCode(rc)); err != nil {
+		return BlobsGCStats{}, err
+	}
+	return BlobsGCStats{
+		ChunksCompacted: uint64(compacted),
+		BytesReclaimed:  uint64(reclaimed),
 	}, nil
 }
 

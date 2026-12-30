@@ -86,7 +86,26 @@ public enum ValueKind : int
     Vector = 6,
     List = 7,
     Map = 8,
+    Span = 9,
 }
+
+/// <summary>
+/// 16-byte immutable slice (<paramref name="BlobId"/>, <paramref name="Offset"/>, <paramref name="Length"/>)
+/// pointing into a BLAKE3-256 content-addressed blob stored in the database's BLOBS B+Tree.
+/// </summary>
+public readonly record struct BlobSpan(ulong BlobId, uint Offset, uint Length)
+{
+    public BlobSpan Slice(uint subOffset, uint subLength)
+    {
+        if ((ulong)subOffset + subLength > Length)
+        {
+            throw new ArgumentOutOfRangeException(nameof(subLength), "Slice exceeds BlobSpan bounds.");
+        }
+        return new BlobSpan(BlobId, Offset + subOffset, subLength);
+    }
+}
+
+public readonly record struct BlobsGcStats(ulong ChunksCompacted, ulong BytesReclaimed);
 
 /// <summary>
 /// Rich property and Cypher value supporting scalars, byte slices, float32 vectors, lists, and maps.
@@ -116,6 +135,7 @@ public readonly struct Value : IEquatable<Value>
     public static Value FromList(IReadOnlyList<Value> items) => new(ValueKind.List, box: items.ToArray());
     public static Value FromMap(IReadOnlyDictionary<string, Value> entries)
         => new(ValueKind.Map, box: new Dictionary<string, Value>(entries));
+    public static Value FromSpan(BlobSpan span) => new(ValueKind.Span, box: span);
 
     public bool IsNull => Kind == ValueKind.Null;
     public bool AsBool() => Kind == ValueKind.Bool ? _i64 != 0 : throw new InvalidCastException($"Value is {Kind}, not Bool");
@@ -131,6 +151,7 @@ public readonly struct Value : IEquatable<Value>
     public float[] AsVector() => Kind == ValueKind.Vector ? (float[])_box! : throw new InvalidCastException($"Value is {Kind}, not Vector");
     public IReadOnlyList<Value> AsList() => Kind == ValueKind.List ? (Value[])_box! : throw new InvalidCastException($"Value is {Kind}, not List");
     public IReadOnlyDictionary<string, Value> AsMap() => Kind == ValueKind.Map ? (Dictionary<string, Value>)_box! : throw new InvalidCastException($"Value is {Kind}, not Map");
+    public BlobSpan AsSpan() => Kind == ValueKind.Span ? (BlobSpan)_box! : throw new InvalidCastException($"Value is {Kind}, not Span");
 
     public static implicit operator Value(bool v) => FromBool(v);
     public static implicit operator Value(int v) => FromInt(v);
@@ -140,6 +161,7 @@ public readonly struct Value : IEquatable<Value>
     public static implicit operator Value(string? v) => v is null ? Null : FromString(v);
     public static implicit operator Value(byte[] v) => FromBytes(v);
     public static implicit operator Value(float[] v) => FromVector(v);
+    public static implicit operator Value(BlobSpan v) => FromSpan(v);
 
     public bool Equals(Value other)
     {
@@ -154,6 +176,7 @@ public readonly struct Value : IEquatable<Value>
             ValueKind.Vector => ((float[])_box!).AsSpan().SequenceEqual((float[])other._box!),
             ValueKind.List => ((Value[])_box!).SequenceEqual((Value[])other._box!),
             ValueKind.Map => MapEquals((Dictionary<string, Value>)_box!, (Dictionary<string, Value>)other._box!),
+            ValueKind.Span => ((BlobSpan)_box!).Equals((BlobSpan)other._box!),
             _ => false,
         };
     }
@@ -182,6 +205,7 @@ public readonly struct Value : IEquatable<Value>
         ValueKind.Vector => $"float[{((float[])_box!).Length}]",
         ValueKind.List => $"[{string.Join(", ", (Value[])_box!)}]",
         ValueKind.Map => $"{{{string.Join(", ", ((Dictionary<string, Value>)_box!).Select(kv => $"{kv.Key}: {kv.Value}"))}}}",
+        ValueKind.Span => $"span({((BlobSpan)_box!).BlobId}, {((BlobSpan)_box!).Offset}, {((BlobSpan)_box!).Length})",
         _ => "unknown",
     };
 }

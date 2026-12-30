@@ -320,6 +320,7 @@ fn printValue(out: *std.ArrayList(u8), value: lattice.storage.database.ResultVal
             try out.append(a, ']');
         },
         .map_val => |entries| try out.print(a, "map{d}", .{entries.len}),
+        .span_val => |sp| try out.print(a, "sp{d}:{d}:{d}", .{ sp.blob_id, sp.offset, sp.length }),
     }
 }
 

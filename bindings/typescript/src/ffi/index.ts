@@ -17,10 +17,12 @@ import {
   LatticeChangefeedRetention,
   LatticeCheckpointMode,
 } from './types';
+import { Span } from '../types';
 import type {
   AssertTemporalEdgeOptions,
   BackupStats,
   BatchEdgeSpec,
+  BlobsGcStats,
   CheckpointStats,
   ContextEdge,
   ContextNode,
@@ -619,6 +621,15 @@ export class LatticeFFI {
             map[key] = readCell();
           }
           return map;
+        }
+        case LatticeValueType.Span: {
+          const blobId = view.getBigUint64(offset, true);
+          offset += 8;
+          const spanOffset = view.getUint32(offset, true);
+          offset += 4;
+          const spanLength = view.getUint32(offset, true);
+          offset += 4;
+          return new Span(blobId, spanOffset, spanLength);
         }
         default:
           throw new LatticeError(
@@ -2260,6 +2271,18 @@ export class LatticeFFI {
     if (value instanceof Uint8Array) {
       return { type: LatticeValueType.Bytes, data: { bytes_val: { ptr: value, len: value.length } } };
     }
+    if (value instanceof Span) {
+      return {
+        type: LatticeValueType.Span,
+        data: {
+          span_val: {
+            blob_id: value.blobId,
+            offset: value.offset,
+            length: value.length,
+          },
+        },
+      };
+    }
     if (Array.isArray(value)) {
       const items = value.map((item) => this.jsToLatticeValue(item));
       return {
@@ -2369,6 +2392,13 @@ export class LatticeFFI {
         }
         return result;
       }
+      case LatticeValueType.Span: {
+        const rawBid = koffi.decode(value as never, dataOffset, 'uint64') as number | bigint;
+        const bid = typeof rawBid === 'bigint' ? rawBid : BigInt(rawBid);
+        const spOff = Number(koffi.decode(value as never, dataOffset + 8, 'uint32') as number | bigint);
+        const spLen = Number(koffi.decode(value as never, dataOffset + 12, 'uint32') as number | bigint);
+        return new Span(bid, spOff, spLen);
+      }
       default:
         throw new LatticeError(
           `Unsupported native value type: ${type}`,
@@ -2438,6 +2468,15 @@ export class LatticeFFI {
           result[key] = this.latticeValueToJs(entry.value as Record<string, unknown>);
         }
         return result;
+      }
+      case LatticeValueType.Span: {
+        const sv = data.span_val as {
+          blob_id: number | bigint;
+          offset: number | bigint;
+          length: number | bigint;
+        };
+        const bid = typeof sv.blob_id === 'bigint' ? sv.blob_id : BigInt(sv.blob_id);
+        return new Span(bid, Number(sv.offset), Number(sv.length));
       }
       default:
         throw new LatticeError(
@@ -4288,6 +4327,88 @@ export class LatticeFFI {
       expectedTargetCrc32c: Number(rawOut.expected_target_crc32c ?? 0),
       deltaCrc32c: Number(rawOut.delta_crc32c ?? 0),
       savingsRatio: Number(rawOut.savings_ratio ?? 0),
+    };
+  }
+
+  blobPut(txnHandle: TransactionHandle, data: Uint8Array, isText: boolean): Span {
+    if (!this.bindings.lattice_blob_put) {
+      throw new LatticeError(
+        'the native library does not support lattice_blob_put',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    const rawOut: Record<string, unknown> = {};
+    this.checkError(
+      this.bindings.lattice_blob_put(
+        txnHandle,
+        data.byteLength > 0 ? data : null,
+        data.byteLength,
+        isText,
+        rawOut
+      )
+    );
+    const rawBid = rawOut.blob_id as number | bigint;
+    const bid = typeof rawBid === 'bigint' ? rawBid : BigInt(rawBid ?? 0);
+    return new Span(bid, Number(rawOut.offset ?? 0), Number(rawOut.length ?? 0));
+  }
+
+  spanRead(
+    dbHandle: DatabaseHandle,
+    txnHandle: TransactionHandle | null,
+    span: Span,
+    sliceOffset = 0,
+    maxLength?: number
+  ): Uint8Array {
+    if (!this.bindings.lattice_span_read) {
+      throw new LatticeError(
+        'the native library does not support lattice_span_read',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    if (sliceOffset < 0) {
+      throw new RangeError('offset must be >= 0');
+    }
+    const remaining = Math.max(0, span.length - sliceOffset);
+    const reqLen =
+      maxLength === undefined ? remaining : Math.min(remaining, Math.max(0, maxLength));
+    const buf = Buffer.allocUnsafe(Math.max(1, reqLen));
+    const bytesReadOut: number[] = [0];
+    const isTextOut: boolean[] = [false];
+    this.checkError(
+      this.bindings.lattice_span_read(
+        dbHandle,
+        txnHandle,
+        {
+          blob_id: span.blobId,
+          offset: span.offset,
+          length: span.length,
+        },
+        sliceOffset >>> 0,
+        reqLen >>> 0,
+        buf,
+        bytesReadOut,
+        isTextOut
+      )
+    );
+    const n = Number(bytesReadOut[0] ?? 0);
+    return n === 0 ? new Uint8Array(0) : new Uint8Array(buf.buffer, buf.byteOffset, n);
+  }
+
+  blobsGc(dbHandle: DatabaseHandle): BlobsGcStats {
+    if (!this.bindings.lattice_blobs_gc) {
+      throw new LatticeError(
+        'the native library does not support lattice_blobs_gc',
+        LatticeErrorCode.Unsupported
+      );
+    }
+    const compactedOut: Array<number | bigint> = [0];
+    const reclaimedOut: Array<number | bigint> = [0];
+    this.checkError(
+      this.bindings.lattice_blobs_gc(dbHandle, compactedOut, reclaimedOut)
+    );
+    return {
+      chunksCompacted: Number(compactedOut[0] ?? 0),
+      bytesReclaimed: Number(reclaimedOut[0] ?? 0),
     };
   }
 }

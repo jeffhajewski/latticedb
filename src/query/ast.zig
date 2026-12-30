@@ -87,11 +87,103 @@ pub const Query = struct {
                     if (procedures_mod.Procedure.find(c.procedure)) |proc| {
                         if (proc.writesData()) return true;
                     }
+                    for (c.arguments) |arg| {
+                        if (exprWritesData(arg)) return true;
+                    }
                 },
-                .match, .where, .return_, .order_by, .limit, .skip, .with, .unwind => {},
+                .match => |m| {
+                    if (m.as_of) |as_of| if (exprWritesData(as_of)) return true;
+                    if (patternsWriteData(m.patterns)) return true;
+                },
+                .where => |w| if (exprWritesData(w.condition)) return true,
+                .return_ => |r| {
+                    for (r.items) |item| if (exprWritesData(item.expression)) return true;
+                },
+                .order_by => |o| {
+                    for (o.items) |item| if (exprWritesData(item.expression)) return true;
+                },
+                .limit => |l| if (exprWritesData(l.count)) return true,
+                .skip => |s| if (exprWritesData(s.count)) return true,
+                .with => |w| {
+                    for (w.items) |item| if (exprWritesData(item.expression)) return true;
+                    if (w.where) |cond| if (exprWritesData(cond)) return true;
+                },
+                .unwind => |u| if (exprWritesData(u.expression)) return true,
             }
         }
         return false;
+    }
+
+    fn patternsWriteData(patterns: []const Pattern) bool {
+        for (patterns) |pat| {
+            for (pat.elements) |el| {
+                switch (el) {
+                    .node => |n| if (n.properties) |props| {
+                        for (props) |p| if (exprWritesData(p.value)) return true;
+                    },
+                    .edge => |e| if (e.properties) |props| {
+                        for (props) |p| if (exprWritesData(p.value)) return true;
+                    },
+                }
+            }
+        }
+        return false;
+    }
+
+    fn exprWritesData(expr: *const Expression) bool {
+        return switch (expr.*) {
+            .literal, .variable, .parameter => false,
+            .property_access => |pa| exprWritesData(pa.object),
+            .binary => |b| exprWritesData(b.left) or exprWritesData(b.right),
+            .unary => |u| exprWritesData(u.operand),
+            .function_call => |f| {
+                if (std.ascii.eqlIgnoreCase(f.name, "blob")) return true;
+                for (f.arguments) |arg| if (exprWritesData(arg)) return true;
+                return false;
+            },
+            .list => |l| {
+                for (l.elements) |el| if (exprWritesData(el)) return true;
+                return false;
+            },
+            .map => |m| {
+                for (m.entries) |entry| if (exprWritesData(entry.value)) return true;
+                return false;
+            },
+            .index => |i| exprWritesData(i.object) or exprWritesData(i.index),
+            .slice => |s| exprWritesData(s.object) or
+                (if (s.from) |f| exprWritesData(f) else false) or
+                (if (s.to) |t| exprWritesData(t) else false),
+            .case_expr => |c| blk: {
+                if (c.subject) |sub| if (exprWritesData(sub)) break :blk true;
+                for (c.branches) |br| {
+                    if (exprWritesData(br.when) or exprWritesData(br.then)) break :blk true;
+                }
+                if (c.else_expr) |el| if (exprWritesData(el)) break :blk true;
+                break :blk false;
+            },
+            .comprehension => |c| exprWritesData(c.list) or
+                (if (c.where) |w| exprWritesData(w) else false) or
+                (if (c.map) |m| exprWritesData(m) else false),
+            .reduce => |r| exprWritesData(r.initial) or exprWritesData(r.list) or exprWritesData(r.expression),
+            .subquery => |sq| blk: {
+                if (sq.body) |body| {
+                    if (clausesWriteData(body.clauses)) break :blk true;
+                    for (body.unions) |branch| if (clausesWriteData(branch.clauses)) break :blk true;
+                }
+                if (patternsWriteData(sq.patterns)) break :blk true;
+                if (sq.where) |w| if (exprWritesData(w)) break :blk true;
+                if (sq.map) |m| if (exprWritesData(m)) break :blk true;
+                break :blk false;
+            },
+            .map_projection => |mp| blk: {
+                if (exprWritesData(mp.subject)) break :blk true;
+                for (mp.entries) |entry| {
+                    if (entry.value) |v| if (exprWritesData(v)) break :blk true;
+                }
+                break :blk false;
+            },
+            .label_test => |lt| exprWritesData(lt.subject),
+        };
     }
 };
 

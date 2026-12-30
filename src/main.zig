@@ -34,6 +34,7 @@ pub const storage = struct {
     pub const overlay_lookup = @import("storage/overlay_lookup.zig");
     pub const id_key_upgrade = @import("storage/id_key_upgrade.zig");
     pub const lz4 = @import("storage/lz4.zig");
+    pub const blobs = @import("storage/blobs.zig");
     pub const snapshot_delta = @import("storage/snapshot_delta.zig");
 };
 

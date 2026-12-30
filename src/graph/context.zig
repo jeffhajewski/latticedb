@@ -224,10 +224,20 @@ fn writePropertyValueJson(w: *JsonBuf, val: PropertyValue) !void {
             }
             try w.writeByte('}');
         },
+        .span_val => |sp| try w.print(
+            "{{\"_type\":\"span\",\"blob_id\":{d},\"offset\":{d},\"length\":{d}}}",
+            .{ sp.blob_id, sp.offset, sp.length },
+        ),
     }
 }
 
-fn writePropertyPromptSummary(w: *JsonBuf, val: PropertyValue) !void {
+fn writePropertyPromptSummary(
+    db: *Database,
+    txn: ?*Transaction,
+    w: *JsonBuf,
+    val: PropertyValue,
+    span_preview_cap: usize,
+) !void {
     switch (val) {
         .null_val => try w.writeAll("null"),
         .bool_val => |b| try w.writeAll(if (b) "true" else "false"),
@@ -240,7 +250,7 @@ fn writePropertyPromptSummary(w: *JsonBuf, val: PropertyValue) !void {
             try w.writeByte('[');
             for (items, 0..) |item, i| {
                 if (i > 0) try w.writeAll(", ");
-                try writePropertyPromptSummary(w, item);
+                try writePropertyPromptSummary(db, txn, w, item, span_preview_cap);
             }
             try w.writeByte(']');
         },
@@ -250,9 +260,30 @@ fn writePropertyPromptSummary(w: *JsonBuf, val: PropertyValue) !void {
                 if (i > 0) try w.writeAll(", ");
                 try w.writeAll(entry.key);
                 try w.writeAll(": ");
-                try writePropertyPromptSummary(w, entry.value);
+                try writePropertyPromptSummary(db, txn, w, entry.value, span_preview_cap);
             }
             try w.writeByte('}');
+        },
+        .span_val => |sp| {
+            if (sp.length == 0) return;
+            const cap: usize = @min(@as(usize, sp.length), @max(@as(usize, 64), span_preview_cap));
+            const buf = try w.allocator.alloc(u8, cap);
+            defer w.allocator.free(buf);
+            if (db.readSpanRangeChecked(txn, sp, 0, buf)) |res| {
+                if (res.is_text) {
+                    var slice = buf[0..res.bytes_read];
+                    if (res.bytes_read < sp.length) {
+                        var cut = slice.len;
+                        while (cut > 0 and !std.unicode.utf8ValidateSlice(slice[0..cut])) : (cut -= 1) {}
+                        try w.writeAll(slice[0..cut]);
+                        try w.writeAll("...");
+                    } else {
+                        try w.writeAll(slice);
+                    }
+                    return;
+                }
+            } else |_| {}
+            try w.print("<span:{d} bytes>", .{sp.length});
         },
     }
 }
@@ -453,6 +484,12 @@ pub fn extractNodeRerankTextInTxn(
                 if (val == .string_val and val.string_val.len > 0) {
                     const cap = @min(val.string_val.len, 1024);
                     return arena_alloc.dupe(u8, val.string_val[0..cap]) catch null;
+                } else if (val == .span_val and val.span_val.length > 0) {
+                    const cap: u32 = @intCast(@min(@as(usize, val.span_val.length), 1024));
+                    const slice = arena_alloc.alloc(u8, cap) catch return null;
+                    if (db.readSpanRangeChecked(txn, val.span_val, 0, slice)) |res| {
+                        if (res.is_text and res.bytes_read > 0) return slice[0..res.bytes_read];
+                    } else |_| {}
                 }
             }
         }
@@ -462,26 +499,57 @@ pub fn extractNodeRerankTextInTxn(
     defer db.freePropertyEntries(props);
 
     var buf = std.ArrayListUnmanaged(u8).empty;
+    const appendPropText = struct {
+        fn add(
+            alloc: Allocator,
+            database: *Database,
+            tx: ?*Transaction,
+            out: *std.ArrayListUnmanaged(u8),
+            sep: []const u8,
+            v: PropertyValue,
+        ) bool {
+            const rem = 1024 -| out.items.len;
+            if (rem == 0) return true;
+            switch (v) {
+                .string_val => |s| {
+                    if (s.len == 0) return true;
+                    if (out.items.len > 0) out.appendSlice(alloc, sep) catch return false;
+                    const rem2 = 1024 -| out.items.len;
+                    if (rem2 == 0) return true;
+                    out.appendSlice(alloc, s[0..@min(s.len, rem2)]) catch return false;
+                },
+                .span_val => |sp| {
+                    if (sp.length == 0) return true;
+                    const cap: usize = @min(@as(usize, sp.length), rem);
+                    const tmp = alloc.alloc(u8, cap) catch return false;
+                    if (database.readSpanRangeChecked(tx, sp, 0, tmp)) |res| {
+                        if (res.is_text and res.bytes_read > 0) {
+                            if (out.items.len > 0) out.appendSlice(alloc, sep) catch return false;
+                            const rem2 = 1024 -| out.items.len;
+                            var cut = @min(res.bytes_read, rem2);
+                            while (cut > 0 and !std.unicode.utf8ValidateSlice(tmp[0..cut])) : (cut -= 1) {}
+                            if (cut > 0) out.appendSlice(alloc, tmp[0..cut]) catch return false;
+                        }
+                    } else |_| {}
+                },
+                else => {},
+            }
+            return true;
+        }
+    }.add;
+
     const priority_keys = [_][]const u8{ "title", "name", "text", "body", "content", "summary", "description" };
     for (priority_keys) |pk| {
         for (props) |p| {
-            if (p.value == .string_val and p.value.string_val.len > 0 and std.ascii.eqlIgnoreCase(p.key, pk)) {
-                if (buf.items.len > 0) buf.appendSlice(arena_alloc, " — ") catch return null;
-                const rem = 1024 -| buf.items.len;
-                if (rem == 0) break;
-                const slice = p.value.string_val[0..@min(p.value.string_val.len, rem)];
-                buf.appendSlice(arena_alloc, slice) catch return null;
+            if ((p.value == .string_val or p.value == .span_val) and std.ascii.eqlIgnoreCase(p.key, pk)) {
+                if (!appendPropText(arena_alloc, db, txn, &buf, " — ", p.value)) return null;
             }
         }
     }
     if (buf.items.len == 0) {
         for (props) |p| {
-            if (p.value == .string_val and p.value.string_val.len > 0) {
-                if (buf.items.len > 0) buf.appendSlice(arena_alloc, "; ") catch return null;
-                const rem = 1024 -| buf.items.len;
-                if (rem == 0) break;
-                const slice = p.value.string_val[0..@min(p.value.string_val.len, rem)];
-                buf.appendSlice(arena_alloc, slice) catch return null;
+            if (p.value == .string_val or p.value == .span_val) {
+                if (!appendPropText(arena_alloc, db, txn, &buf, "; ", p.value)) return null;
             }
         }
     }
@@ -1806,7 +1874,8 @@ pub fn retrieveContextInTxn(
                 node_prompt.writeAll("; ") catch return DatabaseError.OutOfMemory;
             }
             node_prompt.print("{s}=", .{p.key}) catch return DatabaseError.OutOfMemory;
-            writePropertyPromptSummary(&node_prompt, p.value) catch return DatabaseError.OutOfMemory;
+            const span_preview_cap: usize = @min(@as(usize, 1800), @max(@as(usize, 256), max_chars / 3));
+            writePropertyPromptSummary(db, txn, &node_prompt, p.value, span_preview_cap) catch return DatabaseError.OutOfMemory;
         }
         node_prompt.writeByte('\n') catch return DatabaseError.OutOfMemory;
 
@@ -1873,7 +1942,7 @@ pub fn retrieveContextInTxn(
                 for (eprops, 0..) |ep, idx| {
                     if (idx > 0) edge_line.writeAll(", ") catch return DatabaseError.OutOfMemory;
                     edge_line.print("{s}=", .{ep.key}) catch return DatabaseError.OutOfMemory;
-                    writePropertyPromptSummary(&edge_line, ep.value) catch return DatabaseError.OutOfMemory;
+                    writePropertyPromptSummary(db, txn, &edge_line, ep.value, 512) catch return DatabaseError.OutOfMemory;
                 }
                 edge_line.writeByte('}') catch return DatabaseError.OutOfMemory;
             }

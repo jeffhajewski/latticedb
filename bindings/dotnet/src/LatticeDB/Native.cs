@@ -118,8 +118,19 @@ internal static unsafe class Native
         [FieldOffset(8)] public long IntVal;
         [FieldOffset(8)] public double FloatVal;
         [FieldOffset(8)] public nint Ptr;
+        [FieldOffset(8)] public ulong SpanBlobId;
         [FieldOffset(16)] public nuint Len;
         [FieldOffset(16)] public uint Dimensions;
+        [FieldOffset(16)] public uint SpanOffset;
+        [FieldOffset(20)] public uint SpanLength;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeSpan
+    {
+        public ulong BlobId;
+        public uint Offset;
+        public uint Length;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -473,6 +484,14 @@ internal static unsafe class Native
                     nv.Ptr = (nint)mapBox;
                     break;
                 }
+                case ValueKind.Span:
+                {
+                    BlobSpan sp = val.AsSpan();
+                    nv.SpanBlobId = sp.BlobId;
+                    nv.SpanOffset = sp.Offset;
+                    nv.SpanLength = sp.Length;
+                    break;
+                }
             }
             return nv;
         }
@@ -502,6 +521,7 @@ internal static unsafe class Native
             ValueKind.Vector => ReadVec(nv.Ptr, (int)nv.Dimensions),
             ValueKind.List => ReadList((NativeList*)nv.Ptr),
             ValueKind.Map => ReadMap((NativeMap*)nv.Ptr),
+            ValueKind.Span => Value.FromSpan(new BlobSpan(nv.SpanBlobId, nv.SpanOffset, nv.SpanLength)),
             _ => Value.Null,
         };
 
@@ -655,6 +675,14 @@ internal static unsafe class Native
                     map[key] = DecodePackedCell(buf, ref offset);
                 }
                 return Value.FromMap(map);
+            }
+            case ValueKind.Span:
+            {
+                ulong blobId = BinaryPrimitives.ReadUInt64LittleEndian(buf.Slice(offset, 8));
+                uint spanOff = BinaryPrimitives.ReadUInt32LittleEndian(buf.Slice(offset + 8, 4));
+                uint spanLen = BinaryPrimitives.ReadUInt32LittleEndian(buf.Slice(offset + 12, 4));
+                offset += 16;
+                return Value.FromSpan(new BlobSpan(blobId, spanOff, spanLen));
             }
             default:
                 throw new LatticeException(LatticeErrorCode.Corruption, $"Unknown packed cell tag {tag}");
@@ -1023,4 +1051,13 @@ internal static unsafe class Native
 
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int lattice_local_rerank(byte* query, nuint queryLen, byte** docs, nuint* docLens, nuint count, byte* model, float* scoresOut);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int lattice_blob_put(nint txn, byte* data, nuint len, byte isText, NativeSpan* spanOut);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int lattice_span_read(nint db, nint txn, NativeSpan span, uint sliceOffset, uint maxLen, byte* bufOut, nuint* bytesReadOut, byte* isTextOut);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int lattice_blobs_gc(nint db, ulong* chunksCompactedOut, ulong* bytesReclaimedOut);
 }

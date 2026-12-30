@@ -181,6 +181,7 @@ fn evalResultToSlot(result: EvalResult, allocator: Allocator) Allocator.Error!Sl
         .bool_val => |v| .{ .property = .{ .bool_val = v } },
         .null_val => .{ .property = .{ .null_val = {} } },
         .vector_val => .{ .property = try result.toPropertyValue(allocator) },
+        .span_val => |sp| .{ .property = .{ .span_val = sp } },
         .list_val, .map_val => try result.containerToSlotValue(allocator),
         .path_val => |p| .{ .path = p },
     };

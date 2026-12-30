@@ -167,6 +167,11 @@ fn hashResult(h: *Hasher, value: ResultValue) void {
                 hashResult(h, entry.value);
             }
         },
+        .span_val => |sp| {
+            hashInt(h, sp.blob_id);
+            hashInt(h, sp.offset);
+            hashInt(h, sp.length);
+        },
     }
 }
 
@@ -192,6 +197,11 @@ fn hashProperty(h: *Hasher, value: PropertyValue) void {
                 h.update(entry.key);
                 hashProperty(h, entry.value);
             }
+        },
+        .span_val => |sp| {
+            hashInt(h, sp.blob_id);
+            hashInt(h, sp.offset);
+            hashInt(h, sp.length);
         },
     }
 }

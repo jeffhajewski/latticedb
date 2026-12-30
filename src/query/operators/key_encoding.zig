@@ -113,6 +113,12 @@ pub fn appendPropertyValueKey(buf: *std.ArrayList(u8), allocator: Allocator, val
                 try appendPropertyValueKey(buf, allocator, entry.value);
             }
         },
+        .span_val => |sp| {
+            try buf.append(allocator, 9);
+            try appendU64(buf, allocator, sp.blob_id);
+            try appendU32(buf, allocator, sp.offset);
+            try appendU32(buf, allocator, sp.length);
+        },
     }
 }
 
@@ -168,6 +174,12 @@ pub fn appendEvalResultKey(buf: *std.ArrayList(u8), allocator: Allocator, value:
             try buf.append(allocator, 11);
             try appendPathKey(buf, allocator, p.*);
         },
+        .span_val => |sp| {
+            try buf.append(allocator, 12);
+            try appendU64(buf, allocator, sp.blob_id);
+            try appendU32(buf, allocator, sp.offset);
+            try appendU32(buf, allocator, sp.length);
+        },
     }
 }
 
@@ -183,5 +195,11 @@ fn appendBytes(buf: *std.ArrayList(u8), allocator: Allocator, bytes: []const u8)
 fn appendU64(buf: *std.ArrayList(u8), allocator: Allocator, value: u64) !void {
     var tmp: [8]u8 = undefined;
     std.mem.writeInt(u64, &tmp, value, .little);
+    try buf.appendSlice(allocator, &tmp);
+}
+
+fn appendU32(buf: *std.ArrayList(u8), allocator: Allocator, value: u32) !void {
+    var tmp: [4]u8 = undefined;
+    std.mem.writeInt(u32, &tmp, value, .little);
     try buf.appendSlice(allocator, &tmp);
 }

@@ -49,6 +49,7 @@ const WalError = wal_mod.WalError;
 const recovery_mod = lattice.storage.recovery;
 const journal_mod = lattice.storage.journal;
 const checkpoint_mod = lattice.storage.checkpoint;
+const blobs_mod = lattice.storage.blobs;
 const stream_store_mod = lattice.stream.store;
 const stream_payload_mod = lattice.stream.payload;
 const changefeed_mod = lattice.stream.changefeed;
@@ -218,6 +219,25 @@ pub const DatabaseError = error{
     VersionTooNew,
 };
 
+pub const SpanOpError = blobs_mod.BlobError || DatabaseError;
+
+fn mapBlobError(err: blobs_mod.BlobError) DatabaseError {
+    return switch (err) {
+        blobs_mod.BlobError.OutOfMemory => DatabaseError.OutOfMemory,
+        blobs_mod.BlobError.BufferPoolFull => DatabaseError.BufferPoolFull,
+        blobs_mod.BlobError.Corruption => DatabaseError.InvalidDatabase,
+        blobs_mod.BlobError.NotFound => DatabaseError.NotFound,
+        blobs_mod.BlobError.InvalidSpanRange,
+        blobs_mod.BlobError.InvalidUtf8,
+        blobs_mod.BlobError.Utf8BoundarySplit,
+        blobs_mod.BlobError.NotTextBlob,
+        => DatabaseError.InvalidArgument,
+        blobs_mod.BlobError.ValueTooLarge => DatabaseError.ValueTooLarge,
+        blobs_mod.BlobError.ActiveReadersPresent => DatabaseError.TransactionConflict,
+        blobs_mod.BlobError.IoError => DatabaseError.IoError,
+    };
+}
+
 /// Query execution errors
 pub const QueryError = error{
     /// Query parsing failed
@@ -302,6 +322,7 @@ pub const ResultValue = union(enum) {
     vector_val: []const f32,
     list_val: []const ResultValue,
     map_val: []const MapEntry,
+    span_val: types.Span,
 
     pub const MapEntry = struct {
         key: []const u8,
@@ -360,6 +381,7 @@ pub const ResultValue = union(enum) {
                 }
                 try writer.writeByte('}');
             },
+            .span_val => |sp| try writer.print("<span:{d}:{d}+{d}>", .{ sp.blob_id, sp.offset, sp.length }),
         }
     }
 };
@@ -516,6 +538,10 @@ pub const DatabaseConfig = struct {
     /// Only a new database takes this. An existing file keeps the order it
     /// was created with, whatever this says: the order is part of the file.
     new_database_id_keys: IdKeyOrder = .big,
+
+    /// Uncompressed chunk target size in bytes for content-addressed `BLOBS`
+    /// (`4 KiB .. 256 KiB`, default `32 KiB`).
+    blob_chunk_size: u32 = blobs_mod.DEFAULT_CHUNK_SIZE,
 
     pub const SyncMode = enum { full, normal };
 
@@ -927,6 +953,13 @@ const RecentSymbol = struct {
     id: symbols_mod.SymbolId = 0,
 };
 
+const TxnStagedBlob = struct {
+    blob_id: u64,
+    is_text: bool,
+    hash: [32]u8,
+    data: []u8,
+};
+
 const TxnOverlay = struct {
     node_states: std.AutoHashMapUnmanaged(NodeId, TxnNodeState) = .{},
     edge_states: std.AutoHashMapUnmanaged(EdgeId, TxnEdgeState) = .{},
@@ -975,6 +1008,11 @@ const TxnOverlay = struct {
     /// record the store does not hold has no entry.
     stored_nodes: std.AutoHashMapUnmanaged(NodeId, TxnNodeState) = .{},
     stored_edges: std.AutoHashMapUnmanaged(EdgeId, TxnEdgeState) = .{},
+    staged_blobs: std.ArrayListUnmanaged(TxnStagedBlob) = .empty,
+    staged_blob_by_hash: std.AutoHashMapUnmanaged(blobs_mod.HashLookupKey, usize) = .{},
+    staged_blob_by_id: std.AutoHashMapUnmanaged(u64, usize) = .{},
+    packed_blobs: ?blobs_mod.PackedBatch = null,
+    blob_ref_deltas: std.AutoHashMapUnmanaged(u64, i64) = .{},
 
     fn hasChanges(self: *const TxnOverlay) bool {
         return self.has_staged_writes;
@@ -1095,7 +1133,24 @@ const TxnOverlay = struct {
         self.stored_nodes.deinit(allocator);
         self.stored_edges.deinit(allocator);
 
+        for (self.staged_blobs.items) |sb| {
+            allocator.free(sb.data);
+        }
+        self.staged_blobs.deinit(allocator);
+        self.staged_blob_by_hash.deinit(allocator);
+        self.staged_blob_by_id.deinit(allocator);
+        self.clearPreparedBlobs(allocator);
+        self.blob_ref_deltas.deinit(allocator);
+
         self.* = .{};
+    }
+
+    fn clearPreparedBlobs(self: *TxnOverlay, allocator: Allocator) void {
+        if (self.packed_blobs) |*pb| {
+            pb.deinit(allocator);
+            self.packed_blobs = null;
+        }
+        self.blob_ref_deltas.clearRetainingCapacity();
     }
 
     fn clearStored(self: *TxnOverlay, allocator: Allocator) void {
@@ -1381,6 +1436,7 @@ pub const Database = struct {
     edge_store: EdgeStore,
     label_index: LabelIndex,
     property_index: ?PropertyIndex,
+    blob_store: blobs_mod.BlobStore,
 
     // Indexes
     fts_index: ?FtsIndex,
@@ -1462,6 +1518,7 @@ pub const Database = struct {
     /// parent and fork continue allocating sequential IDs independently.
     fork_horizon_node_id: ?NodeId = null,
     fork_horizon_edge_id: ?EdgeId = null,
+    fork_horizon_blob_id: ?u64 = null,
 
     const Self = @This();
 
@@ -1670,6 +1727,7 @@ pub const Database = struct {
         self.owns_backing_file = false;
         self.fork_horizon_node_id = null;
         self.fork_horizon_edge_id = null;
+        self.fork_horizon_blob_id = null;
         self.changefeed_retention = .keep_all;
         self.changefeed_appended_since_trim = 0;
         self.changefeed_scratch = .empty;
@@ -1880,9 +1938,17 @@ pub const Database = struct {
         const is_new = !header.hasInitializedTrees();
 
         // Setting up the trees saves their roots, and saving the roots
-        // stores the node id counter. Until the node store is set up below,
-        // the counter stored is the one the header already holds.
+        // stores the node id counter and blobs root page. Until the stores are
+        // set up below, keep what the header already holds.
         self.node_store = .{ .allocator = allocator, .tree = &self.node_tree, .id_keys = self.id_key_order, .next_id = header.next_node_id };
+        self.blob_store = blobs_mod.BlobStore.init(
+            allocator,
+            &self.buffer_pool,
+            header.storedBlobsRootPage(),
+            effective_pool_size,
+            options.config.blob_chunk_size,
+        ) catch |err| return mapBlobError(err);
+        errdefer self.blob_store.deinit();
 
         if (is_new) {
             try self.initNewTrees();
@@ -2059,6 +2125,7 @@ pub const Database = struct {
                     header.getTreeRoot(.hnsw_node) != NULL_PAGE,
                 .between_operations = .{ .context = self, .call = relieveBufferPressureHook },
                 .page_manager = &self.page_manager,
+                .blob_store = &self.blob_store,
             });
             const stats = rm.recover(wal, &self.page_manager) catch |err| switch (err) {
                 // The log is damaged, or holds a committed record that cannot
@@ -2070,6 +2137,9 @@ pub const Database = struct {
                 else => return DatabaseError.IoError,
             };
             recovered_max_txn_id = stats.max_txn_id;
+            if (self.blob_store.tree != null) {
+                self.blob_store.drainRemovalQueue(null) catch |err| return mapBlobError(err);
+            }
             // Persist recovered state if any redo operations were applied
             if (stats.redo_operations > 0) {
                 try self.rebuildPropertyIndexes();
@@ -2429,6 +2499,19 @@ pub const Database = struct {
         // checkpoint, and this checkpoint's flush makes that durable.
         _ = try self.applyChangefeedRetention(changefeed_trim_slack + self.changefeed_appended_since_trim);
 
+        // Opportunistically compact up to 4 severely fragmented (<25% live)
+        // packed blob chunks during WAL-truncating checkpoints when no snapshot
+        // reader is active.
+        if (mode == .truncate and self.blob_store.tree != null) {
+            const horizon: TxnManager.ReaderHorizon = if (self.txn_manager) |*tm|
+                tm.readerHorizon(0)
+            else
+                .{ .count = 0, .oldest_start_ts = null };
+            if (horizon.count == 0) {
+                _ = self.blob_store.compactFragmentedChunks(0, 25, 4) catch {};
+            }
+        }
+
         // Into tree pages and the header first, so the flush carries them.
         try self.persistHnswIndex();
         self.saveTreeRoots() catch return DatabaseError.IoError;
@@ -2727,6 +2810,7 @@ pub const Database = struct {
         );
         forked.fork_horizon_node_id = self.node_store.next_id;
         forked.fork_horizon_edge_id = self.edge_store.next_edge_id;
+        forked.fork_horizon_blob_id = self.blob_store.next_blob_id;
         _ = self.metrics.forks_total.fetchAdd(1, .monotonic);
         return forked;
     }
@@ -3149,7 +3233,8 @@ pub const Database = struct {
 
         // 8. FTS index (no explicit deinit needed - components don't own resources)
 
-        // 7. Graph stores (no explicit deinit needed - they don't own resources)
+        // 7. Graph stores & blob store
+        self.blob_store.deinit();
         // 6. Symbol table
         self.symbol_table.deinit();
 
@@ -3294,6 +3379,7 @@ pub const Database = struct {
                 if (overlay.hasChanges()) {
                     has_changes = true;
                     try self.readStoredStatesForCommit(overlay);
+                    try self.prepareBlobsForCommit(overlay);
                     try self.captureTxnSnapshotsForCommit(txn.id, overlay);
                     try self.stageGraphChangefeed(overlay);
                     try self.assignStreamSequences(overlay);
@@ -3303,6 +3389,10 @@ pub const Database = struct {
                     // or written. A no-op once raised.
                     if (overlay.changefeed.count() > 0) {
                         self.page_manager.raiseMinReaderVersionNow(page_mod.FileHeader.ReaderReason.changefeed_events) catch
+                            return DatabaseError.IoError;
+                    }
+                    if (overlay.packed_blobs != null or overlay.blob_ref_deltas.count() > 0) {
+                        self.page_manager.raiseMinReaderVersionNow(page_mod.FileHeader.ReaderReason.blobs) catch
                             return DatabaseError.IoError;
                     }
                     should_broadcast_streams = overlay.stream_appends.items.len > 0 or
@@ -3332,7 +3422,7 @@ pub const Database = struct {
                 const applied = if (self.fail_next_apply_for_testing) blk: {
                     self.fail_next_apply_for_testing = false;
                     break :blk DatabaseError.IoError;
-                } else self.applyTxnOverlay(txn.id, overlay);
+                } else self.applyTxnOverlay(txn.id, txn.commit_ts, overlay);
                 applied catch {
                     self.failed = true;
                     self.releaseTxnState(txn.id);
@@ -3743,6 +3833,138 @@ pub const Database = struct {
         }
     };
 
+    fn prepareBlobsForCommit(self: *Self, overlay: *TxnOverlay) DatabaseError!void {
+        overlay.clearPreparedBlobs(self.allocator);
+
+        var node_it = overlay.node_states.iterator();
+        while (node_it.next()) |entry| {
+            const nid = entry.key_ptr.*;
+            const state = entry.value_ptr.*;
+            if (!state.created_in_txn) {
+                if (overlay.stored_nodes.get(nid)) |old_s| {
+                    for (old_s.properties) |p| {
+                        blobs_mod.collectValueSpanDeltas(self.allocator, &overlay.blob_ref_deltas, p.value, -1) catch
+                            return DatabaseError.OutOfMemory;
+                    }
+                }
+            }
+            if (state.exists) {
+                for (state.properties) |p| {
+                    blobs_mod.collectValueSpanDeltas(self.allocator, &overlay.blob_ref_deltas, p.value, 1) catch
+                        return DatabaseError.OutOfMemory;
+                }
+            }
+        }
+
+        var edge_it = overlay.edge_states.iterator();
+        while (edge_it.next()) |entry| {
+            const eid = entry.key_ptr.*;
+            const state = entry.value_ptr.*;
+            if (!state.created_in_txn) {
+                if (overlay.stored_edges.get(eid)) |old_s| {
+                    for (old_s.properties) |p| {
+                        blobs_mod.collectValueSpanDeltas(self.allocator, &overlay.blob_ref_deltas, p.value, -1) catch
+                            return DatabaseError.OutOfMemory;
+                    }
+                }
+            }
+            if (state.exists) {
+                for (state.properties) |p| {
+                    blobs_mod.collectValueSpanDeltas(self.allocator, &overlay.blob_ref_deltas, p.value, 1) catch
+                        return DatabaseError.OutOfMemory;
+                }
+            }
+        }
+
+        if (overlay.staged_blobs.items.len == 0) return;
+
+        var surviving: std.ArrayListUnmanaged(blobs_mod.StagedBlobInput) = .empty;
+        defer surviving.deinit(self.allocator);
+        surviving.ensureTotalCapacity(self.allocator, overlay.staged_blobs.items.len) catch return DatabaseError.OutOfMemory;
+
+        for (overlay.staged_blobs.items) |sb| {
+            const delta = overlay.blob_ref_deltas.get(sb.blob_id) orelse 0;
+            if (delta > 0) {
+                surviving.appendAssumeCapacity(.{
+                    .blob_id = sb.blob_id,
+                    .is_text = sb.is_text,
+                    .hash = sb.hash,
+                    .data = sb.data,
+                });
+            }
+        }
+
+        if (surviving.items.len == 0) return;
+
+        overlay.packed_blobs = self.blob_store.packStagedBlobs(self.allocator, surviving.items) catch |err| {
+            return mapBlobError(err);
+        };
+    }
+
+    fn logPackedBlobsForCommit(
+        self: *Self,
+        logger: *TxnManager.BatchLogger,
+        batch: *const blobs_mod.PackedBatch,
+        scratch: *WalCommitScratch,
+    ) DatabaseError!void {
+        if (batch.blobs.len == 0 and batch.chunks.len == 0) return;
+
+        var chunk_slices: std.ArrayListUnmanaged(wal_payload.WalChunkSlice) = .empty;
+        defer chunk_slices.deinit(self.allocator);
+        var blob_slices: std.ArrayListUnmanaged(wal_payload.WalBlobSlice) = .empty;
+        defer blob_slices.deinit(self.allocator);
+
+        var c_idx: usize = 0;
+        var b_idx: usize = 0;
+        while (c_idx < batch.chunks.len or b_idx < batch.blobs.len) {
+            chunk_slices.clearRetainingCapacity();
+            blob_slices.clearRetainingCapacity();
+            var slice_bytes: usize = 26;
+
+            while (c_idx < batch.chunks.len) {
+                const c = batch.chunks[c_idx];
+                const add_bytes = 12 + c.encoded_record.len;
+                if (chunk_slices.items.len > 0 and slice_bytes + add_bytes > wal_payload.BLOB_PUT_SLICE_TARGET_BYTES) {
+                    break;
+                }
+                chunk_slices.append(self.allocator, .{
+                    .chunk_id = c.chunk_id,
+                    .encoded_record = c.encoded_record,
+                }) catch return DatabaseError.OutOfMemory;
+                slice_bytes += add_bytes;
+                c_idx += 1;
+            }
+
+            if (c_idx == batch.chunks.len) {
+                while (b_idx < batch.blobs.len) {
+                    const b = batch.blobs[b_idx];
+                    if ((chunk_slices.items.len > 0 or blob_slices.items.len > 0) and
+                        slice_bytes + 72 > wal_payload.BLOB_PUT_SLICE_TARGET_BYTES)
+                    {
+                        break;
+                    }
+                    blob_slices.append(self.allocator, .{
+                        .blob_id = b.blob_id,
+                        .serialized_meta = b.meta.serialize(),
+                    }) catch return DatabaseError.OutOfMemory;
+                    slice_bytes += 72;
+                    b_idx += 1;
+                }
+            }
+
+            const needed = wal_payload.blobPutPayloadSize(chunk_slices.items, blob_slices.items.len);
+            const buf = try scratch.payloadBuf(self.allocator, needed);
+            const payload = wal_payload.serializeBlobPut(
+                buf,
+                batch.next_blob_id,
+                batch.next_chunk_id,
+                chunk_slices.items,
+                blob_slices.items,
+            ) catch return DatabaseError.IoError;
+            _ = logger.logOperation(.insert, payload) catch |err| return mapTxnError(err);
+        }
+    }
+
     fn logTxnOverlayForCommit(
         self: *Self,
         txn: *Transaction,
@@ -3763,6 +3985,10 @@ pub const Database = struct {
 
         var logger = tm.beginBatchLog(txn) catch |err| return mapTxnError(err);
         defer logger.finish();
+
+        if (overlay.packed_blobs) |*pb| {
+            try self.logPackedBlobsForCommit(&logger, pb, &scratch);
+        }
 
         const pack_nodes = overlay.node_states.count() >= 2;
         var node_packer = WalBatchChunkPacker{ .payload_type = .node_batch_insert };
@@ -4445,9 +4671,12 @@ pub const Database = struct {
     fn applyTxnOverlay(
         self: *Self,
         writer_txn_id: u64,
+        commit_ts: u64,
         overlay: *TxnOverlay,
     ) DatabaseError!void {
-        _ = writer_txn_id;
+        if (overlay.packed_blobs) |*pb| {
+            self.blob_store.applyPackedBatch(pb) catch |err| return mapBlobError(err);
+        }
         // In id order where the ids can be sorted, so that the label index
         // and, in a format-5 file, the node tree and the edge id index
         // receive a transaction's keys in key order and fill their pages
@@ -4582,6 +4811,19 @@ pub const Database = struct {
                     trim_op.through_sequence,
                 ) catch |err| return self.mapStreamError(err);
             }
+        }
+
+        if (overlay.blob_ref_deltas.count() > 0 or self.blob_store.tree != null) {
+            const horizon: TxnManager.ReaderHorizon = if (self.txn_manager) |*tm|
+                tm.readerHorizon(writer_txn_id)
+            else
+                .{ .count = 0, .oldest_start_ts = null };
+            self.blob_store.applyRefDeltas(
+                &overlay.blob_ref_deltas,
+                horizon.count,
+                commit_ts,
+                horizon.oldest_start_ts,
+            ) catch |err| return mapBlobError(err);
         }
     }
 
@@ -5656,10 +5898,11 @@ pub const Database = struct {
             }
         }
 
-        // The node id counter travels with the pages it describes: every
-        // flush writes this header together with the node tree.
+        // The node id counter and optional BLOBS tree root travel with the
+        // pages they describe: every flush writes this header together with the trees.
         if (header.hasExtension()) {
             header.next_node_id = self.node_store.next_id;
+            header.setBlobsRootPage(self.blob_store.rootPage());
         }
 
         return header;
@@ -6030,8 +6273,20 @@ pub const Database = struct {
                 for (node_ids) |node_id| {
                     var state = (try self.readBaseNodeState(node_id)) orelse continue;
                     defer state.deinit(self.allocator);
-                    const text = ftsTextOf(definition, state.properties) orelse continue;
-                    _ = index.indexDocument(node_id, text) catch |err| return mapFtsError(err);
+                    const prop = findPropertyById(state.properties, definition.property_id) orelse continue;
+                    switch (prop.value) {
+                        .string_val => |text| {
+                            _ = index.indexDocument(node_id, text) catch |err| return mapFtsError(err);
+                        },
+                        .span_val => |sp| {
+                            const meta = (self.blob_store.getMeta(sp.blob_id) catch |err| return mapBlobError(err)) orelse continue;
+                            if (!meta.isText()) continue;
+                            const text = self.blob_store.materializeCommittedSpan(self.allocator, sp, false) catch |err| return mapBlobError(err);
+                            defer self.allocator.free(text);
+                            _ = index.indexDocument(node_id, text) catch |err| return mapFtsError(err);
+                        },
+                        else => {},
+                    }
                 }
             },
             .edge => {
@@ -6041,8 +6296,20 @@ pub const Database = struct {
                     if (edge_ref.edge_type != definition.scope_id) continue;
                     var state = (try self.readBaseEdgeState(edge_ref.id)) orelse continue;
                     defer state.deinit(self.allocator);
-                    const text = ftsTextOf(definition, state.properties) orelse continue;
-                    _ = index.indexDocument(edge_ref.id, text) catch |err| return mapFtsError(err);
+                    const prop = findPropertyById(state.properties, definition.property_id) orelse continue;
+                    switch (prop.value) {
+                        .string_val => |text| {
+                            _ = index.indexDocument(edge_ref.id, text) catch |err| return mapFtsError(err);
+                        },
+                        .span_val => |sp| {
+                            const meta = (self.blob_store.getMeta(sp.blob_id) catch |err| return mapBlobError(err)) orelse continue;
+                            if (!meta.isText()) continue;
+                            const text = self.blob_store.materializeCommittedSpan(self.allocator, sp, false) catch |err| return mapBlobError(err);
+                            defer self.allocator.free(text);
+                            _ = index.indexDocument(edge_ref.id, text) catch |err| return mapFtsError(err);
+                        },
+                        else => {},
+                    }
                 }
             },
         }
@@ -6511,7 +6778,7 @@ pub const Database = struct {
                     if (filter) |f| {
                         if (!f.allows(entry.key_ptr.*)) continue;
                     }
-                    if (try self.pendingNodeFtsScore(definition, entry.value_ptr.*, &matcher)) |score| {
+                    if (try self.pendingNodeFtsScore(definition, pending, entry.value_ptr.*, &matcher)) |score| {
                         merged.append(self.allocator, .{ .doc_id = entry.key_ptr.*, .score = score }) catch {
                             return DatabaseError.OutOfMemory;
                         };
@@ -6525,7 +6792,7 @@ pub const Database = struct {
                     if (filter) |f| {
                         if (!f.allows(entry.key_ptr.*)) continue;
                     }
-                    if (try self.pendingEdgeFtsScore(definition, entry.value_ptr.*, &matcher)) |score| {
+                    if (try self.pendingEdgeFtsScore(definition, pending, entry.value_ptr.*, &matcher)) |score| {
                         merged.append(self.allocator, .{ .doc_id = entry.key_ptr.*, .score = score }) catch {
                             return DatabaseError.OutOfMemory;
                         };
@@ -6555,13 +6822,40 @@ pub const Database = struct {
         switch (definition.kind) {
             .node => {
                 const state = pending.node_states.get(doc_id) orelse return null;
-                return .{ .score = try self.pendingNodeFtsScore(definition, state, matcher) };
+                return .{ .score = try self.pendingNodeFtsScore(definition, pending, state, matcher) };
             },
             .edge => {
                 const state = pending.edge_states.get(doc_id) orelse return null;
-                return .{ .score = try self.pendingEdgeFtsScore(definition, state, matcher) };
+                return .{ .score = try self.pendingEdgeFtsScore(definition, pending, state, matcher) };
             },
         }
+    }
+
+    fn scorePendingFtsProperties(
+        self: *Self,
+        definition: FtsDefinition,
+        pending: *const TxnOverlay,
+        properties: []const node_mod.Property,
+        matcher: *FtsIndex.QueryMatcher,
+    ) DatabaseError!?f32 {
+        const prop = findPropertyById(properties, definition.property_id) orelse return null;
+        return switch (prop.value) {
+            .string_val => |text| overlayFtsScore(matcher, text),
+            .span_val => |sp| {
+                if (pending.staged_blob_by_id.get(sp.blob_id)) |idx| {
+                    const sb = pending.staged_blobs.items[idx];
+                    if (!sb.is_text) return null;
+                    if (@as(u64, sp.offset) + @as(u64, sp.length) > sb.data.len) return DatabaseError.InvalidArgument;
+                    return overlayFtsScore(matcher, sb.data[sp.offset..][0..sp.length]);
+                }
+                const meta = (self.blob_store.getMeta(sp.blob_id) catch |err| return mapBlobError(err)) orelse return null;
+                if (!meta.isText()) return null;
+                const text = self.blob_store.materializeCommittedSpan(self.allocator, sp, false) catch |err| return mapBlobError(err);
+                defer self.allocator.free(text);
+                return overlayFtsScore(matcher, text);
+            },
+            else => null,
+        };
     }
 
     /// What an uncommitted edge state would score, or null when it would not be
@@ -6569,14 +6863,13 @@ pub const Database = struct {
     fn pendingEdgeFtsScore(
         self: *Self,
         definition: FtsDefinition,
+        pending: *const TxnOverlay,
         state: TxnEdgeState,
         matcher: *FtsIndex.QueryMatcher,
     ) DatabaseError!?f32 {
-        _ = self;
         if (!state.exists) return null;
         if (state.edge_type != definition.scope_id) return null;
-        const text = ftsTextOf(definition, state.properties) orelse return null;
-        return overlayFtsScore(matcher, text);
+        return self.scorePendingFtsProperties(definition, pending, state.properties, matcher);
     }
 
     /// What an uncommitted node state would score for a declared index, or null
@@ -6584,14 +6877,13 @@ pub const Database = struct {
     fn pendingNodeFtsScore(
         self: *Self,
         definition: FtsDefinition,
+        pending: *const TxnOverlay,
         state: TxnNodeState,
         matcher: *FtsIndex.QueryMatcher,
     ) DatabaseError!?f32 {
-        _ = self;
         if (!state.exists) return null;
         if (!containsSymbolId(state.labels, definition.scope_id)) return null;
-        const text = ftsTextOf(definition, state.properties) orelse return null;
-        return overlayFtsScore(matcher, text);
+        return self.scorePendingFtsProperties(definition, pending, state.properties, matcher);
     }
 
     /// Whether one node matches a query through the index declared for a property.
@@ -6760,15 +7052,20 @@ pub const Database = struct {
         catalog.iterate(.node, &iter) catch |err| return mapFtsCatalogError(err);
         defer iter.deinit();
         while (iter.next() catch |err| return mapFtsCatalogError(err)) |definition| {
-            const was = if (containsSymbolId(old_labels, definition.scope_id))
-                ftsTextOf(definition, old_properties)
+            const was_prop = if (containsSymbolId(old_labels, definition.scope_id))
+                findPropertyById(old_properties, definition.property_id)
             else
                 null;
-            const now = if (containsSymbolId(new_labels, definition.scope_id))
-                ftsTextOf(definition, new_properties)
+            const now_prop = if (containsSymbolId(new_labels, definition.scope_id))
+                findPropertyById(new_properties, definition.property_id)
             else
                 null;
-            try self.ftsReplaceDocument(definition, node_id, was, now);
+            try self.ftsReplaceProperty(
+                definition,
+                node_id,
+                if (was_prop) |p| p.value else null,
+                if (now_prop) |p| p.value else null,
+            );
         }
     }
 
@@ -6789,40 +7086,135 @@ pub const Database = struct {
         catalog.iterate(.edge, &iter) catch |err| return mapFtsCatalogError(err);
         defer iter.deinit();
         while (iter.next() catch |err| return mapFtsCatalogError(err)) |definition| {
-            const was = if (had_old and old_type == definition.scope_id)
-                ftsTextOf(definition, old_properties)
+            const was_prop = if (had_old and old_type == definition.scope_id)
+                findPropertyById(old_properties, definition.property_id)
             else
                 null;
-            const now = if (has_new and new_type == definition.scope_id)
-                ftsTextOf(definition, new_properties)
+            const now_prop = if (has_new and new_type == definition.scope_id)
+                findPropertyById(new_properties, definition.property_id)
             else
                 null;
-            try self.ftsReplaceDocument(definition, edge_id, was, now);
+            try self.ftsReplaceProperty(
+                definition,
+                edge_id,
+                if (was_prop) |p| p.value else null,
+                if (now_prop) |p| p.value else null,
+            );
         }
     }
 
-    fn ftsReplaceDocument(
+    const FtsIndexableSource = union(enum) {
+        none: void,
+        borrowed: []const u8,
+        text_span: struct {
+            span: types.Span,
+            meta: blobs_mod.BlobMeta,
+        },
+    };
+
+    fn classifyFtsSource(self: *Self, val_opt: ?PropertyValue) DatabaseError!FtsIndexableSource {
+        const val = val_opt orelse return .none;
+        return switch (val) {
+            .string_val => |s| .{ .borrowed = s },
+            .span_val => |sp| {
+                const meta = (self.blob_store.getMeta(sp.blob_id) catch |err| return mapBlobError(err)) orelse return .none;
+                if (!meta.isText()) return .none;
+                return .{ .text_span = .{ .span = sp, .meta = meta } };
+            },
+            else => .none,
+        };
+    }
+
+    fn ftsReplaceProperty(
         self: *Self,
         definition: FtsDefinition,
         doc_id: NodeId,
-        was: ?[]const u8,
-        now: ?[]const u8,
+        was_val: ?PropertyValue,
+        now_val: ?PropertyValue,
     ) DatabaseError!void {
-        if (was == null and now == null) return;
-        // Text that did not change is already indexed correctly, and reindexing it
-        // would make every unrelated property write pay for the longest indexed
-        // string on the entity.
-        if (was != null and now != null and std.mem.eql(u8, was.?, now.?)) return;
+        // Fast zero-read shortcut before touching `blob_store`: identical spans
+        // (e.g. unrelated flag/property update on a node) require 0 chunk or meta reads.
+        if (was_val != null and now_val != null and was_val.? == .span_val and now_val.? == .span_val) {
+            if (was_val.?.span_val.eql(now_val.?.span_val)) return;
+        }
+
+        const was_src = try self.classifyFtsSource(was_val);
+        const now_src = try self.classifyFtsSource(now_val);
+
+        if (was_src == .none and now_src == .none) return;
+
+        if (was_src == .borrowed and now_src == .borrowed) {
+            if (std.mem.eql(u8, was_src.borrowed, now_src.borrowed)) return;
+            var index = self.ftsIndexFor(definition);
+            index.removeDocument(doc_id) catch |err| switch (err) {
+                FtsError.NotFound => {},
+                else => return mapFtsError(err),
+            };
+            _ = index.indexDocument(doc_id, now_src.borrowed) catch |err| return mapFtsError(err);
+            return;
+        }
+
+        var owned_now: ?[]u8 = null;
+        defer if (owned_now) |b| self.allocator.free(b);
+
+        // Moved-span & equal-length comparison shortcut
+        if (was_src == .text_span and now_src == .text_span) {
+            const ws = was_src.text_span;
+            const ns = now_src.text_span;
+            if (ws.span.length == ns.span.length) {
+                // Full-blob BLAKE3 equality shortcut (0 chunk reads!)
+                if (ws.span.offset == 0 and ns.span.offset == 0 and
+                    ws.meta.byte_length == ws.span.length and ns.meta.byte_length == ns.span.length and
+                    std.mem.eql(u8, &ws.meta.blake3_hash, &ns.meta.blake3_hash))
+                {
+                    return;
+                }
+                const old_bytes = self.blob_store.materializeCommittedSpan(self.allocator, ws.span, false) catch |err| return mapBlobError(err);
+                defer self.allocator.free(old_bytes);
+                const new_bytes = self.blob_store.materializeCommittedSpan(self.allocator, ns.span, false) catch |err| return mapBlobError(err);
+                if (std.mem.eql(u8, old_bytes, new_bytes)) {
+                    self.allocator.free(new_bytes);
+                    return;
+                }
+                owned_now = new_bytes;
+            }
+        } else if (was_src == .borrowed and now_src == .text_span) {
+            if (was_src.borrowed.len == now_src.text_span.span.length) {
+                const new_bytes = self.blob_store.materializeCommittedSpan(self.allocator, now_src.text_span.span, false) catch |err| return mapBlobError(err);
+                if (std.mem.eql(u8, was_src.borrowed, new_bytes)) {
+                    self.allocator.free(new_bytes);
+                    return;
+                }
+                owned_now = new_bytes;
+            }
+        } else if (was_src == .text_span and now_src == .borrowed) {
+            if (was_src.text_span.span.length == now_src.borrowed.len) {
+                const old_bytes = self.blob_store.materializeCommittedSpan(self.allocator, was_src.text_span.span, false) catch |err| return mapBlobError(err);
+                defer self.allocator.free(old_bytes);
+                if (std.mem.eql(u8, old_bytes, now_src.borrowed)) return;
+            }
+        }
 
         var index = self.ftsIndexFor(definition);
-        if (was != null) {
+        if (was_src != .none) {
             index.removeDocument(doc_id) catch |err| switch (err) {
                 FtsError.NotFound => {},
                 else => return mapFtsError(err),
             };
         }
-        if (now) |text| {
-            _ = index.indexDocument(doc_id, text) catch |err| return mapFtsError(err);
+        switch (now_src) {
+            .none => {},
+            .borrowed => |text| {
+                _ = index.indexDocument(doc_id, text) catch |err| return mapFtsError(err);
+            },
+            .text_span => |ns| {
+                const text = if (owned_now) |b| b else blk: {
+                    const m = self.blob_store.materializeCommittedSpan(self.allocator, ns.span, false) catch |err| return mapBlobError(err);
+                    owned_now = m;
+                    break :blk m;
+                };
+                _ = index.indexDocument(doc_id, text) catch |err| return mapFtsError(err);
+            },
         }
     }
 
@@ -7643,6 +8035,7 @@ pub const Database = struct {
                 }
                 break :blk true;
             },
+            .span_val => |sp| b == .span_val and sp.eql(b.span_val),
         };
     }
 
@@ -7661,6 +8054,7 @@ pub const Database = struct {
             .vector_val => "vector",
             .list_val => "list",
             .map_val => "map",
+            .span_val => "span",
         };
     }
 
@@ -15170,6 +15564,356 @@ pub const Database = struct {
                 }
                 break :blk .{ .map_val = result_map };
             },
+            .span_val => |sp| .{ .span_val = sp },
+        };
+    }
+
+    // ========================================================================
+    // Content-Addressed Blobs & Spans API
+    // ========================================================================
+
+    /// Stage or deduplicate a byte sequence / UTF-8 text inside an active
+    /// `read_write` transaction and return its full `Span` (`offset = 0, length = data.len`).
+    pub fn putBlobChecked(
+        self: *Self,
+        txn: *Transaction,
+        data: []const u8,
+        is_text: bool,
+    ) SpanOpError!types.Span {
+        if (self.read_only) return DatabaseError.ReadOnly;
+        if (!txn.isActive()) return DatabaseError.TransactionNotActive;
+        if (!txn.canWrite()) return DatabaseError.TransactionReadOnly;
+        if (data.len > std.math.maxInt(u32)) return blobs_mod.BlobError.ValueTooLarge;
+        if (is_text and !std.unicode.utf8ValidateSlice(data)) return blobs_mod.BlobError.InvalidUtf8;
+
+        const overlay = self.txn_overlays.getPtr(txn.id) orelse return DatabaseError.TransactionNotActive;
+        const hash = blobs_mod.computeBlake3(data);
+        const hkey = blobs_mod.HashLookupKey{ .is_text = is_text, .hash = hash };
+
+        if (overlay.staged_blob_by_hash.get(hkey)) |idx| {
+            return .{
+                .blob_id = overlay.staged_blobs.items[idx].blob_id,
+                .offset = 0,
+                .length = @intCast(data.len),
+            };
+        }
+
+        if (try self.blob_store.lookupByHash(is_text, hash)) |existing_id| {
+            return .{
+                .blob_id = existing_id,
+                .offset = 0,
+                .length = @intCast(data.len),
+            };
+        }
+
+        const new_id = self.blob_store.reserveBlobId();
+        const owned = self.allocator.dupe(u8, data) catch return DatabaseError.OutOfMemory;
+        errdefer self.allocator.free(owned);
+
+        const idx = overlay.staged_blobs.items.len;
+        overlay.staged_blobs.append(self.allocator, .{
+            .blob_id = new_id,
+            .is_text = is_text,
+            .hash = hash,
+            .data = owned,
+        }) catch return DatabaseError.OutOfMemory;
+        overlay.staged_blob_by_hash.put(self.allocator, hkey, idx) catch return DatabaseError.OutOfMemory;
+        overlay.staged_blob_by_id.put(self.allocator, new_id, idx) catch return DatabaseError.OutOfMemory;
+
+        return .{
+            .blob_id = new_id,
+            .offset = 0,
+            .length = @intCast(data.len),
+        };
+    }
+
+    pub fn putBlob(
+        self: *Self,
+        txn: *Transaction,
+        data: []const u8,
+        is_text: bool,
+    ) DatabaseError!types.Span {
+        return self.putBlobChecked(txn, data, is_text) catch |err| switch (err) {
+            error.OutOfMemory => DatabaseError.OutOfMemory,
+            error.BufferPoolFull => DatabaseError.BufferPoolFull,
+            error.Corruption => DatabaseError.InvalidDatabase,
+            error.NotFound => DatabaseError.NotFound,
+            error.InvalidSpanRange,
+            error.InvalidUtf8,
+            error.Utf8BoundarySplit,
+            error.NotTextBlob,
+            => DatabaseError.InvalidArgument,
+            error.ValueTooLarge => DatabaseError.ValueTooLarge,
+            error.ActiveReadersPresent => DatabaseError.TransactionConflict,
+            error.IoError => DatabaseError.IoError,
+            else => |e| e,
+        };
+    }
+
+    /// Derive a sub-range `Span` from `parent`, checking bounds and (for text blobs)
+    /// UTF-8 codepoint boundaries at both slice endpoints.
+    pub fn subspanChecked(
+        self: *Self,
+        txn: ?*Transaction,
+        parent: types.Span,
+        rel_offset: u32,
+        sub_length: u32,
+    ) SpanOpError!types.Span {
+        if (txn) |t| {
+            if (!t.isActive()) return DatabaseError.TransactionNotActive;
+            if (self.txn_overlays.getPtr(t.id)) |overlay| {
+                if (overlay.staged_blob_by_id.get(parent.blob_id)) |idx| {
+                    const sb = overlay.staged_blobs.items[idx];
+                    if (@as(u64, parent.offset) + @as(u64, parent.length) > sb.data.len) {
+                        return blobs_mod.BlobError.InvalidSpanRange;
+                    }
+                    if (@as(u64, rel_offset) + @as(u64, sub_length) > parent.length) {
+                        return blobs_mod.BlobError.InvalidSpanRange;
+                    }
+                    const new_off: u32 = parent.offset + rel_offset;
+                    if (sb.is_text) {
+                        if (new_off > 0 and new_off < sb.data.len and (sb.data[new_off] & 0xC0) == 0x80) {
+                            return blobs_mod.BlobError.Utf8BoundarySplit;
+                        }
+                        const end_off = new_off + sub_length;
+                        if (sub_length > 0 and end_off < sb.data.len and (sb.data[end_off] & 0xC0) == 0x80) {
+                            return blobs_mod.BlobError.Utf8BoundarySplit;
+                        }
+                    }
+                    return .{
+                        .blob_id = parent.blob_id,
+                        .offset = new_off,
+                        .length = sub_length,
+                    };
+                }
+            }
+        }
+        return try self.blob_store.subspanCommitted(parent, rel_offset, sub_length);
+    }
+
+    pub fn subspan(
+        self: *Self,
+        txn: ?*Transaction,
+        parent: types.Span,
+        rel_offset: u32,
+        sub_length: u32,
+    ) DatabaseError!types.Span {
+        return self.subspanChecked(txn, parent, rel_offset, sub_length) catch |err| switch (err) {
+            error.OutOfMemory => DatabaseError.OutOfMemory,
+            error.BufferPoolFull => DatabaseError.BufferPoolFull,
+            error.Corruption => DatabaseError.InvalidDatabase,
+            error.NotFound => DatabaseError.NotFound,
+            error.InvalidSpanRange,
+            error.InvalidUtf8,
+            error.Utf8BoundarySplit,
+            error.NotTextBlob,
+            => DatabaseError.InvalidArgument,
+            error.ValueTooLarge => DatabaseError.ValueTooLarge,
+            error.ActiveReadersPresent => DatabaseError.TransactionConflict,
+            error.IoError => DatabaseError.IoError,
+            else => |e| e,
+        };
+    }
+
+    /// Read `[rel_offset .. rel_offset + out.len)` within `span` into `out` without
+    /// loading untouched chunks. Resolves staged blobs in `txn` first, then committed `BLOBS`.
+    pub fn readSpanRangeChecked(
+        self: *Self,
+        txn: ?*Transaction,
+        span: types.Span,
+        rel_offset: u32,
+        out: []u8,
+    ) SpanOpError!blobs_mod.SpanRangeRead {
+        if (txn) |t| {
+            if (!t.isActive()) return DatabaseError.TransactionNotActive;
+            if (self.txn_overlays.getPtr(t.id)) |overlay| {
+                if (overlay.staged_blob_by_id.get(span.blob_id)) |idx| {
+                    const sb = overlay.staged_blobs.items[idx];
+                    if (@as(u64, span.offset) + @as(u64, span.length) > sb.data.len) {
+                        return blobs_mod.BlobError.InvalidSpanRange;
+                    }
+                    if (rel_offset > span.length) return blobs_mod.BlobError.InvalidSpanRange;
+                    const avail: usize = span.length - rel_offset;
+                    const to_read = @min(out.len, avail);
+                    const start = @as(usize, span.offset) + @as(usize, rel_offset);
+                    if (to_read > 0) {
+                        @memcpy(out[0..to_read], sb.data[start..][0..to_read]);
+                    }
+                    return .{ .bytes_read = to_read, .is_text = sb.is_text };
+                }
+            }
+        }
+        return try self.blob_store.readCommittedRange(span, rel_offset, out);
+    }
+
+    pub fn readSpanRange(
+        self: *Self,
+        txn: ?*Transaction,
+        span: types.Span,
+        rel_offset: u32,
+        out: []u8,
+    ) DatabaseError!blobs_mod.SpanRangeRead {
+        return self.readSpanRangeChecked(txn, span, rel_offset, out) catch |err| switch (err) {
+            error.OutOfMemory => DatabaseError.OutOfMemory,
+            error.BufferPoolFull => DatabaseError.BufferPoolFull,
+            error.Corruption => DatabaseError.InvalidDatabase,
+            error.NotFound => DatabaseError.NotFound,
+            error.InvalidSpanRange,
+            error.InvalidUtf8,
+            error.Utf8BoundarySplit,
+            error.NotTextBlob,
+            => DatabaseError.InvalidArgument,
+            error.ValueTooLarge => DatabaseError.ValueTooLarge,
+            error.ActiveReadersPresent => DatabaseError.TransactionConflict,
+            error.IoError => DatabaseError.IoError,
+            else => |e| e,
+        };
+    }
+
+    /// Materialize the full byte or UTF-8 string slice referenced by `span`.
+    pub fn materializeSpanChecked(
+        self: *Self,
+        txn: ?*Transaction,
+        allocator: Allocator,
+        span: types.Span,
+        require_utf8: bool,
+    ) SpanOpError![]u8 {
+        if (txn) |t| {
+            if (!t.isActive()) return DatabaseError.TransactionNotActive;
+            if (self.txn_overlays.getPtr(t.id)) |overlay| {
+                if (overlay.staged_blob_by_id.get(span.blob_id)) |idx| {
+                    const sb = overlay.staged_blobs.items[idx];
+                    if (@as(u64, span.offset) + @as(u64, span.length) > sb.data.len) {
+                        return blobs_mod.BlobError.InvalidSpanRange;
+                    }
+                    const slice = sb.data[span.offset..][0..span.length];
+                    if (require_utf8 and !sb.is_text and !std.unicode.utf8ValidateSlice(slice)) {
+                        return blobs_mod.BlobError.NotTextBlob;
+                    }
+                    return allocator.dupe(u8, slice) catch return DatabaseError.OutOfMemory;
+                }
+            }
+        }
+        return try self.blob_store.materializeCommittedSpan(allocator, span, require_utf8);
+    }
+
+    pub fn materializeSpan(
+        self: *Self,
+        txn: ?*Transaction,
+        allocator: Allocator,
+        span: types.Span,
+        require_utf8: bool,
+    ) DatabaseError![]u8 {
+        return self.materializeSpanChecked(txn, allocator, span, require_utf8) catch |err| switch (err) {
+            error.OutOfMemory => DatabaseError.OutOfMemory,
+            error.BufferPoolFull => DatabaseError.BufferPoolFull,
+            error.Corruption => DatabaseError.InvalidDatabase,
+            error.NotFound => DatabaseError.NotFound,
+            error.InvalidSpanRange,
+            error.InvalidUtf8,
+            error.Utf8BoundarySplit,
+            error.NotTextBlob,
+            => DatabaseError.InvalidArgument,
+            error.ValueTooLarge => DatabaseError.ValueTooLarge,
+            error.ActiveReadersPresent => DatabaseError.TransactionConflict,
+            error.IoError => DatabaseError.IoError,
+            else => |e| e,
+        };
+    }
+
+    /// Repack fragmented (`< 50%` live) packed small-blob chunks without rewriting
+    /// any graph node or edge records (`lattice blobs gc`).
+    pub fn blobsGc(self: *Self) DatabaseError!blobs_mod.GcStats {
+        if (self.read_only) return DatabaseError.ReadOnly;
+        if (self.failed) return DatabaseError.IoError;
+        if (self.txn_overlays.count() != 0) return DatabaseError.TransactionConflict;
+        if (self.blob_store.tree == null) return .{};
+
+        const locked_here = try self.acquireMainFileWriteLock(50);
+        defer if (locked_here) self.page_manager.releaseCheckpointLock();
+
+        const stats = self.blob_store.compactFragmentedChunks(0, 50, std.math.maxInt(usize)) catch |err| {
+            return mapBlobError(err);
+        };
+        if (stats.chunks_compacted > 0 or stats.bytes_reclaimed > 0) {
+            self.saveTreeRoots() catch return DatabaseError.IoError;
+            if (self.wal != null) {
+                try self.checkpointWal(.truncate);
+            } else {
+                try self.flushPages();
+                self.page_manager.sync() catch return DatabaseError.IoError;
+            }
+        }
+        return stats;
+    }
+
+    /// Recount every `Span` reference across all committed nodes and edges,
+    /// verify every span's range and UTF-8 boundary invariants, and audit the
+    /// `BLOBS` B+Tree (`0x01`, `0x02`, `0x03`, `0x04`) and optional `BLAKE3` digests.
+    pub fn verifyBlobsIntegrity(self: *Self, verify_content_hashes: bool) DatabaseError!blobs_mod.IntegrityStats {
+        if (self.active_writer_txn_id != null) return DatabaseError.TransactionConflict;
+
+        var expected_refs = std.AutoHashMapUnmanaged(u64, u64).empty;
+        defer expected_refs.deinit(self.allocator);
+
+        const tallyValue = struct {
+            fn run(
+                db: *Self,
+                refs: *std.AutoHashMapUnmanaged(u64, u64),
+                val: PropertyValue,
+            ) DatabaseError!void {
+                switch (val) {
+                    .span_val => |sp| {
+                        const meta = (db.blob_store.getMeta(sp.blob_id) catch |err| return mapBlobError(err)) orelse {
+                            return DatabaseError.InvalidDatabase;
+                        };
+                        if (@as(u64, sp.offset) + @as(u64, sp.length) > meta.byte_length) {
+                            return DatabaseError.InvalidDatabase;
+                        }
+                        if (meta.isText()) {
+                            _ = db.blob_store.subspanCommitted(
+                                .{ .blob_id = sp.blob_id, .offset = 0, .length = meta.byte_length },
+                                sp.offset,
+                                sp.length,
+                            ) catch return DatabaseError.InvalidDatabase;
+                        }
+                        const gop = refs.getOrPut(db.allocator, sp.blob_id) catch return DatabaseError.OutOfMemory;
+                        if (!gop.found_existing) gop.value_ptr.* = 0;
+                        gop.value_ptr.* += 1;
+                    },
+                    .list_val => |items| {
+                        for (items) |item| try run(db, refs, item);
+                    },
+                    .map_val => |entries| {
+                        for (entries) |entry| try run(db, refs, entry.value);
+                    },
+                    else => {},
+                }
+            }
+        }.run;
+
+        const node_ids = try self.getAllNodeIdsInTxn(null);
+        defer self.allocator.free(node_ids);
+        for (node_ids) |nid| {
+            var state = (try self.readBaseNodeState(nid)) orelse continue;
+            defer state.deinit(self.allocator);
+            for (state.properties) |p| {
+                try tallyValue(self, &expected_refs, p.value);
+            }
+        }
+
+        var edge_iter = self.edge_store.scanRefs() catch return DatabaseError.IoError;
+        defer edge_iter.deinit();
+        while (edge_iter.next() catch return DatabaseError.IoError) |eref| {
+            var state = (try self.readBaseEdgeState(eref.id)) orelse continue;
+            defer state.deinit(self.allocator);
+            for (state.properties) |p| {
+                try tallyValue(self, &expected_refs, p.value);
+            }
+        }
+
+        return self.blob_store.verifyIntegrity(&expected_refs, verify_content_hashes) catch |err| {
+            return mapBlobError(err);
         };
     }
 };

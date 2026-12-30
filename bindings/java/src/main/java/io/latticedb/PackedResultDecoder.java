@@ -25,6 +25,7 @@ final class PackedResultDecoder {
     private static final int TAG_VECTOR = 6;
     private static final int TAG_LIST = 7;
     private static final int TAG_MAP = 8;
+    private static final int TAG_SPAN = 9;
 
     private PackedResultDecoder() {
     }
@@ -118,6 +119,13 @@ final class PackedResultDecoder {
                     out.put(key, value);
                 }
                 yield out;
+            }
+            case TAG_SPAN -> {
+                requireRemaining(buf, 16);
+                long blobId = buf.getLong();
+                long off = Integer.toUnsignedLong(buf.getInt());
+                long len = Integer.toUnsignedLong(buf.getInt());
+                yield new Span(blobId, off, len);
             }
             default -> throw new LatticeException(
                     ErrorCode.CORRUPTION, "invalid packed result value tag: " + tag);

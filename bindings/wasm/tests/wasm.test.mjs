@@ -13,6 +13,7 @@ import {
   MemoryStorageAdapter,
   OpfsStorageAdapter,
   QueryErrorStage,
+  Span,
   Value,
   VirtualFileSystem,
   hashEmbed,
@@ -833,6 +834,72 @@ test('Incremental LSM1/LSD1 snapshotManifest, snapshotDiff, snapshotInspectDelta
     } finally {
       await replica.close();
     }
+  } finally {
+    await db.close();
+  }
+});
+
+test('content-addressed blobs and zero-copy spans across wasm32 ABI and LPR1 wire format', async () => {
+  const db = await LatticeDatabase.open(':memory:');
+  try {
+    db.createNodeFtsIndex('Chunk', 'body');
+
+    const docText =
+      '# WASM Blobs\n' +
+      'Zero-copy spans reference BLAKE3-deduplicated blobs in WebAssembly.\n' +
+      '## Ranged\n' +
+      'Subspan slicing shares one underlying blob id.\n';
+    const sec1 = 'Zero-copy spans reference BLAKE3-deduplicated blobs in WebAssembly.';
+    const sec2 = 'Subspan slicing shares one underlying blob id.';
+
+    const created = db.query(
+      `CREATE (d:Doc {content: blob($doc)}),
+              (c1:Chunk {idx: 1, body: subspan(d.content, $off1, $len1)}),
+              (c2:Chunk {idx: 2, body: subspan(d.content, $off2, $len2)})
+       RETURN d.content AS doc_span, c1.body AS sp1, c2.body AS sp2`,
+      {
+        doc: docText,
+        off1: docText.indexOf(sec1),
+        len1: sec1.length,
+        off2: docText.indexOf(sec2),
+        len2: sec2.length,
+      }
+    );
+    assert.equal(created.rows.length, 1);
+    const { doc_span: docSpan, sp1, sp2 } = created.rows[0];
+    assert.ok(docSpan instanceof Span);
+    assert.ok(sp1 instanceof Span);
+    assert.ok(sp2 instanceof Span);
+    assert.equal(docSpan.blobId, sp1.blobId);
+    assert.equal(docSpan.blobId, sp2.blobId);
+
+    const ftsRes = db.query(
+      `MATCH (c:Chunk)
+       WHERE c.body @@ 'BLAKE3'
+       RETURN c.idx AS idx, c.body AS sp, byte_size(c.body) AS sz, text(c.body) AS txt`
+    );
+    assert.equal(ftsRes.rows.length, 1);
+    assert.equal(ftsRes.rows[0].idx, 1n);
+    assert.ok(ftsRes.rows[0].sp instanceof Span);
+    assert.equal(ftsRes.rows[0].sp.equals(sp1), true);
+    assert.equal(ftsRes.rows[0].sz, BigInt(sec1.length));
+    assert.equal(ftsRes.rows[0].txt, sec1);
+
+    // Bind Span back across 32-bit wasm32 lattice_query_param ABI!
+    const boundRes = db.query(`RETURN $sp AS sp, text(subspan($sp, 0, 7)) AS head`, {
+      sp: sp2,
+    });
+    assert.equal(boundRes.rows[0].sp.equals(sp2), true);
+    assert.equal(boundRes.rows[0].head, 'Subspan');
+
+    assert.throws(
+      () => db.query(`MATCH (c:Chunk) WHERE c.body CONTAINS 'BLAKE3' RETURN c`),
+      (err) => err instanceof LatticeQueryError && err.message.includes('text(')
+    );
+
+    const gc = db.blobsGc();
+    assert.equal(typeof gc.chunksCompacted, 'number');
+    assert.equal(typeof gc.bytesReclaimed, 'number');
   } finally {
     await db.close();
   }

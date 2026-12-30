@@ -78,6 +78,7 @@ pub fn fuzzProperties(allocator: std.mem.Allocator, input: []const u8) !void {
             .list_val => |v| _ = v.len,
             .map_val => |v| _ = v.len,
             .vector_val => |v| _ = v.len,
+            .span_val => |v| _ = v.length,
         }
     }
 
@@ -128,6 +129,7 @@ pub fn fuzzPropertyValue(allocator: std.mem.Allocator, input: []const u8) !void 
         .vector_val => |v| {
             allocator.free(v);
         },
+        .span_val => |v| _ = v,
     }
 }
 

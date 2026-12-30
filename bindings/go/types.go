@@ -568,3 +568,63 @@ type BlobsGCStats struct {
 	ChunksCompacted uint64
 	BytesReclaimed  uint64
 }
+
+// FTSIndexOptions configures tokenization, Porter stemming, compound identifier
+// splitting, and 3-byte trigram substring postings when declaring an FTS index.
+type FTSIndexOptions struct {
+	// Preset applies a named analyzer profile ("code" enables Trigrams;
+	// "prose", "default", or "" leaves Trigrams false).
+	Preset string
+	// Stemming enables Porter stemming (nil defaults to true).
+	Stemming *bool
+	// SplitIdentifiers splits snake_case, camelCase, and multi-letter/digit tokens (nil defaults to true).
+	SplitIdentifiers *bool
+	// Trigrams indexes 3-byte positionless substring postings + plain-term fallback.
+	Trigrams *bool
+	// StopWords filters common English stop words (nil defaults to true).
+	StopWords *bool
+	// RemoveAccents folds Latin accents, e.g. café -> cafe (nil defaults to true).
+	RemoveAccents *bool
+}
+
+// CodeFTSIndexOptions returns an FTSIndexOptions preset with Porter stemming,
+// identifier sub-tokenization, and 3-byte trigram substring postings enabled.
+func CodeFTSIndexOptions() FTSIndexOptions {
+	return FTSIndexOptions{Preset: "code"}
+}
+
+func (o FTSIndexOptions) resolve() (stemming, splitIdentifiers, trigrams, stopWords, removeAccents bool, err error) {
+	defaultTrigrams := false
+	switch o.Preset {
+	case "", "default", "prose":
+		defaultTrigrams = false
+	case "code":
+		defaultTrigrams = true
+	default:
+		return false, false, false, false, false, &Error{
+			Code:    ErrorInvalidArg,
+			Message: "unknown FTS preset: expected \"default\", \"prose\", or \"code\"",
+		}
+	}
+	stemming = true
+	if o.Stemming != nil {
+		stemming = *o.Stemming
+	}
+	splitIdentifiers = true
+	if o.SplitIdentifiers != nil {
+		splitIdentifiers = *o.SplitIdentifiers
+	}
+	trigrams = defaultTrigrams
+	if o.Trigrams != nil {
+		trigrams = *o.Trigrams
+	}
+	stopWords = true
+	if o.StopWords != nil {
+		stopWords = *o.StopWords
+	}
+	removeAccents = true
+	if o.RemoveAccents != nil {
+		removeAccents = *o.RemoveAccents
+	}
+	return stemming, splitIdentifiers, trigrams, stopWords, removeAccents, nil
+}

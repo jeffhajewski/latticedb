@@ -25,6 +25,7 @@ import type {
   ContextOptions,
   ContextResult,
   DatabaseMetrics,
+  FtsIndexOptions,
   FtsSearchOptions,
   FtsSearchResult,
   GraphDiff,
@@ -87,6 +88,7 @@ export type {
   ContextOptions,
   ContextResult,
   DatabaseMetrics,
+  FtsIndexOptions,
   FtsSearchOptions,
   FtsSearchResult,
   GraphDiff,
@@ -207,6 +209,12 @@ interface WasmExports {
   lattice_edge_property_index_create(db: number, typePtr: number, propPtr: number): number;
   lattice_edge_property_index_drop(db: number, typePtr: number, propPtr: number): number;
   lattice_node_fts_index_create(db: number, labelPtr: number, propPtr: number): number;
+  lattice_node_fts_index_create_with_options(
+    db: number,
+    labelPtr: number,
+    propPtr: number,
+    optsPtr: number
+  ): number;
   lattice_node_fts_index_drop(db: number, labelPtr: number, propPtr: number): number;
   lattice_node_fts_index_exists(
     db: number,
@@ -215,6 +223,12 @@ interface WasmExports {
     existsOutPtr: number
   ): number;
   lattice_edge_fts_index_create(db: number, typePtr: number, propPtr: number): number;
+  lattice_edge_fts_index_create_with_options(
+    db: number,
+    typePtr: number,
+    propPtr: number,
+    optsPtr: number
+  ): number;
   lattice_edge_fts_index_drop(db: number, typePtr: number, propPtr: number): number;
   lattice_edge_fts_index_exists(
     db: number,
@@ -1878,16 +1892,45 @@ export class LatticeDatabase {
     }
   }
 
+  private allocFtsIndexOptions(options: FtsIndexOptions, allocs: Allocation[]): number {
+    let defaultTrigrams = false;
+    if (options.preset !== undefined) {
+      if (options.preset === 'code') {
+        defaultTrigrams = true;
+      } else if (options.preset !== 'default' && options.preset !== 'prose') {
+        throw new LatticeError(
+          `Unknown FTS preset '${String(options.preset)}': expected 'default', 'prose', or 'code'`,
+          LatticeErrorCode.InvalidArg
+        );
+      }
+    }
+    const ptr = this.runtime.allocZeroed(5, allocs);
+    const mem = new Uint8Array(this.runtime.memory.buffer);
+    mem[ptr] = (options.stemming ?? true) ? 1 : 0;
+    mem[ptr + 1] = (options.splitIdentifiers ?? true) ? 1 : 0;
+    mem[ptr + 2] = (options.trigrams ?? defaultTrigrams) ? 1 : 0;
+    mem[ptr + 3] = (options.stopWords ?? true) ? 1 : 0;
+    mem[ptr + 4] = (options.removeAccents ?? true) ? 1 : 0;
+    return ptr;
+  }
+
   /**
    * Declare a positional BM25 full-text search index over node `(label, property)`.
    */
-  createNodeFtsIndex(label: string, property: string): void {
+  createNodeFtsIndex(label: string, property: string, options?: FtsIndexOptions): void {
     this.ensureOpen();
     const allocs: Allocation[] = [];
     const lbl = this.runtime.allocCString(label, allocs);
     const prop = this.runtime.allocCString(property, allocs);
     try {
-      const rc = this.runtime.exports.lattice_node_fts_index_create(this.handle, lbl.ptr, prop.ptr);
+      const rc = options
+        ? this.runtime.exports.lattice_node_fts_index_create_with_options(
+            this.handle,
+            lbl.ptr,
+            prop.ptr,
+            this.allocFtsIndexOptions(options, allocs)
+          )
+        : this.runtime.exports.lattice_node_fts_index_create(this.handle, lbl.ptr, prop.ptr);
       this.runtime.checkError(rc);
     } finally {
       this.runtime.freeAll(allocs);
@@ -1936,13 +1979,20 @@ export class LatticeDatabase {
   /**
    * Declare a BM25 full-text search index over relationship `(edgeType, property)`.
    */
-  createEdgeFtsIndex(edgeType: string, property: string): void {
+  createEdgeFtsIndex(edgeType: string, property: string, options?: FtsIndexOptions): void {
     this.ensureOpen();
     const allocs: Allocation[] = [];
     const et = this.runtime.allocCString(edgeType, allocs);
     const prop = this.runtime.allocCString(property, allocs);
     try {
-      const rc = this.runtime.exports.lattice_edge_fts_index_create(this.handle, et.ptr, prop.ptr);
+      const rc = options
+        ? this.runtime.exports.lattice_edge_fts_index_create_with_options(
+            this.handle,
+            et.ptr,
+            prop.ptr,
+            this.allocFtsIndexOptions(options, allocs)
+          )
+        : this.runtime.exports.lattice_edge_fts_index_create(this.handle, et.ptr, prop.ptr);
       this.runtime.checkError(rc);
     } finally {
       this.runtime.freeAll(allocs);

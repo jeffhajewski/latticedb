@@ -176,11 +176,21 @@ final class Native {
     /* Full-text search */
     static native void createNodeFtsIndex(long db, String label, String property);
 
+    static native void createNodeFtsIndexWithOptions(long db, String label, String property,
+                                                     boolean stemming, boolean splitIdentifiers,
+                                                     boolean trigrams, boolean stopWords,
+                                                     boolean removeAccents);
+
     static native void dropNodeFtsIndex(long db, String label, String property);
 
     static native boolean hasNodeFtsIndex(long db, String label, String property);
 
     static native void createEdgeFtsIndex(long db, String edgeType, String property);
+
+    static native void createEdgeFtsIndexWithOptions(long db, String edgeType, String property,
+                                                     boolean stemming, boolean splitIdentifiers,
+                                                     boolean trigrams, boolean stopWords,
+                                                     boolean removeAccents);
 
     static native void dropEdgeFtsIndex(long db, String edgeType, String property);
 

@@ -15,7 +15,7 @@ Add `org.latticedb:latticedb` from Maven Central to your Maven or Gradle build:
 <dependency>
   <groupId>org.latticedb</groupId>
   <artifactId>latticedb</artifactId>
-  <version>0.24.0</version>
+  <version>0.25.0</version>
 </dependency>
 ```
 
@@ -23,7 +23,7 @@ Add `org.latticedb:latticedb` from Maven Central to your Maven or Gradle build:
 
 ```kotlin
 dependencies {
-    implementation("org.latticedb:latticedb:0.24.0")
+    implementation("org.latticedb:latticedb:0.25.0")
 }
 ```
 

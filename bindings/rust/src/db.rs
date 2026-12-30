@@ -789,6 +789,84 @@ pub struct Database {
 unsafe impl Send for Database {}
 unsafe impl Sync for Database {}
 
+/// Tokenization, Porter stemming, identifier splitting, and 3-byte trigram options
+/// for a declared full-text search index.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FtsIndexOptions {
+    /// Enable Porter stemming (default: `true`).
+    pub stemming: bool,
+    /// Split `snake_case`, `camelCase`, `ACRONYMWord`, and multi-letter/digit tokens (default: `true`).
+    pub split_identifiers: bool,
+    /// Index 3-byte positionless substring trigrams + plain-term fallback (default: `false`).
+    pub trigrams: bool,
+    /// Filter common English stop words (default: `true`).
+    pub stop_words: bool,
+    /// Fold Latin accents, e.g. `café` -> `cafe` (default: `true`).
+    pub remove_accents: bool,
+}
+
+impl Default for FtsIndexOptions {
+    fn default() -> Self {
+        Self {
+            stemming: true,
+            split_identifiers: true,
+            trigrams: false,
+            stop_words: true,
+            remove_accents: true,
+        }
+    }
+}
+
+impl FtsIndexOptions {
+    /// Default prose/code tokenization (Porter stemming + identifier sub-tokens).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Code-search preset enabling 3-byte substring trigrams alongside identifier sub-tokens and stemming.
+    pub fn code() -> Self {
+        Self {
+            trigrams: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn stemming(mut self, enabled: bool) -> Self {
+        self.stemming = enabled;
+        self
+    }
+
+    pub fn split_identifiers(mut self, enabled: bool) -> Self {
+        self.split_identifiers = enabled;
+        self
+    }
+
+    pub fn trigrams(mut self, enabled: bool) -> Self {
+        self.trigrams = enabled;
+        self
+    }
+
+    pub fn stop_words(mut self, enabled: bool) -> Self {
+        self.stop_words = enabled;
+        self
+    }
+
+    pub fn remove_accents(mut self, enabled: bool) -> Self {
+        self.remove_accents = enabled;
+        self
+    }
+
+    fn to_ffi(self) -> ffi::lattice_fts_index_options {
+        ffi::lattice_fts_index_options {
+            use_stemming: self.stemming,
+            split_identifiers: self.split_identifiers,
+            trigrams: self.trigrams,
+            remove_stop_words: self.stop_words,
+            remove_accents: self.remove_accents,
+        }
+    }
+}
+
 impl Database {
     /// Open or create a file-backed LatticeDB database (or `":memory:"`).
     ///
@@ -919,6 +997,27 @@ impl Database {
         check(rc)
     }
 
+    /// Declare a BM25 full-text index over `(label, property)` with explicit [`FtsIndexOptions`].
+    pub fn create_node_fts_index_with_options(
+        &self,
+        label: &str,
+        property: &str,
+        options: &FtsIndexOptions,
+    ) -> Result<()> {
+        let lc = to_cstring(label, "label")?;
+        let pc = to_cstring(property, "property")?;
+        let c_opts = options.to_ffi();
+        let rc = unsafe {
+            ffi::lattice_node_fts_index_create_with_options(
+                self.raw,
+                lc.as_ptr(),
+                pc.as_ptr(),
+                &c_opts,
+            )
+        };
+        check(rc)
+    }
+
     /// Drop a declared BM25 full-text index.
     pub fn drop_node_fts_index(&self, label: &str, property: &str) -> Result<()> {
         let lc = to_cstring(label, "label")?;
@@ -934,6 +1033,55 @@ impl Database {
         let mut exists = false;
         let rc = unsafe {
             ffi::lattice_node_fts_index_exists(self.raw, lc.as_ptr(), pc.as_ptr(), &mut exists)
+        };
+        check(rc)?;
+        Ok(exists)
+    }
+
+    /// Declare a BM25 full-text index over relationship `(edge_type, property)`.
+    pub fn create_edge_fts_index(&self, edge_type: &str, property: &str) -> Result<()> {
+        let ec = to_cstring(edge_type, "edge_type")?;
+        let pc = to_cstring(property, "property")?;
+        let rc = unsafe { ffi::lattice_edge_fts_index_create(self.raw, ec.as_ptr(), pc.as_ptr()) };
+        check(rc)
+    }
+
+    /// Declare a BM25 full-text index over relationship `(edge_type, property)` with explicit [`FtsIndexOptions`].
+    pub fn create_edge_fts_index_with_options(
+        &self,
+        edge_type: &str,
+        property: &str,
+        options: &FtsIndexOptions,
+    ) -> Result<()> {
+        let ec = to_cstring(edge_type, "edge_type")?;
+        let pc = to_cstring(property, "property")?;
+        let c_opts = options.to_ffi();
+        let rc = unsafe {
+            ffi::lattice_edge_fts_index_create_with_options(
+                self.raw,
+                ec.as_ptr(),
+                pc.as_ptr(),
+                &c_opts,
+            )
+        };
+        check(rc)
+    }
+
+    /// Drop a declared relationship BM25 full-text index.
+    pub fn drop_edge_fts_index(&self, edge_type: &str, property: &str) -> Result<()> {
+        let ec = to_cstring(edge_type, "edge_type")?;
+        let pc = to_cstring(property, "property")?;
+        let rc = unsafe { ffi::lattice_edge_fts_index_drop(self.raw, ec.as_ptr(), pc.as_ptr()) };
+        check(rc)
+    }
+
+    /// Check whether a BM25 full-text index is declared for relationship `(edge_type, property)`.
+    pub fn has_edge_fts_index(&self, edge_type: &str, property: &str) -> Result<bool> {
+        let ec = to_cstring(edge_type, "edge_type")?;
+        let pc = to_cstring(property, "property")?;
+        let mut exists = false;
+        let rc = unsafe {
+            ffi::lattice_edge_fts_index_exists(self.raw, ec.as_ptr(), pc.as_ptr(), &mut exists)
         };
         check(rc)?;
         Ok(exists)

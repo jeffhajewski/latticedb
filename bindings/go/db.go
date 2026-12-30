@@ -460,11 +460,20 @@ func (db *DB) DropNodePropertyIndex(label, property string) error {
 //
 // A Cypher `d.property @@ "query"` searches the index declared for that label
 // and property, and fails when none is declared rather than returning no rows.
-func (db *DB) CreateNodeFTSIndex(label, property string) error {
+func (db *DB) CreateNodeFTSIndex(label, property string, opts ...FTSIndexOptions) error {
 	if db == nil || db.raw == nil {
 		return ErrDatabaseClosed
 	}
-	return wrapError(db.raw.CreateNodeFTSIndex(label, property))
+	if len(opts) == 0 {
+		return wrapError(db.raw.CreateNodeFTSIndex(label, property))
+	}
+	stemming, splitIDs, trigrams, stopWords, removeAccents, err := opts[0].resolve()
+	if err != nil {
+		return err
+	}
+	return wrapError(db.raw.CreateNodeFTSIndexWithOptions(
+		label, property, stemming, splitIDs, trigrams, stopWords, removeAccents,
+	))
 }
 
 // DropNodeFTSIndex removes a declared full-text index and everything it stored.
@@ -519,11 +528,20 @@ func (db *DB) HasNodeVectorIndex(label, property string) (bool, error) {
 // type/property pair.
 //
 // A Cypher `-[x:TYPE]->` pattern with `x.property @@ "query"` searches it.
-func (db *DB) CreateEdgeFTSIndex(edgeType, property string) error {
+func (db *DB) CreateEdgeFTSIndex(edgeType, property string, opts ...FTSIndexOptions) error {
 	if db == nil || db.raw == nil {
 		return ErrDatabaseClosed
 	}
-	return wrapError(db.raw.CreateEdgeFTSIndex(edgeType, property))
+	if len(opts) == 0 {
+		return wrapError(db.raw.CreateEdgeFTSIndex(edgeType, property))
+	}
+	stemming, splitIDs, trigrams, stopWords, removeAccents, err := opts[0].resolve()
+	if err != nil {
+		return err
+	}
+	return wrapError(db.raw.CreateEdgeFTSIndexWithOptions(
+		edgeType, property, stemming, splitIDs, trigrams, stopWords, removeAccents,
+	))
 }
 
 // DropEdgeFTSIndex removes a declared relationship full-text index.

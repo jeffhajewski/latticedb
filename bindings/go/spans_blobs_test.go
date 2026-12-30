@@ -169,3 +169,50 @@ func TestSpansAndContentAddressedBlobs(t *testing.T) {
 		t.Fatalf("BlobsGC failed: %v", gcErr)
 	}
 }
+
+func TestFTSIdentifiersStemmingAndTrigrams(t *testing.T) {
+	db, err := latticedb.Open(":memory:", latticedb.OpenOptions{Create: true})
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer db.Close()
+
+	if err := db.CreateNodeFTSIndex("Symbol", "qname", latticedb.CodeFTSIndexOptions()); err != nil {
+		t.Fatalf("CreateNodeFTSIndex(code) failed: %v", err)
+	}
+	if err := db.CreateNodeFTSIndex("Symbol", "doc"); err != nil {
+		t.Fatalf("CreateNodeFTSIndex(default) failed: %v", err)
+	}
+
+	err = db.Update(func(tx *latticedb.Tx) error {
+		_, e1 := tx.CreateNode(latticedb.CreateNodeOptions{
+			Labels: []string{"Symbol"},
+			Properties: map[string]latticedb.Value{
+				"qname": "api_purchaseorder_2",
+				"doc":   "Validate and persist purchase orders",
+			},
+		})
+		if e1 != nil {
+			return e1
+		}
+		_, e2 := tx.CreateNode(latticedb.CreateNodeOptions{
+			Labels: []string{"Symbol"},
+			Properties: map[string]latticedb.Value{
+				"qname": "cord_murder_helper",
+				"doc":   "Unrelated trigram collision distractor",
+			},
+		})
+		return e2
+	})
+	if err != nil {
+		t.Fatalf("Update failed: %v", err)
+	}
+
+	qr, err := db.Query("MATCH (s:Symbol) WHERE s.qname @@ 'order' AND s.doc @@ 'purchasing' RETURN s.qname AS q", nil)
+	if err != nil {
+		t.Fatalf("Query failed: %v", err)
+	}
+	if len(qr.Rows) != 1 || qr.Rows[0]["q"] != "api_purchaseorder_2" {
+		t.Fatalf("expected api_purchaseorder_2 only, got %+v", qr.Rows)
+	}
+}

@@ -851,11 +851,27 @@ internal static unsafe class Native
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int lattice_node_property_index_create(nint db, byte* label, byte* property);
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct LatticeFtsIndexOptions
+    {
+        public byte UseStemming;
+        public byte SplitIdentifiers;
+        public byte Trigrams;
+        public byte RemoveStopWords;
+        public byte RemoveAccents;
+    }
+
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int lattice_node_fts_index_create(nint db, byte* label, byte* property);
 
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int lattice_node_fts_index_create_with_options(nint db, byte* label, byte* property, LatticeFtsIndexOptions* options);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int lattice_edge_fts_index_create(nint db, byte* edgeType, byte* property);
+
+    [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int lattice_edge_fts_index_create_with_options(nint db, byte* edgeType, byte* property, LatticeFtsIndexOptions* options);
 
     [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int lattice_node_vector_index_create(nint db, byte* label, byte* property, ushort dimensions, byte metric, ushort m, ushort efConstruction);

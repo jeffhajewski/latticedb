@@ -9,7 +9,7 @@ public sealed class DatabaseTests
     public void Version_MatchesCurrentEngineRelease()
     {
         string ver = Database.Version();
-        Assert.Equal("0.24.0", ver);
+        Assert.Equal("0.25.0", ver);
     }
 
     [Fact]
@@ -371,5 +371,31 @@ public sealed class DatabaseTests
 
         BlobsGcStats gc = db.BlobsGc();
         Assert.True(gc.ChunksCompacted >= 0);
+    }
+
+    [Fact]
+    public void FtsIdentifiersStemmingAndTrigrams()
+    {
+        using var db = Database.Open(":memory:", new OpenOptions { Create = true });
+        db.CreateNodeFtsIndex("Symbol", "qname", FtsIndexOptions.Code);
+        db.CreateNodeFtsIndex("Symbol", "doc");
+
+        db.Write(tx =>
+        {
+            tx.CreateNode("Symbol", new Dictionary<string, Value>
+            {
+                ["qname"] = "api_purchaseorder_2",
+                ["doc"] = "Validate and persist purchase orders",
+            });
+            tx.CreateNode("Symbol", new Dictionary<string, Value>
+            {
+                ["qname"] = "cord_murder_helper",
+                ["doc"] = "Unrelated trigram collision distractor",
+            });
+        });
+
+        var qr = db.Query("MATCH (s:Symbol) WHERE s.qname @@ 'order' AND s.doc @@ 'purchasing' RETURN s.qname AS q");
+        Assert.Single(qr.Rows);
+        Assert.Equal("api_purchaseorder_2", qr.Rows[0]["q"].AsString());
     }
 }

@@ -15,7 +15,7 @@
 | Task | Exact Java Call | Notes |
 |---|---|---|
 | Open file / memory | `try (Database db = Database.open("app.ltdb", OpenOptions.defaults().create(true)))` | Also accepts `Path`, `":memory:"`, or `.encryptionKey("...")` |
-| Declare indexes | `db.createNodePropertyIndex("Entity", "name");`<br>`db.createNodeFtsIndex("Note", "body");`<br>`db.createNodeVectorIndex("Note", "vec", 384, VectorIndexOptions.defaults());` | Declare via `Database`, never Cypher DDL |
+| Declare indexes | `db.createNodePropertyIndex("Entity", "name");`<br>`db.createNodeFtsIndex("Note", "body");`<br>`db.createNodeFtsIndex("Symbol", "qname", FtsIndexOptions.code());`<br>`db.createNodeVectorIndex("Note", "vec", 384, VectorIndexOptions.defaults());` | Declare via `Database` (`FtsIndexOptions.code()` enables 3-byte code trigrams), never Cypher DDL |
 | Bulk insert & upsert | `List<Long> ids = tx.batchInsertNodes(List.of(NodeSpec.of("Note", Map.of("body", "..."))));`<br>`tx.batchInsertEdges(List.of(EdgeSpec.of(ids.get(0), ids.get(1), "RELATES_TO")));`<br>`UpsertNodeResult up = tx.upsertNodeByKey("Entity", "name", "Alice", Map.of("role", "Lead"));` | Single JNI round-trip; `tx.hasVector(nodeId)` probes vector in O(1) |
 | Temporal & provenance | `tx.assertTemporalEdge(TemporalEdgeOptions.of(a, b, "WORKS_AT", 1000L));`<br>`tx.forgetClosure(List.of(docId), ForgetClosureOptions.defaults().mode(ForgetMode.TOMBSTONE));` | SQL:2011 `valid_to` supersession & provenance invalidation |
 | Entity resolution | `ResolveEntityResult ent = tx.resolveEntity("Entity", "Postgre-SQL");` | `ent.nodeId()`, `ent.created()`, `ent.matchKind()` |

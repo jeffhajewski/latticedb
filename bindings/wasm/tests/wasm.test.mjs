@@ -905,4 +905,26 @@ test('content-addressed blobs and zero-copy spans across wasm32 ABI and LPR1 wir
   }
 });
 
+test('FTS identifier sub-tokenization, stemming, and preset=code trigrams', async () => {
+  const db = await LatticeDatabase.open(':memory:');
+  try {
+    db.createNodeFtsIndex('Symbol', 'qname', { preset: 'code' });
+    db.createNodeFtsIndex('Symbol', 'doc');
+
+    db.query(`
+      CREATE (:Symbol {qname: 'api_purchaseorder_2', doc: 'Validate and persist purchase orders'}),
+             (:Symbol {qname: 'cord_murder_helper', doc: 'Unrelated trigram collision distractor'})
+    `);
+
+    const res = db.query(
+      `MATCH (s:Symbol) WHERE s.qname @@ 'order' AND s.doc @@ 'purchasing' RETURN s.qname AS q`
+    );
+    assert.equal(res.rows.length, 1);
+    assert.equal(res.rows[0].q, 'api_purchaseorder_2');
+  } finally {
+    await db.close();
+  }
+});
+
+
 

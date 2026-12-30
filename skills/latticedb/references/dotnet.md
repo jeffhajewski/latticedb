@@ -7,7 +7,7 @@ Target framework: `net8.0+` across Windows (`win-x64`, `win-arm64`), macOS (`osx
 1. **Always dispose `Database` and explicit `Transaction` handles** (`using var db = ...`) or prefer `db.Write(tx => ...)` / `db.Read(tx => ...)`.
 2. **Declare indexes through methods, never Cypher DDL**:
    - `db.CreateNodePropertyIndex("Entity", "key")`
-   - `db.CreateNodeFtsIndex("Note", "body")`
+   - `db.CreateNodeFtsIndex("Note", "body")` / `db.CreateNodeFtsIndex("Symbol", "qname", FtsIndexOptions.Code)`
    - `db.CreateNodeVectorIndex("Note", "vec", dimensions: 384)`
 3. **Cypher operators**:
    - Vector distance: `WHERE n.vec <=> $q < 0.35 ORDER BY n.vec <=> $q`

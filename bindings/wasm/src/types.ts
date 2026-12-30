@@ -558,3 +558,22 @@ export interface WasmOpenOptions extends WasmInitOptions {
    */
   intMode?: 'bigint' | 'number';
 }
+
+/**
+ * Tokenization, Porter stemming, identifier splitting, and 3-byte trigram options
+ * when declaring a full-text search index.
+ */
+export interface FtsIndexOptions {
+  /** Named analyzer preset: `'code'` enables `trigrams: true` alongside identifier sub-tokens & stemming. */
+  preset?: 'default' | 'prose' | 'code';
+  /** Enable Porter stemming (default: `true`). */
+  stemming?: boolean;
+  /** Split `snake_case`, `camelCase`, `ACRONYMWord`, and multi-letter/digit tokens (default: `true`). */
+  splitIdentifiers?: boolean;
+  /** Index 3-byte positionless substring trigrams + plain-term fallback (default: `false`, or `true` when `preset === 'code'`). */
+  trigrams?: boolean;
+  /** Filter common English stop words (default: `true`). */
+  stopWords?: boolean;
+  /** Fold Latin accents, e.g. `café` -> `cafe` (default: `true`). */
+  removeAccents?: boolean;
+}

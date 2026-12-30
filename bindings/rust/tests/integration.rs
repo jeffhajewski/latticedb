@@ -1600,3 +1600,33 @@ fn spans_and_content_addressed_blobs_dedup_fts_ranged_reads_and_gc() {
     let gc_stats = db.blobs_gc().unwrap();
     let _ = (gc_stats.chunks_compacted, gc_stats.bytes_reclaimed);
 }
+
+#[test]
+fn fts_identifiers_stemming_and_trigrams() {
+    let db = Database::in_memory().unwrap();
+    db.create_node_fts_index_with_options("Symbol", "qname", &latticedb::FtsIndexOptions::code())
+        .unwrap();
+    db.create_node_fts_index("Symbol", "doc").unwrap();
+
+    db.write(|tx| {
+        tx.batch_insert_nodes(&[
+            NodeSpec::with_label("Symbol")
+                .prop("qname", "api_purchaseorder_2")
+                .prop("doc", "Validate and persist purchase orders"),
+            NodeSpec::with_label("Symbol")
+                .prop("qname", "cord_murder_helper")
+                .prop("doc", "Unrelated trigram collision distractor"),
+        ])?;
+        Ok(())
+    })
+    .unwrap();
+
+    let qr = db
+        .query(
+            "MATCH (s:Symbol) WHERE s.qname @@ 'order' AND s.doc @@ 'purchasing' RETURN s.qname AS q",
+            (),
+        )
+        .unwrap();
+    assert_eq!(qr.rows.len(), 1);
+    assert_eq!(qr.rows[0]["q"].as_str(), Some("api_purchaseorder_2"));
+}

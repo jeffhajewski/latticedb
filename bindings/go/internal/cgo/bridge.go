@@ -471,6 +471,33 @@ func (db *DB) CreateNodeFTSIndex(label, property string) error {
 	)))
 }
 
+func (db *DB) CreateNodeFTSIndexWithOptions(
+	label, property string,
+	useStemming, splitIdentifiers, trigrams, removeStopWords, removeAccents bool,
+) error {
+	if db == nil || db.ptr == nil {
+		return &Error{Code: ErrorInvalidArg, Message: "database is not open"}
+	}
+	cLabel := C.CString(label)
+	defer C.free(unsafe.Pointer(cLabel))
+	cProperty := C.CString(property)
+	defer C.free(unsafe.Pointer(cProperty))
+
+	cOpts := C.lattice_fts_index_options{
+		use_stemming:      C.bool(useStemming),
+		split_identifiers: C.bool(splitIdentifiers),
+		trigrams:          C.bool(trigrams),
+		remove_stop_words: C.bool(removeStopWords),
+		remove_accents:    C.bool(removeAccents),
+	}
+	return errorFromCode(ErrorCode(C.lattice_node_fts_index_create_with_options(
+		db.ptr,
+		cLabel,
+		cProperty,
+		&cOpts,
+	)))
+}
+
 func (db *DB) DropNodeFTSIndex(label, property string) error {
 	if db == nil || db.ptr == nil {
 		return &Error{Code: ErrorInvalidArg, Message: "database is not open"}
@@ -566,6 +593,33 @@ func (db *DB) CreateEdgeFTSIndex(edgeType, property string) error {
 	defer C.free(unsafe.Pointer(cProperty))
 
 	return errorFromCode(ErrorCode(C.lattice_edge_fts_index_create(db.ptr, cType, cProperty)))
+}
+
+func (db *DB) CreateEdgeFTSIndexWithOptions(
+	edgeType, property string,
+	useStemming, splitIdentifiers, trigrams, removeStopWords, removeAccents bool,
+) error {
+	if db == nil || db.ptr == nil {
+		return &Error{Code: ErrorInvalidArg, Message: "database is not open"}
+	}
+	cType := C.CString(edgeType)
+	defer C.free(unsafe.Pointer(cType))
+	cProperty := C.CString(property)
+	defer C.free(unsafe.Pointer(cProperty))
+
+	cOpts := C.lattice_fts_index_options{
+		use_stemming:      C.bool(useStemming),
+		split_identifiers: C.bool(splitIdentifiers),
+		trigrams:          C.bool(trigrams),
+		remove_stop_words: C.bool(removeStopWords),
+		remove_accents:    C.bool(removeAccents),
+	}
+	return errorFromCode(ErrorCode(C.lattice_edge_fts_index_create_with_options(
+		db.ptr,
+		cType,
+		cProperty,
+		&cOpts,
+	)))
 }
 
 func (db *DB) DropEdgeFTSIndex(edgeType, property string) error {

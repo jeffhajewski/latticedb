@@ -389,3 +389,16 @@ public sealed record SnapshotDeltaInfo(
     uint DeltaCrc32C,
     double SavingsRatio
 );
+
+public sealed class FtsIndexOptions
+{
+    public string? Preset { get; init; }
+    public bool Stemming { get; init; } = true;
+    public bool SplitIdentifiers { get; init; } = true;
+    public bool? Trigrams { get; init; }
+    public bool StopWords { get; init; } = true;
+    public bool RemoveAccents { get; init; } = true;
+
+    public static FtsIndexOptions Default => new();
+    public static FtsIndexOptions Code => new() { Preset = "code", Trigrams = true };
+}

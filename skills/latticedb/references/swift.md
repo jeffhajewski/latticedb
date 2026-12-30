@@ -14,7 +14,7 @@
 | Task | Exact Swift Call | Notes |
 |---|---|---|
 | Open file / memory | `let db = try Database.open(path: "app.ltdb", options: OpenOptions(create: true))` or `try Database.inMemory()` | Pass `encryptionKey: "..."` for `XChaCha20-Poly1305` vaults |
-| Declare indexes | `try db.createNodePropertyIndex(label: "Entity", property: "name")`<br>`try db.createNodeFTSIndex(label: "Note", property: "body")`<br>`try db.createNodeVectorIndex(label: "Note", property: "embedding", dimensions: 384)` | Declare via `Database`, never Cypher DDL |
+| Declare indexes | `try db.createNodePropertyIndex(label: "Entity", property: "name")`<br>`try db.createNodeFTSIndex(label: "Note", property: "body")`<br>`try db.createNodeFTSIndex(label: "Symbol", property: "qname", options: .code)`<br>`try db.createNodeVectorIndex(label: "Note", property: "embedding", dimensions: 384)` | Declare via `Database` (`options: .code` enables 3-byte code trigrams), never Cypher DDL |
 | Write, batch & upsert | `try db.write { txn in let ids = try txn.batchInsertNodes([NodeSpec(labels: ["Note"], properties: ["body": "..."])]); try txn.batchInsertEdges([EdgeSpec(from: ids[0], to: ids[1], type: "RELATES_TO")]); try txn.upsertNodeByKey(label: "Entity", keyProperty: "name", keyValue: "Alice") }` | Auto-commits on return; `try txn.hasVector(nodeID: id)` probes in O(1) |
 | Temporal & provenance | `try txn.assertTemporalEdge(from: a, to: b, type: "WORKS_AT", validFromMilliseconds: 1000)`<br>`try txn.forgetClosure(rootNodeIDs: [docID])` | SQL:2011 `valid_to` supersession & provenance invalidation |
 | Entity resolution | `let ent = try txn.resolveEntity(label: "Entity", name: "Postgre-SQL")` | `ent.nodeID`, `ent.created`, `ent.matchKind` |

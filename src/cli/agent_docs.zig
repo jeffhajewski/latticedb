@@ -509,7 +509,7 @@ pub const JAVA_MD =
     \\| Task | Exact Java Call | Notes |
     \\|---|---|---|
     \\| Open file / memory | `try (Database db = Database.open("app.ltdb", OpenOptions.defaults().create(true)))` | Also accepts `Path`, `":memory:"`, or `.encryptionKey("...")` |
-    \\| Declare indexes | `db.createNodePropertyIndex("Entity", "name");`<br>`db.createNodeFtsIndex("Note", "body");`<br>`db.createNodeVectorIndex("Note", "vec", 384, VectorIndexOptions.defaults());` | Declare via `Database`, never Cypher DDL |
+    \\| Declare indexes | `db.createNodePropertyIndex("Entity", "name");`<br>`db.createNodeFtsIndex("Note", "body");`<br>`db.createNodeFtsIndex("Symbol", "qname", FtsIndexOptions.code());`<br>`db.createNodeVectorIndex("Note", "vec", 384, VectorIndexOptions.defaults());` | Declare via `Database` (`FtsIndexOptions.code()` enables 3-byte code trigrams), never Cypher DDL |
     \\| Bulk insert & upsert | `List<Long> ids = tx.batchInsertNodes(List.of(NodeSpec.of("Note", Map.of("body", "..."))));`<br>`tx.batchInsertEdges(List.of(EdgeSpec.of(ids.get(0), ids.get(1), "RELATES_TO")));`<br>`UpsertNodeResult up = tx.upsertNodeByKey("Entity", "name", "Alice", Map.of("role", "Lead"));` | Single JNI round-trip; `tx.hasVector(nodeId)` probes vector in O(1) |
     \\| Temporal & provenance | `tx.assertTemporalEdge(TemporalEdgeOptions.of(a, b, "WORKS_AT", 1000L));`<br>`tx.forgetClosure(List.of(docId), ForgetClosureOptions.defaults().mode(ForgetMode.TOMBSTONE));` | SQL:2011 `valid_to` supersession & provenance invalidation |
     \\| Entity resolution | `ResolveEntityResult ent = tx.resolveEntity("Entity", "Postgre-SQL");` | `ent.nodeId()`, `ent.created()`, `ent.matchKind()` |
@@ -580,7 +580,7 @@ pub const GO_MD =
     \\| Task | Exact Go Call | Notes |
     \\|---|---|---|
     \\| Open & close | `db, err := latticedb.Open("app.ltdb", latticedb.OpenOptions{Create: true})`<br>`defer db.Close()` | Pass `":memory:"` or `EncryptionKey: "..."` |
-    \\| Declare indexes | `db.CreateNodePropertyIndex("Entity", "name")`<br>`db.CreateNodeFTSIndex("Note", "body")`<br>`db.CreateNodeVectorIndex("Note", "embedding", 384, latticedb.VectorIndexOptions{})` | Declare via `db`, never Cypher DDL |
+    \\| Declare indexes | `db.CreateNodePropertyIndex("Entity", "name")`<br>`db.CreateNodeFTSIndex("Note", "body")`<br>`db.CreateNodeFTSIndex("Symbol", "qname", latticedb.CodeFTSIndexOptions())`<br>`db.CreateNodeVectorIndex("Note", "embedding", 384, latticedb.VectorIndexOptions{})` | Declare via `db` (`CodeFTSIndexOptions()` enables 3-byte code trigrams), never Cypher DDL |
     \\| Transactions | `err := db.Update(func(tx *latticedb.Tx) error { ... })` / `db.View(func(tx *latticedb.Tx) error { ... })` | Commits on `nil` error, rolls back on non-nil error |
     \\| Bulk insert & upsert | `ids, err := tx.BatchInsertNodes([]latticedb.CreateNodeOptions{{Labels: []string{"Note"}, Properties: map[string]latticedb.Value{"body": "..."}}})`<br>`eids, err := tx.BatchInsertEdges([]latticedb.BatchEdgeSpec{{SourceID: ids[0], TargetID: ids[1], Type: "RELATES_TO"}})`<br>`up, err := tx.UpsertNodeByKey("Entity", "name", "Alice", props)` | Single cgo round-trip; `tx.HasVector(id, "")` probes vector in O(1) |
     \\| Temporal & provenance | `tx.AssertTemporalEdge(latticedb.TemporalEdgeOptions{SourceID: a, TargetID: b, Type: "WORKS_AT", ValidFromMS: 1000})`<br>`tx.ForgetClosure([]latticedb.NodeID{docID}, latticedb.ForgetClosureOptions{})` | SQL:2011 `valid_to` supersession & provenance invalidation |
@@ -610,7 +610,7 @@ pub const SWIFT_MD =
     \\| Task | Exact Swift Call | Notes |
     \\|---|---|---|
     \\| Open file / memory | `let db = try Database.open(path: "app.ltdb", options: OpenOptions(create: true))` or `try Database.inMemory()` | Pass `encryptionKey: "..."` for `XChaCha20-Poly1305` vaults |
-    \\| Declare indexes | `try db.createNodePropertyIndex(label: "Entity", property: "name")`<br>`try db.createNodeFTSIndex(label: "Note", property: "body")`<br>`try db.createNodeVectorIndex(label: "Note", property: "embedding", dimensions: 384)` | Declare via `Database`, never Cypher DDL |
+    \\| Declare indexes | `try db.createNodePropertyIndex(label: "Entity", property: "name")`<br>`try db.createNodeFTSIndex(label: "Note", property: "body")`<br>`try db.createNodeFTSIndex(label: "Symbol", property: "qname", options: .code)`<br>`try db.createNodeVectorIndex(label: "Note", property: "embedding", dimensions: 384)` | Declare via `Database` (`options: .code` enables 3-byte code trigrams), never Cypher DDL |
     \\| Write, batch & upsert | `try db.write { txn in let ids = try txn.batchInsertNodes([NodeSpec(labels: ["Note"], properties: ["body": "..."])]); try txn.batchInsertEdges([EdgeSpec(from: ids[0], to: ids[1], type: "RELATES_TO")]); try txn.upsertNodeByKey(label: "Entity", keyProperty: "name", keyValue: "Alice") }` | Auto-commits on return; `try txn.hasVector(nodeID: id)` probes in O(1) |
     \\| Temporal & provenance | `try txn.assertTemporalEdge(from: a, to: b, type: "WORKS_AT", validFromMilliseconds: 1000)`<br>`try txn.forgetClosure(rootNodeIDs: [docID])` | SQL:2011 `valid_to` supersession & provenance invalidation |
     \\| Entity resolution | `let ent = try txn.resolveEntity(label: "Entity", name: "Postgre-SQL")` | `ent.nodeID`, `ent.created`, `ent.matchKind` |
@@ -678,7 +678,7 @@ pub const DOTNET_MD =
     \\1. **Always dispose `Database` and explicit `Transaction` handles** (`using var db = ...`) or prefer `db.Write(tx => ...)` / `db.Read(tx => ...)`.
     \\2. **Declare indexes through methods, never Cypher DDL**:
     \\   - `db.CreateNodePropertyIndex("Entity", "key")`
-    \\   - `db.CreateNodeFtsIndex("Note", "body")`
+    \\   - `db.CreateNodeFtsIndex("Note", "body")` / `db.CreateNodeFtsIndex("Symbol", "qname", FtsIndexOptions.Code)`
     \\   - `db.CreateNodeVectorIndex("Note", "vec", dimensions: 384)`
     \\3. **Cypher operators**:
     \\   - Vector distance: `WHERE n.vec <=> $q < 0.35 ORDER BY n.vec <=> $q`

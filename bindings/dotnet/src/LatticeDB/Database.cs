@@ -205,18 +205,49 @@ public sealed unsafe class Database : IDisposable
         Native.Check(Native.lattice_node_property_index_create(Handle, arena.AllocUtf8Z(label), arena.AllocUtf8Z(property)));
     }
 
-    public void CreateNodeFtsIndex(string label, string property)
+    public void CreateNodeFtsIndex(string label, string property, FtsIndexOptions? options = null)
     {
         EnsureOpen();
         using var arena = new Native.NativeArena();
-        Native.Check(Native.lattice_node_fts_index_create(Handle, arena.AllocUtf8Z(label), arena.AllocUtf8Z(property)));
+        if (options is null)
+        {
+            Native.Check(Native.lattice_node_fts_index_create(Handle, arena.AllocUtf8Z(label), arena.AllocUtf8Z(property)));
+            return;
+        }
+        var cOpts = BuildNativeFtsOptions(options);
+        Native.Check(Native.lattice_node_fts_index_create_with_options(Handle, arena.AllocUtf8Z(label), arena.AllocUtf8Z(property), &cOpts));
     }
 
-    public void CreateEdgeFtsIndex(string edgeType, string property)
+    public void CreateEdgeFtsIndex(string edgeType, string property, FtsIndexOptions? options = null)
     {
         EnsureOpen();
         using var arena = new Native.NativeArena();
-        Native.Check(Native.lattice_edge_fts_index_create(Handle, arena.AllocUtf8Z(edgeType), arena.AllocUtf8Z(property)));
+        if (options is null)
+        {
+            Native.Check(Native.lattice_edge_fts_index_create(Handle, arena.AllocUtf8Z(edgeType), arena.AllocUtf8Z(property)));
+            return;
+        }
+        var cOpts = BuildNativeFtsOptions(options);
+        Native.Check(Native.lattice_edge_fts_index_create_with_options(Handle, arena.AllocUtf8Z(edgeType), arena.AllocUtf8Z(property), &cOpts));
+    }
+
+    private static Native.LatticeFtsIndexOptions BuildNativeFtsOptions(FtsIndexOptions options)
+    {
+        bool defaultTrigrams = options.Preset switch
+        {
+            null or "" or "default" or "prose" => false,
+            "code" => true,
+            _ => throw new ArgumentException($"Unknown FTS preset '{options.Preset}': expected 'default', 'prose', or 'code'", nameof(options)),
+        };
+        bool trigrams = options.Trigrams ?? defaultTrigrams;
+        return new Native.LatticeFtsIndexOptions
+        {
+            UseStemming = options.Stemming ? (byte)1 : (byte)0,
+            SplitIdentifiers = options.SplitIdentifiers ? (byte)1 : (byte)0,
+            Trigrams = trigrams ? (byte)1 : (byte)0,
+            RemoveStopWords = options.StopWords ? (byte)1 : (byte)0,
+            RemoveAccents = options.RemoveAccents ? (byte)1 : (byte)0,
+        };
     }
 
     public void CreateNodeVectorIndex(

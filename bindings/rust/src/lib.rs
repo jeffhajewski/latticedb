@@ -51,8 +51,8 @@ use std::ffi::CString;
 
 pub use db::{
     BackupStats, BlobsGcStats, ChangefeedRetention, CheckpointMode, CheckpointStats, ContextEdge,
-    ContextNode, ContextOptions, ContextResult, Database, FtsHit, FtsMatch, FullFsync,
-    HierarchyOptions, HierarchyStats, IndexOptions, IndexStats, IntoParams, MergeStats,
+    ContextNode, ContextOptions, ContextResult, Database, FtsHit, FtsIndexOptions, FtsMatch,
+    FullFsync, HierarchyOptions, HierarchyStats, IndexOptions, IndexStats, IntoParams, MergeStats,
     OpenOptions, QueryResult, SnapshotDeltaInfo, SyncMode, VectorHit, VectorMatch, VectorMetric,
 };
 pub use error::{ErrorCode, ErrorLocation, LatticeError, QueryStage, Result};
@@ -85,7 +85,7 @@ macro_rules! params {
     };
 }
 
-/// Return the loaded native `liblattice` semantic version string (e.g. `"0.24.0"`).
+/// Return the loaded native `liblattice` semantic version string (e.g. `"0.25.0"`).
 pub fn version() -> String {
     unsafe {
         let ptr = ffi::lattice_version();

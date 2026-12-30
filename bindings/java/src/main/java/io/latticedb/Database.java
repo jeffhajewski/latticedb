@@ -329,6 +329,18 @@ public final class Database implements AutoCloseable {
         Native.createNodeFtsIndex(handle(), label, property);
     }
 
+    /** Declares a full-text index over one label/property pair with explicit {@link FtsIndexOptions}. */
+    public void createNodeFtsIndex(String label, String property, FtsIndexOptions options) {
+        if (options == null) {
+            Native.createNodeFtsIndex(handle(), label, property);
+            return;
+        }
+        Native.createNodeFtsIndexWithOptions(
+                handle(), label, property,
+                options.stemming(), options.splitIdentifiers(),
+                options.trigrams(), options.stopWords(), options.removeAccents());
+    }
+
     /** Removes a declared full-text index and everything it stored. */
     public void dropNodeFtsIndex(String label, String property) {
         Native.dropNodeFtsIndex(handle(), label, property);
@@ -347,6 +359,18 @@ public final class Database implements AutoCloseable {
      */
     public void createEdgeFtsIndex(String edgeType, String property) {
         Native.createEdgeFtsIndex(handle(), edgeType, property);
+    }
+
+    /** Declares a full-text index over one relationship type/property pair with explicit {@link FtsIndexOptions}. */
+    public void createEdgeFtsIndex(String edgeType, String property, FtsIndexOptions options) {
+        if (options == null) {
+            Native.createEdgeFtsIndex(handle(), edgeType, property);
+            return;
+        }
+        Native.createEdgeFtsIndexWithOptions(
+                handle(), edgeType, property,
+                options.stemming(), options.splitIdentifiers(),
+                options.trigrams(), options.stopWords(), options.removeAccents());
     }
 
     /** Removes a declared relationship full-text index. */

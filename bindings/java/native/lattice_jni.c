@@ -2042,6 +2042,30 @@ Java_io_latticedb_Native_createNodeFtsIndex(JNIEnv *env, jclass cls, jlong db_ha
 }
 
 JNIEXPORT void JNICALL
+Java_io_latticedb_Native_createNodeFtsIndexWithOptions(
+    JNIEnv *env, jclass cls, jlong db_handle, jstring label, jstring property,
+    jboolean stemming, jboolean split_identifiers, jboolean trigrams,
+    jboolean stop_words, jboolean remove_accents) {
+    init_cache(env);
+    (void)cls;
+    size_t l_len = 0, p_len = 0;
+    char *l = jstring_to_utf8(env, label, &l_len);
+    if ((*env)->ExceptionCheck(env)) { free(l); return; }
+    char *pr = jstring_to_utf8(env, property, &p_len);
+    if ((*env)->ExceptionCheck(env)) { free(l); free(pr); return; }
+    lattice_fts_index_options opts;
+    opts.use_stemming = stemming != JNI_FALSE;
+    opts.split_identifiers = split_identifiers != JNI_FALSE;
+    opts.trigrams = trigrams != JNI_FALSE;
+    opts.remove_stop_words = stop_words != JNI_FALSE;
+    opts.remove_accents = remove_accents != JNI_FALSE;
+    lattice_error rc = lattice_node_fts_index_create_with_options(
+        (lattice_database *)(uintptr_t)db_handle, l ? l : "", pr ? pr : "", &opts);
+    free(l); free(pr);
+    check(env, rc);
+}
+
+JNIEXPORT void JNICALL
 Java_io_latticedb_Native_dropNodeFtsIndex(JNIEnv *env, jclass cls, jlong db_handle,
                                           jstring label, jstring property) {
     init_cache(env);
@@ -2087,6 +2111,30 @@ Java_io_latticedb_Native_createEdgeFtsIndex(JNIEnv *env, jclass cls, jlong db_ha
     if ((*env)->ExceptionCheck(env)) { free(t); free(pr); return; }
     lattice_error rc = lattice_edge_fts_index_create(
         (lattice_database *)(uintptr_t)db_handle, t ? t : "", pr ? pr : "");
+    free(t); free(pr);
+    check(env, rc);
+}
+
+JNIEXPORT void JNICALL
+Java_io_latticedb_Native_createEdgeFtsIndexWithOptions(
+    JNIEnv *env, jclass cls, jlong db_handle, jstring edge_type, jstring property,
+    jboolean stemming, jboolean split_identifiers, jboolean trigrams,
+    jboolean stop_words, jboolean remove_accents) {
+    init_cache(env);
+    (void)cls;
+    size_t t_len = 0, p_len = 0;
+    char *t = jstring_to_utf8(env, edge_type, &t_len);
+    if ((*env)->ExceptionCheck(env)) { free(t); return; }
+    char *pr = jstring_to_utf8(env, property, &p_len);
+    if ((*env)->ExceptionCheck(env)) { free(t); free(pr); return; }
+    lattice_fts_index_options opts;
+    opts.use_stemming = stemming != JNI_FALSE;
+    opts.split_identifiers = split_identifiers != JNI_FALSE;
+    opts.trigrams = trigrams != JNI_FALSE;
+    opts.remove_stop_words = stop_words != JNI_FALSE;
+    opts.remove_accents = remove_accents != JNI_FALSE;
+    lattice_error rc = lattice_edge_fts_index_create_with_options(
+        (lattice_database *)(uintptr_t)db_handle, t ? t : "", pr ? pr : "", &opts);
     free(t); free(pr);
     check(env, rc);
 }

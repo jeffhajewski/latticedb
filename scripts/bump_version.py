@@ -258,6 +258,15 @@ def _update_dotnet_csproj(text: str, version: str, path: Path) -> str:
     )
 
 
+def _update_dotnet_test_version(text: str, version: str, path: Path) -> str:
+    return _replace_exactly_one(
+        text,
+        r'(string ver = Database\.Version\(\);\s*\n\s*Assert\.Equal\(")[0-9]+\.[0-9]+\.[0-9]+(", ver\);)',
+        rf"\g<1>{version}\g<2>",
+        path,
+    )
+
+
 def _update_java_pom(text: str, version: str, path: Path) -> str:
     """Keep the Java artifact's version with everyone else's.
 
@@ -796,6 +805,18 @@ def _collect_version_observations(
         VersionObservation(".NET package version", dotnet_csproj_path, dotnet_version)
     )
 
+    dotnet_test_path = root / "bindings/dotnet/tests/LatticeDB.Tests/DatabaseTests.cs"
+    dotnet_test = _load(dotnet_test_path)
+    dotnet_test_version = _extract_exactly_one(
+        dotnet_test,
+        r'string ver = Database\.Version\(\);\s*\n\s*Assert\.Equal\("([0-9]+\.[0-9]+\.[0-9]+)", ver\);',
+        dotnet_test_path,
+        ".NET test expected version",
+    )
+    observations.append(
+        VersionObservation(".NET test expected version", dotnet_test_path, dotnet_test_version)
+    )
+
     website_path = root / "website/index.html"
     website = _load(website_path)
     website_version = _extract_exactly_one(
@@ -954,6 +975,9 @@ def _compute_changes(root: Path, version: str) -> Tuple[FileChange, ...]:
         ),
         root / "bindings/dotnet/src/LatticeDB/LatticeDB.csproj": lambda t: _update_dotnet_csproj(
             t, version, root / "bindings/dotnet/src/LatticeDB/LatticeDB.csproj"
+        ),
+        root / "bindings/dotnet/tests/LatticeDB.Tests/DatabaseTests.cs": lambda t: _update_dotnet_test_version(
+            t, version, root / "bindings/dotnet/tests/LatticeDB.Tests/DatabaseTests.cs"
         ),
     }
 

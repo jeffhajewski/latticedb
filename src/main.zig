@@ -175,6 +175,11 @@ comptime {
     _ = &c_api.lattice_vector_search_filtered_txn;
     _ = &c_api.lattice_fts_search_filtered;
     _ = &c_api.lattice_fts_search_filtered_txn;
+    _ = &c_api.lattice_node_fts_index_create_with_options;
+    _ = &c_api.lattice_edge_fts_index_create_with_options;
+    _ = &c_api.lattice_blob_put;
+    _ = &c_api.lattice_span_read;
+    _ = &c_api.lattice_blobs_gc;
     _ = &c_api.lattice_edge_create;
     _ = &c_api.lattice_edge_delete;
     _ = &c_api.lattice_edge_set_property;

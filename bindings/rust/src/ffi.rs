@@ -555,6 +555,16 @@ pub struct lattice_snapshot_delta_info {
     pub savings_ratio: f64,
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct lattice_fts_index_options {
+    pub use_stemming: bool,
+    pub split_identifiers: bool,
+    pub trigrams: bool,
+    pub remove_stop_words: bool,
+    pub remove_accents: bool,
+}
+
 extern "C" {
     // Database lifecycle, checkpoint, backup, branching, serialization
     pub fn lattice_open_v5(
@@ -780,6 +790,12 @@ extern "C" {
         label: *const c_char,
         property: *const c_char,
     ) -> lattice_error;
+    pub fn lattice_node_fts_index_create_with_options(
+        db: *mut lattice_database,
+        label: *const c_char,
+        property: *const c_char,
+        options: *const lattice_fts_index_options,
+    ) -> lattice_error;
     pub fn lattice_node_fts_index_drop(
         db: *mut lattice_database,
         label: *const c_char,
@@ -788,6 +804,28 @@ extern "C" {
     pub fn lattice_node_fts_index_exists(
         db: *mut lattice_database,
         label: *const c_char,
+        property: *const c_char,
+        exists_out: *mut bool,
+    ) -> lattice_error;
+    pub fn lattice_edge_fts_index_create(
+        db: *mut lattice_database,
+        edge_type: *const c_char,
+        property: *const c_char,
+    ) -> lattice_error;
+    pub fn lattice_edge_fts_index_create_with_options(
+        db: *mut lattice_database,
+        edge_type: *const c_char,
+        property: *const c_char,
+        options: *const lattice_fts_index_options,
+    ) -> lattice_error;
+    pub fn lattice_edge_fts_index_drop(
+        db: *mut lattice_database,
+        edge_type: *const c_char,
+        property: *const c_char,
+    ) -> lattice_error;
+    pub fn lattice_edge_fts_index_exists(
+        db: *mut lattice_database,
+        edge_type: *const c_char,
         property: *const c_char,
         exists_out: *mut bool,
     ) -> lattice_error;

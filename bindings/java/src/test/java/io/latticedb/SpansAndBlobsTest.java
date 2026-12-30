@@ -77,4 +77,29 @@ class SpansAndBlobsTest {
             assertTrue(gc.bytesReclaimed() >= 0L);
         }
     }
+
+    @Test
+    void ftsIdentifiersStemmingAndTrigrams() {
+        try (Database db = Database.open(":memory:", OpenOptions.defaults().create(true))) {
+            db.createNodeFtsIndex("Symbol", "qname", FtsIndexOptions.code());
+            db.createNodeFtsIndex("Symbol", "doc");
+
+            db.write(tx -> {
+                tx.createNode(List.of("Symbol"), Map.of(
+                        "qname", "api_purchaseorder_2",
+                        "doc", "Validate and persist purchase orders"
+                ));
+                tx.createNode(List.of("Symbol"), Map.of(
+                        "qname", "cord_murder_helper",
+                        "doc", "Unrelated trigram collision distractor"
+                ));
+                return null;
+            });
+
+            QueryResult qr = db.query(
+                    "MATCH (s:Symbol) WHERE s.qname @@ 'order' AND s.doc @@ 'purchasing' RETURN s.qname AS q");
+            assertEquals(1, qr.rows().size());
+            assertEquals("api_purchaseorder_2", qr.rows().get(0).get("q"));
+        }
+    }
 }

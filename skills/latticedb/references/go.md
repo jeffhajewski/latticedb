@@ -17,7 +17,7 @@
 | Task | Exact Go Call | Notes |
 |---|---|---|
 | Open & close | `db, err := latticedb.Open("app.ltdb", latticedb.OpenOptions{Create: true})`<br>`defer db.Close()` | Pass `":memory:"` or `EncryptionKey: "..."` |
-| Declare indexes | `db.CreateNodePropertyIndex("Entity", "name")`<br>`db.CreateNodeFTSIndex("Note", "body")`<br>`db.CreateNodeVectorIndex("Note", "embedding", 384, latticedb.VectorIndexOptions{})` | Declare via `db`, never Cypher DDL |
+| Declare indexes | `db.CreateNodePropertyIndex("Entity", "name")`<br>`db.CreateNodeFTSIndex("Note", "body")`<br>`db.CreateNodeFTSIndex("Symbol", "qname", latticedb.CodeFTSIndexOptions())`<br>`db.CreateNodeVectorIndex("Note", "embedding", 384, latticedb.VectorIndexOptions{})` | Declare via `db` (`CodeFTSIndexOptions()` enables 3-byte code trigrams), never Cypher DDL |
 | Transactions | `err := db.Update(func(tx *latticedb.Tx) error { ... })` / `db.View(func(tx *latticedb.Tx) error { ... })` | Commits on `nil` error, rolls back on non-nil error |
 | Bulk insert & upsert | `ids, err := tx.BatchInsertNodes([]latticedb.CreateNodeOptions{{Labels: []string{"Note"}, Properties: map[string]latticedb.Value{"body": "..."}}})`<br>`eids, err := tx.BatchInsertEdges([]latticedb.BatchEdgeSpec{{SourceID: ids[0], TargetID: ids[1], Type: "RELATES_TO"}})`<br>`up, err := tx.UpsertNodeByKey("Entity", "name", "Alice", props)` | Single cgo round-trip; `tx.HasVector(id, "")` probes vector in O(1) |
 | Temporal & provenance | `tx.AssertTemporalEdge(latticedb.TemporalEdgeOptions{SourceID: a, TargetID: b, Type: "WORKS_AT", ValidFromMS: 1000})`<br>`tx.ForgetClosure([]latticedb.NodeID{docID}, latticedb.ForgetClosureOptions{})` | SQL:2011 `valid_to` supersession & provenance invalidation |

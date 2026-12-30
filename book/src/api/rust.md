@@ -8,7 +8,7 @@ Add `latticedb` to `Cargo.toml`:
 
 ```toml
 [dependencies]
-latticedb = "0.24.0"
+latticedb = "0.25.0"
 ```
 
 `build.rs` locates `liblattice` automatically in priority order:

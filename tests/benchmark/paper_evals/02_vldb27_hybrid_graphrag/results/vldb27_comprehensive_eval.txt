@@ -1,0 +1,50 @@
+
+============================================================================================================
+EXPERIMENT V1b: In-Engine GGUF Bi-Encoder & Cross-Encoder Execution (Zero Python ML Runtime)
+============================================================================================================
+  Bi-Encoder bge-small  (384-d, backend=apple_accelerate_amx): single p50=6.12 ms, p95=12.03 ms | batch-128=989.9 ms (129.3 docs/s)
+  Bi-Encoder minilm     (384-d, backend=apple_accelerate_amx): single p50=3.48 ms, p95=3.86 ms | batch-128=587.6 ms (217.9 docs/s)
+  Neural Reranker  minilm     (top-25 finalists): p50=47.68 ms, p95=48.22 ms | top-1 rank=True (gold score=0.836 vs max distractor=0.549)
+
+============================================================================================================
+EXPERIMENT V2: Multi-Tenant Selectivity Sweep (50% -> 0.05% across 40000 chunks, 128-d, k=10)
+============================================================================================================
+  Tenant     | Selectivity | Post-k10 Rec | Post-k40 Rec | Pushdown Rec | Pushdown p50 | SQLite Scan p50 | BM25 Push p50
+  --------------------------------------------------------------------------------------------------------------
+  t_50pct    |    50.000% |        60.0% |        80.0% |       100.0% |     9.104 ms |       11.516 ms |     12.359 ms
+  t_25pct    |    25.000% |        30.0% |        70.0% |       100.0% |     4.868 ms |        5.225 ms |      7.082 ms
+  t_10pct    |    10.000% |         0.0% |        20.0% |       100.0% |     1.995 ms |        1.758 ms |      3.702 ms
+  t_02pct    |     2.000% |         0.0% |        20.0% |       100.0% |     0.380 ms |        0.223 ms |      2.525 ms
+  t_005pct   |     0.500% |         0.0% |         0.0% |       100.0% |     0.108 ms |        0.064 ms |      2.016 ms
+  t_001pct   |     0.100% |         0.0% |         0.0% |       100.0% |     0.033 ms |        0.019 ms |      1.788 ms
+  t_0005pct  |     0.050% |         0.0% |         0.0% |       100.0% |     0.024 ms |        0.011 ms |      1.694 ms
+
+============================================================================================================
+EXPERIMENT V3: Forward-Push Local PPR vs Whole-Graph CSR PageRank vs 2-Hop Cypher BFS (20k -> 400k Edges)
+============================================================================================================
+  Nodes / Edges        | Local PPR eps=1e-3 | Local PPR eps=1e-4 |  CSR Global PR |    2-Hop BFS | Speedup (CSR/Local) | Hub Pollute (Off->On)
+  ----------------------------------------------------------------------------------------------------------------------------------------
+  5k / 20k             |           0.333 ms |           1.567 ms |        1.32 ms |     0.027 ms |                0.8x |   20.0% ->   0.0% top-5
+  25k / 100k           |           0.320 ms |           1.861 ms |        8.71 ms |     0.033 ms |                4.7x |   20.0% ->   0.0% top-5
+  100k / 400k          |           0.350 ms |           2.237 ms |       42.35 ms |     0.039 ms |               18.9x |   20.0% ->   0.0% top-5
+
+============================================================================================================
+EXPERIMENT V4b: Fused Single-Snapshot retrieve_context vs SQLite Multi-Query RAG (25000 nodes, 384-d)
+============================================================================================================
+  LatticeDB Fused retrieve_context (1 MVCC snapshot) : p50=2.468 ms | p95=3.974 ms | Cross-index skew=IMPOSSIBLE
+  SQLite Multi-Query (FTS5 + Vector Scan + 2-Hop CTE): p50=11.898 ms | p95=25.763 ms | (4.8x slower, 3 separate queries)
+
+============================================================================================================
+EXPERIMENT V5: Changefeed-Driven Incremental Leiden Hierarchy Refresh vs Full Rebuild (8000 nodes, 40 modular clusters)
+============================================================================================================
+  Initial 2-level build : 55.00 ms | levels=2, communities_created=80, modularity=0.9627
+  Incremental (1-cluster edit (2.5% churn)):  26.08 ms | unchanged=78/80 ( 97.5% LLM summaries preserved; dirty=2)
+  Incremental (2-cluster edit (5.0% churn)):  19.78 ms | unchanged=76/80 ( 95.0% LLM summaries preserved; dirty=4)
+
+============================================================================================================
+EXPERIMENT V6: Temporal AS OF Supersession, Recency Decay & ACID forgetClosure Unlearning Audit
+============================================================================================================
+  Temporal assertTemporalEdge (600 transitions):   5.87 ms | AS OF accuracy=150/150 (100.0% vs 33.3% overwrite) | AS OF p50=43.4 us
+  Naive Root Document Delete (baseline)      |   0.09 ms | affected=  1 | BM25 leaks=41 | HNSW leaks=31 | GraphRAG PPR leaks=25
+  LatticeDB forgetClosure (mode=tombstone)   |   1.30 ms | affected= 42 | BM25 leaks= 0 | HNSW leaks= 0 | GraphRAG PPR leaks= 0
+  LatticeDB forgetClosure (mode=hard_delete) |   0.77 ms | affected= 42 | BM25 leaks= 0 | HNSW leaks= 0 | GraphRAG PPR leaks= 0

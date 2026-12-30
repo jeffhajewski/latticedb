@@ -333,6 +333,9 @@ test "database: encrypted vault end-to-end nodes, edges, vectors, FTS, WAL crash
     {
         const db = try Database.open(allocator, db_path, .{
             .create = true,
+            // Allow `readRawDiskBytes` below to inspect on-disk ciphertext mid-flight on Windows
+            // (where `LockFileEx` enforces mandatory byte-range locks on other handles).
+            .lock = false,
             .encryption_key = vault_key,
             .config = .{
                 .enable_wal = true,

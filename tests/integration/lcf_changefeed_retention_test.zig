@@ -78,6 +78,320 @@ fn trees(db: *Database) lattice.stream.store.TreeSet {
     };
 }
 
+fn commitUnlabelled(db: *Database, count: usize) !void {
+    var txn = try db.beginTransaction(.read_write);
+    for (0..count) |_| _ = try db.createNode(&txn, &.{});
+    try db.commitTransaction(&txn);
+}
+
+fn expectTransaction(db: *Database, after: ?u64, limit: usize, first: u64, count: usize) !void {
+    var batch = (try db.readChangeTransaction(after, limit)) orelse return error.MissingTransaction;
+    defer batch.deinit();
+    try std.testing.expectEqual(count, batch.records.len);
+    for (batch.records, 0..) |record, offset| {
+        try std.testing.expectEqual(first + offset, record.sequence);
+        try std.testing.expectEqualStrings("node.insert", record.kind);
+    }
+}
+
+test "lcf complete batches follow every partition and retention cut through eight events" {
+    for (1..9) |n| {
+        const partitions = @as(usize, 1) << @intCast(n - 1);
+        for (0..partitions) |mask| {
+            const db = try open(":memory:", .keep_all);
+            defer db.close();
+            try db.enableChangeTransactions();
+            var starts = [_]bool{false} ** 10;
+            var ends = [_]usize{0} ** 10;
+            var first: usize = 1;
+            for (1..n + 1) |seq| {
+                if (seq == n or mask & (@as(usize, 1) << @intCast(seq - 1)) != 0) {
+                    starts[first] = true;
+                    ends[first] = seq;
+                    try commitUnlabelled(db, seq - first + 1);
+                    first = seq + 1;
+                }
+            }
+            for (1..n + 2) |low| {
+                _ = try changefeed.trimBelow(trees(db), std.testing.allocator, low, std.math.maxInt(u64));
+                if (low > n) {
+                    try std.testing.expect((try db.readChangeTransaction(null, n)) == null);
+                } else if (starts[low]) {
+                    try expectTransaction(db, null, n, low, ends[low] - low + 1);
+                } else {
+                    try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(null, n));
+                }
+                for (0..n + 2) |cursor| {
+                    const next = cursor + 1;
+                    if (cursor > n) {
+                        try std.testing.expectError(error.InvalidPosition, db.readChangeTransaction(cursor, n));
+                    } else if (cursor == n) {
+                        try std.testing.expect((try db.readChangeTransaction(cursor, n)) == null);
+                    } else if (next < low or (next == low and !starts[low])) {
+                        try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(cursor, n));
+                    } else if (!starts[next]) {
+                        try std.testing.expectError(error.InvalidPosition, db.readChangeTransaction(cursor, n));
+                    } else {
+                        try expectTransaction(db, cursor, n, next, ends[next] - next + 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "lcf tracked readers see commits and can retry a batch at the same cursor" {
+    const db = try open(":memory:", .keep_all);
+    defer db.close();
+    try std.testing.expectError(error.TrackingUnavailable, db.readChangeTransaction(0, 3));
+    try db.enableChangeTransactions();
+    try std.testing.expectError(error.InvalidPosition, db.readChangeTransaction(0, 0));
+    try std.testing.expect((try db.readChangeTransaction(0, 3)) == null);
+
+    var txn = try db.beginTransaction(.read_write);
+    _ = try db.createNode(&txn, &.{});
+    try std.testing.expectError(error.TransactionConflict, db.enableChangeTransactions());
+    try std.testing.expect((try db.readChangeTransaction(0, 3)) == null);
+    try db.abortTransaction(&txn);
+    try commitUnlabelled(db, 0);
+    try std.testing.expect((try db.readChangeTransaction(0, 3)) == null);
+
+    try commitUnlabelled(db, 3);
+    try commitUnlabelled(db, 1);
+    try std.testing.expectError(error.BatchTooLarge, db.readChangeTransaction(0, 2));
+    try expectTransaction(db, 0, 3, 1, 3);
+    try expectTransaction(db, 0, 4, 1, 3);
+    try expectTransaction(db, 3, 4, 4, 1);
+    try std.testing.expect((try db.readChangeTransaction(4, 4)) == null);
+}
+
+fn transactionFixturePath() ![]u8 {
+    var bytes: [128]u8 = undefined;
+    const filename = try std.fmt.bufPrint(&bytes, "lcfz_transaction_{x}.ltdb", .{compat.randomInt(u64)});
+    const temp = if (@import("builtin").os.tag == .windows) std.c.getenv("TEMP") else std.c.getenv("TMPDIR");
+    const directory = if (temp) |value| std.mem.span(value) else "/tmp";
+    return std.fs.path.join(std.testing.allocator, &.{ directory, filename });
+}
+
+test "lcf transaction boundaries do not depend on different commit timestamps" {
+    const allocator = std.testing.allocator;
+    const db = try open(":memory:", .keep_all);
+    defer db.close();
+    try db.enableChangeTransactions();
+    try commitNodes(db, 1);
+    try commitUnlabelled(db, 1);
+
+    const events = trees(db).events;
+    var key_buf: [changefeed.MAX_KEY_LEN]u8 = undefined;
+    const time = blk: {
+        const head = (try events.get(changefeed.encodeKey(&key_buf, 1))).?;
+        defer events.freeValue(head);
+        break :blk (try changefeed.decode(head)).commit_ms.?;
+    };
+    const next_key = changefeed.encodeKey(&key_buf, 3);
+    const next_head = (try events.get(next_key)).?;
+    defer events.freeValue(next_head);
+    const rewritten = try changefeed.withCommitTime(allocator, next_head, time);
+    defer allocator.free(rewritten);
+    try events.replace(next_key, rewritten);
+
+    var batch = (try db.readChangeTransaction(0, 3)) orelse return error.MissingTransaction;
+    defer batch.deinit();
+    try std.testing.expectEqual(@as(usize, 2), batch.records.len);
+    try std.testing.expectEqualStrings("node.insert", batch.records[0].kind);
+    try std.testing.expectEqualStrings("node.label_add", batch.records[1].kind);
+    try expectTransaction(db, 2, 3, 3, 1);
+}
+
+test "lcf enrollment does not certify a previously trimmed suffix" {
+    const db = try open(":memory:", .keep_all);
+    defer db.close();
+    try commitUnlabelled(db, 3);
+    _ = try changefeed.trimBelow(trees(db), std.testing.allocator, 2, std.math.maxInt(u64));
+    try db.enableChangeTransactions();
+    try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(null, 3));
+    try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(1, 3));
+}
+
+test "lcf checkpoint and reopen preserve whether the retained floor is complete" {
+    const path = try transactionFixturePath();
+    defer std.testing.allocator.free(path);
+    for ([_]bool{ true, false }) |whole| {
+        defer cleanup(path);
+        {
+            const db = try open(path, .{ .keep_last = 2 });
+            defer db.close();
+            try db.enableChangeTransactions();
+            if (whole) {
+                try commitUnlabelled(db, 3);
+                try commitUnlabelled(db, 2);
+            } else {
+                try commitUnlabelled(db, 5);
+            }
+            try std.testing.expectEqual(@as(u64, 3), try db.trimChangefeed());
+        }
+        const db = try open(path, null);
+        defer db.close();
+        const raw = try sequences(db, 0);
+        defer std.testing.allocator.free(raw);
+        try std.testing.expectEqualSlices(u64, &.{ 4, 5 }, raw);
+        try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(0, 5));
+        if (whole) {
+            try expectTransaction(db, null, 2, 4, 2);
+        } else {
+            try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(null, 5));
+            try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(3, 5));
+        }
+    }
+    try std.testing.expectError(error.FileNotFound, compat.fs.cwd().access(path, .{}));
+}
+
+test "lcf tracked cursors cannot resume from the off-on reserved sequence" {
+    const path = try transactionFixturePath();
+    defer std.testing.allocator.free(path);
+    defer cleanup(path);
+    {
+        const db = try open(path, .keep_all);
+        defer db.close();
+        try db.enableChangeTransactions();
+        try commitUnlabelled(db, 2);
+    }
+    {
+        const db = try open(path, .off);
+        defer db.close();
+        try std.testing.expectError(error.ChangefeedOff, db.enableChangeTransactions());
+        try std.testing.expectError(error.ChangefeedOff, db.readChangeTransaction(2, 3));
+        try commitUnlabelled(db, 1);
+    }
+    {
+        const db = try open(path, .keep_all);
+        defer db.close();
+        try std.testing.expect((try db.readChangeTransaction(null, 3)) == null);
+        try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(2, 3));
+        try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(3, 3));
+        try commitUnlabelled(db, 1);
+        try commitUnlabelled(db, 2);
+        try expectTransaction(db, null, 1, 4, 1);
+        try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(2, 3));
+        try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(3, 3));
+        try std.testing.expectError(error.BatchTooLarge, db.readChangeTransaction(4, 1));
+        try expectTransaction(db, 4, 2, 5, 2);
+        try std.testing.expect((try db.readChangeTransaction(6, 3)) == null);
+    }
+
+    const reopened = try open(path, null);
+    defer reopened.close();
+    try expectTransaction(reopened, null, 1, 4, 1);
+    try std.testing.expectError(error.HistoryGap, reopened.readChangeTransaction(3, 3));
+    try expectTransaction(reopened, 4, 2, 5, 2);
+}
+
+test "lcf repeated reactivation certifies only the exact complete retained floor" {
+    const path = try transactionFixturePath();
+    defer std.testing.allocator.free(path);
+    defer cleanup(path);
+    {
+        const db = try open(path, .keep_all);
+        defer db.close();
+        try db.enableChangeTransactions();
+        try commitUnlabelled(db, 1);
+    }
+    for ([_]u64{ 3, 6 }) |first| {
+        {
+            const db = try open(path, .off);
+            defer db.close();
+            try commitUnlabelled(db, 1); // disabled activity consumes no sequence
+        }
+        const db = try open(path, .keep_all);
+        defer db.close();
+        try std.testing.expect((try db.readChangeTransaction(null, 2)) == null);
+        try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(first - 1, 2));
+        try commitUnlabelled(db, 2);
+        try expectTransaction(db, null, 2, first, 2);
+        try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(first - 1, 2));
+    }
+
+    const db = try open(path, null);
+    defer db.close();
+    try commitUnlabelled(db, 2); // 8–9, the next whole batch
+    db.changefeed_retention = .{ .keep_last = 3 };
+    _ = try db.trimChangefeed(); // floor 7: timestamp moves to a suffix
+    const status = try db.changefeedStatus();
+    try std.testing.expectEqual(@as(?u64, 7), status.oldest_sequence);
+    try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(null, 3));
+    try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(6, 3));
+    try expectTransaction(db, 7, 2, 8, 2);
+
+    // A writer that does not maintain tracking metadata can leave the old
+    // transaction certificate as well as the old reactivation certificate.
+    var old_certificate: [8]u8 = undefined;
+    std.mem.writeInt(u64, &old_certificate, 1, .little);
+    try trees(db).meta.put("\x00changefeed.transaction_floor", &old_certificate);
+    try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(null, 3));
+
+    db.changefeed_retention = .{ .keep_last = 2 };
+    _ = try db.trimChangefeed(); // floor 8: original start
+    try expectTransaction(db, null, 2, 8, 2);
+}
+
+test "lcf a snapshot lock refuses enrollment before changing tracking metadata" {
+    const builtin = @import("builtin");
+    // The production POSIX VFS admits concurrent readers on the checkpoint byte.
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+
+    const path = try transactionFixturePath();
+    defer std.testing.allocator.free(path);
+    defer cleanup(path);
+
+    const reader_options: lattice.storage.database.OpenOptions = .{
+        .read_only = true,
+        .config = .{ .enable_fts = false, .auto_checkpoint = null },
+    };
+    {
+        const writer = try open(path, .keep_all);
+        defer writer.close();
+        try commitUnlabelled(writer, 1);
+        _ = try writer.checkpoint(.truncate);
+        {
+            const snapshot = try Database.open(std.testing.allocator, path, reader_options);
+            defer snapshot.close();
+            // Dirty an unlogged metadata page while the second handle owns the snapshot lock.
+            try trees(writer).meta.put("\x00lcf.enrollment_lock_witness", "dirty");
+            try std.testing.expect(writer.buffer_pool.dirty_mutations != writer.logged_dirty_mutations);
+            try std.testing.expectError(DatabaseError.DatabaseLocked, writer.enableChangeTransactions());
+            try std.testing.expectError(error.TrackingUnavailable, writer.readChangeTransaction(null, 2));
+        }
+
+        try writer.sync();
+        {
+            const snapshot = try Database.open(std.testing.allocator, path, reader_options);
+            defer snapshot.close();
+            try std.testing.expectError(error.TrackingUnavailable, snapshot.readChangeTransaction(null, 2));
+        }
+
+        try std.testing.expect(try writer.page_manager.tryAcquireCheckpointLock(0));
+        {
+            defer writer.page_manager.releaseCheckpointLock();
+            try writer.enableChangeTransactions();
+            try std.testing.expect(writer.page_manager.checkpoint_locked);
+        }
+        try expectTransaction(writer, null, 2, 1, 1);
+    }
+
+    const reopened = try open(path, null);
+    defer reopened.close();
+    try expectTransaction(reopened, null, 2, 1, 1);
+}
+
+test "lcf transaction reads map malformed retained metadata to InvalidDatabase" {
+    const db = try open(":memory:", .keep_all);
+    defer db.close();
+    try db.enableChangeTransactions();
+    try commitUnlabelled(db, 1);
+    try trees(db).meta.put("\x00changefeed.transaction_floor", &.{1});
+    try std.testing.expectError(DatabaseError.InvalidDatabase, db.readChangeTransaction(null, 2));
+}
+
 test "lcf keep_last keeps the newest events and tells a reader that fell behind" {
     const path = "/tmp/lcfz_retention_last.ltdb";
     cleanup(path);

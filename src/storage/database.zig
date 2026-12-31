@@ -8015,6 +8015,40 @@ pub const Database = struct {
         return result.removed;
     }
 
+    /// Persist changefeed transaction tracking with no active writer. Callers
+    /// sharing the database across threads must provide exclusive access.
+    /// An older retained floor may remain uncertified after enrollment.
+    pub fn enableChangeTransactions(self: *Self) DatabaseError!void {
+        if (self.read_only) return DatabaseError.ReadOnly;
+        if (self.failed) return DatabaseError.IoError;
+        if (self.active_writer_txn_id != null) return DatabaseError.TransactionConflict;
+        if (self.changefeed_retention == .off) return DatabaseError.ChangefeedOff;
+        const locked_here = try self.acquireMainFileWriteLock(50);
+        defer if (locked_here) self.page_manager.releaseCheckpointLock();
+        const trees = try self.streamTreesForWrite();
+        changefeed_mod.enableTransactionReads(trees) catch |err| return mapChangefeedError(err);
+        try self.sync();
+        self.page_manager.sync() catch return DatabaseError.IoError;
+    }
+
+    /// Return one complete committed changefeed transaction. Callers sharing
+    /// the database across threads must prevent concurrent mutations. The
+    /// caller owns the batch and resumes with its last sequence after
+    /// processing it.
+    pub fn readChangeTransaction(
+        self: *Self,
+        after: ?u64,
+        max_events: usize,
+    ) (DatabaseError || changefeed_mod.TransactionReadError)!?StreamBatch {
+        if (self.failed) return DatabaseError.IoError;
+        if (self.changefeed_retention == .off) return DatabaseError.ChangefeedOff;
+        const trees = self.streamTrees() orelse return error.TrackingUnavailable;
+        return changefeed_mod.readTransaction(trees, self.allocator, after, max_events, self.changefeedResolver()) catch |err| switch (err) {
+            error.TrackingUnavailable, error.HistoryGap, error.InvalidPosition, error.BatchTooLarge => |domain| domain,
+            else => |storage_error| mapChangefeedError(storage_error),
+        };
+    }
+
     pub const ChangefeedStatus = struct {
         retention: changefeed_mod.Retention,
         /// The oldest event held, or null when none is.

@@ -472,6 +472,22 @@ pub fn toRecord(allocator: Allocator, sequence: u64, event: Event, resolver: Res
 const floor_key = "\x00changefeed.floor";
 const retention_key = "\x00changefeed.retention";
 
+// An optional original transaction start at the current retention floor.
+// A missing key means tracking was never enabled. Zero or a value that does
+// not match the floor leaves its first event uncertified.
+const transaction_floor_key = "\x00changefeed.transaction_floor";
+
+// A tracked off/on transition starts a new history at this floor. It
+// certifies a null start but cannot make the reserved predecessor a cursor.
+const reactivation_floor_key = "\x00changefeed.reactivation_floor";
+
+/// Enroll without assuming a previously moved floor is an original start.
+pub fn enableTransactionReads(trees: store.TreeSet) Error!void {
+    if (try getU64(trees.meta, transaction_floor_key) != null) return;
+    const low = try floor(trees);
+    try putU64(trees.meta, transaction_floor_key, if (low == 1) low else 0);
+}
+
 fn mapBTreeError(err: BTreeError) Error {
     return switch (err) {
         BTreeError.OutOfMemory => Error.OutOfMemory,
@@ -660,8 +676,14 @@ pub fn storeRetention(trees: store.TreeSet, old: Retention, new: Retention) Erro
     if (old == .off and new != .off) {
         const last = try lastSequence(trees);
         if (last == std.math.maxInt(u64) - 1) return Error.ValueTooLarge;
+        const tracked = try getU64(trees.meta, transaction_floor_key) != null;
+        const low = last + 2;
         try setLastSequence(trees, last + 1);
-        try setFloor(trees, last + 2);
+        try setFloor(trees, low);
+        // Record only a real reactivation, after the floor has moved. A
+        // subsequent trim or older writer that advances the floor makes this
+        // certificate stale.
+        if (tracked) try putU64(trees.meta, reactivation_floor_key, low);
     }
 }
 
@@ -1046,6 +1068,70 @@ pub fn readStart(trees: store.TreeSet, after_sequence: u64) (Error || ReadStartE
     return after_sequence + 1;
 }
 
+pub const TransactionReadError = error{
+    TrackingUnavailable,
+    HistoryGap,
+    InvalidPosition,
+    BatchTooLarge,
+};
+
+/// Return one owned batch of committed events, or null at the tail. A null
+/// cursor opts into the exact retained floor. An explicit cursor requires
+/// continuity. The caller must prevent concurrent mutations.
+pub fn readTransaction(
+    trees: store.TreeSet,
+    allocator: Allocator,
+    after: ?u64,
+    max_events: usize,
+    resolver: Resolver,
+) (Error || TransactionReadError)!?store.Batch {
+    if (max_events == 0) return error.InvalidPosition;
+    const certified_floor = (try getU64(trees.meta, transaction_floor_key)) orelse
+        return error.TrackingUnavailable;
+    const low = try floor(trees);
+    if (low == 0) return Error.InvalidRecord;
+    const last = try lastSequence(trees);
+    const start = if (after) |position| blk: {
+        if (position > last) return error.InvalidPosition;
+        if (position < low - 1) return error.HistoryGap;
+        if (position == last) {
+            // Off/on reserves a sequence that may look like an empty tail.
+            if (position < low and certified_floor != low) return error.HistoryGap;
+            return null;
+        }
+        break :blk position + 1;
+    } else low;
+    if (start > last) return null;
+    if (start == low and certified_floor != low) {
+        if (after != null or (try getU64(trees.meta, reactivation_floor_key)) != low) {
+            return error.HistoryGap;
+        }
+    }
+
+    var iter = try MergedIterator.init(allocator, trees.events, start);
+    defer iter.deinit();
+    var records: std.ArrayListUnmanaged(store.Record) = .empty;
+    errdefer {
+        for (records.items) |*record| record.deinit(allocator);
+        records.deinit(allocator);
+    }
+    var expected = start;
+    while (true) : (expected += 1) {
+        const item = (try iter.next()) orelse return Error.InvalidRecord;
+        if (item.sequence != expected) return Error.InvalidRecord;
+        if (!item.compact) return error.TrackingUnavailable;
+        const event = try decode(item.value);
+        if (event.commit_ms != null and records.items.len > 0) break;
+        if (event.commit_ms == null and records.items.len == 0) return error.InvalidPosition;
+        if (records.items.len == max_events) return error.BatchTooLarge;
+        try records.ensureUnusedCapacity(allocator, 1);
+        records.appendAssumeCapacity(try toRecord(allocator, item.sequence, event, resolver));
+        if (expected == last) break;
+        try iter.consume();
+    }
+    return .{ .allocator = allocator, .records = try records.toOwnedSlice(allocator) };
+}
+
 /// Sequence of the oldest event still held, or null if none is.
 pub fn oldestSequence(trees: store.TreeSet, allocator: Allocator) Error!?u64 {
     // Events below the floor that a trim has not reached yet are as good
@@ -1150,7 +1236,18 @@ pub fn trimBelow(trees: store.TreeSet, allocator: Allocator, target_in: u64, max
     }
 
     // The floor first: replay must not bring back what is dropped below.
-    if (new_floor > current_floor) try setFloor(trees, new_floor);
+    if (new_floor > current_floor) {
+        if (try getU64(trees.meta, transaction_floor_key) != null) {
+            // Above the previous floor, a dated event is an original start.
+            // Inspect it before retention can move a timestamp onto it.
+            const whole = if (first_kept) |kept|
+                kept.sequence == new_floor and kept.header
+            else
+                new_floor == next_sequence;
+            try putU64(trees.meta, transaction_floor_key, if (whole) new_floor else 0);
+        }
+        try setFloor(trees, new_floor);
+    }
     if (result.removed == 0) return result;
 
     var key_buf: [MAX_KEY_LEN]u8 = undefined;

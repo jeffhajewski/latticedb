@@ -3820,16 +3820,73 @@ test "c_api: edge result types are NUL-terminated" {
 }
 
 test "c_api: embedding client keeps its own copy of the config strings" {
-    // Port 9 (discard) is not listening, so a request with the real endpoint
-    // fails to connect (IO). Had the client kept the caller's buffer, it would
-    // read the overwritten bytes and fail to parse a URI (INVALID_ARG).
-    const endpoint = try std.testing.allocator.dupeZ(u8, "http://127.0.0.1:9/api/embeddings");
+    // Bind a one-shot loopback HTTP server so we both verify the copied
+    // URI/model/api_key over the wire and avoid closed-port
+    // `STATUS_CONNECTION_REFUSED` (`NTSTATUS=0xc0000236`) crashes in Zig 0.16's
+    // Windows stdlib (`netConnectIpWindows`). Skip cleanly in networkless sandboxes.
+    const io = std.testing.io;
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = listen_addr.listen(io, .{ .reuse_address = true }) catch return error.SkipZigTest;
+    defer server.deinit(io);
+
+    const ServerCtx = struct {
+        server: *std.Io.net.Server,
+        io: std.Io,
+        saw_path: bool = false,
+        saw_model: bool = false,
+        saw_auth: bool = false,
+
+        fn run(ctx: *@This()) void {
+            var stream = ctx.server.accept(ctx.io) catch return;
+            defer stream.close(ctx.io);
+
+            var req_buf: [2048]u8 = undefined;
+            var total: usize = 0;
+            while (total < req_buf.len) {
+                var dest: [1][]u8 = .{req_buf[total..]};
+                const n = ctx.io.vtable.netRead(ctx.io.userdata, stream.socket.handle, &dest) catch break;
+                if (n == 0) break;
+                total += n;
+                if (std.mem.indexOf(u8, req_buf[0..total], "\r\n\r\n")) |hdr_end| {
+                    if (std.mem.indexOf(u8, req_buf[hdr_end + 4 .. total], "nomic-embed-text") != null) break;
+                }
+            }
+            const received = req_buf[0..total];
+            ctx.saw_path = std.mem.indexOf(u8, received, "POST /api/embeddings ") != null;
+            ctx.saw_model = std.mem.indexOf(u8, received, "\"nomic-embed-text\"") != null;
+            ctx.saw_auth = std.mem.indexOf(u8, received, "Bearer test-secret-key") != null;
+
+            const resp =
+                "HTTP/1.1 200 OK\r\n" ++
+                "Content-Type: application/json\r\n" ++
+                "Content-Length: 26\r\n" ++
+                "Connection: close\r\n\r\n" ++
+                "{\"embedding\":[0.25,-0.75]}";
+            var w_buf: [256]u8 = undefined;
+            var writer = stream.writer(ctx.io, &w_buf);
+            writer.interface.writeAll(resp) catch return;
+            writer.interface.flush() catch return;
+        }
+    };
+
+    const port: u16 = server.socket.address.getPort();
+    var server_ctx = ServerCtx{
+        .server = &server,
+        .io = io,
+    };
+    const server_thread = try std.Thread.spawn(.{}, ServerCtx.run, .{&server_ctx});
+    defer server_thread.join();
+
+    var url_buf: [96]u8 = undefined;
+    const url_str = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/api/embeddings", .{port});
+    const endpoint = try std.testing.allocator.dupeZ(u8, url_str);
     const model = try std.testing.allocator.dupeZ(u8, "nomic-embed-text");
+    const api_key = try std.testing.allocator.dupeZ(u8, "test-secret-key");
     const config = c_api.lattice_embedding_config{
         .endpoint = endpoint.ptr,
         .model = model.ptr,
         .api_format = .ollama,
-        .api_key = null,
+        .api_key = api_key.ptr,
         .timeout_ms = 2000,
     };
     var client: ?*c_api.lattice_embedding_client = null;
@@ -3838,13 +3895,24 @@ test "c_api: embedding client keeps its own copy of the config strings" {
 
     @memset(endpoint, ' ');
     @memset(model, ' ');
+    @memset(api_key, ' ');
     std.testing.allocator.free(endpoint);
     std.testing.allocator.free(model);
+    std.testing.allocator.free(api_key);
 
     var vector: ?[*]f32 = null;
     var dims: u32 = 0;
     const text = "hello";
-    try std.testing.expectEqual(lattice_error.err_io, c_api.lattice_embedding_client_embed(client, text, text.len, &vector, &dims));
+    const rc = c_api.lattice_embedding_client_embed(client, text, text.len, &vector, &dims);
+    defer if (vector) |v| c_api.lattice_hash_embed_free(v, dims);
+
+    try std.testing.expectEqual(lattice_error.ok, rc);
+    try std.testing.expectEqual(@as(u32, 2), dims);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), vector.?[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, -0.75), vector.?[1], 1e-6);
+    try std.testing.expect(server_ctx.saw_path);
+    try std.testing.expect(server_ctx.saw_model);
+    try std.testing.expect(server_ctx.saw_auth);
 }
 
 test "c_api: enum values a C caller made up are rejected, not trusted" {

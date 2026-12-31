@@ -231,6 +231,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: bindings/go/go.mod
+          cache: false
 
       - name: Verify pkg-config metadata exists
         run: test -f native-lib/lib/pkgconfig/lattice.pc

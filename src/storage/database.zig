@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const compat = @import("compat");
 const Allocator = std.mem.Allocator;
 
 const lattice = @import("lattice");
@@ -1547,7 +1548,7 @@ pub const Database = struct {
     fork_touched_nodes: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
     fork_touched_edges: std.AutoHashMapUnmanaged(EdgeId, void) = .empty,
 
-    var next_instance_id = std.atomic.Value(u64).init(1);
+    var next_instance_id = compat.Atomic(u64).init(1);
 
     const Self = @This();
 

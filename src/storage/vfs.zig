@@ -213,6 +213,64 @@ pub const Vfs = struct {
 // ============================================================================
 
 const is_posix_locking = builtin.os.tag != .windows and builtin.os.tag != .wasi;
+const is_windows_locking = builtin.os.tag == .windows;
+
+// Windows `NtLockFile` byte-range locks are mandatory on `ReadFile`/`WriteFile`.
+// Placing the two 1-byte coordination slots near 8 EiB (`2^63 - 4 GiB`) keeps
+// `[0, file_size)` unlocked so concurrent snapshot readers, hot backups, and
+// key-free encrypted delta readers can read `.ltdb` bytes while a writer is open.
+const win_lock_writer_off: i64 = 0x7FFF_FFFF_0000_0000;
+const win_lock_checkpoint_off: i64 = 0x7FFF_FFFF_0000_0001;
+const win_lock_byte_len: i64 = 1;
+var win_inproc_checkpoint_locks = std.atomic.Value(u32).init(0);
+
+fn winTryLockByte(handle: std.posix.fd_t, offset: i64, exclusive: bool) VfsError!bool {
+    if (comptime !is_windows_locking) unreachable;
+    const windows = std.os.windows;
+    var io_status_block: windows.IO_STATUS_BLOCK = undefined;
+    const off: windows.LARGE_INTEGER = offset;
+    const len: windows.LARGE_INTEGER = win_lock_byte_len;
+    while (true) {
+        switch (windows.ntdll.NtLockFile(
+            handle,
+            null,
+            null,
+            null,
+            &io_status_block,
+            &off,
+            &len,
+            null,
+            .TRUE,
+            .fromBool(exclusive),
+        )) {
+            .SUCCESS => return true,
+            .LOCK_NOT_GRANTED, .FILE_LOCK_CONFLICT => return false,
+            .CANCELLED => continue,
+            else => return VfsError.Unexpected,
+        }
+    }
+}
+
+fn winUnlockByte(handle: std.posix.fd_t, offset: i64) void {
+    if (comptime !is_windows_locking) unreachable;
+    const windows = std.os.windows;
+    var io_status_block: windows.IO_STATUS_BLOCK = undefined;
+    const off: windows.LARGE_INTEGER = offset;
+    const len: windows.LARGE_INTEGER = win_lock_byte_len;
+    while (true) {
+        switch (windows.ntdll.NtUnlockFile(
+            handle,
+            &io_status_block,
+            &off,
+            &len,
+            0,
+        )) {
+            .SUCCESS, .RANGE_NOT_LOCKED => return,
+            .CANCELLED => continue,
+            else => return,
+        }
+    }
+}
 
 /// Identifies an OS file across hardlinks, symlinks, and relative/absolute paths.
 const InodeKey = struct {
@@ -603,7 +661,6 @@ pub const PosixFile = struct {
     held_writer: bool = false,
     held_reader: bool = false,
     held_checkpoint: bool = false,
-    held_os_lock: bool = false,
 
     const Self = @This();
 
@@ -794,15 +851,13 @@ pub const PosixFile = struct {
 
     /// Lock file (blocking).
     pub fn lockFile(self: *Self, mode: LockMode) VfsError!void {
-        if (comptime !is_posix_locking) {
-            if (self.held_os_lock) return;
-            self.handle.lock(switch (mode) {
-                .shared => .shared,
-                .writer, .exclusive => .exclusive,
-            }) catch return VfsError.Unexpected;
-            self.held_os_lock = true;
-            return;
+        if (comptime is_windows_locking) {
+            while (true) {
+                if (try self.tryLockWindowsOnce(mode)) return;
+                compat.sleep(1 * std.time.ns_per_ms);
+            }
         }
+        if (comptime !is_posix_locking) return;
 
         while (true) {
             if (try self.tryLockPosixOnce(mode, false)) return;
@@ -812,20 +867,19 @@ pub const PosixFile = struct {
 
     /// Take the file lock if it is free.
     pub fn tryLockFile(self: *Self, mode: LockMode) VfsError!bool {
-        if (comptime !is_posix_locking) {
-            if (self.held_os_lock) return true;
-            const acquired = self.handle.tryLock(switch (mode) {
-                .shared => .shared,
-                .writer, .exclusive => .exclusive,
-            }) catch |err| {
-                return switch (err) {
-                    error.FileLocksUnsupported => true,
-                    else => VfsError.Unexpected,
-                };
-            };
-            if (acquired) self.held_os_lock = true;
-            return acquired;
+        if (comptime is_windows_locking) {
+            if (mode == .shared) {
+                const max_retries: u32 = 50;
+                var attempt: u32 = 0;
+                while (true) : (attempt += 1) {
+                    if (try self.tryLockWindowsOnce(mode)) return true;
+                    if (win_inproc_checkpoint_locks.load(.monotonic) > 0 or attempt >= max_retries) return false;
+                    compat.sleep(1 * std.time.ns_per_ms);
+                }
+            }
+            return self.tryLockWindowsOnce(mode);
         }
+        if (comptime !is_posix_locking) return true;
 
         // For `.shared` (reader opening Byte 1), another OS process may hold
         // Byte 1 `F_WRLCK` for a few milliseconds while flushing a checkpoint.
@@ -843,6 +897,70 @@ pub const PosixFile = struct {
         }
 
         return self.tryLockPosixOnce(mode, false);
+    }
+
+    fn tryLockWindowsOnce(self: *Self, mode: LockMode) VfsError!bool {
+        if (comptime !is_windows_locking) unreachable;
+        const h = self.handle.handle();
+        switch (mode) {
+            .shared => {
+                if (self.held_reader or self.held_checkpoint) return true;
+                if (try winTryLockByte(h, win_lock_checkpoint_off, false)) {
+                    self.held_reader = true;
+                    return true;
+                }
+                return false;
+            },
+            .writer => {
+                if (!self.writable) return VfsError.NotOpenForWriting;
+                if (self.held_writer) return true;
+                if (try winTryLockByte(h, win_lock_writer_off, true)) {
+                    self.held_writer = true;
+                    return true;
+                }
+                return false;
+            },
+            .exclusive => {
+                if (!self.writable) return VfsError.NotOpenForWriting;
+                if (self.held_writer and self.held_checkpoint) return true;
+
+                var acquired_b0 = false;
+                if (!self.held_writer) {
+                    if (!(try winTryLockByte(h, win_lock_writer_off, true))) return false;
+                    acquired_b0 = true;
+                }
+
+                if (!self.held_checkpoint) {
+                    const had_reader = self.held_reader;
+                    if (had_reader) {
+                        winUnlockByte(h, win_lock_checkpoint_off);
+                        self.held_reader = false;
+                    }
+                    const ok1 = winTryLockByte(h, win_lock_checkpoint_off, true) catch |err| {
+                        if (had_reader) {
+                            if (winTryLockByte(h, win_lock_checkpoint_off, false) catch false) {
+                                self.held_reader = true;
+                            }
+                        }
+                        if (acquired_b0) winUnlockByte(h, win_lock_writer_off);
+                        return err;
+                    };
+                    if (!ok1) {
+                        if (had_reader) {
+                            if (winTryLockByte(h, win_lock_checkpoint_off, false) catch false) {
+                                self.held_reader = true;
+                            }
+                        }
+                        if (acquired_b0) winUnlockByte(h, win_lock_writer_off);
+                        return false;
+                    }
+                    self.held_checkpoint = true;
+                    _ = win_inproc_checkpoint_locks.fetchAdd(1, .monotonic);
+                }
+                self.held_writer = true;
+                return true;
+            },
+        }
     }
 
     fn tryLockPosixOnce(self: *Self, mode: LockMode, wait_kernel: bool) VfsError!bool {
@@ -960,6 +1078,17 @@ pub const PosixFile = struct {
 
     /// Acquire exclusive lock on Byte 1 (checkpoint / main-file flush slot) without blocking.
     pub fn tryLockCheckpointFile(self: *Self) VfsError!bool {
+        if (comptime is_windows_locking) {
+            if (!self.writable) return VfsError.NotOpenForWriting;
+            if (self.held_checkpoint) return true;
+            if (self.held_reader) return false;
+            if (try winTryLockByte(self.handle.handle(), win_lock_checkpoint_off, true)) {
+                self.held_checkpoint = true;
+                _ = win_inproc_checkpoint_locks.fetchAdd(1, .monotonic);
+                return true;
+            }
+            return false;
+        }
         if (comptime !is_posix_locking) return true;
         if (!self.writable) return VfsError.NotOpenForWriting;
         if (self.held_checkpoint) return true;
@@ -997,6 +1126,13 @@ pub const PosixFile = struct {
 
     /// Release exclusive lock on Byte 1 while keeping Byte 0 writer lock intact.
     pub fn unlockCheckpointFile(self: *Self) void {
+        if (comptime is_windows_locking) {
+            if (!self.held_checkpoint) return;
+            self.held_checkpoint = false;
+            _ = win_inproc_checkpoint_locks.fetchSub(1, .monotonic);
+            winUnlockByte(self.handle.handle(), win_lock_checkpoint_off);
+            return;
+        }
         if (comptime !is_posix_locking) return;
         if (!self.held_checkpoint) return;
 
@@ -1020,12 +1156,24 @@ pub const PosixFile = struct {
 
     /// Unlock file (all slots held by this handle).
     pub fn unlockFile(self: *Self) void {
-        if (comptime !is_posix_locking) {
-            if (!self.held_os_lock) return;
-            self.held_os_lock = false;
-            self.handle.unlock();
+        if (comptime is_windows_locking) {
+            const h = self.handle.handle();
+            if (self.held_checkpoint) {
+                self.held_checkpoint = false;
+                _ = win_inproc_checkpoint_locks.fetchSub(1, .monotonic);
+                winUnlockByte(h, win_lock_checkpoint_off);
+            }
+            if (self.held_reader) {
+                self.held_reader = false;
+                winUnlockByte(h, win_lock_checkpoint_off);
+            }
+            if (self.held_writer) {
+                self.held_writer = false;
+                winUnlockByte(h, win_lock_writer_off);
+            }
             return;
         }
+        if (comptime !is_posix_locking) return;
         if (!self.held_writer and !self.held_reader and !self.held_checkpoint) return;
 
         const key = self.inode_key orelse return;
@@ -1231,7 +1379,7 @@ test "file not found" {
 }
 
 test "two-slot locks allow concurrent readers alongside one writer and coordinate checkpoint slot" {
-    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    if (builtin.os.tag == .wasi) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
     var posix_vfs = PosixVfs.init(allocator);
@@ -1284,6 +1432,17 @@ test "two-slot locks allow concurrent readers alongside one writer and coordinat
 
     // Once all readers close, writer1 can lock and unlock the checkpoint slot.
     try std.testing.expect(try writer1.tryLockCheckpoint());
+    {
+        // Even while writer1 holds both `.writer` and checkpoint locks, external
+        // callers reading `[0, file_size)` (e.g. backups or encrypted delta sync)
+        // must not hit mandatory Windows byte-range lock conflicts on data bytes.
+        const raw_reader = try compat.fs.cwd().openFile(path, .{});
+        defer raw_reader.close();
+        var raw_buf: [2]u8 = undefined;
+        const n = try raw_reader.preadAll(&raw_buf, 0);
+        try std.testing.expectEqual(@as(usize, 2), n);
+        try std.testing.expectEqualStrings("ab", raw_buf[0..n]);
+    }
     {
         const blocked_reader = try vfs_instance.open(path, .{ .read = true });
         defer blocked_reader.close();

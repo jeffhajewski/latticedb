@@ -153,6 +153,44 @@ def test_database_search_multifield_quorum_hybrid_authority_and_dedup(tmp_path: 
 
 
 def test_opt_in_sq4_and_bq1_vector_quantization(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="vector_quantization must be"):
+        with latticedb.Database(
+            tmp_path / "bad_name.ltdb",
+            create=True,
+            enable_vectors=True,
+            vector_dimensions=8,
+            vector_quantization="int2",  # type: ignore[arg-type]
+        ):
+            pass
+
+    with pytest.raises(TypeError, match="vector_quantization must be a string"):
+        with latticedb.Database(
+            tmp_path / "bad_type.ltdb",
+            create=True,
+            enable_vectors=True,
+            vector_dimensions=8,
+            vector_quantization=123,  # type: ignore[arg-type]
+        ):
+            pass
+
+    with latticedb.Database(
+        tmp_path / "f32_exact.ltdb",
+        create=True,
+        enable_vectors=True,
+        vector_dimensions=4,
+        vector_quantization="f32",
+    ) as f32_db:
+        with pytest.raises(ValueError, match="vector_quantization must be"):
+            f32_db.create_node_vector_index("Doc", "bad_q", 4, quantization="int2")  # type: ignore[arg-type]
+        with f32_db.write() as txn:
+            n = txn.create_node(labels=["Doc"])
+            txn.set_vector(n.id, "embedding", np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32))
+            txn.commit()
+        assert (
+            f32_db.vector_search(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), k=1)[0].node_id
+            == n.id
+        )
+
     # BQ1 below 1024 dimensions is rejected on both Database open and scoped vector index creation.
     with pytest.raises(LatticeInvalidArgError):
         with latticedb.Database(

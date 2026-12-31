@@ -271,10 +271,125 @@ test "lcf tracked cursors cannot resume from the off-on reserved sequence" {
         try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(3, 3));
         try commitUnlabelled(db, 1);
         try commitUnlabelled(db, 2);
+        try expectTransaction(db, null, 1, 4, 1);
+        try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(2, 3));
         try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(3, 3));
-        try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(null, 3));
-        try expectTransaction(db, 4, 3, 5, 2);
+        try std.testing.expectError(error.BatchTooLarge, db.readChangeTransaction(4, 1));
+        try expectTransaction(db, 4, 2, 5, 2);
+        try std.testing.expect((try db.readChangeTransaction(6, 3)) == null);
     }
+
+    const reopened = try open(path, null);
+    defer reopened.close();
+    try expectTransaction(reopened, null, 1, 4, 1);
+    try std.testing.expectError(error.HistoryGap, reopened.readChangeTransaction(3, 3));
+    try expectTransaction(reopened, 4, 2, 5, 2);
+}
+
+test "lcf repeated reactivation certifies only the exact complete retained floor" {
+    const path = try transactionFixturePath();
+    defer std.testing.allocator.free(path);
+    defer cleanup(path);
+    {
+        const db = try open(path, .keep_all);
+        defer db.close();
+        try db.enableChangeTransactions();
+        try commitUnlabelled(db, 1);
+    }
+    for ([_]u64{ 3, 6 }) |first| {
+        {
+            const db = try open(path, .off);
+            defer db.close();
+            try commitUnlabelled(db, 1); // disabled activity consumes no sequence
+        }
+        const db = try open(path, .keep_all);
+        defer db.close();
+        try std.testing.expect((try db.readChangeTransaction(null, 2)) == null);
+        try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(first - 1, 2));
+        try commitUnlabelled(db, 2);
+        try expectTransaction(db, null, 2, first, 2);
+        try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(first - 1, 2));
+    }
+
+    const db = try open(path, null);
+    defer db.close();
+    try commitUnlabelled(db, 2); // 8–9, the next whole batch
+    db.changefeed_retention = .{ .keep_last = 3 };
+    _ = try db.trimChangefeed(); // floor 7: timestamp moves to a suffix
+    const status = try db.changefeedStatus();
+    try std.testing.expectEqual(@as(?u64, 7), status.oldest_sequence);
+    try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(null, 3));
+    try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(6, 3));
+    try expectTransaction(db, 7, 2, 8, 2);
+
+    // A writer that does not maintain tracking metadata can leave the old
+    // transaction certificate as well as the old reactivation certificate.
+    var old_certificate: [8]u8 = undefined;
+    std.mem.writeInt(u64, &old_certificate, 1, .little);
+    try trees(db).meta.put("\x00changefeed.transaction_floor", &old_certificate);
+    try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(null, 3));
+
+    db.changefeed_retention = .{ .keep_last = 2 };
+    _ = try db.trimChangefeed(); // floor 8: original start
+    try expectTransaction(db, null, 2, 8, 2);
+}
+
+test "lcf a snapshot lock refuses enrollment before changing tracking metadata" {
+    const builtin = @import("builtin");
+    // The production POSIX VFS admits concurrent readers on the checkpoint byte.
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+
+    const path = try transactionFixturePath();
+    defer std.testing.allocator.free(path);
+    defer cleanup(path);
+
+    const reader_options: lattice.storage.database.OpenOptions = .{
+        .read_only = true,
+        .config = .{ .enable_fts = false, .auto_checkpoint = null },
+    };
+    {
+        const writer = try open(path, .keep_all);
+        defer writer.close();
+        try commitUnlabelled(writer, 1);
+        _ = try writer.checkpoint(.truncate);
+        {
+            const snapshot = try Database.open(std.testing.allocator, path, reader_options);
+            defer snapshot.close();
+            // Dirty an unlogged metadata page while the second handle owns the snapshot lock.
+            try trees(writer).meta.put("\x00lcf.enrollment_lock_witness", "dirty");
+            try std.testing.expect(writer.buffer_pool.dirty_mutations != writer.logged_dirty_mutations);
+            try std.testing.expectError(DatabaseError.DatabaseLocked, writer.enableChangeTransactions());
+            try std.testing.expectError(error.TrackingUnavailable, writer.readChangeTransaction(null, 2));
+        }
+
+        try writer.sync();
+        {
+            const snapshot = try Database.open(std.testing.allocator, path, reader_options);
+            defer snapshot.close();
+            try std.testing.expectError(error.TrackingUnavailable, snapshot.readChangeTransaction(null, 2));
+        }
+
+        try std.testing.expect(try writer.page_manager.tryAcquireCheckpointLock(0));
+        {
+            defer writer.page_manager.releaseCheckpointLock();
+            try writer.enableChangeTransactions();
+            try std.testing.expect(writer.page_manager.checkpoint_locked);
+        }
+        try expectTransaction(writer, null, 2, 1, 1);
+    }
+
+    const reopened = try open(path, null);
+    defer reopened.close();
+    try expectTransaction(reopened, null, 2, 1, 1);
+}
+
+test "lcf transaction reads map malformed retained metadata to InvalidDatabase" {
+    const db = try open(":memory:", .keep_all);
+    defer db.close();
+    try db.enableChangeTransactions();
+    try commitUnlabelled(db, 1);
+    try trees(db).meta.put("\x00changefeed.transaction_floor", &.{1});
+    try std.testing.expectError(DatabaseError.InvalidDatabase, db.readChangeTransaction(null, 2));
 }
 
 test "lcf keep_last keeps the newest events and tells a reader that fell behind" {

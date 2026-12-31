@@ -1,8 +1,9 @@
 # Reading committed changefeed transactions
 
 A Zig client can opt in to reading one complete graph transaction at a time.
-Enable tracking from a writable, quiescent handle while holding the database
-write guard. Hold the database read guard for each read.
+Enable tracking from a writable handle with no active writer. Callers sharing a
+Zig `*Database` across threads must provide exclusive access during enrollment
+and prevent concurrent mutations during each transaction read.
 
 ```zig
 try db.enableChangeTransactions();
@@ -38,17 +39,21 @@ A gap may require reconciling against a trusted snapshot.
 Retention still counts individual events. When it drops a transaction's head,
 the timestamp on the surviving suffix serves event-level readers. It does not
 certify a whole transaction. A null cursor can therefore return `HistoryGap`
-even if a later whole batch remains. An off/on discontinuity also invalidates
-the existing floor certificate. The first new nonempty floor remains
-uncertified until retention reaches a boundary it can certify. A sequence
-reserved for that discontinuity cannot act as an explicit resume cursor.
+even if a later whole batch remains. Reactivating a tracked feed reserves a
+sequence for the gap and raises the floor past it. A null cursor returns null
+until the first complete transaction arrives at that floor, then reads that
+transaction. The reserved sequence and older cursors that cross the gap return
+`HistoryGap`. The last sequence of a complete new batch can resume normally.
 
 The optional stream metadata key `\x00changefeed.transaction_floor` holds
 one little-endian u64. Absence means untracked. Zero means no certificate.
 A positive certificate is accepted only when it equals the actual floor.
 Enrollment certifies an untouched floor of 1. Retention updates the key before
-rewriting a surviving event's timestamp and only on a tracked database. The
-existing checkpoint and recovery paths carry forward the tree update. If an
-older writer advances the floor without keeping the metadata current, the
-certificate no longer matches. The event encoding, WAL payloads and C ABI
-stay the same.
+rewriting a surviving event's timestamp and only on a tracked database.
+
+An off/on transition on a tracked feed records its new floor in the optional
+`\x00changefeed.reactivation_floor` key, also a little-endian u64. It certifies
+only a null start and only while it matches the actual floor. Checkpoint and
+recovery carry forward the metadata. If an older writer advances the floor
+without updating the metadata, the old certificates no longer match. The
+event encoding, WAL payloads and C ABI stay the same.

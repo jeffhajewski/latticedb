@@ -159,6 +159,55 @@ test "lcf enrolled reader replays the committed batch without an aborted batch" 
     try std.testing.expect((try db.readChangeTransaction(2, 2)) == null);
 }
 
+test "lcf a reactivated floor starts a whole replayed batch without accepting the reserved cursor" {
+    const allocator = std.testing.allocator;
+    var fs = FaultVfs.init(allocator);
+    defer fs.deinit();
+
+    {
+        const db = try open(allocator, &fs, true);
+        defer db.close();
+        try db.enableChangeTransactions();
+        var txn = try db.beginTransaction(.read_write);
+        _ = try db.createNode(&txn, &.{});
+        try db.commitTransaction(&txn); // sequence 1
+    }
+    {
+        var disabled = config;
+        disabled.changefeed_retention = .off;
+        const db = try Database.openWithVfs(allocator, DB_PATH, .{ .config = disabled }, fs.vfs());
+        db.close();
+    }
+
+    var image = blk: {
+        var reactivated = config;
+        reactivated.changefeed_retention = .keep_all;
+        const db = try Database.openWithVfs(allocator, DB_PATH, .{ .config = reactivated }, fs.vfs());
+        defer db.close();
+        try std.testing.expect((try db.readChangeTransaction(null, 2)) == null);
+        try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(2, 2));
+        var txn = try db.beginTransaction(.read_write);
+        _ = try db.createNode(&txn, &.{});
+        _ = try db.createNode(&txn, &.{});
+        try db.commitTransaction(&txn); // sequences 3 and 4
+        try std.testing.expect(db.wal.?.header.frame_count > 0);
+        break :blk try killImage(allocator, &fs);
+    };
+    defer image.deinit(allocator);
+
+    var restored = try FaultVfs.initFromImage(allocator, &image);
+    defer restored.deinit();
+    const db = try open(allocator, &restored, false);
+    defer db.close();
+    try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(1, 2));
+    try std.testing.expectError(error.HistoryGap, db.readChangeTransaction(2, 2));
+    var batch = (try db.readChangeTransaction(null, 2)) orelse return error.MissingTransaction;
+    defer batch.deinit();
+    try std.testing.expectEqual(@as(usize, 2), batch.records.len);
+    for (batch.records, 3..) |record, seq| try std.testing.expectEqual(@as(u64, seq), record.sequence);
+    try std.testing.expect((try db.readChangeTransaction(4, 2)) == null);
+}
+
 test "lcf a retained suffix is never a full batch at a simulated process kill cut" {
     const allocator = std.testing.allocator;
     for ([_]bool{ true, false }) |whole| {

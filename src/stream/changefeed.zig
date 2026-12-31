@@ -477,6 +477,10 @@ const retention_key = "\x00changefeed.retention";
 // not match the floor leaves its first event uncertified.
 const transaction_floor_key = "\x00changefeed.transaction_floor";
 
+// A tracked off/on transition starts a new history at this floor. It
+// certifies a null start but cannot make the reserved predecessor a cursor.
+const reactivation_floor_key = "\x00changefeed.reactivation_floor";
+
 /// Enroll without assuming a previously moved floor is an original start.
 pub fn enableTransactionReads(trees: store.TreeSet) Error!void {
     if (try getU64(trees.meta, transaction_floor_key) != null) return;
@@ -672,8 +676,14 @@ pub fn storeRetention(trees: store.TreeSet, old: Retention, new: Retention) Erro
     if (old == .off and new != .off) {
         const last = try lastSequence(trees);
         if (last == std.math.maxInt(u64) - 1) return Error.ValueTooLarge;
+        const tracked = try getU64(trees.meta, transaction_floor_key) != null;
+        const low = last + 2;
         try setLastSequence(trees, last + 1);
-        try setFloor(trees, last + 2);
+        try setFloor(trees, low);
+        // Record only a real reactivation, after the floor has moved. A
+        // subsequent trim or older writer that advances the floor makes this
+        // certificate stale.
+        if (tracked) try putU64(trees.meta, reactivation_floor_key, low);
     }
 }
 
@@ -1058,7 +1068,7 @@ pub fn readStart(trees: store.TreeSet, after_sequence: u64) (Error || ReadStartE
     return after_sequence + 1;
 }
 
-pub const TransactionReadError = Error || error{
+pub const TransactionReadError = error{
     TrackingUnavailable,
     HistoryGap,
     InvalidPosition,
@@ -1067,14 +1077,14 @@ pub const TransactionReadError = Error || error{
 
 /// Return one owned batch of committed events, or null at the tail. A null
 /// cursor opts into the exact retained floor. An explicit cursor requires
-/// continuity. The caller must hold the database read guard.
+/// continuity. The caller must prevent concurrent mutations.
 pub fn readTransaction(
     trees: store.TreeSet,
     allocator: Allocator,
     after: ?u64,
     max_events: usize,
     resolver: Resolver,
-) TransactionReadError!?store.Batch {
+) (Error || TransactionReadError)!?store.Batch {
     if (max_events == 0) return error.InvalidPosition;
     const certified_floor = (try getU64(trees.meta, transaction_floor_key)) orelse
         return error.TrackingUnavailable;
@@ -1092,7 +1102,11 @@ pub fn readTransaction(
         break :blk position + 1;
     } else low;
     if (start > last) return null;
-    if (start == low and certified_floor != low) return error.HistoryGap;
+    if (start == low and certified_floor != low) {
+        if (after != null or (try getU64(trees.meta, reactivation_floor_key)) != low) {
+            return error.HistoryGap;
+        }
+    }
 
     var iter = try MergedIterator.init(allocator, trees.events, start);
     defer iter.deinit();

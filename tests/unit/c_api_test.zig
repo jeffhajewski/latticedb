@@ -5562,3 +5562,50 @@ test "c_api: lattice_batch_insert_edges, lattice_resolve_entity, and wave-parall
     try std.testing.expectEqual(vec_ids[200], top_id);
     try std.testing.expect(top_dist < 1e-4);
 }
+
+test "c_api: read-only database handle rejects lattice_begin read_write with LATTICE_ERROR_READ_ONLY" {
+    const path = "/tmp/lattice_capi_ro_begin_guard_test.ltdb";
+    removeScratchDb(path);
+    defer removeScratchDb(path);
+
+    {
+        var opts = c_api.lattice_open_options{
+            .create = true,
+            .read_only = false,
+            .cache_size_mb = 4,
+            .page_size = 4096,
+            .enable_vector = false,
+            .vector_dimensions = 128,
+        };
+        var db: ?*c_api.lattice_database = null;
+        try std.testing.expectEqual(lattice_error.ok, c_api.lattice_open(path, &opts, &db));
+        defer _ = c_api.lattice_close(db);
+
+        var txn: ?*c_api.lattice_txn = null;
+        try std.testing.expectEqual(lattice_error.ok, c_api.lattice_begin(db, .read_write, &txn));
+        var nid: c_api.lattice_node_id = 0;
+        try std.testing.expectEqual(lattice_error.ok, c_api.lattice_node_create(txn, "Doc", &nid));
+        try std.testing.expectEqual(lattice_error.ok, c_api.lattice_commit(txn));
+    }
+
+    var ro_opts = c_api.lattice_open_options{
+        .create = false,
+        .read_only = true,
+        .cache_size_mb = 4,
+        .page_size = 4096,
+        .enable_vector = false,
+        .vector_dimensions = 128,
+    };
+    var ro_db: ?*c_api.lattice_database = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_open(path, &ro_opts, &ro_db));
+    defer _ = c_api.lattice_close(ro_db);
+
+    var wtxn: ?*c_api.lattice_txn = null;
+    try std.testing.expectEqual(lattice_error.err_read_only, c_api.lattice_begin(ro_db, .read_write, &wtxn));
+    try std.testing.expect(wtxn == null);
+
+    var rtxn: ?*c_api.lattice_txn = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_begin(ro_db, .read_only, &rtxn));
+    try std.testing.expect(rtxn != null);
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_rollback(rtxn));
+}

@@ -16,6 +16,7 @@ Targets:
 """
 
 import argparse
+import os
 import platform
 import shutil
 import subprocess
@@ -134,7 +135,33 @@ def resolve_library_source(
             raise FileNotFoundError(f"Bundled library not found: {explicit_path}")
         return explicit_path
 
-    return build_library(target)
+    if (PROJECT_ROOT / "build.zig").exists():
+        return build_library(target)
+
+    # Extracted PyPI sdist build (no Zig workspace parent): reuse LATTICE_LIB_PATH
+    # or a system-installed liblattice when building for the current host.
+    env_lib = os.environ.get("LATTICE_LIB_PATH")
+    if env_lib:
+        env_path = Path(env_lib)
+        if env_path.is_file():
+            return env_path
+
+    if target == get_current_platform():
+        for sys_dir in (
+            Path("/opt/homebrew/lib"),
+            Path("/usr/local/lib"),
+            Path("/usr/lib"),
+            Path("/usr/lib64"),
+        ):
+            candidate = sys_dir / lib_name
+            if candidate.is_file():
+                return candidate
+
+    raise FileNotFoundError(
+        f"Cannot build {lib_name} from PyPI sdist without prebuilt native library; "
+        "install a prebuilt wheel, install liblattice on the system, or set "
+        "LATTICE_BUNDLE_LIB_PATH / LATTICE_SKIP_NATIVE_BUNDLE=1."
+    )
 
 
 def copy_library(lib_path: Path, target: str, output_dir: Path = LIB_DIR) -> Path:

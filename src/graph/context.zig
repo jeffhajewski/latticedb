@@ -1180,20 +1180,32 @@ pub fn retrieveContextInTxn(
                     eval_filter.searchFilter();
 
                 if (!skip_empty) {
+                    var tier1_hits: usize = 0;
                     if (db.ftsSearchIndexWhereInTxn(txn, .node, flbl, fprop, q_text, fts_k, active_fts_filter)) |hits| {
                         defer db.freeFtsSearchResults(hits);
                         for (hits, 0..) |hit, rank| {
                             if (!eval_filter.allows(hit.doc_id)) continue;
+                            tier1_hits += 1;
                             try addSeedWeight(&seed_weights, hit.doc_id, 1.0 / @as(f64, @floatFromInt(60 + rank + 1)));
                         }
                     } else |_| {}
 
-                    if (seed_weights.count() < max_nodes / 2) {
-                        if (db.ftsSearchIndexFuzzyWhereInTxn(txn, .node, flbl, fprop, q_text, fts_k, 0, 0, active_fts_filter)) |fhits| {
+                    if (tier1_hits < max_nodes / 2) {
+                        if (db.ftsSearchIndexOrWhereInTxn(txn, .node, flbl, fprop, q_text, fts_k, active_fts_filter)) |ohits| {
+                            defer db.freeFtsSearchResults(ohits);
+                            for (ohits, 0..) |hit, rank| {
+                                if (!eval_filter.allows(hit.doc_id)) continue;
+                                try addSeedWeight(&seed_weights, hit.doc_id, 0.85 / @as(f64, @floatFromInt(60 + rank + 1)));
+                            }
+                        } else |_| {}
+                    }
+
+                    if (seed_weights.count() == 0) {
+                        if (db.ftsSearchIndexFuzzyWhereInTxn(txn, .node, flbl, fprop, q_text, fts_k, 2, 4, active_fts_filter)) |fhits| {
                             defer db.freeFtsSearchResults(fhits);
                             for (fhits, 0..) |hit, rank| {
                                 if (!eval_filter.allows(hit.doc_id)) continue;
-                                try addSeedWeight(&seed_weights, hit.doc_id, 0.7 / @as(f64, @floatFromInt(60 + rank + 1)));
+                                try addSeedWeight(&seed_weights, hit.doc_id, 0.55 / @as(f64, @floatFromInt(60 + rank + 1)));
                             }
                         } else |_| {}
                     }
@@ -1203,6 +1215,10 @@ pub fn retrieveContextInTxn(
                 var iter: fts_catalog_mod.FtsCatalog.DefinitionIterator = undefined;
                 if (catalog.iterate(.node, &iter)) |_| {
                     defer iter.deinit();
+                    const FtsScopePair = struct { scope_id: u16, property_id: u16 };
+                    var active_defs: std.ArrayListUnmanaged(FtsScopePair) = .empty;
+                    defer active_defs.deinit(a);
+
                     while (iter.next() catch null) |def| {
                         const scope_name = db.symbol_table.resolve(def.scope_id) catch continue;
                         defer db.symbol_table.freeString(scope_name);
@@ -1220,20 +1236,49 @@ pub fn retrieveContextInTxn(
                         else
                             eval_filter.searchFilter();
 
+                        try active_defs.append(a, .{ .scope_id = def.scope_id, .property_id = def.property_id });
+
+                        var tier1_hits: usize = 0;
                         if (db.ftsSearchIndexWhereInTxn(txn, .node, scope_name, prop_name, q_text, fts_k, active_fts_filter)) |hits| {
                             defer db.freeFtsSearchResults(hits);
                             for (hits, 0..) |hit, rank| {
                                 if (!eval_filter.allows(hit.doc_id)) continue;
+                                tier1_hits += 1;
                                 try addSeedWeight(&seed_weights, hit.doc_id, 1.0 / @as(f64, @floatFromInt(60 + rank + 1)));
                             }
                         } else |_| {}
 
-                        if (seed_weights.count() == 0) {
-                            if (db.ftsSearchIndexFuzzyWhereInTxn(txn, .node, scope_name, prop_name, q_text, fts_k, 0, 0, active_fts_filter)) |fhits| {
+                        if (tier1_hits < max_nodes / 2) {
+                            if (db.ftsSearchIndexOrWhereInTxn(txn, .node, scope_name, prop_name, q_text, fts_k, active_fts_filter)) |ohits| {
+                                defer db.freeFtsSearchResults(ohits);
+                                for (ohits, 0..) |hit, rank| {
+                                    if (!eval_filter.allows(hit.doc_id)) continue;
+                                    try addSeedWeight(&seed_weights, hit.doc_id, 0.85 / @as(f64, @floatFromInt(60 + rank + 1)));
+                                }
+                            } else |_| {}
+                        }
+                    }
+
+                    // Tier 3: True Levenshtein typo fallback only when exact AND + exact BM25 OR found 0 seeds across all targeted indexes.
+                    if (seed_weights.count() == 0) {
+                        for (active_defs.items) |pair| {
+                            const scope_name = db.symbol_table.resolve(pair.scope_id) catch continue;
+                            defer db.symbol_table.freeString(scope_name);
+                            const prop_name = db.symbol_table.resolve(pair.property_id) catch continue;
+                            defer db.symbol_table.freeString(prop_name);
+
+                            const scoped_allowed = try eval_filter.getScopedAllowed(scope_name);
+                            if (scoped_allowed != null and scoped_allowed.?.ids.len == 0) continue;
+                            const active_fts_filter: ?hnsw_mod.Filter = if (scoped_allowed) |sa|
+                                sa.asFilter()
+                            else
+                                eval_filter.searchFilter();
+
+                            if (db.ftsSearchIndexFuzzyWhereInTxn(txn, .node, scope_name, prop_name, q_text, fts_k, 2, 4, active_fts_filter)) |fhits| {
                                 defer db.freeFtsSearchResults(fhits);
                                 for (fhits, 0..) |hit, rank| {
                                     if (!eval_filter.allows(hit.doc_id)) continue;
-                                    try addSeedWeight(&seed_weights, hit.doc_id, 0.7 / @as(f64, @floatFromInt(60 + rank + 1)));
+                                    try addSeedWeight(&seed_weights, hit.doc_id, 0.55 / @as(f64, @floatFromInt(60 + rank + 1)));
                                 }
                             } else |_| {}
                         }
@@ -1563,11 +1608,23 @@ pub fn retrieveContextInTxn(
                     }
 
                     if (!any_fts_hit) {
-                        if (db.ftsSearchIndexFuzzyWhereInTxn(txn, .node, "Community", "extractive_summary", q_text, comm_fts_k, 0, 0, null)) |fhits| {
+                        if (db.ftsSearchIndexOrWhereInTxn(txn, .node, "Community", "extractive_summary", q_text, comm_fts_k, null)) |ohits| {
+                            defer db.freeFtsSearchResults(ohits);
+                            for (ohits, 0..) |hit, rank| {
+                                if (comm_idx_by_id.get(hit.doc_id)) |c_idx| {
+                                    comm_cands.items[c_idx].score += 0.9 / @as(f64, @floatFromInt(12 + rank + 1));
+                                    any_fts_hit = true;
+                                }
+                            }
+                        } else |_| {}
+                    }
+
+                    if (!any_fts_hit) {
+                        if (db.ftsSearchIndexFuzzyWhereInTxn(txn, .node, "Community", "extractive_summary", q_text, comm_fts_k, 2, 4, null)) |fhits| {
                             defer db.freeFtsSearchResults(fhits);
                             for (fhits, 0..) |hit, rank| {
                                 if (comm_idx_by_id.get(hit.doc_id)) |c_idx| {
-                                    comm_cands.items[c_idx].score += 0.85 / @as(f64, @floatFromInt(12 + rank + 1));
+                                    comm_cands.items[c_idx].score += 0.6 / @as(f64, @floatFromInt(12 + rank + 1));
                                 }
                             }
                         } else |_| {}
@@ -2040,4 +2097,56 @@ pub fn retrieveContextInTxn(
         .estimated_tokens = est_tokens,
         .truncated = truncated,
     };
+}
+
+test "retrieveContext 3-tier lexical cascade handles multi-word questions and genuine typos" {
+    const allocator = std.testing.allocator;
+    const path = "/tmp/lattice_context_3tier_fts_test.ltdb";
+    @import("compat").fs.cwd().deleteFile(path) catch {};
+    @import("compat").fs.cwd().deleteFile(path ++ "-wal") catch {};
+    defer {
+        @import("compat").fs.cwd().deleteFile(path) catch {};
+        @import("compat").fs.cwd().deleteFile(path ++ "-wal") catch {};
+    }
+
+    const db = try Database.open(allocator, path, .{ .create = true });
+    defer db.close();
+
+    try db.createNodeFtsIndex("Doc", "body");
+
+    const n_enc = try db.createNode(null, &.{"Doc"});
+    try db.setNodeProperty(null, n_enc, "body", .{
+        .string_val = "EncryptedVfs authenticates 4 KB pages with XChaCha20-Poly1305 to detect sector tearing",
+    });
+
+    const n_wal = try db.createNode(null, &.{"Doc"});
+    try db.setNodeProperty(null, n_wal, "body", .{
+        .string_val = "OverlayVfs replays write-ahead log frames in RAM on read-only forensic mounts",
+    });
+    try db.createEdge(null, n_enc, n_wal, "RELATES_TO");
+
+    // 1. Multi-word conversational question where extra words ("explain", "mitigates") miss strict AND,
+    //    so Tier 2 exact BM25 OR ranks `n_enc` #1 without scanning for 2-edit fuzzy false positives.
+    {
+        var res = try retrieveContextInTxn(allocator, db, null, .{
+            .query_text = "explain how EncryptedVfs mitigates sector tearing",
+            .max_nodes = 4,
+            .use_local_embed = false,
+        });
+        defer res.deinit();
+        try std.testing.expect(res.nodes.len >= 1);
+        try std.testing.expectEqual(n_enc, res.nodes[0].node_id);
+    }
+
+    // 2. Genuine typo ("EncryptedVsf") misses Tier 1 AND + Tier 2 OR, triggering Tier 3 Levenshtein fuzzy.
+    {
+        var res = try retrieveContextInTxn(allocator, db, null, .{
+            .query_text = "EncryptedVsf",
+            .max_nodes = 4,
+            .use_local_embed = false,
+        });
+        defer res.deinit();
+        try std.testing.expect(res.nodes.len >= 1);
+        try std.testing.expectEqual(n_enc, res.nodes[0].node_id);
+    }
 }

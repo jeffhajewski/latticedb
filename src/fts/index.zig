@@ -181,6 +181,17 @@ const TopK = struct {
         self.siftDown(item);
     }
 
+    /// Whether a subsequent posting whose score is at most `upper_bound` could
+    /// possibly enter the heap. Since `worse` breaks score ties in favor of
+    /// earlier sequence numbers (`a.seq > b.seq`), any later item needs a
+    /// strictly greater score (`upper_bound > self.items[0].doc.score`) once
+    /// the heap is full.
+    fn canBeatRoot(self: *const TopK, upper_bound: f32) bool {
+        if (self.limit == 0) return false;
+        if (self.len < self.limit) return true;
+        return upper_bound > self.items[0].doc.score;
+    }
+
     /// Replace the root with `item` and restore the heap.
     fn siftDown(self: *TopK, item: Item) void {
         var i: usize = 0;
@@ -999,10 +1010,26 @@ pub const FtsIndex = struct {
         for (query.branches) |branch| {
             var estimate: ?u32 = null;
             for (branch.required) |unit| {
+                if (unit == .term_compound) {
+                    const tc = unit.term_compound;
+                    if (tc.allow_substr) continue;
+                    const primary_entry = self.dictionary.get(tc.term) catch return FtsError.DictionaryError;
+                    const primary_freq: u32 = if (primary_entry) |e| e.doc_freq else 0;
+                    var sub_min: ?u32 = null;
+                    for (tc.sub_terms) |st| {
+                        const se = self.dictionary.get(st) catch return FtsError.DictionaryError;
+                        const sf: u32 = if (se) |e| e.doc_freq else 0;
+                        sub_min = if (sub_min) |cur| @min(cur, sf) else sf;
+                    }
+                    const bound = primary_freq +| (sub_min orelse 0);
+                    estimate = if (estimate) |current| @min(current, bound) else bound;
+                    continue;
+                }
                 const terms: []const []const u8 = switch (unit) {
                     .term => |t| &.{t},
                     .phrase => |p| p,
                     .prefix, .fuzzy, .infix, .term_substr => continue,
+                    .term_compound => unreachable,
                 };
                 for (terms) |term| {
                     const entry = self.dictionary.get(term) catch return FtsError.DictionaryError;
@@ -1019,7 +1046,10 @@ pub const FtsIndex = struct {
     /// Parse a query in this index's analysis (see `query.zig` for the
     /// language).
     pub fn parseQuery(self: *Self, arena: Allocator, query_text: []const u8) FtsError!query_mod.Query {
-        return query_mod.parse(arena, query_text, .{ .analysis = try self.analysis() }) catch |err| switch (err) {
+        return query_mod.parse(arena, query_text, .{
+            .analysis = try self.analysis(),
+            .store_positions = try self.positionsStored(),
+        }) catch |err| switch (err) {
             error.OutOfMemory => FtsError.OutOfMemory,
             error.InvalidQuery => FtsError.InvalidQuery,
         };
@@ -1097,6 +1127,7 @@ pub const FtsIndex = struct {
     }
 
     fn searchSingleTerm(self: *Self, term: []const u8, limit: u32, filter: ?Filter) FtsError![]ScoredDoc {
+        if (limit == 0) return &[_]ScoredDoc{};
         const rec = self.dictionary.getRecord(term) catch {
             return FtsError.DictionaryError;
         } orelse {
@@ -1107,26 +1138,69 @@ pub const FtsIndex = struct {
             return &[_]ScoredDoc{};
         }
 
-        var list = try self.readRecordPostingsWithLengths(&rec);
-        defer list.deinit(self.allocator);
+        var postings = try self.readRecordPostingsFiltered(&rec, filter);
+        defer postings.deinit(self.allocator);
+        if (postings.len == 0) return &[_]ScoredDoc{};
 
-        var top = try TopK.init(self.allocator, limit, list.postings.len);
+        const doc_ids = postings.items(.doc_id);
+        const term_freqs = postings.items(.term_freq);
+        const prepared = self.scorer.prepareTerm(self.doc_lengths.stats, rec.entry.doc_freq);
+
+        var top = try TopK.init(self.allocator, limit, postings.len);
         defer top.deinit(self.allocator);
 
-        for (list.postings.items(.doc_id), list.postings.items(.term_freq), list.lengths) |doc_id, term_freq, length| {
-            if (filter) |f| {
-                if (!f.allows(doc_id)) continue;
+        // Two-stage exact WAND upper-bound pruning on long posting lists:
+        // seed `top` from the first `seed_len` postings, then skip `fts_lengths`
+        // B+Tree lookups for any remaining posting whose mathematical BM25 upper
+        // bound (`dl = tf`) cannot strictly beat the min-heap root.
+        const prune_min = @max(@as(usize, @min(limit, 1 << 20)) * 4, 64);
+        if (limit < std.math.maxInt(u32) and postings.len > prune_min and prepared.canPruneUpperBound()) {
+            const seed_len = @min(postings.len, @max(@as(usize, limit) * 2, 32));
+            const seed_lengths = try self.lookupLengths(doc_ids[0..seed_len]);
+            defer self.allocator.free(seed_lengths);
+
+            for (doc_ids[0..seed_len], term_freqs[0..seed_len], seed_lengths) |doc_id, tf, length| {
+                const doc_length = length orelse continue;
+                top.add(.{
+                    .doc_id = doc_id,
+                    .score = prepared.score(tf, doc_length),
+                });
             }
+
+            var cand_ids: ArrayListUnmanaged(DocId) = .empty;
+            defer cand_ids.deinit(self.allocator);
+            var cand_tfs: ArrayListUnmanaged(u32) = .empty;
+            defer cand_tfs.deinit(self.allocator);
+
+            for (doc_ids[seed_len..], term_freqs[seed_len..]) |doc_id, tf| {
+                if (!top.canBeatRoot(prepared.maxScore(tf))) continue;
+                cand_ids.append(self.allocator, doc_id) catch return FtsError.OutOfMemory;
+                cand_tfs.append(self.allocator, tf) catch return FtsError.OutOfMemory;
+            }
+
+            if (cand_ids.items.len > 0) {
+                const cand_lengths = try self.lookupLengths(cand_ids.items);
+                defer self.allocator.free(cand_lengths);
+                for (cand_ids.items, cand_tfs.items, cand_lengths) |doc_id, tf, length| {
+                    const doc_length = length orelse continue;
+                    top.add(.{
+                        .doc_id = doc_id,
+                        .score = prepared.score(tf, doc_length),
+                    });
+                }
+            }
+            return top.finish(self.allocator);
+        }
+
+        const lengths = try self.lookupLengths(doc_ids);
+        defer self.allocator.free(lengths);
+
+        for (doc_ids, term_freqs, lengths) |doc_id, term_freq, length| {
             // No length means the document was removed; it cannot be scored.
             const doc_length = length orelse continue;
             top.add(.{
                 .doc_id = doc_id,
-                .score = self.scorer.scoreTerm(
-                    self.doc_lengths.stats,
-                    term_freq,
-                    rec.entry.doc_freq,
-                    doc_length,
-                ),
+                .score = prepared.score(term_freq, doc_length),
             });
         }
         return top.finish(self.allocator);
@@ -1136,11 +1210,22 @@ pub const FtsIndex = struct {
 
     /// Every (doc_id, term_freq) in a dictionary record's posting list, in list order.
     fn readRecordPostings(self: *Self, rec: *const DictionaryRecord) FtsError!std.MultiArrayList(Posting) {
+        return self.readRecordPostingsFiltered(rec, null);
+    }
+
+    fn readRecordPostingsFiltered(
+        self: *Self,
+        rec: *const DictionaryRecord,
+        filter: ?Filter,
+    ) FtsError!std.MultiArrayList(Posting) {
         var postings: std.MultiArrayList(Posting) = .empty;
         errdefer postings.deinit(self.allocator);
         var iter = try self.iterateRecord(rec);
         defer iter.deinit();
         while (iter.next() catch return FtsError.PostingError) |entry| {
+            if (filter) |f| {
+                if (!f.allows(entry.doc_id)) continue;
+            }
             postings.append(self.allocator, .{ .doc_id = entry.doc_id, .term_freq = entry.term_freq }) catch {
                 return FtsError.OutOfMemory;
             };
@@ -1311,22 +1396,73 @@ pub const FtsIndex = struct {
             match_slots.append(self.allocator, @intCast(slot)) catch return FtsError.OutOfMemory;
         }
 
-        const lengths = try self.lookupLengths(matches.items);
-        defer self.allocator.free(lengths);
+        if (matches.items.len == 0 or limit == 0) return &[_]ScoredDoc{};
+
+        const prepared = self.allocator.alloc(scorer_mod.PreparedTermScorer, num_terms) catch return FtsError.OutOfMemory;
+        defer self.allocator.free(prepared);
+        var all_prunable = true;
+        for (term_infos, prepared) |*info, *p| {
+            p.* = self.scorer.prepareTerm(self.doc_lengths.stats, info.record.entry.doc_freq);
+            if (!p.canPruneUpperBound()) all_prunable = false;
+        }
 
         var top = try TopK.init(self.allocator, limit, matches.items.len);
         defer top.deinit(self.allocator);
+
+        const prune_min = @max(@as(usize, @min(limit, 1 << 20)) * 4, 64);
+        if (limit < std.math.maxInt(u32) and matches.items.len > prune_min and all_prunable) {
+            const seed_len = @min(matches.items.len, @max(@as(usize, limit) * 2, 32));
+            const seed_lengths = try self.lookupLengths(matches.items[0..seed_len]);
+            defer self.allocator.free(seed_lengths);
+
+            for (matches.items[0..seed_len], match_slots.items[0..seed_len], seed_lengths) |doc_id, slot, length| {
+                const doc_length = length orelse continue;
+                var score: f32 = 0;
+                for (prepared, term_freqs.items[slot * num_terms ..][0..num_terms]) |p, tf| {
+                    score += p.score(tf, doc_length);
+                }
+                top.add(.{ .doc_id = doc_id, .score = score });
+            }
+
+            var cand_ids: ArrayListUnmanaged(DocId) = .empty;
+            defer cand_ids.deinit(self.allocator);
+            var cand_slots: ArrayListUnmanaged(u32) = .empty;
+            defer cand_slots.deinit(self.allocator);
+
+            for (matches.items[seed_len..], match_slots.items[seed_len..]) |doc_id, slot| {
+                var upper_bound: f32 = 0;
+                for (prepared, term_freqs.items[slot * num_terms ..][0..num_terms]) |p, tf| {
+                    upper_bound += p.maxScore(tf);
+                }
+                if (!top.canBeatRoot(upper_bound)) continue;
+                cand_ids.append(self.allocator, doc_id) catch return FtsError.OutOfMemory;
+                cand_slots.append(self.allocator, slot) catch return FtsError.OutOfMemory;
+            }
+
+            if (cand_ids.items.len > 0) {
+                const cand_lengths = try self.lookupLengths(cand_ids.items);
+                defer self.allocator.free(cand_lengths);
+                for (cand_ids.items, cand_slots.items, cand_lengths) |doc_id, slot, length| {
+                    const doc_length = length orelse continue;
+                    var score: f32 = 0;
+                    for (prepared, term_freqs.items[slot * num_terms ..][0..num_terms]) |p, tf| {
+                        score += p.score(tf, doc_length);
+                    }
+                    top.add(.{ .doc_id = doc_id, .score = score });
+                }
+            }
+            return top.finish(self.allocator);
+        }
+
+        const lengths = try self.lookupLengths(matches.items);
+        defer self.allocator.free(lengths);
+
         for (matches.items, match_slots.items, lengths) |doc_id, slot, length| {
             // No length means the document is gone; it cannot be scored.
             const doc_length = length orelse continue;
             var score: f32 = 0;
-            for (term_infos, term_freqs.items[slot * num_terms ..][0..num_terms]) |*info, tf| {
-                score += self.scorer.scoreTerm(
-                    self.doc_lengths.stats,
-                    tf,
-                    info.record.entry.doc_freq,
-                    doc_length,
-                );
+            for (prepared, term_freqs.items[slot * num_terms ..][0..num_terms]) |p, tf| {
+                score += p.score(tf, doc_length);
             }
             top.add(.{ .doc_id = doc_id, .score = score });
         }
@@ -1435,18 +1571,22 @@ pub const FtsIndex = struct {
         // Text that goes in now is analysed as indexing would analyse it.
         const empty = !(self.doc_lengths.hasDocuments() catch return FtsError.ScorerError);
         const tokenizer_config = if (empty) freshAnalysis(self.config.tokenizer) else try self.analysis();
+        const has_positions = try self.positionsStored();
 
         var query_arena = std.heap.ArenaAllocator.init(self.allocator);
         errdefer query_arena.deinit();
         const arena = query_arena.allocator();
-        var query = query_mod.parse(arena, query_text, .{ .analysis = tokenizer_config }) catch |err| return switch (err) {
+        var query = query_mod.parse(arena, query_text, .{
+            .analysis = tokenizer_config,
+            .store_positions = has_positions,
+        }) catch |err| return switch (err) {
             error.OutOfMemory => FtsError.OutOfMemory,
             error.InvalidQuery => FtsError.InvalidQuery,
         };
         if (fuzzy) |config| query = try fuzzyQuery(arena, query, config);
         // The index search refuses this too; a pending document must not
         // answer what committed ones cannot.
-        if (query.hasPhrase() and !(try self.positionsStored())) return FtsError.PhraseNeedsPositions;
+        if (query.hasPhrase() and !has_positions) return FtsError.PhraseNeedsPositions;
         return .{
             .index = self,
             .query_arena = query_arena,
@@ -1532,6 +1672,7 @@ pub const FtsIndex = struct {
         defer arena_state.deinit();
         const query = query_mod.parse(arena_state.allocator(), query_text, .{
             .analysis = try self.analysis(),
+            .store_positions = try self.positionsStored(),
             .min_prefix_length = prefix_config.min_prefix_length,
         }) catch |err| return switch (err) {
             error.OutOfMemory => FtsError.OutOfMemory,
@@ -1545,14 +1686,10 @@ pub const FtsIndex = struct {
         if (!rec.hasPostings()) return;
         var list = try self.readRecordPostingsWithLengths(rec);
         defer list.deinit(self.allocator);
+        const prepared = self.scorer.prepareTerm(self.doc_lengths.stats, rec.entry.doc_freq);
         for (list.postings.items(.doc_id), list.postings.items(.term_freq), list.lengths) |doc_id, term_freq, length| {
             const doc_length = length orelse continue;
-            const score = self.scorer.scoreTerm(
-                self.doc_lengths.stats,
-                term_freq,
-                rec.entry.doc_freq,
-                doc_length,
-            );
+            const score = prepared.score(term_freq, doc_length);
             const slot = scores.getOrPut(doc_id) catch return FtsError.OutOfMemory;
             slot.value_ptr.* = if (slot.found_existing) slot.value_ptr.* + score else score;
         }
@@ -1716,6 +1853,20 @@ pub const FtsIndex = struct {
                     try self.addSubstringScores(ts.term, query_mod.SUBSTRING_SCORE_WEIGHT, &scores, true);
                 }
             },
+            .term_compound => |tc| {
+                if (self.dictionary.getRecord(tc.term) catch return FtsError.DictionaryError) |rec| {
+                    try self.addTermScores(&rec, &scores);
+                }
+                if (try self.positionsStored()) {
+                    try self.addCompoundSubtokenScores(tc.sub_terms, &scores, true);
+                }
+                if (tc.allow_substr) {
+                    try self.addSubstringScores(tc.folded, query_mod.SUBSTRING_SCORE_WEIGHT, &scores, true);
+                    if (tc.term.len >= 3 and !std.mem.eql(u8, tc.term, tc.folded)) {
+                        try self.addSubstringScores(tc.term, query_mod.SUBSTRING_SCORE_WEIGHT, &scores, true);
+                    }
+                }
+            },
             .infix => |sub| {
                 try self.addSubstringScores(sub, 1.0, &scores, false);
             },
@@ -1763,16 +1914,11 @@ pub const FtsIndex = struct {
                     if (!match.record.hasPostings()) continue;
                     var list = try self.readRecordPostingsWithLengths(&match.record);
                     defer list.deinit(self.allocator);
+                    const prepared = self.scorer.prepareTerm(self.doc_lengths.stats, match.entry.doc_freq);
+                    const penalty = fuzzy_mod.distancePenalty(match.distance, fuzzy.distance);
                     for (list.postings.items(.doc_id), list.postings.items(.term_freq), list.lengths) |doc_id, term_freq, length| {
                         const doc_length = length orelse continue;
-                        const score = self.scorer.scoreTermFuzzy(
-                            self.doc_lengths.stats,
-                            term_freq,
-                            match.entry.doc_freq,
-                            doc_length,
-                            match.distance,
-                            fuzzy.distance,
-                        );
+                        const score = prepared.score(term_freq, doc_length) * penalty;
                         const slot = scores.getOrPut(doc_id) catch return FtsError.OutOfMemory;
                         slot.value_ptr.* = if (slot.found_existing) @max(slot.value_ptr.*, score) else score;
                     }
@@ -1954,6 +2100,134 @@ pub const FtsIndex = struct {
             const doc_length = len_opt orelse continue;
             if (skip_existing and scores.contains(doc_id)) continue;
             const score = self.scorer.scoreTerm(self.doc_lengths.stats, 1, live_df, doc_length) * weight;
+            const slot = scores.getOrPut(doc_id) catch return FtsError.OutOfMemory;
+            slot.value_ptr.* = if (slot.found_existing) @max(slot.value_ptr.*, score) else score;
+        }
+    }
+
+    /// Match documents where every `sub_term` of a compound query identifier
+    /// co-occurs at the exact same token position (i.e. inside the same
+    /// whitespace/punctuation-delimited identifier, such as `purchase_order`
+    /// matching `PurchaseOrderService` or `PurchaseOrder` matching
+    /// `get_purchase_order_v2`, without false-matching separate words in prose).
+    fn addCompoundSubtokenScores(
+        self: *Self,
+        sub_terms: []const []const u8,
+        scores: *DocScores,
+        skip_existing: bool,
+    ) FtsError!void {
+        if (sub_terms.len < 2) return;
+
+        const dict_records = self.allocator.alloc(DictionaryRecord, sub_terms.len) catch return FtsError.OutOfMemory;
+        defer self.allocator.free(dict_records);
+
+        var anchor_idx: usize = 0;
+        for (sub_terms, 0..) |term, idx| {
+            const rec = (self.dictionary.getRecord(term) catch return FtsError.DictionaryError) orelse return;
+            if (!rec.hasPostings()) return;
+            dict_records[idx] = rec;
+            if (rec.entry.doc_freq < dict_records[anchor_idx].entry.doc_freq) {
+                anchor_idx = idx;
+            }
+        }
+
+        const Candidate = struct {
+            positions: []u32,
+            live: usize,
+            doc_length: u32,
+            score_sum: f32,
+        };
+        var candidates = std.AutoHashMap(DocId, Candidate).init(self.allocator);
+        defer {
+            var it = candidates.valueIterator();
+            while (it.next()) |c| self.allocator.free(c.positions);
+            candidates.deinit();
+        }
+
+        const anchor_rec = &dict_records[anchor_idx];
+        const anchor_prepared = self.scorer.prepareTerm(self.doc_lengths.stats, anchor_rec.entry.doc_freq);
+        {
+            var iter = try self.iterateRecord(anchor_rec);
+            defer iter.deinit();
+
+            while (iter.nextWithPositions(self.allocator) catch return FtsError.PostingError) |entry| {
+                const positions = @constCast(entry.positions orelse continue);
+                if (positions.len == 0 or (skip_existing and scores.contains(entry.doc_id))) {
+                    self.allocator.free(positions);
+                    continue;
+                }
+                const doc_length = self.doc_lengths.getLength(entry.doc_id) catch {
+                    self.allocator.free(positions);
+                    continue;
+                };
+                const slot = candidates.getOrPut(entry.doc_id) catch {
+                    self.allocator.free(positions);
+                    return FtsError.OutOfMemory;
+                };
+                if (slot.found_existing) {
+                    self.allocator.free(positions);
+                    continue;
+                }
+                slot.value_ptr.* = .{
+                    .positions = positions,
+                    .live = positions.len,
+                    .doc_length = doc_length,
+                    .score_sum = anchor_prepared.score(entry.term_freq, doc_length),
+                };
+            }
+        }
+
+        for (dict_records, 0..) |*dict_rec, term_idx| {
+            if (term_idx == anchor_idx) continue;
+            if (candidates.count() == 0) break;
+
+            var seen = std.AutoHashMap(DocId, void).init(self.allocator);
+            defer seen.deinit();
+
+            const prepared = self.scorer.prepareTerm(self.doc_lengths.stats, dict_rec.entry.doc_freq);
+            var term_iter = try self.iterateRecord(dict_rec);
+            defer term_iter.deinit();
+
+            while (term_iter.nextWithPositions(self.allocator) catch return FtsError.PostingError) |entry| {
+                defer if (entry.positions) |p| self.allocator.free(p);
+                const candidate = candidates.getPtr(entry.doc_id) orelse continue;
+                const positions = entry.positions orelse continue;
+                if (seen.contains(entry.doc_id)) continue;
+
+                var kept: usize = 0;
+                for (candidate.positions[0..candidate.live]) |pos| {
+                    if (std.sort.binarySearch(u32, positions, pos, orderU32) != null) {
+                        candidate.positions[kept] = pos;
+                        kept += 1;
+                    }
+                }
+                candidate.live = kept;
+                if (kept == 0) continue;
+
+                seen.put(entry.doc_id, {}) catch return FtsError.OutOfMemory;
+                candidate.score_sum += prepared.score(entry.term_freq, candidate.doc_length);
+            }
+
+            var drop: ArrayListUnmanaged(DocId) = .empty;
+            defer drop.deinit(self.allocator);
+            var it = candidates.iterator();
+            while (it.next()) |c| {
+                if (!seen.contains(c.key_ptr.*)) {
+                    drop.append(self.allocator, c.key_ptr.*) catch return FtsError.OutOfMemory;
+                }
+            }
+            for (drop.items) |doc_id| {
+                const removed = candidates.fetchRemove(doc_id).?;
+                self.allocator.free(removed.value.positions);
+            }
+        }
+
+        const scale = query_mod.COMPOUND_SUBTOKEN_SCORE_WEIGHT / @as(f32, @floatFromInt(sub_terms.len));
+        var cit = candidates.iterator();
+        while (cit.next()) |c| {
+            const doc_id = c.key_ptr.*;
+            if (skip_existing and scores.contains(doc_id)) continue;
+            const score = c.value_ptr.score_sum * scale;
             const slot = scores.getOrPut(doc_id) catch return FtsError.OutOfMemory;
             slot.value_ptr.* = if (slot.found_existing) @max(slot.value_ptr.*, score) else score;
         }
@@ -3819,4 +4093,109 @@ test "inline short postings: search parity, seamless spill, removal, and page sa
 
     // 5. Total file pages stay tiny (< 30 pages instead of > 120 1-page-per-token pages!)
     try std.testing.expect(fx.pm.pageCount() < 35);
+}
+
+test "fts cross-convention compound identifier matching and same-position isolation" {
+    const allocator = std.testing.allocator;
+    const fx = try AndSearchFixture.create(allocator, "/tmp/lattice_fts_compound_cross_convention.db");
+    defer fx.destroy(allocator);
+
+    const scope = [scoped_tree.PREFIX_SIZE]u8{ 0, 11, 0, 22 };
+    var idx = FtsIndex.initScoped(
+        allocator,
+        &fx.bp,
+        &fx.dict_tree,
+        &fx.lengths_tree,
+        &fx.reverse_tree,
+        .{},
+        .big,
+        scope,
+    );
+
+    // Doc 1: exact snake_case identifier
+    _ = try idx.indexDocument(1, "fn purchase_order(ctx) handles checkout");
+    // Doc 2: PascalCase composite identifier
+    _ = try idx.indexDocument(2, "class PurchaseOrderService processes invoices");
+    // Doc 3: prefixed snake_case versioned identifier
+    _ = try idx.indexDocument(3, "pub fn get_purchase_order_v2(req) returns status");
+    // Doc 4: prose with separate words (must NOT false-match compound identifier queries!)
+    _ = try idx.indexDocument(4, "customers purchase an order online");
+    // Doc 5: separate versioned identifiers (must NOT false-match `needle_0007`!)
+    _ = try idx.indexDocument(5, "needle_0014 shared_0007");
+    // Doc 6: exact `needle_0007`
+    _ = try idx.indexDocument(6, "needle_0007 exact");
+
+    // 1. `purchase_order` matches Doc 1 (exact, highest score), Doc 2 (`PurchaseOrderService`), and Doc 3 (`get_purchase_order_v2`), NOT Doc 4
+    {
+        const got = try idx.search("purchase_order", 10);
+        defer idx.freeResults(got);
+        try std.testing.expectEqual(@as(usize, 3), got.len);
+        try std.testing.expectEqual(@as(DocId, 1), got[0].doc_id);
+        for (got) |hit| try std.testing.expect(hit.doc_id != 4);
+    }
+
+    // 2. `PurchaseOrder` matches Doc 1, Doc 2, and Doc 3 across conventions, NOT Doc 4
+    {
+        const got = try idx.search("PurchaseOrder", 10);
+        defer idx.freeResults(got);
+        try std.testing.expectEqual(@as(usize, 3), got.len);
+        for (got) |hit| try std.testing.expect(hit.doc_id != 4);
+    }
+
+    // 3. `needle_0007` matches ONLY Doc 6, never Doc 5 (`needle_0014 shared_0007`)
+    {
+        const got = try idx.search("needle_0007", 10);
+        defer idx.freeResults(got);
+        try std.testing.expectEqual(@as(usize, 1), got.len);
+        try std.testing.expectEqual(@as(DocId, 6), got[0].doc_id);
+    }
+
+    // 4. Uncommitted overlay `matchScore` agrees 100% with committed index semantics
+    try std.testing.expect((try idx.matchScore("purchase_order", "PurchaseOrderHandler")) != null);
+    try std.testing.expect((try idx.matchScore("PurchaseOrder", "customers purchase every order")) == null);
+    try std.testing.expect((try idx.matchScore("needle_0007", "needle_0014 shared_0007")) == null);
+}
+
+test "fts WAND upper-bound TopK pruning matches full unbounded ranking bit-for-bit" {
+    const allocator = std.testing.allocator;
+    const fx = try AndSearchFixture.create(allocator, "/tmp/lattice_fts_wand_pruning_test.db");
+    defer fx.destroy(allocator);
+
+    var doc_buf: ArrayListUnmanaged(u8) = .empty;
+    defer doc_buf.deinit(allocator);
+    var num_buf: [32]u8 = undefined;
+    for (1..181) |i| {
+        doc_buf.clearRetainingCapacity();
+        // Vary term frequency (1..5) and padding length (1..25) across 180 documents
+        const tf = (i % 5) + 1;
+        for (0..tf) |_| try doc_buf.appendSlice(allocator, "kernel scheduler ");
+        const pad = ((i * 7) % 25) + 1;
+        for (0..pad) |p| {
+            const word = try std.fmt.bufPrint(&num_buf, "filler{d} ", .{p});
+            try doc_buf.appendSlice(allocator, word);
+        }
+        _ = try fx.index.indexDocument(@intCast(i), doc_buf.items);
+    }
+
+    // Single-term bounded search (`limit = 5`, triggering WAND pruning at > 64 postings)
+    const bounded1 = try fx.index.search("kernel", 5);
+    defer fx.index.freeResults(bounded1);
+    const full1 = try fx.index.search("kernel", 1000);
+    defer fx.index.freeResults(full1);
+    try std.testing.expectEqual(@as(usize, 5), bounded1.len);
+    for (bounded1, full1[0..5]) |b, f| {
+        try std.testing.expectEqual(f.doc_id, b.doc_id);
+        try std.testing.expectEqual(f.score, b.score);
+    }
+
+    // Multi-term AND bounded search (`limit = 7`, triggering multi-term WAND pruning)
+    const bounded2 = try fx.index.search("kernel scheduler", 7);
+    defer fx.index.freeResults(bounded2);
+    const full2 = try fx.index.search("kernel scheduler", 1000);
+    defer fx.index.freeResults(full2);
+    try std.testing.expectEqual(@as(usize, 7), bounded2.len);
+    for (bounded2, full2[0..7]) |b, f| {
+        try std.testing.expectEqual(f.doc_id, b.doc_id);
+        try std.testing.expectEqual(f.score, b.score);
+    }
 }

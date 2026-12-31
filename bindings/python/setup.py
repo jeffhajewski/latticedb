@@ -4,9 +4,13 @@ import importlib.util
 import os
 from pathlib import Path
 
-from distutils.errors import DistutilsExecError
 from setuptools import setup
 from setuptools.command.build_py import build_py as _build_py
+
+try:
+    from setuptools.errors import ExecError
+except ImportError:  # pragma: no cover - setuptools < 59 on Python 3.9
+    from distutils.errors import DistutilsExecError as ExecError
 
 
 def _load_build_native():
@@ -49,7 +53,7 @@ class build_py(_build_py):
             )
             dest_path = build_native.copy_library(source_path, target, output_dir=output_dir)
         except Exception as exc:  # pragma: no cover - exercised by wheel builds
-            raise DistutilsExecError(
+            raise ExecError(
                 "Failed to bundle liblattice for the Python package. "
                 "Set LATTICE_BUNDLE_LIB_DIR or LATTICE_BUNDLE_LIB_PATH to a prebuilt library, "
                 "or install Zig so the package build can produce liblattice."

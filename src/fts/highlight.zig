@@ -487,6 +487,37 @@ pub fn findQueryMatches(
                         m.* = true;
                     }
                 },
+                .term_compound => |tc| for (words.items, marked) |w, *m| {
+                    for (w.all_terms) |wt| {
+                        if (std.mem.eql(u8, wt, tc.term)) {
+                            m.* = true;
+                            break;
+                        }
+                    }
+                    if (!m.* and tc.sub_terms.len >= 2) {
+                        var all_found = true;
+                        for (tc.sub_terms) |st| {
+                            var has_st = false;
+                            for (w.all_terms) |wt| {
+                                if (std.mem.eql(u8, wt, st)) {
+                                    has_st = true;
+                                    break;
+                                }
+                            }
+                            if (!has_st) {
+                                all_found = false;
+                                break;
+                            }
+                        }
+                        if (all_found) m.* = true;
+                    }
+                    if (!m.* and tc.allow_substr and
+                        (std.mem.indexOf(u8, w.folded, tc.folded) != null or
+                            (tc.term.len >= 3 and std.mem.indexOf(u8, w.folded, tc.term) != null)))
+                    {
+                        m.* = true;
+                    }
+                },
                 .infix => |sub| for (words.items, marked) |w, *m| {
                     if (std.mem.indexOf(u8, w.folded, sub) != null) m.* = true;
                 },

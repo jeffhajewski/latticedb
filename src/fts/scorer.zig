@@ -334,6 +334,39 @@ pub const DocLengthStore = struct {
     }
 };
 
+/// Precomputed per-term BM25 parameters so scoring an entire posting list
+/// computes `@log(...)` once per query term rather than once per posting, and
+/// provides an exact mathematical upper bound for WAND-style `TopK` pruning.
+pub const PreparedTermScorer = struct {
+    idf: f32,
+    avgdl: f32,
+    k1: f32,
+    k1_plus_one: f32,
+    b: f32,
+    one_minus_b: f32,
+    active: bool,
+
+    pub inline fn score(self: PreparedTermScorer, term_freq: u32, doc_length: u32) f32 {
+        if (!self.active) return 0;
+        const tf = @as(f32, @floatFromInt(term_freq));
+        const dl = @as(f32, @floatFromInt(doc_length));
+        const length_norm = self.one_minus_b + self.b * (dl / self.avgdl);
+        const tf_norm = (tf * self.k1_plus_one) / (tf + self.k1 * length_norm);
+        return self.idf * tf_norm;
+    }
+
+    pub inline fn canPruneUpperBound(self: PreparedTermScorer) bool {
+        return self.active and self.idf > 0 and self.k1 >= 0 and self.b >= 0;
+    }
+
+    /// Strict mathematical upper bound on `score(term_freq, doc_length)` across
+    /// all valid indexed documents (`doc_length >= term_freq >= 1`) when
+    /// `canPruneUpperBound()` holds.
+    pub inline fn maxScore(self: PreparedTermScorer, term_freq: u32) f32 {
+        return self.score(term_freq, @max(term_freq, 1));
+    }
+};
+
 /// BM25 scorer
 ///
 /// Holds no reference to the document store. It used to keep a pointer, and the
@@ -351,6 +384,34 @@ pub const Bm25Scorer = struct {
         return Self{ .config = config };
     }
 
+    /// Precompute per-term IDF and length-normalization constants once for a posting list.
+    pub fn prepareTerm(self: *const Self, stats: DocStats, doc_freq: u32) PreparedTermScorer {
+        if (stats.total_docs == 0 or doc_freq == 0) {
+            return .{
+                .idf = 0,
+                .avgdl = 1.0,
+                .k1 = self.config.k1,
+                .k1_plus_one = self.config.k1 + 1.0,
+                .b = self.config.b,
+                .one_minus_b = 1.0 - self.config.b,
+                .active = false,
+            };
+        }
+        const n = @as(f32, @floatFromInt(stats.total_docs));
+        const df = @as(f32, @floatFromInt(doc_freq));
+        const idf = @log((n - df + 0.5) / (df + 0.5) + 1.0);
+        const avgdl = if (stats.avg_doc_length > 0) stats.avg_doc_length else 1.0;
+        return .{
+            .idf = idf,
+            .avgdl = avgdl,
+            .k1 = self.config.k1,
+            .k1_plus_one = self.config.k1 + 1.0,
+            .b = self.config.b,
+            .one_minus_b = 1.0 - self.config.b,
+            .active = true,
+        };
+    }
+
     /// Calculate BM25 score for a single term in a document
     pub fn scoreTerm(
         self: *Self,
@@ -359,29 +420,7 @@ pub const Bm25Scorer = struct {
         doc_freq: u32,
         doc_length: u32,
     ) f32 {
-
-        // Handle edge cases
-        if (stats.total_docs == 0 or doc_freq == 0) {
-            return 0;
-        }
-
-        // IDF component: log((N - df + 0.5) / (df + 0.5) + 1)
-        const n = @as(f32, @floatFromInt(stats.total_docs));
-        const df = @as(f32, @floatFromInt(doc_freq));
-        const idf = @log((n - df + 0.5) / (df + 0.5) + 1.0);
-
-        // TF component with length normalization
-        const tf = @as(f32, @floatFromInt(term_freq));
-        const dl = @as(f32, @floatFromInt(doc_length));
-        const avgdl = if (stats.avg_doc_length > 0) stats.avg_doc_length else 1.0;
-        const k1 = self.config.k1;
-        const b = self.config.b;
-
-        // BM25 TF formula: (tf * (k1 + 1)) / (tf + k1 * (1 - b + b * (dl / avgdl)))
-        const length_norm = 1.0 - b + b * (dl / avgdl);
-        const tf_norm = (tf * (k1 + 1.0)) / (tf + k1 * length_norm);
-
-        return idf * tf_norm;
+        return self.prepareTerm(stats, doc_freq).score(term_freq, doc_length);
     }
 
     /// Calculate BM25 score with fuzzy distance penalty: the term's score

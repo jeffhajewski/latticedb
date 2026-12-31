@@ -65,6 +65,12 @@ pub const ParseError = error{ OutOfMemory, InvalidQuery };
 /// `api_purchaseorder_2`) rather than an exact/sub-token/stemmed word.
 pub const SUBSTRING_SCORE_WEIGHT: f32 = 0.45;
 
+/// Score weight applied when a compound identifier query token (e.g.
+/// `purchase_order` or `PurchaseOrder`) matches another naming convention
+/// (`PurchaseOrderService` or `get_purchase_order`) via all atomic sub-tokens
+/// co-occurring at the exact same token position, rather than an exact full-token hit.
+pub const COMPOUND_SUBTOKEN_SCORE_WEIGHT: f32 = 0.85;
+
 /// One requirement of a branch, analysed as the index analyses text.
 pub const Unit = union(enum) {
     term: []const u8,
@@ -72,6 +78,12 @@ pub const Unit = union(enum) {
     /// `term` at 1.0x BM25 and falls back to infix substring match on `folded`
     /// (or `term` when stemmed differently) at `SUBSTRING_SCORE_WEIGHT`.
     term_substr: TermSubstr,
+    /// Compound identifier query token (`snake_case`, `camelCase`, `PascalCase`,
+    /// `ACRONYMWord`): scores exact `term` at 1.0x BM25, falls back to all
+    /// `sub_terms` co-occurring at the exact same token position at
+    /// `COMPOUND_SUBTOKEN_SCORE_WEIGHT`, and optionally to infix substring
+    /// matching when `allow_substr` (`trigrams = true`) is set.
+    term_compound: TermCompound,
     /// Two or more terms at consecutive positions.
     phrase: []const []const u8,
     /// Every term starting with this (`word*`).
@@ -82,6 +94,12 @@ pub const Unit = union(enum) {
 
     pub const Fuzzy = struct { term: []const u8, distance: u32 };
     pub const TermSubstr = struct { term: []const u8, folded: []const u8 };
+    pub const TermCompound = struct {
+        term: []const u8,
+        folded: []const u8,
+        sub_terms: []const []const u8,
+        allow_substr: bool,
+    };
 };
 
 /// Documents that match every required unit and no exclusion group. An
@@ -147,6 +165,9 @@ pub const Query = struct {
                 } else if (unit.* == .term_substr and max_distance > 0 and unit.term_substr.term.len >= min_length) {
                     const term = unit.term_substr.term;
                     unit.* = .{ .fuzzy = .{ .term = term, .distance = max_distance } };
+                } else if (unit.* == .term_compound and max_distance > 0 and unit.term_compound.term.len >= min_length) {
+                    const term = unit.term_compound.term;
+                    unit.* = .{ .fuzzy = .{ .term = term, .distance = max_distance } };
                 }
             }
             out.* = .{ .required = required, .excluded = branch.excluded };
@@ -158,6 +179,9 @@ pub const Query = struct {
 pub const ParseOptions = struct {
     /// How the index splits and normalises text.
     analysis: TokenizerConfig,
+    /// Whether the target index stores token positions (enabling same-position
+    /// cross-convention compound identifier sub-token matching).
+    store_positions: bool = true,
     min_prefix_length: u32 = 2,
     min_infix_length: u32 = 2,
     min_fuzzy_length: u32 = 4,
@@ -356,6 +380,9 @@ fn containsUnit(units: []const Unit, candidate: Unit) bool {
             .term_substr => |ts| if (u == .term_substr and
                 std.mem.eql(u8, u.term_substr.term, ts.term) and
                 std.mem.eql(u8, u.term_substr.folded, ts.folded)) return true,
+            .term_compound => |tc| if (u == .term_compound and
+                std.mem.eql(u8, u.term_compound.term, tc.term) and
+                std.mem.eql(u8, u.term_compound.folded, tc.folded)) return true,
             .infix => |sub| if (u == .infix and std.mem.eql(u8, u.infix, sub)) return true,
             else => {},
         }
@@ -379,24 +406,55 @@ fn analysedPhraseTerms(arena: Allocator, text: []const u8, config: TokenizerConf
 const AnalysedQueryTerm = struct {
     term: []const u8,
     folded: []const u8,
+    sub_terms: []const []const u8 = &.{},
 };
 
 /// Analyse an unquoted query piece: uses the index's word scanner and normalizer
-/// without splitting query tokens on internal case/underscore transitions, so
-/// mixed-case words (`ApPlE`) and exact identifiers (`needle_0007`) keep full
-/// precision while sub-word queries (`purchaseorder`) match indexed sub-tokens
-/// of `api_purchaseorder_2`.
-fn analysedQueryTerms(arena: Allocator, text: []const u8, config: TokenizerConfig) ParseError![]const AnalysedQueryTerm {
+/// while also recording atomic identifier sub-tokens (`sub_terms`) when
+/// `store_positions` and `split_identifiers` are active. Exact identifiers
+/// (`needle_0007`) and mixed-case words (`ApPlE`) keep full precision because
+/// sub-tokens must co-occur at the exact same token position, while cross-convention
+/// queries (`purchase_order` <-> `PurchaseOrderService`) match cleanly.
+fn analysedQueryTerms(
+    arena: Allocator,
+    text: []const u8,
+    config: TokenizerConfig,
+    store_positions: bool,
+) ParseError![]const AnalysedQueryTerm {
     var out: std.ArrayListUnmanaged(AnalysedQueryTerm) = .empty;
     var tok = Tokenizer.init(arena, text, config);
+    var sub_bufs: [tokenizer_mod.MAX_SUBTOKENS_PER_TOKEN][tokenizer_mod.MAX_TERM_LEN]u8 = undefined;
+    var sub_slices: [tokenizer_mod.MAX_SUBTOKENS_PER_TOKEN][]const u8 = undefined;
     while (tok.next()) |token| {
         var stem_buf: [tokenizer_mod.MAX_TERM_LEN]u8 = undefined;
         const term = tokenizer_mod.normalizeTerm(config, token.text, &stem_buf) orelse continue;
         var fold_buf: [tokenizer_mod.MAX_TERM_LEN]u8 = undefined;
         const folded = if (config.ascii_only) term else tokenizer_mod.foldTerm(config, token.text, &fold_buf);
+        const owned_term = try arena.dupe(u8, term);
+        const owned_folded = try arena.dupe(u8, folded);
+
+        var owned_subs: []const []const u8 = &.{};
+        if (store_positions and config.split_identifiers and !config.ascii_only) {
+            const sub_n = tokenizer_mod.collectQueryCompoundSubTerms(
+                config,
+                token.text,
+                owned_term,
+                &sub_bufs,
+                &sub_slices,
+            );
+            if (sub_n >= 2) {
+                const sub_arr = try arena.alloc([]const u8, sub_n);
+                for (sub_slices[0..sub_n], sub_arr) |src, *dst| {
+                    dst.* = try arena.dupe(u8, src);
+                }
+                owned_subs = sub_arr;
+            }
+        }
+
         try out.append(arena, .{
-            .term = try arena.dupe(u8, term),
-            .folded = try arena.dupe(u8, folded),
+            .term = owned_term,
+            .folded = owned_folded,
+            .sub_terms = owned_subs,
         });
     }
     return out.items;
@@ -429,8 +487,18 @@ fn analyseUnit(
     }
     switch (suffix) {
         .none => {
-            for (try analysedQueryTerms(arena, text, config)) |qt| {
-                if (config.trigrams and !config.ascii_only and qt.folded.len >= 3) {
+            for (try analysedQueryTerms(arena, text, config, options.store_positions)) |qt| {
+                const allow_substr = config.trigrams and !config.ascii_only and qt.folded.len >= 3;
+                if (qt.sub_terms.len >= 2) {
+                    try out.append(arena, .{
+                        .term_compound = .{
+                            .term = qt.term,
+                            .folded = qt.folded,
+                            .sub_terms = qt.sub_terms,
+                            .allow_substr = allow_substr,
+                        },
+                    });
+                } else if (allow_substr) {
                     try out.append(arena, .{ .term_substr = .{ .term = qt.term, .folded = qt.folded } });
                 } else {
                     try out.append(arena, .{ .term = qt.term });
@@ -440,7 +508,7 @@ fn analyseUnit(
         },
         .fuzzy => |written| {
             const distance = @min(written orelse options.default_fuzzy_distance, options.max_fuzzy_distance);
-            for (try analysedQueryTerms(arena, text, config)) |qt| {
+            for (try analysedQueryTerms(arena, text, config, false)) |qt| {
                 if (distance == 0 or qt.term.len < options.min_fuzzy_length) {
                     try out.append(arena, .{ .term = qt.term });
                 } else {
@@ -642,6 +710,38 @@ fn unitScore(unit: Unit, text: *const TextTerms, scorer: anytype) !?f32 {
             }
             if (ts.term.len >= 3 and !std.mem.eql(u8, ts.term, ts.folded) and text.containsSubstring(ts.term)) {
                 return try scorer.infix(ts.term, 1, text.length, SUBSTRING_SCORE_WEIGHT);
+            }
+            return null;
+        },
+        .term_compound => |tc| {
+            if (text.terms.get(tc.term)) |occ| {
+                return try scorer.term(tc.term, occ.freq, text.length);
+            }
+            if (tc.sub_terms.len >= 2) blk: {
+                const first = text.terms.get(tc.sub_terms[0]) orelse break :blk;
+                for (tc.sub_terms[1..]) |st| {
+                    if (text.terms.get(st) == null) break :blk;
+                }
+                positions: for (first.positions.items) |pos| {
+                    for (tc.sub_terms[1..]) |st| {
+                        const other = text.terms.get(st).?.positions.items;
+                        if (std.mem.indexOfScalar(u32, other, pos) == null) continue :positions;
+                    }
+                    var sum: f32 = 0;
+                    for (tc.sub_terms) |st| {
+                        sum += try scorer.term(st, text.terms.get(st).?.freq, text.length);
+                    }
+                    const scale = COMPOUND_SUBTOKEN_SCORE_WEIGHT / @as(f32, @floatFromInt(tc.sub_terms.len));
+                    return sum * scale;
+                }
+            }
+            if (tc.allow_substr) {
+                if (text.containsSubstring(tc.folded)) {
+                    return try scorer.infix(tc.folded, 1, text.length, SUBSTRING_SCORE_WEIGHT);
+                }
+                if (tc.term.len >= 3 and !std.mem.eql(u8, tc.term, tc.folded) and text.containsSubstring(tc.term)) {
+                    return try scorer.infix(tc.term, 1, text.length, SUBSTRING_SCORE_WEIGHT);
+                }
             }
             return null;
         },

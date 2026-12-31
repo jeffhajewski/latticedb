@@ -264,8 +264,20 @@ jobs:
     name: GitHub Release
     needs: [version-check, build-native, tests, smoke-test-go]
     runs-on: ubuntu-latest
+    if: >-
+      always() &&
+      needs.version-check.result == 'success' &&
+      (
+        (github.event_name == 'workflow_dispatch' &&
+          inputs.reuse_run_id != '' &&
+          needs.build-native.result == 'skipped') ||
+        (needs.build-native.result == 'success' &&
+          needs.tests.result == 'success' &&
+          needs.smoke-test-go.result == 'success')
+      )
     permissions:
       contents: write
+      actions: read
 
     steps:
       - uses: actions/checkout@v4
@@ -279,11 +291,21 @@ jobs:
             echo "version=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
           fi
 
-      - name: Download all artifacts
+      - name: Download all artifacts from current run
+        if: github.event_name != 'workflow_dispatch' || inputs.reuse_run_id == ''
         uses: actions/download-artifact@v4
         with:
           pattern: native-*
           path: dist/build
+
+      - name: Download all artifacts from specified workflow run
+        if: github.event_name == 'workflow_dispatch' && inputs.reuse_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: dist/build
+          run-id: ${{ inputs.reuse_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Reorganize artifacts
         run: |
@@ -350,7 +372,7 @@ jobs:
           name: LatticeDB v${{ steps.version.outputs.version }}
           files: dist/release/*
           generate_release_notes: true
-          draft: ${{ github.event_name == 'workflow_dispatch' }}
+          draft: false
 
   # ============================================
   # Build Python wheels for each platform
@@ -486,7 +508,7 @@ jobs:
   # ============================================
   build-sdist:
     name: Build Source Distribution
-    if: github.event_name != 'workflow_dispatch' || inputs.reuse_run_id == ''
+    needs: version-check
     runs-on: ubuntu-latest
 
     steps:
@@ -516,9 +538,26 @@ jobs:
   # ============================================
   publish-pypi:
     name: Publish to PyPI
-    needs: [build-wheels, build-sdist, smoke-test-wheels, release-github]
+    needs: [version-check, build-wheels, build-sdist, smoke-test-wheels, release-github]
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_pypi)
+    if: >-
+      always() &&
+      needs.version-check.result == 'success' &&
+      needs.build-sdist.result == 'success' &&
+      needs.release-github.result == 'success' &&
+      (
+        (github.event_name == 'push' &&
+          needs.build-wheels.result == 'success' &&
+          needs.smoke-test-wheels.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' &&
+          inputs.publish_pypi &&
+          (
+            (inputs.reuse_run_id != '' && needs.build-wheels.result == 'skipped') ||
+            (inputs.reuse_run_id == '' &&
+              needs.build-wheels.result == 'success' &&
+              needs.smoke-test-wheels.result == 'success')
+          ))
+      )
 
     environment:
       name: pypi
@@ -526,14 +565,26 @@ jobs:
 
     permissions:
       id-token: write  # Required for trusted publishing
+      actions: read
 
     steps:
-      - name: Download all wheels
+      - name: Download all wheels from current run
+        if: github.event_name != 'workflow_dispatch' || inputs.reuse_run_id == ''
         uses: actions/download-artifact@v4
         with:
           pattern: wheel-*
           path: dist
           merge-multiple: true
+
+      - name: Download all wheels from specified workflow run
+        if: github.event_name == 'workflow_dispatch' && inputs.reuse_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+          run-id: ${{ inputs.reuse_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Download sdist
         uses: actions/download-artifact@v4
@@ -682,19 +733,43 @@ jobs:
   # ============================================
   publish-npm:
     name: Publish to npm
-    needs: [build-npm, release-github]
+    needs: [version-check, build-npm, release-github]
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_npm)
+    if: >-
+      always() &&
+      needs.version-check.result == 'success' &&
+      needs.release-github.result == 'success' &&
+      (
+        (github.event_name == 'push' &&
+          needs.build-npm.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' &&
+          inputs.publish_npm &&
+          (
+            (inputs.reuse_run_id != '' && needs.build-npm.result == 'skipped') ||
+            (inputs.reuse_run_id == '' && needs.build-npm.result == 'success')
+          ))
+      )
 
     permissions:
       id-token: write  # Required for npm provenance/OIDC publishing
+      actions: read
 
     steps:
-      - name: Download npm package
+      - name: Download npm package from current run
+        if: github.event_name != 'workflow_dispatch' || inputs.reuse_run_id == ''
         uses: actions/download-artifact@v4
         with:
           name: npm-package
           path: bindings/typescript
+
+      - name: Download npm package from specified workflow run
+        if: github.event_name == 'workflow_dispatch' && inputs.reuse_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: npm-package
+          path: bindings/typescript
+          run-id: ${{ inputs.reuse_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -842,19 +917,18 @@ jobs:
     if: >-
       always() &&
       needs.version-check.result == 'success' &&
+      needs.release-github.result == 'success' &&
       (
         (github.event_name == 'push' &&
           needs.build-maven.result == 'success' &&
-          needs.smoke-test-maven.result == 'success' &&
-          needs.release-github.result == 'success') ||
+          needs.smoke-test-maven.result == 'success') ||
         (github.event_name == 'workflow_dispatch' &&
           inputs.publish_maven &&
           (
             (inputs.reuse_run_id != '' && needs.build-maven.result == 'skipped') ||
             (inputs.reuse_run_id == '' &&
               needs.build-maven.result == 'success' &&
-              needs.smoke-test-maven.result == 'success' &&
-              needs.release-github.result == 'success')
+              needs.smoke-test-maven.result == 'success')
           ))
       )
     permissions:
@@ -993,17 +1067,41 @@ jobs:
     name: Publish WASM Package
     needs: [version-check, build-wasm, release-github]
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_wasm)
+    if: >-
+      always() &&
+      needs.version-check.result == 'success' &&
+      needs.release-github.result == 'success' &&
+      (
+        (github.event_name == 'push' &&
+          needs.build-wasm.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' &&
+          inputs.publish_wasm &&
+          (
+            (inputs.reuse_run_id != '' && needs.build-wasm.result == 'skipped') ||
+            (inputs.reuse_run_id == '' && needs.build-wasm.result == 'success')
+          ))
+      )
     permissions:
       contents: write
       id-token: write
+      actions: read
 
     steps:
-      - name: Download WASM package
+      - name: Download WASM package from current run
+        if: github.event_name != 'workflow_dispatch' || inputs.reuse_run_id == ''
         uses: actions/download-artifact@v4
         with:
           name: wasm-package
           path: wasm-pkg
+
+      - name: Download WASM package from specified workflow run
+        if: github.event_name == 'workflow_dispatch' && inputs.reuse_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: wasm-package
+          path: wasm-pkg
+          run-id: ${{ inputs.reuse_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Determine version
         id: version
@@ -1060,7 +1158,11 @@ jobs:
     name: Publish Rust Crate
     needs: [version-check, release-github]
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_crates)
+    if: >-
+      always() &&
+      needs.version-check.result == 'success' &&
+      needs.release-github.result == 'success' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_crates))
     permissions:
       contents: write
 
@@ -1215,16 +1317,43 @@ jobs:
     name: Publish to NuGet
     needs: [version-check, build-nuget, smoke-test-nuget, release-github]
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_nuget)
+    if: >-
+      always() &&
+      needs.version-check.result == 'success' &&
+      needs.release-github.result == 'success' &&
+      (
+        (github.event_name == 'push' &&
+          needs.build-nuget.result == 'success' &&
+          needs.smoke-test-nuget.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' &&
+          inputs.publish_nuget &&
+          (
+            (inputs.reuse_run_id != '' && needs.build-nuget.result == 'skipped') ||
+            (inputs.reuse_run_id == '' &&
+              needs.build-nuget.result == 'success' &&
+              needs.smoke-test-nuget.result == 'success')
+          ))
+      )
     permissions:
       contents: write
+      actions: read
 
     steps:
-      - name: Download NuGet package
+      - name: Download NuGet package from current run
+        if: github.event_name != 'workflow_dispatch' || inputs.reuse_run_id == ''
         uses: actions/download-artifact@v4
         with:
           name: nuget-package
           path: nuget-pkg
+
+      - name: Download NuGet package from specified workflow run
+        if: github.event_name == 'workflow_dispatch' && inputs.reuse_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: nuget-package
+          path: nuget-pkg
+          run-id: ${{ inputs.reuse_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Determine version
         id: version

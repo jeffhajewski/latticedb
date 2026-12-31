@@ -176,35 +176,26 @@ pub const BufferPool = struct {
             return BufferPoolError.BufferPoolFull;
         }
 
-        var frames = try allocator.alloc(BufferFrame, frame_count);
+        const frames = try allocator.alloc(BufferFrame, frame_count);
         errdefer allocator.free(frames);
 
         var free_list: std.ArrayList(FrameId) = .empty;
         errdefer free_list.deinit(allocator);
+        try free_list.ensureTotalCapacityPrecise(allocator, frame_count);
 
-        // Initialize all frames
-        var initialized_count: usize = 0;
-        errdefer {
-            for (frames[0..initialized_count]) |*frame| {
-                allocator.free(frame.data);
-            }
-        }
-
-        // 4096-byte alignment for page I/O
-        const page_alignment = comptime Alignment.fromByteUnits(4096);
-
+        // Initialize frame headers without eagerly allocating 4 KB backing
+        // pages; each frame's aligned page buffer is allocated on first pop
+        // from `free_list` and reused across subsequent evictions.
         for (frames, 0..) |*frame, i| {
-            const data = try allocator.alignedAlloc(u8, page_alignment, page_size);
             frame.* = BufferFrame{
                 .page_id = NULL_PAGE,
-                .data = data,
+                .data = &.{},
                 .pin_count = std.atomic.Value(u32).init(0),
                 .dirty = false,
                 .usage_count = 0,
                 .latch = RwLatch{},
             };
-            try free_list.append(allocator, @intCast(i));
-            initialized_count += 1;
+            free_list.appendAssumeCapacity(@intCast(i));
         }
 
         return Self{
@@ -232,9 +223,11 @@ pub const BufferPool = struct {
         // Flush all dirty pages before cleanup (best effort)
         _ = self.flushAll() catch 0;
 
-        // Free all frame data buffers
+        // Free all allocated frame data buffers
         for (self.frames) |*frame| {
-            self.allocator.free(frame.data);
+            if (frame.data.len > 0) {
+                self.allocator.free(frame.data);
+            }
         }
         for (self.overflow.items) |slot| {
             if (slot) |frame| {
@@ -883,6 +876,14 @@ pub const BufferPool = struct {
     fn getFreeFrame(self: *Self, cold: bool) BufferPoolError!FrameId {
         // Try free list first
         if (self.free_list.pop()) |frame_id| {
+            const frame = &self.frames[frame_id];
+            if (frame.data.len == 0) {
+                const page_alignment = comptime Alignment.fromByteUnits(4096);
+                frame.data = self.allocator.alignedAlloc(u8, page_alignment, self.pm.getPageSize()) catch {
+                    self.free_list.appendAssumeCapacity(frame_id);
+                    return BufferPoolError.BufferPoolFull;
+                };
+            }
             return frame_id;
         }
 
@@ -1595,4 +1596,39 @@ test "buffer pool 8-thread concurrent shared-read hits and evictions" {
     try std.testing.expectEqual(@as(u64, 8 * 2500), snap.hits_total + snap.misses_total);
     try std.testing.expect(snap.hits_total > snap.misses_total);
     try std.testing.expect(snap.evictions_total > 0);
+}
+
+test "buffer pool allocates 4 KB frame buffers lazily on demand" {
+    const allocator = std.testing.allocator;
+
+    const vfs = @import("vfs.zig");
+    var posix_vfs = vfs.PosixVfs.init(allocator);
+    const vfs_impl = posix_vfs.vfs();
+
+    const path = "/tmp/lattice_bp_lazy_frames.db";
+    vfs_impl.delete(path) catch {};
+
+    var pm = try PageManager.init(allocator, vfs_impl, path, .{ .create = true });
+    defer {
+        pm.deinit();
+        vfs_impl.delete(path) catch {};
+    }
+
+    var bp = try BufferPool.init(allocator, &pm, 128 * 4096);
+    defer bp.deinit();
+
+    // Before any page fetch, none of the 128 frame buffers are allocated.
+    for (bp.frames) |*f| {
+        try std.testing.expectEqual(@as(usize, 0), f.data.len);
+    }
+
+    const p1 = try pm.allocatePage();
+    const frame = try bp.fetchPage(p1, .shared);
+    bp.unpinPage(frame, false);
+
+    var allocated_count: usize = 0;
+    for (bp.frames) |*f| {
+        if (f.data.len == 4096) allocated_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), allocated_count);
 }

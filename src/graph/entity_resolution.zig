@@ -220,7 +220,7 @@ pub fn resolveEntityInTxn(
         } else |_| {}
 
         if (options.max_edit_distance > 0) {
-            if (db.ftsSearchIndexFuzzy(txn, .node, label, name_prop, trimmed_name, 32, options.max_edit_distance, 0)) |fhits| {
+            if (db.ftsSearchIndexFuzzy(txn, .node, label, name_prop, trimmed_name, 32, options.max_edit_distance, 4)) |fhits| {
                 defer db.freeFtsSearchResults(fhits);
                 for (fhits) |h| try addCandidate(&candidate_ids, &seen_ids, a, h.doc_id);
             } else |_| {}

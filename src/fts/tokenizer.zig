@@ -760,6 +760,53 @@ pub fn collectIndexedTokenTerms(
     return .{ .count = count, .emitted_subtokens = emitted_subtokens };
 }
 
+/// Extract normalized atomic sub-tokens for a compound query token (such as
+/// `purchase_order` or `PurchaseOrder`) when `config.split_identifiers` is
+/// active. Returns `>= 2` deduplicated sub-terms only for genuine compound
+/// identifiers; underscore-free mixed-case words containing 1-letter alphabetic
+/// fragments (such as `ApPlE` or `eBay`) return `0` so they are never partially
+/// split.
+pub fn collectQueryCompoundSubTerms(
+    config: TokenizerConfig,
+    token_text: []const u8,
+    primary_term: []const u8,
+    bufs: *[MAX_SUBTOKENS_PER_TOKEN][MAX_TERM_LEN]u8,
+    out: *[MAX_SUBTOKENS_PER_TOKEN][]const u8,
+) usize {
+    if (!config.split_identifiers or config.ascii_only) return 0;
+
+    var spans: [MAX_SUBTOKENS_PER_TOKEN]SubSpan = undefined;
+    const n_spans = collectIdentifierSubSpans(token_text, false, &spans);
+    if (n_spans < 2) return 0;
+
+    if (std.mem.indexOfScalar(u8, token_text, '_') == null) {
+        for (spans[0..n_spans]) |sp| {
+            const part = token_text[sp.start..sp.end];
+            if (!isAllAsciiDigits(part) and part.len < 2) return 0;
+        }
+    }
+
+    var count: usize = 0;
+    for (spans[0..n_spans]) |sp| {
+        if (count >= MAX_SUBTOKENS_PER_TOKEN) break;
+        const sub_term = normalizeSubSpan(config, token_text[sp.start..sp.end], &bufs[count]) orelse continue;
+        if (std.mem.eql(u8, sub_term, primary_term)) continue;
+        var dup = false;
+        for (out[0..count]) |existing| {
+            if (std.mem.eql(u8, existing, sub_term)) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            out[count] = sub_term;
+            count += 1;
+        }
+    }
+
+    return if (count >= 2) count else 0;
+}
+
 /// Normalize a token: lowercase and allocate a copy
 /// Caller owns the returned slice
 pub fn normalize(allocator: Allocator, text: []const u8) ![]u8 {

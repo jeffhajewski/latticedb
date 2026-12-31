@@ -1,4 +1,7 @@
 include README.md
-include LICENSE
-recursive-include src/latticedb/lib *.so *.dylib *.dll
+include pyproject.toml
+include setup.py
+include build_native.py
 include src/latticedb/py.typed
+include src/latticedb/LLM_REFERENCE.md
+recursive-include src/latticedb/lib *.so *.dylib *.dll

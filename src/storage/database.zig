@@ -3331,6 +3331,7 @@ pub const Database = struct {
     /// Returns a Transaction handle that must be passed to mutating operations
     pub fn beginTransaction(self: *Self, mode: TxnMode) DatabaseError!Transaction {
         if (self.failed) return DatabaseError.IoError;
+        if (self.read_only and mode == .read_write) return DatabaseError.PermissionDenied;
         if (self.txn_manager) |*tm| {
             if (mode == .read_write and self.active_writer_txn_id != null) {
                 _ = self.metrics.txns_conflicted_total.fetchAdd(1, .monotonic);
@@ -6586,6 +6587,33 @@ pub const Database = struct {
             return DatabaseError.MissingIndex;
         }
         return self.ftsSearchDefinitionWhereInTxn(txn, definition, query_text, limit, filter);
+    }
+
+    /// Search one declared index with exact BM25 OR semantics across query units
+    /// (any query term/phrase/compound unit matches, ranked by summed BM25),
+    /// reconciling uncommitted transaction writes without scanning the dictionary
+    /// for Levenshtein edits.
+    pub fn ftsSearchIndexOrWhereInTxn(
+        self: *Self,
+        txn: ?*Transaction,
+        kind: FtsEntityKind,
+        scope: []const u8,
+        property: []const u8,
+        query_text: []const u8,
+        limit: u32,
+        filter: ?VectorFilter,
+    ) DatabaseError![]FtsSearchResult {
+        return self.ftsSearchIndexFuzzyWhereInTxn(
+            txn,
+            kind,
+            scope,
+            property,
+            query_text,
+            limit,
+            0,
+            4,
+            filter,
+        );
     }
 
     /// Search one declared index, tolerating typos in the query.

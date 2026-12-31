@@ -4001,14 +4001,9 @@ test "database: a second writer is refused rather than let in" {
         openForLocking(path, .{}),
     );
 
-    if (builtin.os.tag == .windows) {
-        try std.testing.expectError(
-            DatabaseError.DatabaseLocked,
-            openForLocking(path, .{ .read_only = true }),
-        );
-    } else {
-        // On POSIX, a read-only handle shares Byte 1 while the writer holds
-        // Byte 0 and replays committed WAL frames in memory via OverlayVfs.
+    // A read-only handle shares slot 1 while the writer holds slot 0 and
+    // replays committed WAL frames in memory via OverlayVfs.
+    {
         const reader = try openForLocking(path, .{ .read_only = true });
         defer reader.close();
         var snap = try reader.query("MATCH (p:Person) RETURN p.name AS name");
@@ -4047,15 +4042,10 @@ test "database: readers share a database with each other" {
     defer result.deinit();
     try std.testing.expectEqual(@as(usize, 3), result.rowCount());
 
-    if (builtin.os.tag == .windows) {
-        try std.testing.expectError(
-            DatabaseError.DatabaseLocked,
-            openForLocking(path, .{}),
-        );
-    } else {
-        // On POSIX, a single writer can open alongside active readers (appending
-        // to `-wal` without overwriting `.ltdb`), while a second writer is refused
-        // and existing readers keep their isolated 3-node snapshot.
+    // A single writer can open alongside active readers (appending to `-wal`
+    // without overwriting `.ltdb`), while a second writer is refused and
+    // existing readers keep their isolated 3-node snapshot.
+    {
         const writer = try openForLocking(path, .{});
         defer writer.close();
 

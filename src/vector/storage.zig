@@ -1216,8 +1216,6 @@ pub const VectorStorage = struct {
                             try storage.rebuildHotFromF32(metric, quantization);
                         }
                     }
-                } else if (allow_rebuild) {
-                    try storage.rebuildHotFromF32(metric, quantization);
                 }
             }
         }

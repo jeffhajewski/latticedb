@@ -405,7 +405,16 @@ pub const WalManager = struct {
         };
         errdefer file.close();
 
-        const file_size = file.size() catch return WalError.IoError;
+        var header_unreadable = false;
+        const file_size = file.size() catch blk: {
+            // If a power cut interrupted initial `-wal` creation on `EncryptedVfs`
+            // (e.g. flushing a higher 512B sector while leaving sector 0's 64B LENC
+            // header zeroed), `file.size()` fails header verification before any
+            // frame was ever synced. Note that `.ltdb` has already authenticated
+            // the vault key in `PageManager.init` prior to `WalManager.init`.
+            header_unreadable = true;
+            break :blk 0;
+        };
 
         var self = Self{
             .allocator = allocator,
@@ -419,7 +428,7 @@ pub const WalManager = struct {
             .mutex = .{},
         };
 
-        const unfinished = file_size > 0 and try creationCutShort(file, file_size);
+        const unfinished = header_unreadable or (file_size > 0 and try creationCutShort(file, file_size));
         if (file_size == 0 or unfinished) {
             if (unfinished) file.truncate(0) catch return WalError.IoError;
             try self.initNewWal(db_uuid);
@@ -450,7 +459,7 @@ pub const WalManager = struct {
         if (file_size < WAL_HEADER_SIZE) return true;
         if (file_size > WAL_HEADER_SIZE) return false;
         var magic: [4]u8 = undefined;
-        const n = file.read(0, &magic) catch return WalError.IoError;
+        const n = file.read(0, &magic) catch return true;
         if (n != magic.len) return true;
         return std.mem.readInt(u32, &magic, .little) == 0;
     }
@@ -484,45 +493,52 @@ pub const WalManager = struct {
 
     /// Load existing WAL file
     fn loadWal(self: *Self, db_uuid: [16]u8) WalError!void {
-        // Read header
+        // The header (block 0) is rewritten in place every time a frame is flushed,
+        // and its fields and checksum/AEAD tag span multiple 512B disk sectors, so a
+        // power cut mid-flush leaves block 0 torn (failing either CRC32C on plaintext
+        // or Poly1305 on `EncryptedVfs`). Reconstruct the candidate frame count from
+        // the file length, let `findLogEnd` authenticate every frame and enforce
+        // `synced_frames` durability guarantees, and replay from checkpoint 0.
         var header_buf: [4096]u8 = undefined;
-        const n = self.file.read(0, &header_buf) catch return WalError.IoError;
-        if (n != 4096) return WalError.IoError;
+        var header_torn = false;
+        if (self.file.read(0, &header_buf)) |n| {
+            if (n != 4096) {
+                header_torn = true;
+            } else {
+                self.header = std.mem.bytesAsValue(WalHeader, header_buf[0..@sizeOf(WalHeader)]).*;
+                if (!isValidFrameSize(self.header.frame_size)) return WalError.CorruptedFrame;
+                self.frame_size = self.header.frame_size;
 
-        self.header = std.mem.bytesAsValue(WalHeader, header_buf[0..@sizeOf(WalHeader)]).*;
-        if (!isValidFrameSize(self.header.frame_size)) return WalError.CorruptedFrame;
-        self.frame_size = self.header.frame_size;
+                if (self.header.magic != WAL_MAGIC) {
+                    return WalError.InvalidMagic;
+                }
 
-        // Validate magic
-        if (self.header.magic != WAL_MAGIC) {
-            return WalError.InvalidMagic;
+                if (self.header.version > WAL_FORMAT_VERSION) return WalError.VersionTooNew;
+                if (self.header.version < MIN_READABLE_WAL_VERSION) return WalError.VersionMismatch;
+
+                if (!std.mem.eql(u8, &self.header.database_uuid, &db_uuid)) {
+                    return WalError.UuidMismatch;
+                }
+
+                const expected = self.header.calculateHeaderChecksum();
+                header_torn = self.header.checksum != expected;
+            }
+        } else |_| {
+            header_torn = true;
         }
-
-        if (self.header.version > WAL_FORMAT_VERSION) return WalError.VersionTooNew;
-        if (self.header.version < MIN_READABLE_WAL_VERSION) return WalError.VersionMismatch;
-
-        // Validate UUID
-        if (!std.mem.eql(u8, &self.header.database_uuid, &db_uuid)) {
-            return WalError.UuidMismatch;
-        }
-
-        // The header is rewritten in place every time a frame is flushed, and
-        // its fields and its checksum sit at opposite ends of the 4 KB, so a
-        // write cut short by a power failure leaves them disagreeing.
-        // Refusing the log for that made the whole database unopenable.
-        // Everything checked above still identifies the log; what cannot be
-        // trusted is how many frames it claims and where the last checkpoint
-        // was. Take the count from the file's length, let findLogEnd cut it
-        // back to the frames that verify, and replay from the start.
-        const expected = self.header.calculateHeaderChecksum();
-        const header_torn = self.header.checksum != expected;
         if (header_torn) {
             const file_size = self.file.size() catch return WalError.IoError;
-            self.header.frame_count = if (file_size > WAL_HEADER_SIZE)
-                (file_size - WAL_HEADER_SIZE) / self.frame_size
-            else
-                0;
-            self.header.checkpoint_lsn = 0;
+            self.header = WalHeader{
+                .magic = WAL_MAGIC,
+                .frame_size = self.frame_size,
+                .frame_count = if (file_size > WAL_HEADER_SIZE)
+                    (file_size - WAL_HEADER_SIZE) / self.frame_size
+                else
+                    0,
+                .checkpoint_lsn = 0,
+                .database_uuid = db_uuid,
+                .version = WAL_FORMAT_VERSION,
+            };
         }
 
         // Find the end of valid frames and set next_lsn

@@ -123,6 +123,11 @@ pub const PageManager = struct {
     /// The header in memory differs from the one in the file. Like every
     /// other page, the header reaches the file only as part of a flush.
     header_dirty: bool = false,
+    /// Optional double-write flush journal so in-place header version raises
+    /// (`raiseMinReaderVersionNow`) stay atomic even on AEAD VFS layers where
+    /// a 2-byte header update re-encrypts a 4,136-byte physical block across
+    /// nine 512-byte disk sectors.
+    journal: ?*journal_mod.Journal = null,
 
     // Lock-free I/O telemetry counters
     disk_reads: compat.Atomic(u64) = .init(0),
@@ -187,8 +192,7 @@ pub const PageManager = struct {
                 return PageManagerError.OutOfMemory;
             };
             defer allocator.free(journal_path);
-            const journal_non_empty = vfs_impl.fileSizeOrZero(journal_path) > 0;
-            if (journal_non_empty) {
+            if (vfs_impl.exists(journal_path)) {
                 var locked_here = false;
                 if (!options.read_only) {
                     if (!(try self.tryAcquireCheckpointLock(50))) {
@@ -859,6 +863,38 @@ pub const PageManager = struct {
         }
         self.header.raiseMinReader(reason);
         self.header_dirty = true;
+
+        if (self.journal) |journal| {
+            const page_alignment = comptime std.mem.Alignment.fromByteUnits(4096);
+            const page0 = self.allocator.alignedAlloc(u8, page_alignment, self.page_size) catch {
+                return PageManagerError.OutOfMemory;
+            };
+            defer self.allocator.free(page0);
+            const got = self.file.read(0, page0) catch return PageManagerError.IoError;
+            if (got != self.page_size) return PageManagerError.InvalidHeader;
+
+            std.mem.writeInt(
+                u16,
+                page0[@offsetOf(FileHeader, "min_reader_version")..][0..2],
+                self.header.min_reader_version,
+                .little,
+            );
+            std.mem.writeInt(
+                u16,
+                page0[@offsetOf(FileHeader, "min_reader_reasons")..][0..2],
+                self.header.min_reader_reasons,
+                .little,
+            );
+
+            const images = [_]journal_mod.PageImage{.{ .page_id = 0, .data = page0 }};
+            journal.write(self.header.file_uuid, self.page_size, &images) catch {
+                return PageManagerError.IoError;
+            };
+            self.file.write(0, page0) catch return PageManagerError.IoError;
+            self.file.sync() catch return PageManagerError.IoError;
+            journal.clear() catch {};
+            return;
+        }
 
         var version: [2]u8 = undefined;
         std.mem.writeInt(u16, &version, self.header.min_reader_version, .little);

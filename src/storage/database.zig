@@ -1878,8 +1878,12 @@ pub const Database = struct {
                 return DatabaseError.OutOfMemory;
             };
             self.buffer_pool.journal = &self.journal.?;
+            self.page_manager.journal = &self.journal.?;
         }
-        errdefer if (self.journal) |*journal| journal.deinit();
+        errdefer {
+            self.page_manager.journal = null;
+            if (self.journal) |*journal| journal.deinit();
+        }
 
         const opened_new_database = !self.page_manager.getHeader().hasInitializedTrees();
 

@@ -14,6 +14,7 @@ const lfmt_sealed_test = @import("lfmt_sealed_test.zig");
 const lfmt_checkpoint_crash_test = @import("lfmt_checkpoint_crash_test.zig");
 const lfmt_gate_crash_test = @import("lfmt_gate_crash_test.zig");
 const lblob_crash_test = @import("lblob_crash_test.zig");
+const lenc_power_cut_test = @import("lenc_power_cut_test.zig");
 
 test {
     _ = crash_test;
@@ -27,4 +28,5 @@ test {
     _ = lfmt_checkpoint_crash_test;
     _ = lfmt_gate_crash_test;
     _ = lblob_crash_test;
+    _ = lenc_power_cut_test;
 }

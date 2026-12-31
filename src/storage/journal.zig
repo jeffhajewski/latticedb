@@ -31,6 +31,7 @@ const types = lattice.core.types;
 
 const Vfs = vfs_mod.Vfs;
 const File = vfs_mod.File;
+const EncryptedFile = lattice.storage.encrypted_vfs.EncryptedFile;
 const PageId = types.PageId;
 
 pub const JOURNAL_MAGIC: u32 = 0x4C54444A; // "LTDJ"
@@ -192,6 +193,7 @@ pub fn recover(
     var journal_file = vfs_impl.open(journal_path, .{ .read = true, .write = !read_only }) catch {
         // Unreadable is not the same as absent, but there is nothing here to
         // apply and refusing the database for it would help nobody.
+        if (!read_only) vfs_impl.delete(journal_path) catch {};
         return false;
     };
     defer journal_file.close();
@@ -206,11 +208,11 @@ pub fn recover(
 }
 
 fn applyIfComplete(allocator: Allocator, journal_file: File, db_file: File, read_only: bool) JournalError!bool {
-    const size = journal_file.size() catch return JournalError.IoError;
+    const size = journal_file.size() catch return false;
     if (size < BLOCK) return false;
 
     var block: [BLOCK]u8 = undefined;
-    const n = journal_file.read(0, &block) catch return JournalError.IoError;
+    const n = journal_file.read(0, &block) catch return false;
     if (n != BLOCK) return false;
 
     var header: Header = undefined;
@@ -226,7 +228,7 @@ fn applyIfComplete(allocator: Allocator, journal_file: File, db_file: File, read
 
     const table = allocator.alloc(u8, table_len) catch return JournalError.OutOfMemory;
     defer allocator.free(table);
-    const table_read = journal_file.read(BLOCK, table) catch return JournalError.IoError;
+    const table_read = journal_file.read(BLOCK, table) catch return false;
     if (table_read != table_len) return false;
     if (page.calculateChecksum(table) != header.table_checksum) return false;
 
@@ -254,7 +256,7 @@ fn applyIfComplete(allocator: Allocator, journal_file: File, db_file: File, read
     var i: usize = 0;
     while (i < header.page_count) : (i += 1) {
         const entry = std.mem.bytesAsValue(TableEntry, table[i * @sizeOf(TableEntry) ..][0..@sizeOf(TableEntry)]);
-        const got = journal_file.read(images_start + @as(u64, i) * header.page_size, image) catch return JournalError.IoError;
+        const got = journal_file.read(images_start + @as(u64, i) * header.page_size, image) catch return false;
         if (got != header.page_size) return false;
         if (page.calculateChecksum(image) != entry.checksum) return false;
     }
@@ -269,6 +271,11 @@ fn applyIfComplete(allocator: Allocator, journal_file: File, db_file: File, read
         db_file.write(@as(u64, entry.page_id) * header.page_size, image) catch return JournalError.IoError;
     }
     db_file.sync() catch return JournalError.IoError;
+    if (EncryptedFile.fromFile(db_file)) |enc_db| {
+        // If `db_file.read(0)` above observed a mid-flush sector-torn AEAD block 0
+        // that this verified journal just restored, clear the transient flag.
+        enc_db.owner.clearAuthFailure();
+    }
     return true;
 }
 

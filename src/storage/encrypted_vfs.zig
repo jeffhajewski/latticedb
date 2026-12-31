@@ -246,7 +246,29 @@ pub const EncryptedVfs = struct {
         const inner_file = try self.inner.open(path, inner_flags);
         errdefer inner_file.close();
 
-        const phys_size = try inner_file.size();
+        const is_transient_log = std.mem.endsWith(u8, path, "-wal") or
+            std.mem.endsWith(u8, path, "-journal");
+
+        var phys_size = try inner_file.size();
+        if (is_transient_log and phys_size > 0) {
+            // If power cut reordered writes during initial `-wal` / `-journal` creation before
+            // the first `sync()`, sector 0 (`0..64` LENC header) may read back as all-zeroes.
+            var probe = [_]u8{0} ** HEADER_SIZE;
+            const got = try innerReadExact(inner_file, 0, probe[0..@min(phys_size, HEADER_SIZE)]);
+            var all_zero = true;
+            for (probe[0..got]) |b| {
+                if (b != 0) {
+                    all_zero = false;
+                    break;
+                }
+            }
+            if (all_zero) {
+                if (flags.write) {
+                    try inner_file.truncate(0);
+                }
+                phys_size = 0;
+            }
+        }
 
         const handle = self.allocator.create(EncryptedFile) catch return VfsError.Unexpected;
         errdefer self.allocator.destroy(handle);
@@ -255,6 +277,7 @@ pub const EncryptedVfs = struct {
             .owner = self,
             .inner = inner_file,
             .writable = flags.write,
+            .is_transient_log = is_transient_log,
         };
 
         if (phys_size > 0) {
@@ -280,6 +303,7 @@ pub const EncryptedFile = struct {
     owner: *EncryptedVfs,
     inner: File,
     writable: bool,
+    is_transient_log: bool = false,
     rwlock: compat.RwLock = .{},
     has_header: bool = false,
     salt: [SALT_SIZE]u8 = [_]u8{0} ** SALT_SIZE,
@@ -315,28 +339,39 @@ pub const EncryptedFile = struct {
         .unlockCheckpoint = fileUnlockCheckpoint,
     };
 
+    fn effectiveLogicalSize(self: *Self, phys_size: u64) ?u64 {
+        if (logicalSizeFromPhysical(phys_size)) |sz| return sz;
+        if (self.is_transient_log and phys_size >= HEADER_SIZE) {
+            // A 512B sector-torn append at the unsynced tail of `-wal` or `-journal` can
+            // leave `1..BLOCK_OVERHEAD` bytes past the last complete 4,136B physical block.
+            const full_blocks = (phys_size - HEADER_SIZE) / PHYSICAL_BLOCK_SIZE;
+            return full_blocks * LOGICAL_BLOCK_SIZE;
+        }
+        return null;
+    }
+
     fn loadAndVerifyHeaderLocked(self: *Self, phys_size: u64) VfsError!void {
-        if (logicalSizeFromPhysical(phys_size) == null) {
-            self.owner.noteAuthFailure();
+        if (self.effectiveLogicalSize(phys_size) == null) {
+            if (!self.is_transient_log) self.owner.noteAuthFailure();
             return VfsError.IoError;
         }
 
         var hdr: [HEADER_SIZE]u8 = undefined;
         const n = try innerReadExact(self.inner, 0, &hdr);
         if (n != HEADER_SIZE) {
-            self.owner.noteAuthFailure();
+            if (!self.is_transient_log) self.owner.noteAuthFailure();
             return VfsError.IoError;
         }
 
         if (!std.mem.eql(u8, hdr[0..4], &HEADER_MAGIC)) {
-            self.owner.noteAuthFailure();
+            if (!self.is_transient_log) self.owner.noteAuthFailure();
             return VfsError.IoError;
         }
 
         const version = std.mem.readInt(u16, hdr[4..6], .little);
         const block_size = std.mem.readInt(u16, hdr[6..8], .little);
         if (version != FORMAT_VERSION or block_size != LOGICAL_BLOCK_SIZE) {
-            self.owner.noteAuthFailure();
+            if (!self.is_transient_log) self.owner.noteAuthFailure();
             return VfsError.IoError;
         }
 
@@ -347,7 +382,7 @@ pub const EncryptedFile = struct {
         var derived = deriveFileKey(self.owner.key, salt);
         Aead.decrypt(&.{}, &.{}, verify_tag, hdr[0..48], verify_nonce, derived) catch {
             std.crypto.secureZero(u8, &derived);
-            self.owner.noteAuthFailure();
+            if (!self.is_transient_log) self.owner.noteAuthFailure();
             return VfsError.IoError;
         };
 
@@ -364,8 +399,8 @@ pub const EncryptedFile = struct {
             try self.loadAndVerifyHeaderLocked(phys_size);
         }
 
-        return logicalSizeFromPhysical(phys_size) orelse {
-            self.owner.noteAuthFailure();
+        return self.effectiveLogicalSize(phys_size) orelse {
+            if (!self.is_transient_log) self.owner.noteAuthFailure();
             return VfsError.IoError;
         };
     }
@@ -410,8 +445,8 @@ pub const EncryptedFile = struct {
         if (!self.has_header) {
             try self.loadAndVerifyHeaderLocked(phys_size);
         }
-        return logicalSizeFromPhysical(phys_size) orelse {
-            self.owner.noteAuthFailure();
+        return self.effectiveLogicalSize(phys_size) orelse {
+            if (!self.is_transient_log) self.owner.noteAuthFailure();
             return VfsError.IoError;
         };
     }
@@ -431,7 +466,7 @@ pub const EncryptedFile = struct {
         var phys_buf: [PHYSICAL_BLOCK_SIZE]u8 = undefined;
         const got = try innerReadExact(self.inner, phys_offset, phys_buf[0..want_phys]);
         if (got != want_phys) {
-            self.owner.noteAuthFailure();
+            if (!self.is_transient_log) self.owner.noteAuthFailure();
             return VfsError.IoError;
         }
 
@@ -442,7 +477,7 @@ pub const EncryptedFile = struct {
 
         Aead.decrypt(out_plain[0..expected_plain_len], cipher, tag, &ad, nonce, self.file_key) catch {
             @memset(out_plain[0..expected_plain_len], 0);
-            self.owner.noteAuthFailure();
+            if (!self.is_transient_log) self.owner.noteAuthFailure();
             return VfsError.IoError;
         };
     }
@@ -526,8 +561,8 @@ pub const EncryptedFile = struct {
 
         const phys_size = try self.inner.size();
         if (phys_size == 0) return 0;
-        logical_size = logicalSizeFromPhysical(phys_size) orelse {
-            self.owner.noteAuthFailure();
+        logical_size = self.effectiveLogicalSize(phys_size) orelse {
+            if (!self.is_transient_log) self.owner.noteAuthFailure();
             return VfsError.IoError;
         };
 
@@ -619,9 +654,26 @@ pub const EncryptedFile = struct {
         if (phys_size == 0 and new_size == 0) {
             return;
         }
+        if (new_size == 0 and self.is_transient_log) {
+            // An unsynced `-journal` or `-wal` whose initial creation tore sector 0
+            // (leaving an invalid/zeroed 64B LENC header while higher sectors extended
+            // physical length) must still be truncatable back to an empty log.
+            if (self.logicalSizeLocked()) |_| {
+                try self.inner.truncate(HEADER_SIZE);
+            } else |_| {
+                self.has_header = false;
+                std.crypto.secureZero(u8, &self.file_key);
+                try self.inner.truncate(0);
+            }
+            return;
+        }
 
         const cur_logical = try self.logicalSizeLocked();
         if (new_size == cur_logical) {
+            const want_phys = if (new_size == 0) HEADER_SIZE else physicalSizeFromLogical(new_size);
+            if (phys_size != want_phys) {
+                try self.inner.truncate(want_phys);
+            }
             return;
         }
 
@@ -661,8 +713,8 @@ pub const EncryptedFile = struct {
         if (self.has_header) {
             defer self.rwlock.unlockShared();
             const phys_size = try self.inner.size();
-            return logicalSizeFromPhysical(phys_size) orelse {
-                self.owner.noteAuthFailure();
+            return self.effectiveLogicalSize(phys_size) orelse {
+                if (!self.is_transient_log) self.owner.noteAuthFailure();
                 return VfsError.IoError;
             };
         }

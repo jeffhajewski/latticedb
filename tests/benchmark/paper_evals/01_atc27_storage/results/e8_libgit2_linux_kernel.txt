@@ -1,0 +1,35 @@
+================================================================================================================
+ACM SIGOPS ATC '27 — Pluggable libgit2 ODB & Code-Graph Benchmark on the Linux Kernel
+Source Repo : /tmp/linux-kernel-bench (Linux 7.5-rc1, HEAD f69035c81d)
+Scope       : 60 real Linux commits (+ merge parents) | Core kernel subsystems (kernel, mm, fs, ipc, security, block, crypto, init, virt) | Bounded Cold Cache = 8 MiB (F_NOCACHE)
+Versions    : LatticeDB 0.25.0 | SQLite 3.51.0 | libgit2 2.0.0
+================================================================================================================
+
+--- Part 1: Linux Kernel Corpus & Storage Footprint ---
+  Ingested Objects : 82 commits | 640 trees | 6214 blobs (6936 total unique Git objects)
+  Indexed Code     : 3677 HEAD .c/.h files (trigram FTS) | 162488 C function versions (`subspan`)
+  Raw Payload Size : 188.42 MiB raw Git objects (+ 111.87 MiB C function bodies = 300.29 MiB unshared)
+  SQLite 3 ODB+FTS : 596.18 MiB on disk (inline `odb.data` BLOB + `symbols.body` + FTS5 trigram)
+  LatticeDB Single : 315.07 MiB on disk (32 KiB LZ4 `BLOBS` + 0-copy 16B `Span` + Trigram FTS) [1.89x smaller than SQLite]
+
+--- Part 2: Unmodified `libgit2` Commit + Tree + `read_header` Walk (8 MiB Cache, libgit2 Cache OFF) ---
+  libgit2 + Packfile (OS cache)        :   104.68 ms  (checksum=7663412)
+  libgit2 + SQLite 3 ODB (Cold/Warm)   :  4069.93 ms cold |  4075.79 ms warm  (checksum=7663328)
+  libgit2 + LatticeDB ODB (Cold/Warm)  :   112.99 ms cold |    10.10 ms warm  (checksum=7663328)
+  LatticeDB Native 27B `PARENT` Walk   :    0.188 ms (82 commit edges traversed, 0 blob touches)
+
+--- Part 3: Substring & Identifier Search across Linux Kernel (8 Queries, Top-20 + 96B Snippet) ---
+  Stock `git grep -F` (linear blob scan):   442.28 ms total (  55.29 ms / query)
+  SQLite 3 `FTS5 (tokenize='trigram')` :   117.18 ms total (  14.65 ms / query, 115 hits)
+  LatticeDB Trigram FTS + `Span` Read  :   135.16 ms total (  16.90 ms / query, 145 hits) [3.3x faster than `git grep`]
+
+--- Part 4: Function Lineage & Source Hydration (8 Linux C Functions across 60 Commits) ---
+  Stock `git log -L :func:file.c`      :   960.45 ms total ( 120.06 ms / func)
+  SQLite 3 Indexed `symbols` Table     :    2.039 ms total (  0.255 ms / func, 6547 B hydrated)
+  LatticeDB `SymbolVersion` + `subspan`:    0.769 ms total (  0.096 ms / func, 6547 B hydrated) [1248x faster than `git log -L`]
+
+--- Part 5: Isolated Coding-Agent Sandboxes (Fork Entire Repo + Patch + Merge/Discard) ---
+  Stock `git worktree add` (98,464 files):   9152.00 ms / sandbox (~   146.4 s for 16 sandboxes)
+  SQLite 3 `.backup` Clone + Patch       :    687.09 ms / sandbox (~   10.99 s for 16 sandboxes)
+  LatticeDB `OverlayVfs` CoW `fork()`    :    54.334 ms / sandbox (   869.34 ms total for ALL 16 sandboxes + 3-way merge!) [168x faster than `git worktree`]
+================================================================================================================

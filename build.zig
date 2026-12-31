@@ -649,6 +649,59 @@ pub fn build(b: *std.Build) void {
         const atc27_vlog_step = b.step("atc27-vlog-bench", "Run WiscKey/BlobDB 1-Key-1-Blob Value Log vs LatticeDB 16B Span benchmark");
         atc27_vlog_step.dependOn(&run_atc27_vlog.step);
 
+        // Comparative FaultVfs power-cut & 512B sector-tearing durability benchmark (LatticeDB vs SQLite 3 VFS)
+        const atc27_fault_module = b.createModule(.{
+            .root_source_file = b.path("tests/benchmark/paper_evals/01_atc27_storage/sqlite_fault_vfs_eval.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "lattice", .module = bench_lib_module },
+            },
+        });
+        atc27_fault_module.addImport("compat", compat_module);
+        atc27_fault_module.linkSystemLibrary("sqlite3", .{});
+        const atc27_fault_exe = b.addExecutable(.{
+            .name = "atc27-fault-vfs-bench",
+            .root_module = atc27_fault_module,
+        });
+        const run_atc27_fault = b.addRunArtifact(atc27_fault_exe);
+        if (b.args) |args| {
+            run_atc27_fault.addArgs(args);
+        }
+        const atc27_fault_step = b.step("atc27-fault-vfs-bench", "Run comparative LatticeDB vs SQLite 3 FaultVfs power-cut durability audit");
+        atc27_fault_step.dependOn(&run_atc27_fault.step);
+
+        // Pluggable libgit2 Custom ODB Backend & Linux Kernel Benchmark (Paper 1 ATC '27)
+        // Optional step (not in `benchmark-build`) since CI images need not preinstall libgit2.
+        const atc27_git_module = b.createModule(.{
+            .target = target,
+            .optimize = .ReleaseFast,
+            .link_libc = true,
+        });
+        atc27_git_module.addCSourceFile(.{
+            .file = b.path("tests/benchmark/paper_evals/01_atc27_storage/libgit2_linux_kernel_bench.c"),
+            .flags = &.{ "-std=gnu11", "-O2" },
+        });
+        atc27_git_module.addIncludePath(b.path("include"));
+        if (target.result.os.tag == .macos) {
+            atc27_git_module.addIncludePath(.{ .cwd_relative = "/opt/homebrew/include" });
+            atc27_git_module.addLibraryPath(.{ .cwd_relative = "/opt/homebrew/lib" });
+        }
+        atc27_git_module.linkLibrary(capi_bench_lib);
+        atc27_git_module.linkSystemLibrary("sqlite3", .{});
+        atc27_git_module.linkSystemLibrary("git2", .{});
+        const atc27_git_exe = b.addExecutable(.{
+            .name = "atc27-linux-git-bench",
+            .root_module = atc27_git_module,
+        });
+        const run_atc27_git = b.addRunArtifact(atc27_git_exe);
+        if (b.args) |args| {
+            run_atc27_git.addArgs(args);
+        }
+        const atc27_git_step = b.step("atc27-linux-git-bench", "Run libgit2 custom ODB backend (LatticeDB vs SQLite vs Git) on Linux kernel");
+        atc27_git_step.dependOn(&run_atc27_git.step);
+
         // Compile every benchmark without running one.
         //
         // The benchmarks are built by no other step, so an API they use can be
@@ -671,6 +724,8 @@ pub fn build(b: *std.Build) void {
             span_bench_exe,
             capi_bench_exe,
             atc27_sqlite_exe,
+            atc27_vlog_exe,
+            atc27_fault_exe,
         }) |exe| {
             bench_build_step.dependOn(&exe.step);
         }

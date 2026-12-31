@@ -1,0 +1,30 @@
+======================================================================================================================
+ACM SIGOPS ATC '27 — Comparative Power-Cut & 512B Sector-Tearing Durability Matrix (FaultVfs)
+Workload: 40 sequential transactions (each: 1 Symbol node + 1 BLOB/text body + 1 CALLS edge + FTS index entry)
+Fault Injection: 300 post-ack-commit cuts + 300 arbitrary mid-flight/checkpoint cuts per engine (in_order, reordered, sectors)
+SQLite Version: 3.51.0 | LatticeDB Version: 0.25.0
+======================================================================================================================
+
+--- Part 1: VFS I/O & Sync Amplification (across workload transactions) ---
+Configuration                            | Writes |  KB Written | File Syncs | Dir Syncs | Total VFS Ops
+-----------------------------------------+--------+-------------+------------+-----------+--------------
+LatticeDB (WAL + sync=full, default)     |    213 |       852.0 |         55 |         0 |           278
+LatticeDB (LENC AEAD + WAL + sync=full)  |    221 |       892.6 |         55 |         0 |           286
+LatticeDB (WAL + sync=normal)            |    213 |       852.0 |         15 |         0 |           238
+SQLite 3 (DELETE + sync=FULL, default)   |   1352 |      2567.0 |        120 |        40 |          1592
+SQLite 3 (DELETE + sync=EXTRA)           |   1352 |      2567.0 |        120 |        80 |          1632
+SQLite 3 (WAL + sync=NORMAL)             |    382 |      1482.9 |         39 |         0 |           448
+SQLite 3 (WAL + sync=FULL)               |    471 |      1679.9 |         81 |         0 |           580
+2-File Glue (SQLite WAL+FULL + Sidecar)  |    511 |      1682.4 |        121 |         0 |           660
+
+--- Part 2: Power-Cut Durability & Multi-Index Consistency Outcomes ---
+Configuration                            | Post-Commit Corrupt | Acked Commit Lost | Mid-Flight Corrupt | Cross-Index Skew
+-----------------------------------------+---------------------+-------------------+--------------------+-----------------
+LatticeDB (WAL + sync=full, default)     |    0/300  (  0.0%) |    0/300  (  0.0%) |    0/300  (  0.0%) |    0/600  (  0.0%)
+LatticeDB (LENC AEAD + WAL + sync=full)  |    0/300  (  0.0%) |    0/300  (  0.0%) |    0/300  (  0.0%) |    0/600  (  0.0%)
+LatticeDB (WAL + sync=normal)            |    0/300  (  0.0%) |  278/300  ( 92.7%) |    0/300  (  0.0%) |    0/600  (  0.0%)
+SQLite 3 (DELETE + sync=FULL, default)   |    0/300  (  0.0%) |  142/300  ( 47.3%) |    0/300  (  0.0%) |    0/600  (  0.0%)
+SQLite 3 (DELETE + sync=EXTRA)           |    0/300  (  0.0%) |    0/300  (  0.0%) |    0/300  (  0.0%) |    0/600  (  0.0%)
+SQLite 3 (WAL + sync=NORMAL)             |    0/300  (  0.0%) |  187/300  ( 62.3%) |    0/300  (  0.0%) |    0/600  (  0.0%)
+SQLite 3 (WAL + sync=FULL)               |    0/300  (  0.0%) |    0/300  (  0.0%) |    0/300  (  0.0%) |    0/600  (  0.0%)
+2-File Glue (SQLite WAL+FULL + Sidecar)  |    0/300  (  0.0%) |    0/300  (  0.0%) |    0/300  (  0.0%) |  115/600  ( 19.2%)

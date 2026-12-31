@@ -37,21 +37,21 @@ echo "==========================================================================
 
 cd "${REPO_ROOT}"
 
-echo "[1/7] Building ReleaseFast liblattice shared library..."
+echo "[1/8] Building ReleaseFast liblattice shared library..."
 zig build shared -Doptimize=ReleaseFast
 
 if [[ "${MODE}" == "full" ]]; then
-  echo "[2/7] E1: Scaling 50k -> 5,000,000 symbols (64 MiB F_NOCACHE pool)..."
+  echo "[2/8] E1: Scaling 50k -> 5,000,000 symbols (64 MiB F_NOCACHE pool)..."
   zig build span-blob-benchmark -- --scale 50000 --cache-mb 64 | tee "${OUT_DIR}/repro_e1_scale.txt"
   zig build span-blob-benchmark -- --scale 500000 --cache-mb 64 | tee -a "${OUT_DIR}/repro_e1_scale.txt"
   zig build span-blob-benchmark -- --scale 1000000 --cache-mb 64 --build-cache-mb 512 | tee -a "${OUT_DIR}/repro_e1_scale.txt"
   zig build span-blob-benchmark -- --scale 5000000 --skip-a --skip-b --out-degree 2 --cache-mb 64 --build-cache-mb 1024 | tee -a "${OUT_DIR}/repro_e1_scale.txt"
 else
-  echo "[2/7] E1 (quick): Variant A vs B vs C + chunk sweep + 75%-delete blobsGc (100k symbols)..."
+  echo "[2/8] E1 (quick): Variant A vs B vs C + chunk sweep + 75%-delete blobsGc (100k symbols)..."
   zig build span-blob-benchmark -- --scale 100000 --cache-mb 64 --chunk-sweep --gc-bench | tee "${OUT_DIR}/repro_e1_quick.txt"
 fi
 
-echo "[3/7] E2: Native C11 + Prepared Statements + F_NOCACHE vs SQLite 3..."
+echo "[3/8] E2: Native C11 + Prepared Statements + F_NOCACHE vs SQLite 3..."
 if [[ "${MODE}" == "full" ]]; then
   zig build atc27-sqlite-bench -- --nodes 100000 --degree 4 --cache-mb 16 | tee "${OUT_DIR}/repro_e2_sqlite.txt"
   zig build atc27-sqlite-bench -- --nodes 100000 --degree 4 --cache-mb 64 | tee -a "${OUT_DIR}/repro_e2_sqlite.txt"
@@ -59,14 +59,14 @@ else
   zig build atc27-sqlite-bench -- --nodes 25000 --degree 4 --cache-mb 16 --queries 100 --updates 1000 | tee "${OUT_DIR}/repro_e2_sqlite_quick.txt"
 fi
 
-echo "[4/7] E5: WiscKey / BlobDB 1-Key-1-Blob Value Log vs 16B Span + subspan + Node-Free GC..."
+echo "[4/8] E5: WiscKey / BlobDB 1-Key-1-Blob Value Log vs 16B Span + subspan + Node-Free GC..."
 if [[ "${MODE}" == "full" ]]; then
   zig build atc27-vlog-bench | tee "${OUT_DIR}/repro_e5_wisckey_vlog.txt"
 else
   zig build atc27-vlog-bench -- --quick | tee "${OUT_DIR}/repro_e5_wisckey_vlog_quick.txt"
 fi
 
-echo "[5/7] W1a/W1b/W2 + E3: Real Multi-Language Corpus & Real Git Commit History..."
+echo "[5/8] W1a/W1b/W2 + E3: Real Multi-Language Corpus & Real Git Commit History..."
 "${PY_BIN}" "${SCRIPT_DIR}/sqlite_and_corpus_eval.py" | tee "${OUT_DIR}/repro_w1_w2_corpus.txt"
 if [[ "${MODE}" == "full" ]]; then
   "${PY_BIN}" "${SCRIPT_DIR}/real_git_history_eval.py" --commits 200 | tee "${OUT_DIR}/repro_e3_git_history.txt"
@@ -74,7 +74,7 @@ else
   "${PY_BIN}" "${SCRIPT_DIR}/real_git_history_eval.py" --commits 40 | tee "${OUT_DIR}/repro_e3_git_history_quick.txt"
 fi
 
-echo "[6/7] E4 + E6: APFS clonefile(2), 8-Thread Reader p99 Tail, & LongMemEval Agent Memory..."
+echo "[6/8] E4 + E6: APFS clonefile(2), 8-Thread Reader p99 Tail, & LongMemEval Agent Memory..."
 zig build span-blob-benchmark -- --clonefile-bench --mt-tail | tee "${OUT_DIR}/repro_e4_clonefile_tail.txt"
 if [[ "${MODE}" == "full" ]]; then
   "${PY_BIN}" "${SCRIPT_DIR}/quipu_longmemeval_eval.py" --max-sessions 3000 | tee "${OUT_DIR}/repro_e6_longmemeval.txt"
@@ -82,12 +82,30 @@ else
   "${PY_BIN}" "${SCRIPT_DIR}/quipu_longmemeval_eval.py" --max-sessions 300 | tee "${OUT_DIR}/repro_e6_longmemeval_quick.txt"
 fi
 
-echo "[7/7] Q4 + Q5: LENC Per-Page AEAD + Key-Free LSD1 Deltas + 500-Trial Tamper Audit..."
+echo "[7/8] Q4 + Q5: LENC Per-Page AEAD + Key-Free LSD1 Deltas + 500-Trial Tamper Audit..."
 "${PY_BIN}" "${SCRIPT_DIR}/lenc_overhead_and_tamper_eval.py" | tee "${OUT_DIR}/repro_lenc_security.txt"
 "${PY_BIN}" "${SCRIPT_DIR}/encrypted_delta_eval.py" | tee "${OUT_DIR}/repro_encrypted_delta.txt"
+
+echo "[8/8] E7 (+ optional E8): Comparative SQLite 3 vs LatticeDB FaultVfs Audit & libgit2 Linux ODB..."
+if [[ "${MODE}" == "full" ]]; then
+  zig build atc27-fault-vfs-bench | tee "${OUT_DIR}/repro_e7_sqlite_fault_vfs.txt"
+else
+  zig build atc27-fault-vfs-bench -- --txns 20 --mid-trials 100 | tee "${OUT_DIR}/repro_e7_sqlite_fault_vfs_quick.txt"
+fi
+
+LINUX_BENCH_REPO="${LINUX_BENCH_REPO:-/tmp/linux-kernel-bench}"
+if [[ -d "${LINUX_BENCH_REPO}/.git" ]] && { [[ -f "/opt/homebrew/include/git2.h" ]] || [[ -f "/usr/include/git2.h" ]] || [[ -f "/usr/local/include/git2.h" ]]; }; then
+  COMMITS_COUNT=60
+  if [[ "${MODE}" != "full" ]]; then
+    COMMITS_COUNT=20
+  fi
+  zig build atc27-linux-git-bench -- "${LINUX_BENCH_REPO}" "${COMMITS_COUNT}" | tee "${OUT_DIR}/repro_e8_libgit2_linux.txt"
+else
+  echo "  [skip E8] Set LINUX_BENCH_REPO=/path/to/linux and install libgit2 to run atc27-linux-git-bench."
+fi
 
 echo "================================================================================"
 echo " All ATC '27 Storage evaluations completed successfully! Logs saved in:"
 echo "   ${OUT_DIR}"
-echo " (Optional) Run full 92-test FaultVfs power-cut suite via: zig build crash-test"
+echo " (Optional) Run full 93-test FaultVfs power-cut suite via: zig build crash-test"
 echo "================================================================================"

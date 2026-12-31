@@ -5609,3 +5609,87 @@ test "c_api: read-only database handle rejects lattice_begin read_write with LAT
     try std.testing.expect(rtxn != null);
     try std.testing.expectEqual(lattice_error.ok, c_api.lattice_rollback(rtxn));
 }
+
+test "c_api: merge_fork tracks touched entities and preserves concurrent post-fork parent mutations" {
+    const path = "/tmp/lattice_capi_merge_fork_concurrent_parent_test.ltdb";
+    removeScratchDb(path);
+    defer removeScratchDb(path);
+
+    var opts = c_api.lattice_open_options{
+        .create = true,
+        .read_only = false,
+        .cache_size_mb = 4,
+        .page_size = 4096,
+        .enable_vector = false,
+        .vector_dimensions = 128,
+    };
+    var db: ?*lattice_database = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_open(path, &opts, &db));
+    defer _ = c_api.lattice_close(db);
+
+    // 1. Seed pre-fork graph
+    const seed_q =
+        "CREATE (a:Task {name: 'alpha', state: 'init'}), " ++
+        "(b:Task {name: 'bravo', state: 'init'}), " ++
+        "(a)-[:LINK {w: 1}]->(b), " ++
+        "(b)-[:KEEP {w: 7}]->(a)";
+    var res: ?*c_api.lattice_packed_result = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_database_query_packed(db, seed_q.ptr, seed_q.len, null, 0, &res));
+    c_api.lattice_packed_result_free(res);
+
+    // 2. Fork isolated branch
+    var fork_db: ?*lattice_database = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_database_fork(db, &fork_db));
+    defer _ = c_api.lattice_close(fork_db);
+
+    // 3. Mutate `alpha` + `LINK` + create `fork_child` on the fork
+    const fork_q1 = "MATCH (a:Task {name: 'alpha'})-[r:LINK]->(b:Task {name: 'bravo'}) SET a.state = 'from_fork', r.w = 42";
+    res = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_database_query_packed(fork_db, fork_q1.ptr, fork_q1.len, null, 0, &res));
+    c_api.lattice_packed_result_free(res);
+
+    const fork_q2 = "MATCH (a:Task {name: 'alpha'}) CREATE (a)-[:SPAWNED]->(:Task {name: 'fork_child', state: 'fork_new'})";
+    res = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_database_query_packed(fork_db, fork_q2.ptr, fork_q2.len, null, 0, &res));
+    c_api.lattice_packed_result_free(res);
+
+    // 4. Concurrently mutate untouched `bravo` + `KEEP` + create colliding-ID `parent_child` on live parent `db`
+    const parent_q1 = "MATCH (b:Task {name: 'bravo'})-[k:KEEP]->(a:Task {name: 'alpha'}) SET b.state = 'from_parent', k.w = 99";
+    res = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_database_query_packed(db, parent_q1.ptr, parent_q1.len, null, 0, &res));
+    c_api.lattice_packed_result_free(res);
+
+    const parent_q2 = "MATCH (b:Task {name: 'bravo'}) CREATE (b)-[:PARENT_EDGE]->(:Task {name: 'parent_child', state: 'parent_new'})";
+    res = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_database_query_packed(db, parent_q2.ptr, parent_q2.len, null, 0, &res));
+    c_api.lattice_packed_result_free(res);
+
+    // 5. O(|touched|) diff & merge_fork must report ONLY fork-touched mutations and preserve `bravo` & `KEEP`!
+    var stats: c_api.lattice_merge_stats = .{};
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_database_merge_fork(db, fork_db, &stats));
+    try std.testing.expectEqual(@as(u64, 1), stats.nodes_added);
+    try std.testing.expectEqual(@as(u64, 1), stats.nodes_modified);
+    try std.testing.expectEqual(@as(u64, 0), stats.nodes_deleted);
+    try std.testing.expectEqual(@as(u64, 1), stats.edges_added);
+    try std.testing.expectEqual(@as(u64, 1), stats.edges_modified);
+    try std.testing.expectEqual(@as(u64, 0), stats.edges_deleted);
+
+    // Verify merged parent graph state via Cypher
+    const verify_q =
+        "MATCH (a:Task {name: 'alpha'})-[r:LINK]->(b:Task {name: 'bravo'})-[k:KEEP]->(a), " ++
+        "(a)-[:SPAWNED]->(fc:Task {name: 'fork_child'}), " ++
+        "(b)-[:PARENT_EDGE]->(pc:Task {name: 'parent_child'}) " ++
+        "WHERE a.state = 'from_fork' AND b.state = 'from_parent' AND r.w = 42 AND k.w = 99 " ++
+        "RETURN a.name";
+    var rtxn: ?*c_api.lattice_txn = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_begin(db, .read_only, &rtxn));
+    defer _ = c_api.lattice_rollback(rtxn);
+    var qres: ?*c_api.lattice_result = null;
+    var qhandle: ?*c_api.lattice_query = null;
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_query_prepare(db, verify_q, &qhandle));
+    defer c_api.lattice_query_free(qhandle);
+    try std.testing.expectEqual(lattice_error.ok, c_api.lattice_query_execute(qhandle, rtxn, &qres));
+    defer c_api.lattice_result_free(qres);
+    try std.testing.expect(c_api.lattice_result_next(qres));
+    try std.testing.expect(!c_api.lattice_result_next(qres));
+}

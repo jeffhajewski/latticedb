@@ -224,7 +224,7 @@ test "streams: read-only database without stream roots reads empty and rejects w
     try std.testing.expect(offset == null);
 
     try std.testing.expectError(
-        lattice.storage.database.DatabaseError.TransactionsNotEnabled,
+        lattice.storage.database.DatabaseError.PermissionDenied,
         db.beginTransaction(.read_write),
     );
 }

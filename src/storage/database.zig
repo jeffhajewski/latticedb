@@ -1520,8 +1520,29 @@ pub const Database = struct {
     fork_horizon_node_id: ?NodeId = null,
     fork_horizon_edge_id: ?EdgeId = null,
     fork_horizon_blob_id: ?u64 = null,
+    instance_id: u64 = 0,
+    fork_parent_instance_id: u64 = 0,
+    fork_touched_complete: bool = true,
+    fork_touched_nodes: std.AutoHashMapUnmanaged(NodeId, void) = .empty,
+    fork_touched_edges: std.AutoHashMapUnmanaged(EdgeId, void) = .empty,
+
+    var next_instance_id = std.atomic.Value(u64).init(1);
 
     const Self = @This();
+
+    pub inline fn noteForkTouchedNode(self: *Self, node_id: NodeId) void {
+        if (self.fork_parent_instance_id == 0 or !self.fork_touched_complete) return;
+        self.fork_touched_nodes.put(self.allocator, node_id, {}) catch {
+            self.fork_touched_complete = false;
+        };
+    }
+
+    pub inline fn noteForkTouchedEdge(self: *Self, edge_id: EdgeId) void {
+        if (self.fork_parent_instance_id == 0 or !self.fork_touched_complete) return;
+        self.fork_touched_edges.put(self.allocator, edge_id, {}) catch {
+            self.fork_touched_complete = false;
+        };
+    }
 
     /// Open or create a database.
     ///
@@ -1729,6 +1750,11 @@ pub const Database = struct {
         self.fork_horizon_node_id = null;
         self.fork_horizon_edge_id = null;
         self.fork_horizon_blob_id = null;
+        self.instance_id = next_instance_id.fetchAdd(1, .monotonic);
+        self.fork_parent_instance_id = 0;
+        self.fork_touched_complete = true;
+        self.fork_touched_nodes = .empty;
+        self.fork_touched_edges = .empty;
         self.changefeed_retention = .keep_all;
         self.changefeed_appended_since_trim = 0;
         self.changefeed_scratch = .empty;
@@ -2816,6 +2842,7 @@ pub const Database = struct {
         forked.fork_horizon_node_id = self.node_store.next_id;
         forked.fork_horizon_edge_id = self.edge_store.next_edge_id;
         forked.fork_horizon_blob_id = self.blob_store.next_blob_id;
+        forked.fork_parent_instance_id = self.instance_id;
         _ = self.metrics.forks_total.fetchAdd(1, .monotonic);
         return forked;
     }
@@ -3184,7 +3211,10 @@ pub const Database = struct {
 
     fn closeImpl(self: *Self, keep_lock: bool) ?vfs_mod.File {
         const wal_covers_dirty = self.allDirtyPagesInWal();
-        const can_flush_main_file = if (self.read_only or self.failed)
+        // Private in-memory handles (`:memory:`, `deserialize`, `fork()`) destroy
+        // their `MemoryVfs` below (`self.vfs.deinit()`), so checkpointing/flushing
+        // dirty pages into `MemoryVfs` on close does pure throwaway work.
+        const can_flush_main_file = if (self.read_only or self.failed or self.vfs == .memory)
             false
         else blk: {
             const wait_ms: u32 = if (wal_covers_dirty) 50 else 250;
@@ -3220,6 +3250,8 @@ pub const Database = struct {
         }
         self.txn_overlays.deinit();
         self.changefeed_scratch.deinit(self.allocator);
+        self.fork_touched_nodes.deinit(self.allocator);
+        self.fork_touched_edges.deinit(self.allocator);
 
         // 9. Transaction manager
         if (self.txn_manager) |*tm| {
@@ -4724,6 +4756,15 @@ pub const Database = struct {
         }
         if (overlay.edge_states.count() > 0) {
             self.edge_store.syncNextEdgeId() catch return DatabaseError.IoError;
+        }
+
+        if (self.fork_parent_instance_id != 0 and self.fork_touched_complete) {
+            var fn_it = overlay.node_states.keyIterator();
+            while (fn_it.next()) |nid| self.noteForkTouchedNode(nid.*);
+            var fe_it = overlay.edge_states.keyIterator();
+            while (fe_it.next()) |eid| self.noteForkTouchedEdge(eid.*);
+            var fv_it = overlay.vector_states.keyIterator();
+            while (fv_it.next()) |nid| self.noteForkTouchedNode(nid.*);
         }
 
         if (overlay.vector_states.count() >= 64 and self.hnsw_index != null) {
@@ -9641,6 +9682,7 @@ pub const Database = struct {
             }
         }
 
+        self.noteForkTouchedNode(node_id);
         return node_id;
     }
 
@@ -9841,6 +9883,7 @@ pub const Database = struct {
         if (self.hnsw_index) |*hnsw| {
             hnsw.remove(node_id) catch |err| return mapHnswError(err);
         }
+        self.noteForkTouchedNode(node_id);
     }
 
     /// Whether `txn` sees `node_id`, checked as cheaply as possible: the
@@ -10035,6 +10078,7 @@ pub const Database = struct {
             existing_node.labels,
             new_props.items,
         );
+        self.noteForkTouchedNode(node_id);
 
         // Log to WAL and add undo entry if transaction is provided.
         // Every buffer below is sized from `wal_payload.*Size` helpers and
@@ -10170,6 +10214,7 @@ pub const Database = struct {
             existing_node.labels,
             new_props.items,
         );
+        self.noteForkTouchedNode(node_id);
 
         // Log to WAL and add undo entry if transaction is provided.
         // Buffer sizes come from `wal_payload.*Size` helpers so arbitrarily
@@ -10301,6 +10346,7 @@ pub const Database = struct {
             new_labels.items,
             updated_props,
         );
+        self.noteForkTouchedNode(node_id);
 
         // Log undo entry for transaction rollback
         if (txn) |t| {
@@ -10426,6 +10472,7 @@ pub const Database = struct {
             new_labels.items,
             existing_node.properties,
         );
+        self.noteForkTouchedNode(node_id);
 
         // Log undo entry for transaction rollback
         if (txn) |t| {
@@ -10649,6 +10696,7 @@ pub const Database = struct {
         if (self.hnsw_index) |*hnsw| {
             hnsw.insert(node_id, vector) catch |err| return mapHnswError(err);
         }
+        self.noteForkTouchedNode(node_id);
     }
 
     pub fn setNodeVectorInTxn(
@@ -10683,6 +10731,7 @@ pub const Database = struct {
         if (self.hnsw_index) |*hnsw| {
             hnsw.remove(node_id) catch |err| return mapHnswError(err);
         }
+        self.noteForkTouchedNode(node_id);
     }
 
     /// `removeNodeVector` in `txn`: the removal is visible to the
@@ -12581,6 +12630,7 @@ pub const Database = struct {
             cache.invalidate(source);
         }
 
+        self.noteForkTouchedEdge(edge_id);
         return edge_id;
     }
 
@@ -12688,6 +12738,7 @@ pub const Database = struct {
             cache.invalidate(source);
             cache.invalidate(target);
         }
+        self.noteForkTouchedEdge(edge_id);
     }
 
     /// Delete an edge by stable edge ID.
@@ -12951,6 +13002,7 @@ pub const Database = struct {
             edge.edge_type,
             new_props.items,
         );
+        self.noteForkTouchedEdge(edge_id);
     }
 
     /// Remove a property from an edge by stable edge ID.
@@ -13074,6 +13126,7 @@ pub const Database = struct {
             edge.edge_type,
             new_props.items,
         );
+        self.noteForkTouchedEdge(edge_id);
     }
 
     /// Check if an edge exists

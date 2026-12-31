@@ -89,9 +89,8 @@ test "a read-only open shows the commits a crash left only in the log" {
 
         // Still a read-only handle.
         try std.testing.expect(db.isReadOnly());
-        var txn = try db.beginTransaction(.read_write);
-        try std.testing.expectError(error.PermissionDenied, db.createNode(&txn, &.{"A"}));
-        db.abortTransaction(&txn) catch {};
+        try std.testing.expectError(error.PermissionDenied, db.beginTransaction(.read_write));
+        try std.testing.expectError(error.PermissionDenied, db.createNode(null, &.{"A"}));
     }
 
     // Not a byte of the files changed.

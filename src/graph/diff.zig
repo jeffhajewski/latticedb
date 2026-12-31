@@ -354,14 +354,6 @@ pub fn diffFrom(
     const has_edge_horizon = branch_db.fork_horizon_edge_id != null;
 
     // 1. Node diff
-    const base_nids = try base_db.getAllNodeIdsInTxn(null);
-    defer base_db.allocator.free(base_nids);
-    std.mem.sort(NodeId, base_nids, {}, std.sort.asc(NodeId));
-
-    const branch_nids = try branch_db.getAllNodeIdsInTxn(null);
-    defer branch_db.allocator.free(branch_nids);
-    std.mem.sort(NodeId, branch_nids, {}, std.sort.asc(NodeId));
-
     var nodes_added: std.ArrayList(AddedNode) = .empty;
     var nodes_modified: std.ArrayList(ModifiedNode) = .empty;
     var nodes_deleted: std.ArrayList(DeletedNode) = .empty;
@@ -400,130 +392,180 @@ pub fn diffFrom(
         }
     }.run;
 
-    var bi: usize = 0;
-    var fi: usize = 0;
-    while (bi < base_nids.len or fi < branch_nids.len) {
-        if (has_node_horizon) {
-            if (bi < base_nids.len and base_nids[bi] >= node_horizon) {
-                // Created on parent after fork: not a fork deletion.
-                bi += 1;
-                continue;
+    const compareCommonNode = struct {
+        fn run(
+            ar: Allocator,
+            base: *Database,
+            branch: *Database,
+            b_horizon: ?u64,
+            nid: NodeId,
+            mod_list: *std.ArrayList(ModifiedNode),
+        ) DatabaseError!void {
+            const base_raw_lbl = try base.getNodeLabelsInTxn(null, nid);
+            defer freeDbLabels(base, base_raw_lbl);
+            const branch_raw_lbl = try branch.getNodeLabelsInTxn(null, nid);
+            defer freeDbLabels(branch, branch_raw_lbl);
+
+            const base_lbl = try cloneLabelsSorted(ar, base_raw_lbl);
+            const branch_lbl = try cloneLabelsSorted(ar, branch_raw_lbl);
+
+            var lbl_added: std.ArrayList([]const u8) = .empty;
+            var lbl_removed: std.ArrayList([]const u8) = .empty;
+            var li: usize = 0;
+            var lj: usize = 0;
+            while (li < base_lbl.len or lj < branch_lbl.len) {
+                if (li < base_lbl.len and lj < branch_lbl.len) {
+                    switch (std.mem.order(u8, base_lbl[li], branch_lbl[lj])) {
+                        .eq => {
+                            li += 1;
+                            lj += 1;
+                        },
+                        .lt => {
+                            lbl_removed.append(ar, base_lbl[li]) catch return DatabaseError.OutOfMemory;
+                            li += 1;
+                        },
+                        .gt => {
+                            lbl_added.append(ar, branch_lbl[lj]) catch return DatabaseError.OutOfMemory;
+                            lj += 1;
+                        },
+                    }
+                } else if (li < base_lbl.len) {
+                    lbl_removed.append(ar, base_lbl[li]) catch return DatabaseError.OutOfMemory;
+                    li += 1;
+                } else {
+                    lbl_added.append(ar, branch_lbl[lj]) catch return DatabaseError.OutOfMemory;
+                    lj += 1;
+                }
             }
-            if (fi < branch_nids.len and branch_nids[fi] >= node_horizon) {
-                // Created on fork after fork: always an added node.
-                try appendAddedNode(a, branch_db, &nodes_added, branch_nids[fi]);
-                fi += 1;
-                continue;
+
+            const base_raw_props = try base.getNodePropertiesInTxn(null, nid);
+            defer base.freePropertyEntries(base_raw_props);
+            const branch_raw_props = try branch.getNodePropertiesInTxn(null, nid);
+            defer branch.freePropertyEntries(branch_raw_props);
+
+            const base_props = try clonePropsSorted(ar, base_raw_props);
+            const branch_props = try clonePropsSorted(ar, branch_raw_props);
+
+            var p_set: []const PropertyUpdate = &.{};
+            var p_rem: []const PropertyRemoval = &.{};
+            try diffPropertySlices(ar, base, branch, b_horizon, base_props, branch_props, &p_set, &p_rem);
+
+            const base_vec = try base.getNodeVectorInTxn(null, nid);
+            defer if (base_vec) |v| base.allocator.free(v);
+            const branch_vec = try branch.getNodeVectorInTxn(null, nid);
+            defer if (branch_vec) |v| branch.allocator.free(v);
+
+            const vec_changed = if (base_vec != null and branch_vec != null)
+                !std.mem.eql(f32, base_vec.?, branch_vec.?)
+            else
+                (base_vec != null) != (branch_vec != null);
+
+            if (lbl_added.items.len > 0 or lbl_removed.items.len > 0 or p_set.len > 0 or p_rem.len > 0 or vec_changed) {
+                const new_vec_copy: ?[]const f32 = if (vec_changed and branch_vec != null)
+                    (ar.dupe(f32, branch_vec.?) catch return DatabaseError.OutOfMemory)
+                else
+                    null;
+
+                mod_list.append(ar, .{
+                    .node_id = nid,
+                    .labels_added = lbl_added.toOwnedSlice(ar) catch return DatabaseError.OutOfMemory,
+                    .labels_removed = lbl_removed.toOwnedSlice(ar) catch return DatabaseError.OutOfMemory,
+                    .properties_set = p_set,
+                    .properties_removed = p_rem,
+                    .vector_changed = vec_changed,
+                    .new_vector = new_vec_copy,
+                }) catch return DatabaseError.OutOfMemory;
             }
         }
+    }.run;
 
-        if (bi < base_nids.len and fi < branch_nids.len) {
-            const base_id = base_nids[bi];
-            const branch_id = branch_nids[fi];
-            if (base_id < branch_id) {
-                try appendDeletedNode(a, base_db, &nodes_deleted, base_id);
-                bi += 1;
-            } else if (branch_id < base_id) {
-                if (!has_node_horizon) {
-                    try appendAddedNode(a, branch_db, &nodes_added, branch_id);
+    const direct_fork_fast_path = branch_db.fork_parent_instance_id != 0 and
+        branch_db.fork_parent_instance_id == base_db.instance_id and
+        branch_db.fork_touched_complete;
+
+    if (direct_fork_fast_path) {
+        // O(|touched|) diff: inspects ONLY the nodes & edges actually mutated on
+        // `branch_db` since `fork()`, preserving concurrent post-fork edits made
+        // on `base_db` to untouched pre-fork entities!
+        const touched_nids = a.alloc(NodeId, branch_db.fork_touched_nodes.count()) catch return DatabaseError.OutOfMemory;
+        var n_idx: usize = 0;
+        var nit = branch_db.fork_touched_nodes.keyIterator();
+        while (nit.next()) |nid| {
+            touched_nids[n_idx] = nid.*;
+            n_idx += 1;
+        }
+        std.mem.sort(NodeId, touched_nids, {}, std.sort.asc(NodeId));
+
+        for (touched_nids) |nid| {
+            const branch_exists = try branch_db.nodeExistsInTxn(null, nid);
+            if (has_node_horizon and nid >= node_horizon) {
+                if (branch_exists) {
+                    try appendAddedNode(a, branch_db, &nodes_added, nid);
                 }
-                fi += 1;
-            } else {
-                // Present in both pre-fork: compare labels, properties, vector.
-                const base_raw_lbl = try base_db.getNodeLabelsInTxn(null, base_id);
-                defer freeDbLabels(base_db, base_raw_lbl);
-                const branch_raw_lbl = try branch_db.getNodeLabelsInTxn(null, branch_id);
-                defer freeDbLabels(branch_db, branch_raw_lbl);
+                continue;
+            }
+            const base_exists = try base_db.nodeExistsInTxn(null, nid);
+            if (branch_exists and !base_exists) {
+                try appendAddedNode(a, branch_db, &nodes_added, nid);
+            } else if (!branch_exists and base_exists) {
+                try appendDeletedNode(a, base_db, &nodes_deleted, nid);
+            } else if (branch_exists and base_exists) {
+                try compareCommonNode(a, base_db, branch_db, blob_horizon, nid, &nodes_modified);
+            }
+        }
+    } else {
+        const base_nids = try base_db.getAllNodeIdsInTxn(null);
+        defer base_db.allocator.free(base_nids);
+        std.mem.sort(NodeId, base_nids, {}, std.sort.asc(NodeId));
 
-                const base_lbl = try cloneLabelsSorted(a, base_raw_lbl);
-                const branch_lbl = try cloneLabelsSorted(a, branch_raw_lbl);
+        const branch_nids = try branch_db.getAllNodeIdsInTxn(null);
+        defer branch_db.allocator.free(branch_nids);
+        std.mem.sort(NodeId, branch_nids, {}, std.sort.asc(NodeId));
 
-                var lbl_added: std.ArrayList([]const u8) = .empty;
-                var lbl_removed: std.ArrayList([]const u8) = .empty;
-                var li: usize = 0;
-                var lj: usize = 0;
-                while (li < base_lbl.len or lj < branch_lbl.len) {
-                    if (li < base_lbl.len and lj < branch_lbl.len) {
-                        switch (std.mem.order(u8, base_lbl[li], branch_lbl[lj])) {
-                            .eq => {
-                                li += 1;
-                                lj += 1;
-                            },
-                            .lt => {
-                                lbl_removed.append(a, base_lbl[li]) catch return DatabaseError.OutOfMemory;
-                                li += 1;
-                            },
-                            .gt => {
-                                lbl_added.append(a, branch_lbl[lj]) catch return DatabaseError.OutOfMemory;
-                                lj += 1;
-                            },
-                        }
-                    } else if (li < base_lbl.len) {
-                        lbl_removed.append(a, base_lbl[li]) catch return DatabaseError.OutOfMemory;
-                        li += 1;
-                    } else {
-                        lbl_added.append(a, branch_lbl[lj]) catch return DatabaseError.OutOfMemory;
-                        lj += 1;
+        var bi: usize = 0;
+        var fi: usize = 0;
+        while (bi < base_nids.len or fi < branch_nids.len) {
+            if (has_node_horizon) {
+                if (bi < base_nids.len and base_nids[bi] >= node_horizon) {
+                    bi += 1;
+                    continue;
+                }
+                if (fi < branch_nids.len and branch_nids[fi] >= node_horizon) {
+                    try appendAddedNode(a, branch_db, &nodes_added, branch_nids[fi]);
+                    fi += 1;
+                    continue;
+                }
+            }
+
+            if (bi < base_nids.len and fi < branch_nids.len) {
+                const base_id = base_nids[bi];
+                const branch_id = branch_nids[fi];
+                if (base_id < branch_id) {
+                    try appendDeletedNode(a, base_db, &nodes_deleted, base_id);
+                    bi += 1;
+                } else if (branch_id < base_id) {
+                    if (!has_node_horizon) {
+                        try appendAddedNode(a, branch_db, &nodes_added, branch_id);
                     }
+                    fi += 1;
+                } else {
+                    try compareCommonNode(a, base_db, branch_db, blob_horizon, branch_id, &nodes_modified);
+                    bi += 1;
+                    fi += 1;
                 }
-
-                const base_raw_props = try base_db.getNodePropertiesInTxn(null, base_id);
-                defer base_db.freePropertyEntries(base_raw_props);
-                const branch_raw_props = try branch_db.getNodePropertiesInTxn(null, branch_id);
-                defer branch_db.freePropertyEntries(branch_raw_props);
-
-                const base_props = try clonePropsSorted(a, base_raw_props);
-                const branch_props = try clonePropsSorted(a, branch_raw_props);
-
-                var p_set: []const PropertyUpdate = &.{};
-                var p_rem: []const PropertyRemoval = &.{};
-                try diffPropertySlices(a, base_db, branch_db, blob_horizon, base_props, branch_props, &p_set, &p_rem);
-
-                const base_vec = try base_db.getNodeVectorInTxn(null, base_id);
-                defer if (base_vec) |v| base_db.allocator.free(v);
-                const branch_vec = try branch_db.getNodeVectorInTxn(null, branch_id);
-                defer if (branch_vec) |v| branch_db.allocator.free(v);
-
-                const vec_changed = if (base_vec != null and branch_vec != null)
-                    !std.mem.eql(f32, base_vec.?, branch_vec.?)
-                else
-                    (base_vec != null) != (branch_vec != null);
-
-                if (lbl_added.items.len > 0 or lbl_removed.items.len > 0 or p_set.len > 0 or p_rem.len > 0 or vec_changed) {
-                    const new_vec_copy: ?[]const f32 = if (vec_changed and branch_vec != null)
-                        (a.dupe(f32, branch_vec.?) catch return DatabaseError.OutOfMemory)
-                    else
-                        null;
-
-                    nodes_modified.append(a, .{
-                        .node_id = branch_id,
-                        .labels_added = lbl_added.toOwnedSlice(a) catch return DatabaseError.OutOfMemory,
-                        .labels_removed = lbl_removed.toOwnedSlice(a) catch return DatabaseError.OutOfMemory,
-                        .properties_set = p_set,
-                        .properties_removed = p_rem,
-                        .vector_changed = vec_changed,
-                        .new_vector = new_vec_copy,
-                    }) catch return DatabaseError.OutOfMemory;
-                }
-
+            } else if (bi < base_nids.len) {
+                try appendDeletedNode(a, base_db, &nodes_deleted, base_nids[bi]);
                 bi += 1;
+            } else {
+                if (!has_node_horizon or branch_nids[fi] >= node_horizon) {
+                    try appendAddedNode(a, branch_db, &nodes_added, branch_nids[fi]);
+                }
                 fi += 1;
             }
-        } else if (bi < base_nids.len) {
-            try appendDeletedNode(a, base_db, &nodes_deleted, base_nids[bi]);
-            bi += 1;
-        } else {
-            if (!has_node_horizon or branch_nids[fi] >= node_horizon) {
-                try appendAddedNode(a, branch_db, &nodes_added, branch_nids[fi]);
-            }
-            fi += 1;
         }
     }
 
     // 2. Edge diff
-    const base_edges = try collectSortedEdgeRefs(a, base_db);
-    const branch_edges = try collectSortedEdgeRefs(a, branch_db);
-
     var edges_added: std.ArrayList(AddedEdge) = .empty;
     var edges_modified: std.ArrayList(ModifiedEdge) = .empty;
     var edges_deleted: std.ArrayList(DeletedEdge) = .empty;
@@ -555,42 +597,54 @@ pub fn diffFrom(
         }
     }.run;
 
-    var ebi: usize = 0;
-    var efi: usize = 0;
-    while (ebi < base_edges.len or efi < branch_edges.len) {
-        if (has_edge_horizon) {
-            if (ebi < base_edges.len and base_edges[ebi].id >= edge_horizon) {
-                ebi += 1;
-                continue;
-            }
-            if (efi < branch_edges.len and branch_edges[efi].id >= edge_horizon) {
-                try appendAddedEdge(a, branch_db, &edges_added, branch_edges[efi]);
-                efi += 1;
-                continue;
-            }
+    if (direct_fork_fast_path) {
+        const touched_eids = a.alloc(EdgeId, branch_db.fork_touched_edges.count()) catch return DatabaseError.OutOfMemory;
+        var e_idx: usize = 0;
+        var eit = branch_db.fork_touched_edges.keyIterator();
+        while (eit.next()) |eid| {
+            touched_eids[e_idx] = eid.*;
+            e_idx += 1;
         }
+        std.mem.sort(EdgeId, touched_eids, {}, std.sort.asc(EdgeId));
 
-        if (ebi < base_edges.len and efi < branch_edges.len) {
-            const b_ref = base_edges[ebi];
-            const f_ref = branch_edges[efi];
-            if (b_ref.id < f_ref.id) {
-                try appendDeletedEdge(a, base_db, &edges_deleted, b_ref);
-                ebi += 1;
-            } else if (f_ref.id < b_ref.id) {
-                if (!has_edge_horizon) {
-                    try appendAddedEdge(a, branch_db, &edges_added, f_ref);
+        for (touched_eids) |eid| {
+            var f_edge_opt = branch_db.edge_store.getById(eid) catch null;
+            defer if (f_edge_opt) |*fe| fe.deinit(branch_db.allocator);
+            const f_ref: ?EdgeRef = if (f_edge_opt) |fe|
+                .{ .id = fe.id, .source = fe.source, .target = fe.target, .edge_type = fe.edge_type }
+            else
+                null;
+
+            if (has_edge_horizon and eid >= edge_horizon) {
+                if (f_ref) |fr| {
+                    try appendAddedEdge(a, branch_db, &edges_added, fr);
                 }
-                efi += 1;
-            } else {
-                const b_type = try resolveEdgeTypeArena(a, base_db, b_ref.edge_type);
-                const f_type = try resolveEdgeTypeArena(a, branch_db, f_ref.edge_type);
-                if (b_ref.source != f_ref.source or b_ref.target != f_ref.target or !std.mem.eql(u8, b_type, f_type)) {
-                    try appendDeletedEdge(a, base_db, &edges_deleted, b_ref);
-                    try appendAddedEdge(a, branch_db, &edges_added, f_ref);
+                continue;
+            }
+
+            var b_edge_opt = base_db.edge_store.getById(eid) catch null;
+            defer if (b_edge_opt) |*be| be.deinit(base_db.allocator);
+            const b_ref: ?EdgeRef = if (b_edge_opt) |be|
+                .{ .id = be.id, .source = be.source, .target = be.target, .edge_type = be.edge_type }
+            else
+                null;
+
+            if (f_ref != null and b_ref == null) {
+                try appendAddedEdge(a, branch_db, &edges_added, f_ref.?);
+            } else if (f_ref == null and b_ref != null) {
+                try appendDeletedEdge(a, base_db, &edges_deleted, b_ref.?);
+            } else if (f_ref != null and b_ref != null) {
+                const br = b_ref.?;
+                const fr = f_ref.?;
+                const b_type = try resolveEdgeTypeArena(a, base_db, br.edge_type);
+                const f_type = try resolveEdgeTypeArena(a, branch_db, fr.edge_type);
+                if (br.source != fr.source or br.target != fr.target or !std.mem.eql(u8, b_type, f_type)) {
+                    try appendDeletedEdge(a, base_db, &edges_deleted, br);
+                    try appendAddedEdge(a, branch_db, &edges_added, fr);
                 } else {
-                    const base_raw_props = try base_db.getEdgePropertiesInTxn(null, b_ref.id);
+                    const base_raw_props = try base_db.getEdgePropertiesInTxn(null, br.id);
                     defer base_db.freePropertyEntries(base_raw_props);
-                    const branch_raw_props = try branch_db.getEdgePropertiesInTxn(null, f_ref.id);
+                    const branch_raw_props = try branch_db.getEdgePropertiesInTxn(null, fr.id);
                     defer branch_db.freePropertyEntries(branch_raw_props);
 
                     const base_props = try clonePropsSorted(a, base_raw_props);
@@ -602,26 +656,89 @@ pub fn diffFrom(
 
                     if (p_set.len > 0 or p_rem.len > 0) {
                         edges_modified.append(a, .{
-                            .edge_id = f_ref.id,
-                            .source = f_ref.source,
-                            .target = f_ref.target,
+                            .edge_id = fr.id,
+                            .source = fr.source,
+                            .target = fr.target,
                             .edge_type = f_type,
                             .properties_set = p_set,
                             .properties_removed = p_rem,
                         }) catch return DatabaseError.OutOfMemory;
                     }
                 }
+            }
+        }
+    } else {
+        const base_edges = try collectSortedEdgeRefs(a, base_db);
+        const branch_edges = try collectSortedEdgeRefs(a, branch_db);
+
+        var ebi: usize = 0;
+        var efi: usize = 0;
+        while (ebi < base_edges.len or efi < branch_edges.len) {
+            if (has_edge_horizon) {
+                if (ebi < base_edges.len and base_edges[ebi].id >= edge_horizon) {
+                    ebi += 1;
+                    continue;
+                }
+                if (efi < branch_edges.len and branch_edges[efi].id >= edge_horizon) {
+                    try appendAddedEdge(a, branch_db, &edges_added, branch_edges[efi]);
+                    efi += 1;
+                    continue;
+                }
+            }
+
+            if (ebi < base_edges.len and efi < branch_edges.len) {
+                const b_ref = base_edges[ebi];
+                const f_ref = branch_edges[efi];
+                if (b_ref.id < f_ref.id) {
+                    try appendDeletedEdge(a, base_db, &edges_deleted, b_ref);
+                    ebi += 1;
+                } else if (f_ref.id < b_ref.id) {
+                    if (!has_edge_horizon) {
+                        try appendAddedEdge(a, branch_db, &edges_added, f_ref);
+                    }
+                    efi += 1;
+                } else {
+                    const b_type = try resolveEdgeTypeArena(a, base_db, b_ref.edge_type);
+                    const f_type = try resolveEdgeTypeArena(a, branch_db, f_ref.edge_type);
+                    if (b_ref.source != f_ref.source or b_ref.target != f_ref.target or !std.mem.eql(u8, b_type, f_type)) {
+                        try appendDeletedEdge(a, base_db, &edges_deleted, b_ref);
+                        try appendAddedEdge(a, branch_db, &edges_added, f_ref);
+                    } else {
+                        const base_raw_props = try base_db.getEdgePropertiesInTxn(null, b_ref.id);
+                        defer base_db.freePropertyEntries(base_raw_props);
+                        const branch_raw_props = try branch_db.getEdgePropertiesInTxn(null, f_ref.id);
+                        defer branch_db.freePropertyEntries(branch_raw_props);
+
+                        const base_props = try clonePropsSorted(a, base_raw_props);
+                        const branch_props = try clonePropsSorted(a, branch_raw_props);
+
+                        var p_set: []const PropertyUpdate = &.{};
+                        var p_rem: []const PropertyRemoval = &.{};
+                        try diffPropertySlices(a, base_db, branch_db, blob_horizon, base_props, branch_props, &p_set, &p_rem);
+
+                        if (p_set.len > 0 or p_rem.len > 0) {
+                            edges_modified.append(a, .{
+                                .edge_id = f_ref.id,
+                                .source = f_ref.source,
+                                .target = f_ref.target,
+                                .edge_type = f_type,
+                                .properties_set = p_set,
+                                .properties_removed = p_rem,
+                            }) catch return DatabaseError.OutOfMemory;
+                        }
+                    }
+                    ebi += 1;
+                    efi += 1;
+                }
+            } else if (ebi < base_edges.len) {
+                try appendDeletedEdge(a, base_db, &edges_deleted, base_edges[ebi]);
                 ebi += 1;
+            } else {
+                if (!has_edge_horizon or branch_edges[efi].id >= edge_horizon) {
+                    try appendAddedEdge(a, branch_db, &edges_added, branch_edges[efi]);
+                }
                 efi += 1;
             }
-        } else if (ebi < base_edges.len) {
-            try appendDeletedEdge(a, base_db, &edges_deleted, base_edges[ebi]);
-            ebi += 1;
-        } else {
-            if (!has_edge_horizon or branch_edges[efi].id >= edge_horizon) {
-                try appendAddedEdge(a, branch_db, &edges_added, branch_edges[efi]);
-            }
-            efi += 1;
         }
     }
 

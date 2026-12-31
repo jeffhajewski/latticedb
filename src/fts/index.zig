@@ -1083,25 +1083,36 @@ pub const FtsIndex = struct {
     /// sorted pass over the lengths tree, and keeps the best `limit` in a
     /// bounded heap. Ties keep posting order, as the stable sort this replaces
     /// did.
-    const TermPostingIterator = union(enum) {
+    pub const TermPostingIterator = union(enum) {
         inline_list: posting_mod.InlinePostingIterator,
         paged_list: posting_mod.PostingIterator,
 
-        fn next(self: *TermPostingIterator) posting_mod.PostingError!?PostingEntry {
+        pub fn next(self: *TermPostingIterator) posting_mod.PostingError!?PostingEntry {
             return switch (self.*) {
                 .inline_list => |*it| it.next(),
                 .paged_list => |*it| it.next(),
             };
         }
 
-        fn nextWithPositions(self: *TermPostingIterator, allocator: Allocator) posting_mod.PostingError!?PostingEntry {
+        pub fn nextWithPositions(self: *TermPostingIterator, allocator: Allocator) posting_mod.PostingError!?PostingEntry {
             return switch (self.*) {
                 .inline_list => |*it| it.nextWithPositions(allocator),
                 .paged_list => |*it| it.nextWithPositions(allocator),
             };
         }
 
-        fn deinit(self: *TermPostingIterator) void {
+        pub fn nextFilteredPositions(
+            self: *TermPostingIterator,
+            allocator: Allocator,
+            wanted: *const std.AutoHashMapUnmanaged(DocId, u32),
+        ) posting_mod.PostingError!?PostingEntry {
+            return switch (self.*) {
+                .inline_list => |*it| it.nextFilteredPositions(allocator, wanted),
+                .paged_list => |*it| it.nextFilteredPositions(allocator, wanted),
+            };
+        }
+
+        pub fn deinit(self: *TermPostingIterator) void {
             switch (self.*) {
                 .inline_list => {},
                 .paged_list => |*it| it.deinit(),
@@ -1111,7 +1122,7 @@ pub const FtsIndex = struct {
 
     /// Iterate postings of either an inline dictionary record or a paged list.
     /// Note: `rec` must outlive the returned iterator when `rec.isInline()`.
-    fn iterateRecord(self: *Self, rec: *const DictionaryRecord) FtsError!TermPostingIterator {
+    pub fn iterateRecord(self: *Self, rec: *const DictionaryRecord) FtsError!TermPostingIterator {
         if (rec.isInline()) {
             return .{
                 .inline_list = posting_mod.InlinePostingIterator.init(
@@ -2457,6 +2468,635 @@ pub const FtsIndex = struct {
             .unique_tokens = self.dictionary.countTerms() catch return FtsError.DictionaryError,
             .avg_doc_length = doc_stats.avg_doc_length,
         };
+    }
+
+    // ========================================================================
+    // Advanced Search: Phrase Proximity, Quorum WAND, & Multi-Field BM25F
+    // ========================================================================
+
+    pub const AdvancedSearchOptions = struct {
+        /// Soft phrase / positional proximity multiplier (`0.0` = disabled).
+        proximity_boost: f32 = 0.0,
+        /// Number of top lexical finalists rescored for positional proximity.
+        proximity_window: u32 = 48,
+        /// Fraction of query terms in `(0.0, 1.0]` required to match (`1.0` = strict AND).
+        min_should_match: f32 = 1.0,
+        /// Minimum query term count at which `< 1.0` quorum relaxes strict AND.
+        quorum_min_terms: u32 = 3,
+        /// Optional candidate filter pushed directly into posting-list scans.
+        filter: ?Filter = null,
+    };
+
+    pub const FieldPostingEntry = struct {
+        doc_id: DocId,
+        term_freq: u32,
+        doc_length: u32,
+    };
+
+    pub const FieldTermSlice = struct {
+        doc_freq: u32,
+        entries: []FieldPostingEntry,
+
+        pub fn deinit(self: *FieldTermSlice, allocator: Allocator) void {
+            allocator.free(self.entries);
+        }
+    };
+
+    pub fn corpusStats(self: *const Self) scorer_mod.DocStats {
+        return self.doc_lengths.stats;
+    }
+
+    pub fn getDictionaryRecord(self: *Self, term: []const u8) FtsError!?DictionaryRecord {
+        const rec = (self.dictionary.getRecord(term) catch return FtsError.DictionaryError) orelse return null;
+        if (!rec.hasPostings()) return null;
+        return rec;
+    }
+
+    pub fn lookupDocLengths(self: *Self, allocator: Allocator, doc_ids: []const DocId) FtsError![]?u32 {
+        const lengths = allocator.alloc(?u32, doc_ids.len) catch return FtsError.OutOfMemory;
+        errdefer allocator.free(lengths);
+        if (doc_ids.len == 0) return lengths;
+        const order = allocator.alloc(u32, doc_ids.len) catch return FtsError.OutOfMemory;
+        defer allocator.free(order);
+        self.doc_lengths.getLengths(doc_ids, lengths, order) catch |err| return switch (err) {
+            error.OutOfMemory => FtsError.OutOfMemory,
+            else => FtsError.ScorerError,
+        };
+        return lengths;
+    }
+
+    /// Read filtered `(doc_id, term_freq, doc_length)` triples for `term` in one
+    /// sorted `fts_lengths` pass, for multi-field Robertson `BM25F` scoring.
+    pub fn readTermSliceFiltered(
+        self: *Self,
+        allocator: Allocator,
+        term: []const u8,
+        filter: ?Filter,
+    ) FtsError!?FieldTermSlice {
+        const rec = (self.dictionary.getRecord(term) catch return FtsError.DictionaryError) orelse return null;
+        if (!rec.hasPostings()) return null;
+
+        var postings = try self.readRecordPostingsFiltered(&rec, filter);
+        defer postings.deinit(self.allocator);
+        if (postings.len == 0) return null;
+
+        const doc_ids = postings.items(.doc_id);
+        const term_freqs = postings.items(.term_freq);
+        const lengths = try self.lookupLengths(doc_ids);
+        defer self.allocator.free(lengths);
+
+        var list: ArrayListUnmanaged(FieldPostingEntry) = .empty;
+        errdefer list.deinit(allocator);
+        list.ensureTotalCapacity(allocator, postings.len) catch return FtsError.OutOfMemory;
+
+        for (doc_ids, term_freqs, lengths) |doc_id, tf, len_opt| {
+            const dl = len_opt orelse continue;
+            list.appendAssumeCapacity(.{
+                .doc_id = doc_id,
+                .term_freq = tf,
+                .doc_length = dl,
+            });
+        }
+
+        const owned = list.toOwnedSlice(allocator) catch return FtsError.OutOfMemory;
+        return .{
+            .doc_freq = rec.entry.doc_freq,
+            .entries = owned,
+        };
+    }
+
+    /// Extract ordered analyzed query terms for positional proximity & quorum scoring.
+    pub fn extractAnalyzedTerms(
+        self: *Self,
+        arena: Allocator,
+        query_text: []const u8,
+    ) FtsError![]const []const u8 {
+        const parsed = try self.parseQuery(arena, query_text);
+        if (parsed.branches.len == 0) return &.{};
+        var out: ArrayListUnmanaged([]const u8) = .empty;
+        for (parsed.branches[0].required) |unit| {
+            switch (unit) {
+                .term => |t| out.append(arena, t) catch return FtsError.OutOfMemory,
+                .term_substr => |ts| out.append(arena, ts.term) catch return FtsError.OutOfMemory,
+                .term_compound => |tc| {
+                    if (tc.sub_terms.len > 0) {
+                        for (tc.sub_terms) |st| {
+                            out.append(arena, st) catch return FtsError.OutOfMemory;
+                        }
+                    } else {
+                        out.append(arena, tc.term) catch return FtsError.OutOfMemory;
+                    }
+                },
+                .phrase => |ph| {
+                    for (ph) |pt| {
+                        out.append(arena, pt) catch return FtsError.OutOfMemory;
+                    }
+                },
+                .fuzzy => |fz| out.append(arena, fz.term) catch return FtsError.OutOfMemory,
+                .prefix, .infix => {},
+            }
+        }
+        return out.toOwnedSlice(arena) catch return FtsError.OutOfMemory;
+    }
+
+    /// Compute normalized positional proximity factors in `[0.0, 1.0]` for a small
+    /// set of finalist `doc_ids` without allocating positions for non-finalist docs.
+    /// Combines ordered adjacent-pair gap inverse (`0.70`) and minimum covering
+    /// token-window compactness (`0.30`).
+    pub fn computeProximityFactors(
+        self: *Self,
+        terms: []const []const u8,
+        doc_ids: []const DocId,
+        out_factors: []f32,
+    ) FtsError!void {
+        std.debug.assert(out_factors.len == doc_ids.len);
+        @memset(out_factors, 0.0);
+        if (terms.len < 2 or doc_ids.len == 0) return;
+        if (!(try self.positionsStored())) return;
+
+        var pos_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer pos_arena.deinit();
+        const arena = pos_arena.allocator();
+
+        var wanted: std.AutoHashMapUnmanaged(DocId, u32) = .empty;
+        wanted.ensureTotalCapacity(arena, @intCast(doc_ids.len)) catch return FtsError.OutOfMemory;
+        for (doc_ids, 0..) |did, idx| {
+            wanted.putAssumeCapacity(did, @intCast(idx));
+        }
+        const target_count = wanted.count();
+        if (target_count == 0) return;
+
+        const grid_len = doc_ids.len * terms.len;
+        const pos_grid = arena.alloc(?[]const u32, grid_len) catch return FtsError.OutOfMemory;
+        @memset(pos_grid, null);
+
+        for (terms, 0..) |term, term_idx| {
+            const rec = (self.dictionary.getRecord(term) catch return FtsError.DictionaryError) orelse continue;
+            if (!rec.hasPostings()) continue;
+
+            var iter = try self.iterateRecord(&rec);
+            defer iter.deinit();
+
+            var found: usize = 0;
+            while (found < target_count) {
+                const entry = (iter.nextFilteredPositions(arena, &wanted) catch return FtsError.PostingError) orelse break;
+                const slot = wanted.get(entry.doc_id) orelse continue;
+                const cell = &pos_grid[@as(usize, slot) * terms.len + term_idx];
+                if (cell.* == null) {
+                    cell.* = entry.positions;
+                    found += 1;
+                }
+            }
+        }
+
+        const active_lists = arena.alloc([]const u32, terms.len) catch return FtsError.OutOfMemory;
+        const cursors = arena.alloc(usize, terms.len) catch return FtsError.OutOfMemory;
+
+        for (0..doc_ids.len) |slot| {
+            const row = pos_grid[slot * terms.len ..][0..terms.len];
+
+            // 1. Ordered adjacent bigram/near-bigram proximity: reward `1 / gap` for `1 <= q - p <= 12`.
+            var ordered_sum: f32 = 0.0;
+            for (0..terms.len - 1) |k| {
+                const p_list = row[k] orelse continue;
+                const q_list = row[k + 1] orelse continue;
+                if (p_list.len == 0 or q_list.len == 0) continue;
+
+                var min_gap: u32 = std.math.maxInt(u32);
+                var qi: usize = 0;
+                for (p_list) |p| {
+                    while (qi < q_list.len and q_list[qi] <= p) : (qi += 1) {}
+                    if (qi >= q_list.len) break;
+                    const gap = q_list[qi] - p;
+                    if (gap < min_gap) {
+                        min_gap = gap;
+                        if (min_gap == 1) break;
+                    }
+                }
+                if (min_gap >= 1 and min_gap <= 12) {
+                    ordered_sum += 1.0 / @as(f32, @floatFromInt(min_gap));
+                }
+            }
+            const ordered_score = ordered_sum / @as(f32, @floatFromInt(terms.len - 1));
+
+            // 2. Minimum covering window across all matched terms in the document.
+            var active_count: usize = 0;
+            for (row) |maybe_list| {
+                if (maybe_list) |lst| {
+                    if (lst.len > 0) {
+                        active_lists[active_count] = lst;
+                        cursors[active_count] = 0;
+                        active_count += 1;
+                    }
+                }
+            }
+
+            var span_score: f32 = 0.0;
+            if (active_count >= 2) {
+                var min_span: u32 = std.math.maxInt(u32);
+                while (true) {
+                    var min_val: u32 = std.math.maxInt(u32);
+                    var max_val: u32 = 0;
+                    var min_idx: usize = 0;
+                    for (0..active_count) |c| {
+                        const v = active_lists[c][cursors[c]];
+                        if (v < min_val) {
+                            min_val = v;
+                            min_idx = c;
+                        }
+                        if (v > max_val) {
+                            max_val = v;
+                        }
+                    }
+                    const span = max_val - min_val;
+                    if (span < min_span) {
+                        min_span = span;
+                        if (@as(usize, min_span) + 1 <= active_count) break;
+                    }
+                    cursors[min_idx] += 1;
+                    if (cursors[min_idx] >= active_lists[min_idx].len) break;
+                }
+                const span_width: usize = @as(usize, min_span) + 1;
+                const excess: usize = if (span_width > active_count) span_width - active_count else 0;
+                const coverage = @as(f32, @floatFromInt(active_count)) / @as(f32, @floatFromInt(terms.len));
+                span_score = coverage / (1.0 + 0.5 * @as(f32, @floatFromInt(excess)));
+            }
+
+            out_factors[slot] = 0.70 * ordered_score + 0.30 * span_score;
+        }
+    }
+
+    /// Pigeonhole-pruned WAND Quorum search: requires at least `min_required` unique
+    /// query terms to match. Only the `(m_present - req + 1)` rarest posting lists
+    /// can seed candidates, eliminating common-term scan noise while avoiding the
+    /// 0-hit cliff of 100% AND on multi-word natural-language queries.
+    pub fn searchMultiTermQuorum(
+        self: *Self,
+        raw_terms: []const []const u8,
+        min_required: usize,
+        limit: u32,
+        filter: ?Filter,
+    ) FtsError![]ScoredDoc {
+        if (raw_terms.len == 0 or limit == 0) return &[_]ScoredDoc{};
+
+        // Deduplicate query terms while preserving order.
+        var unique_list: ArrayListUnmanaged([]const u8) = .empty;
+        defer unique_list.deinit(self.allocator);
+        outer: for (raw_terms) |t| {
+            for (unique_list.items) |existing| {
+                if (std.mem.eql(u8, existing, t)) continue :outer;
+            }
+            unique_list.append(self.allocator, t) catch return FtsError.OutOfMemory;
+        }
+        const terms = unique_list.items;
+        if (terms.len == 1) return self.searchSingleTerm(terms[0], limit, filter);
+
+        const req = @max(@as(usize, 1), @min(terms.len, min_required));
+        if (req >= terms.len) {
+            return self.searchMultiTermAnd(terms, limit, filter);
+        }
+
+        const SearchTermInfo = struct {
+            term: []const u8,
+            record: DictionaryRecord,
+            prepared: scorer_mod.PreparedTermScorer,
+        };
+
+        var present_list: ArrayListUnmanaged(SearchTermInfo) = .empty;
+        defer present_list.deinit(self.allocator);
+
+        for (terms) |term| {
+            const rec = (self.dictionary.getRecord(term) catch return FtsError.DictionaryError) orelse continue;
+            if (!rec.hasPostings()) continue;
+            present_list.append(self.allocator, .{
+                .term = term,
+                .record = rec,
+                .prepared = self.scorer.prepareTerm(self.doc_lengths.stats, rec.entry.doc_freq),
+            }) catch return FtsError.OutOfMemory;
+        }
+
+        const m = present_list.items.len;
+        if (m < req) return &[_]ScoredDoc{};
+
+        // Sort rarest first (highest IDF, smallest posting list).
+        std.mem.sort(SearchTermInfo, present_list.items, {}, struct {
+            fn lessThan(_: void, a: SearchTermInfo, b: SearchTermInfo) bool {
+                return a.record.entry.doc_freq < b.record.entry.doc_freq;
+            }
+        }.lessThan);
+
+        // Pigeonhole bound: any document matching >= `req` of `m` terms MUST appear
+        // in at least one of the first `m - req + 1` rarest posting lists!
+        const max_seed_idx = m - req;
+        const total_docs = self.doc_lengths.stats.total_docs;
+        const common_df_cutoff: u64 = if (total_docs >= 20) total_docs / 5 else std.math.maxInt(u64);
+        const seed_cap: usize = @max(@as(usize, limit) * 4, 64);
+
+        const Candidate = struct {
+            doc_id: DocId,
+            matched: u32,
+            last_term: u32,
+        };
+
+        var candidates: ArrayListUnmanaged(Candidate) = .empty;
+        defer candidates.deinit(self.allocator);
+        var term_freqs: ArrayListUnmanaged(u32) = .empty;
+        defer term_freqs.deinit(self.allocator);
+        var slot_by_doc: std.AutoHashMapUnmanaged(DocId, u32) = .empty;
+        defer slot_by_doc.deinit(self.allocator);
+
+        const rarest_idf = present_list.items[0].prepared.idf;
+        const tail_stop_df: u64 = if (total_docs >= 32) @max(@as(u64, 256), total_docs / 4) else std.math.maxInt(u64);
+        var satisfied_count: usize = 0;
+
+        for (present_list.items, 0..) |*info, term_idx| {
+            var can_seed = term_idx <= max_seed_idx;
+            if (can_seed and term_idx > 0 and candidates.items.len >= seed_cap and info.record.entry.doc_freq > common_df_cutoff) {
+                can_seed = false;
+            }
+            const remaining_including_this: u32 = @intCast(m - term_idx);
+            if (!can_seed) {
+                if (candidates.items.len == 0) break;
+                // MaxScore tail pruning: once high-IDF terms already satisfied quorum (`satisfied_count > 0`),
+                // skip scanning corpus-wide stop-like lists (>25% DF, <25% of rarest IDF; or single survivor).
+                if (satisfied_count > 0 and
+                    (candidates.items.len == 1 or
+                        (info.record.entry.doc_freq > tail_stop_df and info.prepared.idf < 0.25 * rarest_idf)))
+                {
+                    continue;
+                }
+            }
+
+            var iter = try self.iterateRecord(&info.record);
+            defer iter.deinit();
+
+            const tag_u32: u32 = @intCast(term_idx + 1);
+            while (iter.next() catch return FtsError.PostingError) |entry| {
+                if (can_seed) {
+                    if (filter) |f| {
+                        if (!f.allows(entry.doc_id)) continue;
+                    }
+                    const gop = slot_by_doc.getOrPut(self.allocator, entry.doc_id) catch return FtsError.OutOfMemory;
+                    if (!gop.found_existing) {
+                        const new_slot: u32 = @intCast(candidates.items.len);
+                        gop.value_ptr.* = new_slot;
+                        candidates.append(self.allocator, .{
+                            .doc_id = entry.doc_id,
+                            .matched = 1,
+                            .last_term = tag_u32,
+                        }) catch return FtsError.OutOfMemory;
+                        if (req <= 1) satisfied_count += 1;
+                        const row = term_freqs.addManyAsSlice(self.allocator, m) catch return FtsError.OutOfMemory;
+                        @memset(row, 0);
+                        row[term_idx] = entry.term_freq;
+                    } else {
+                        const slot = gop.value_ptr.*;
+                        const cand = &candidates.items[slot];
+                        if (cand.last_term == tag_u32) continue;
+                        cand.last_term = tag_u32;
+                        cand.matched += 1;
+                        if (@as(usize, cand.matched) == req) satisfied_count += 1;
+                        term_freqs.items[@as(usize, slot) * m + term_idx] = entry.term_freq;
+                    }
+                } else {
+                    const slot = slot_by_doc.get(entry.doc_id) orelse continue;
+                    const cand = &candidates.items[slot];
+                    if (cand.last_term == tag_u32) continue;
+                    if (@as(usize, cand.matched + remaining_including_this) < req) continue;
+                    cand.last_term = tag_u32;
+                    cand.matched += 1;
+                    if (@as(usize, cand.matched) == req) satisfied_count += 1;
+                    term_freqs.items[@as(usize, slot) * m + term_idx] = entry.term_freq;
+                }
+            }
+        }
+
+        var match_ids: ArrayListUnmanaged(DocId) = .empty;
+        defer match_ids.deinit(self.allocator);
+        var match_slots: ArrayListUnmanaged(u32) = .empty;
+        defer match_slots.deinit(self.allocator);
+
+        for (candidates.items, 0..) |cand, slot| {
+            if (@as(usize, cand.matched) < req) continue;
+            match_ids.append(self.allocator, cand.doc_id) catch return FtsError.OutOfMemory;
+            match_slots.append(self.allocator, @intCast(slot)) catch return FtsError.OutOfMemory;
+        }
+        if (match_ids.items.len == 0) return &[_]ScoredDoc{};
+
+        var top = try TopK.init(self.allocator, limit, match_ids.items.len);
+        defer top.deinit(self.allocator);
+
+        const total_q_f: f32 = @floatFromInt(terms.len);
+        var all_prunable = true;
+        for (present_list.items) |*info| {
+            if (!info.prepared.canPruneUpperBound()) {
+                all_prunable = false;
+                break;
+            }
+        }
+
+        const prune_min = @max(@as(usize, @min(limit, 1 << 20)) * 4, 64);
+        if (limit < std.math.maxInt(u32) and match_ids.items.len > prune_min and all_prunable) {
+            const seed_len = @min(match_ids.items.len, @max(@as(usize, limit) * 2, 32));
+            const seed_lengths = try self.lookupLengths(match_ids.items[0..seed_len]);
+            defer self.allocator.free(seed_lengths);
+
+            for (match_ids.items[0..seed_len], match_slots.items[0..seed_len], seed_lengths) |doc_id, slot, len_opt| {
+                const dl = len_opt orelse continue;
+                const row = term_freqs.items[@as(usize, slot) * m ..][0..m];
+                var bm25_sum: f32 = 0.0;
+                for (present_list.items, row) |*info, tf| {
+                    if (tf == 0) continue;
+                    bm25_sum += info.prepared.score(tf, dl);
+                }
+                const coord = 0.70 + 0.30 * (@as(f32, @floatFromInt(candidates.items[slot].matched)) / total_q_f);
+                top.add(.{ .doc_id = doc_id, .score = bm25_sum * coord });
+            }
+
+            var cand_ids: ArrayListUnmanaged(DocId) = .empty;
+            defer cand_ids.deinit(self.allocator);
+            var cand_slots: ArrayListUnmanaged(u32) = .empty;
+            defer cand_slots.deinit(self.allocator);
+
+            for (match_ids.items[seed_len..], match_slots.items[seed_len..]) |doc_id, slot| {
+                const row = term_freqs.items[@as(usize, slot) * m ..][0..m];
+                var max_bm25: f32 = 0.0;
+                for (present_list.items, row) |*info, tf| {
+                    if (tf == 0) continue;
+                    max_bm25 += info.prepared.maxScore(tf);
+                }
+                const coord = 0.70 + 0.30 * (@as(f32, @floatFromInt(candidates.items[slot].matched)) / total_q_f);
+                if (!top.canBeatRoot(max_bm25 * coord)) continue;
+                cand_ids.append(self.allocator, doc_id) catch return FtsError.OutOfMemory;
+                cand_slots.append(self.allocator, slot) catch return FtsError.OutOfMemory;
+            }
+
+            if (cand_ids.items.len > 0) {
+                const cand_lengths = try self.lookupLengths(cand_ids.items);
+                defer self.allocator.free(cand_lengths);
+                for (cand_ids.items, cand_slots.items, cand_lengths) |doc_id, slot, len_opt| {
+                    const dl = len_opt orelse continue;
+                    const row = term_freqs.items[@as(usize, slot) * m ..][0..m];
+                    var bm25_sum: f32 = 0.0;
+                    for (present_list.items, row) |*info, tf| {
+                        if (tf == 0) continue;
+                        bm25_sum += info.prepared.score(tf, dl);
+                    }
+                    const coord = 0.70 + 0.30 * (@as(f32, @floatFromInt(candidates.items[slot].matched)) / total_q_f);
+                    top.add(.{ .doc_id = doc_id, .score = bm25_sum * coord });
+                }
+            }
+            return top.finish(self.allocator);
+        }
+
+        const lengths = try self.lookupLengths(match_ids.items);
+        defer self.allocator.free(lengths);
+
+        for (match_ids.items, match_slots.items, lengths) |doc_id, slot, len_opt| {
+            const dl = len_opt orelse continue;
+            const row = term_freqs.items[@as(usize, slot) * m ..][0..m];
+            var bm25_sum: f32 = 0.0;
+            for (present_list.items, row) |*info, tf| {
+                if (tf == 0) continue;
+                bm25_sum += info.prepared.score(tf, dl);
+            }
+            const coord = 0.70 + 0.30 * (@as(f32, @floatFromInt(candidates.items[slot].matched)) / total_q_f);
+            top.add(.{ .doc_id = doc_id, .score = bm25_sum * coord });
+        }
+
+        return top.finish(self.allocator);
+    }
+
+    /// Search with optional Quorum WAND relaxation and top-window positional
+    /// phrase proximity boosting.
+    pub fn searchAdvanced(
+        self: *Self,
+        query_text: []const u8,
+        limit: u32,
+        opts: AdvancedSearchOptions,
+    ) FtsError![]ScoredDoc {
+        if (limit == 0) return &[_]ScoredDoc{};
+
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const parsed = try self.parseQuery(arena, query_text);
+        if (parsed.branches.len == 0) return &[_]ScoredDoc{};
+
+        const need_prox = opts.proximity_boost > 0.0 and (try self.positionsStored());
+        const fetch_limit: u32 = if (need_prox and limit < std.math.maxInt(u32))
+            @max(limit, @min(opts.proximity_window, 256))
+        else
+            limit;
+
+        // Check if query is a single non-exclusion plain/compound branch eligible for Quorum WAND.
+        var analyzed_terms: []const []const u8 = &.{};
+        var can_quorum = false;
+        if (parsed.branches.len == 1 and parsed.branches[0].excluded.len == 0) {
+            var plain_only = true;
+            var tlist: ArrayListUnmanaged([]const u8) = .empty;
+            for (parsed.branches[0].required) |u| {
+                switch (u) {
+                    .term => |t| tlist.append(arena, t) catch return FtsError.OutOfMemory,
+                    .term_substr => |ts| {
+                        plain_only = false;
+                        tlist.append(arena, ts.term) catch return FtsError.OutOfMemory;
+                    },
+                    .term_compound => |tc| {
+                        if (tc.sub_terms.len > 0) {
+                            for (tc.sub_terms) |st| tlist.append(arena, st) catch return FtsError.OutOfMemory;
+                        } else {
+                            tlist.append(arena, tc.term) catch return FtsError.OutOfMemory;
+                        }
+                    },
+                    .phrase => |ph| {
+                        plain_only = false;
+                        for (ph) |pt| tlist.append(arena, pt) catch return FtsError.OutOfMemory;
+                    },
+                    else => plain_only = false,
+                }
+            }
+            analyzed_terms = tlist.items;
+            if (plain_only and opts.min_should_match < 1.0 and analyzed_terms.len >= @max(@as(usize, 2), opts.quorum_min_terms)) {
+                can_quorum = true;
+            }
+        } else {
+            analyzed_terms = try self.extractAnalyzedTerms(arena, query_text);
+        }
+
+        const raw_hits = if (can_quorum) blk: {
+            const ratio = std.math.clamp(opts.min_should_match, 0.01, 1.0);
+            var present_unique: ArrayListUnmanaged([]const u8) = .empty;
+            var min_df: u64 = std.math.maxInt(u64);
+            outer_q: for (analyzed_terms) |qt| {
+                for (present_unique.items) |ex| {
+                    if (std.mem.eql(u8, ex, qt)) continue :outer_q;
+                }
+                if (self.getDictionaryRecord(qt) catch null) |rec| {
+                    present_unique.append(arena, qt) catch return FtsError.OutOfMemory;
+                    if (rec.entry.doc_freq < min_df) min_df = rec.entry.doc_freq;
+                }
+            }
+            const mp = present_unique.items.len;
+            if (mp == 0) break :blk @as([]ScoredDoc, &[_]ScoredDoc{});
+            const total_docs = self.doc_lengths.stats.total_docs;
+            if (total_docs >= 20 and ((mp == 1 and analyzed_terms.len >= 3) or (mp == 2 and analyzed_terms.len >= 5)) and min_df > total_docs / 4) {
+                break :blk @as([]ScoredDoc, &[_]ScoredDoc{});
+            }
+            const all_common = total_docs >= 20 and min_df > total_docs / 10;
+            const req: usize = if (mp == 1)
+                1
+            else if (mp == 2)
+                (if (ratio <= 0.55 and !all_common) 1 else 2)
+            else
+                @max(
+                    @as(usize, 2),
+                    @min(mp, @as(usize, @intFromFloat(@ceil(ratio * @as(f32, @floatFromInt(mp)))))),
+                );
+            break :blk try self.searchMultiTermQuorum(present_unique.items, req, fetch_limit, opts.filter);
+        } else try self.searchQueryFiltered(parsed, fetch_limit, opts.filter);
+
+        if (!need_prox or raw_hits.len <= 1 or analyzed_terms.len < 2) {
+            if (raw_hits.len <= limit) return raw_hits;
+            const trimmed = self.allocator.alloc(ScoredDoc, limit) catch {
+                self.freeResults(raw_hits);
+                return FtsError.OutOfMemory;
+            };
+            @memcpy(trimmed, raw_hits[0..limit]);
+            self.freeResults(raw_hits);
+            return trimmed;
+        }
+
+        // Rescore top `raw_hits` finalists using positional proximity.
+        const doc_ids = arena.alloc(DocId, raw_hits.len) catch {
+            self.freeResults(raw_hits);
+            return FtsError.OutOfMemory;
+        };
+        const prox_factors = arena.alloc(f32, raw_hits.len) catch {
+            self.freeResults(raw_hits);
+            return FtsError.OutOfMemory;
+        };
+        for (raw_hits, doc_ids) |h, *did| did.* = h.doc_id;
+
+        self.computeProximityFactors(analyzed_terms, doc_ids, prox_factors) catch |err| {
+            self.freeResults(raw_hits);
+            return err;
+        };
+
+        for (raw_hits, prox_factors) |*h, pf| {
+            h.score *= (1.0 + opts.proximity_boost * pf);
+        }
+        std.mem.sort(ScoredDoc, raw_hits, {}, ScoredDoc.lessThan);
+
+        if (raw_hits.len <= limit) return raw_hits;
+        const trimmed = self.allocator.alloc(ScoredDoc, limit) catch {
+            self.freeResults(raw_hits);
+            return FtsError.OutOfMemory;
+        };
+        @memcpy(trimmed, raw_hits[0..limit]);
+        self.freeResults(raw_hits);
+        return trimmed;
     }
 };
 

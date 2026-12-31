@@ -921,6 +921,115 @@ pub const PostingIterator = struct {
         }
     }
 
+    /// Get the next posting entry whose `doc_id` is in `wanted` (with allocated
+    /// `positions`), skipping all non-wanted entries inside each pinned page
+    /// with zero heap allocations and minimal buffer-pool pin churn.
+    pub fn nextFilteredPositions(
+        self: *Self,
+        allocator: Allocator,
+        wanted: *const std.AutoHashMapUnmanaged(DocId, u32),
+    ) PostingError!?PostingEntry {
+        std.debug.assert(self.batch_pos == self.batch_len);
+        while (!self.done) {
+            const frame = self.store.bp.fetchPage(self.current_page, .shared) catch {
+                return PostingError.BufferPoolError;
+            };
+            const data = frame.data;
+            const header = self.store.readPageMeta(data, false);
+            const page_has_positions = header.hasPositions();
+
+            while (self.entries_read < header.num_entries) {
+                if (self.current_offset >= PAGE_SIZE) {
+                    self.store.bp.unpinPage(frame, false);
+                    return PostingError.InvalidData;
+                }
+                const doc_result = decodeVarint(data[self.current_offset..]);
+                self.current_offset += doc_result.bytes;
+
+                if (self.current_offset >= PAGE_SIZE) {
+                    self.store.bp.unpinPage(frame, false);
+                    return PostingError.InvalidData;
+                }
+                const freq_result = decodeVarint(data[self.current_offset..]);
+                self.current_offset += freq_result.bytes;
+
+                const is_wanted = wanted.contains(doc_result.value);
+                var positions: ?[]u32 = null;
+                if (page_has_positions) {
+                    if (self.current_offset >= PAGE_SIZE) {
+                        self.store.bp.unpinPage(frame, false);
+                        return PostingError.InvalidData;
+                    }
+                    const pos_count_result = decodeVarint(data[self.current_offset..]);
+                    self.current_offset += pos_count_result.bytes;
+                    const pos_count: usize = @intCast(pos_count_result.value);
+
+                    if (is_wanted and pos_count > 0) {
+                        const buf = allocator.alloc(u32, pos_count) catch {
+                            self.store.bp.unpinPage(frame, false);
+                            return PostingError.OutOfMemory;
+                        };
+                        for (0..pos_count) |i| {
+                            if (self.current_offset >= PAGE_SIZE) {
+                                allocator.free(buf);
+                                self.store.bp.unpinPage(frame, false);
+                                return PostingError.InvalidData;
+                            }
+                            const pos_result = decodeVarint(data[self.current_offset..]);
+                            self.current_offset += pos_result.bytes;
+                            buf[i] = @intCast(pos_result.value);
+                        }
+                        positions = buf;
+                    } else {
+                        for (0..pos_count) |_| {
+                            if (self.current_offset >= PAGE_SIZE) {
+                                self.store.bp.unpinPage(frame, false);
+                                return PostingError.InvalidData;
+                            }
+                            const pos_result = decodeVarint(data[self.current_offset..]);
+                            self.current_offset += pos_result.bytes;
+                        }
+                    }
+                }
+
+                self.entries_read += 1;
+                if (is_wanted) {
+                    self.store.bp.unpinPage(frame, false);
+                    return PostingEntry{
+                        .doc_id = doc_result.value,
+                        .term_freq = @intCast(freq_result.value),
+                        .positions = positions,
+                    };
+                }
+            }
+
+            const next_page_id = header.next_page;
+            self.store.bp.unpinPage(frame, false);
+
+            if (next_page_id != 0) {
+                if (self.page_budget == 0) return PostingError.InvalidData;
+                self.page_budget -= 1;
+                self.current_page = next_page_id;
+                self.entries_read = 0;
+
+                const next_frame = self.store.bp.fetchPage(next_page_id, .shared) catch {
+                    return PostingError.BufferPoolError;
+                };
+                const next_header = self.store.readPageMeta(next_frame.data, false);
+                self.store.bp.unpinPage(next_frame, false);
+                if (next_header.data_start > PAGE_SIZE) return PostingError.InvalidData;
+                self.current_offset = next_header.data_start;
+                self.total_entries = next_header.num_entries;
+                self.data_start = next_header.data_start;
+                self.has_positions = next_header.hasPositions();
+            } else {
+                self.done = true;
+                return null;
+            }
+        }
+        return null;
+    }
+
     /// Get the next posting entry with positions (caller must free positions)
     pub fn nextWithPositions(self: *Self, allocator: Allocator) PostingError!?PostingEntry {
         std.debug.assert(self.batch_pos == self.batch_len); // do not mix with next()
@@ -1096,6 +1205,57 @@ pub const InlinePostingIterator = struct {
             .term_freq = @intCast(freq_res.value),
             .positions = positions,
         };
+    }
+
+    pub fn nextFilteredPositions(
+        self: *Self,
+        allocator: Allocator,
+        wanted: *const std.AutoHashMapUnmanaged(DocId, u32),
+    ) PostingError!?PostingEntry {
+        while (self.entries_read < self.total_entries) {
+            if (self.offset >= self.data.len) return PostingError.InvalidData;
+            const doc_res = decodeVarint(self.data[self.offset..]);
+            self.offset += doc_res.bytes;
+            if (self.offset > self.data.len) return PostingError.InvalidData;
+            const freq_res = decodeVarint(self.data[self.offset..]);
+            self.offset += freq_res.bytes;
+
+            const is_wanted = wanted.contains(doc_res.value);
+            var positions: ?[]u32 = null;
+            if (self.has_positions) {
+                if (self.offset >= self.data.len) return PostingError.InvalidData;
+                const pos_cnt_res = decodeVarint(self.data[self.offset..]);
+                self.offset += pos_cnt_res.bytes;
+                const pos_count: usize = @intCast(pos_cnt_res.value);
+                if (is_wanted and pos_count > 0) {
+                    const buf = allocator.alloc(u32, pos_count) catch return PostingError.OutOfMemory;
+                    for (0..pos_count) |i| {
+                        if (self.offset >= self.data.len) {
+                            allocator.free(buf);
+                            return PostingError.InvalidData;
+                        }
+                        const p_res = decodeVarint(self.data[self.offset..]);
+                        self.offset += p_res.bytes;
+                        buf[i] = @intCast(p_res.value);
+                    }
+                    positions = buf;
+                } else {
+                    for (0..pos_count) |_| {
+                        if (self.offset >= self.data.len) return PostingError.InvalidData;
+                        self.offset += decodeVarint(self.data[self.offset..]).bytes;
+                    }
+                }
+            }
+            self.entries_read += 1;
+            if (is_wanted) {
+                return .{
+                    .doc_id = doc_res.value,
+                    .term_freq = @intCast(freq_res.value),
+                    .positions = positions,
+                };
+            }
+        }
+        return null;
     }
 };
 

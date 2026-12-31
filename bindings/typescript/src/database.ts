@@ -28,6 +28,8 @@ import {
   HierarchyOptions,
   HierarchyStats,
   SnapshotDeltaInfo,
+  SearchOptions,
+  SearchHit,
 } from './types';
 import {
   getFFI,
@@ -1042,6 +1044,74 @@ export class Database {
   async blobsGc(): Promise<import('./types').BlobsGcStats> {
     this.ensureOpen();
     return this.ffi!.blobsGc(this.dbHandle!);
+  }
+
+  /**
+   * Run unified multi-field `BM25F`, hybrid RRF, and graph-aware search via `CALL db.search`.
+   */
+  async search(queryText: string, options: SearchOptions = {}): Promise<SearchHit[]> {
+    this.ensureOpen();
+    const optsMap: Record<string, PropertyValue> = {
+      limit: options.limit ?? 10,
+    };
+    if (options.label !== undefined) optsMap.label = options.label;
+    if (options.fields !== undefined) {
+      optsMap.fields = Array.isArray(options.fields)
+        ? [...options.fields]
+        : { ...options.fields };
+    }
+    if (options.autoFieldWeights !== undefined) optsMap.autoFieldWeights = options.autoFieldWeights;
+    if (options.enableLexical !== undefined) optsMap.enableLexical = options.enableLexical;
+    if (options.enableBm25f !== undefined) optsMap.enableBm25f = options.enableBm25f;
+    if (options.proximityBoost !== undefined) optsMap.proximityBoost = options.proximityBoost;
+    if (options.proximityWindow !== undefined) optsMap.proximityWindow = options.proximityWindow;
+    if (options.minShouldMatch !== undefined) optsMap.minShouldMatch = options.minShouldMatch;
+    if (options.quorumMinTerms !== undefined) optsMap.quorumMinTerms = options.quorumMinTerms;
+    if (options.fuzzyFallback !== undefined) optsMap.fuzzyFallback = options.fuzzyFallback;
+    if (options.enableVector !== undefined) optsMap.enableVector = options.enableVector;
+    if (options.vectorProperty !== undefined) optsMap.vectorProperty = options.vectorProperty;
+    if (options.queryVector !== undefined) {
+      optsMap.queryVector = Array.from(options.queryVector);
+    }
+    if (options.useLocalEmbed !== undefined) optsMap.useLocalEmbed = options.useLocalEmbed;
+    if (options.embedModel !== undefined) optsMap.embedModel = options.embedModel;
+    if (options.useHashEmbed !== undefined) optsMap.useHashEmbed = options.useHashEmbed;
+    if (options.rrfK !== undefined) optsMap.rrfK = options.rrfK;
+    if (options.lexicalWeight !== undefined) optsMap.lexicalWeight = options.lexicalWeight;
+    if (options.vectorWeight !== undefined) optsMap.vectorWeight = options.vectorWeight;
+    if (options.useLocalRerank !== undefined) optsMap.useLocalRerank = options.useLocalRerank;
+    if (options.rerankModel !== undefined) optsMap.rerankModel = options.rerankModel;
+    if (options.rerankProperty !== undefined) optsMap.rerankProperty = options.rerankProperty;
+    if (options.authorityWeight !== undefined) optsMap.authorityWeight = options.authorityWeight;
+    if (options.authorityEdge !== undefined) optsMap.authorityEdge = options.authorityEdge;
+    if (options.parentEdge !== undefined) optsMap.parentEdge = options.parentEdge;
+    if (options.parentIncoming !== undefined) optsMap.parentIncoming = options.parentIncoming;
+    if (options.maxPerParent !== undefined) optsMap.maxPerParent = options.maxPerParent;
+    if (options.mmrLambda !== undefined) optsMap.mmrLambda = options.mmrLambda;
+    if (options.filterProperty !== undefined) {
+      optsMap.filterProperty = options.filterProperty;
+      optsMap.filterValue = options.filterValue ?? null;
+    }
+    if (options.highlightProperty !== undefined) {
+      optsMap.highlightProperty = options.highlightProperty;
+    }
+
+    const cypher =
+      'CALL db.search($q, $opts) ' +
+      'YIELD rank, nodeId, score, lexicalScore, vectorDistance, snippet ' +
+      'RETURN rank, nodeId, score, lexicalScore, vectorDistance, snippet';
+    const res = await this.query(cypher, { q: queryText, opts: optsMap });
+    return res.rows.map((row) => ({
+      rank: Number(row.rank),
+      nodeId: typeof row.nodeId === 'bigint' ? row.nodeId : BigInt(Number(row.nodeId)),
+      score: Number(row.score),
+      lexicalScore: Number(row.lexicalScore),
+      vectorDistance:
+        typeof row.vectorDistance === 'number' || typeof row.vectorDistance === 'bigint'
+          ? Number(row.vectorDistance)
+          : null,
+      snippet: typeof row.snippet === 'string' ? row.snippet : null,
+    }));
   }
 
   /**

@@ -1327,6 +1327,7 @@ pub const QueryPlanner = struct {
             .ppr => "`node`, `nodeId`, `score`, `hop` and `isSeed`",
             .shortest_path => "`step`, `node`, `nodeId`, `edge`, `edgeId` and `relationshipType`",
             .retrieve_context => "`rank`, `node`, `nodeId`, `score`, `hop`, `isSeed`, `renderedText` and `estimatedTokens`",
+            .search => "`rank`, `node`, `nodeId`, `score`, `lexicalScore`, `vectorDistance` and `snippet`",
             .page_rank => "`node`, `nodeId`, `score` and `rank`",
             .louvain, .leiden => "`node`, `nodeId`, `communityId`, `communitySize` and `modularity`",
             .wcc => "`node`, `nodeId`, `componentId` and `componentSize`",

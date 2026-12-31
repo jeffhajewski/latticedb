@@ -61,6 +61,7 @@ from latticedb.types import (
     IndexStats,
     HierarchyStats,
     SnapshotDeltaInfo,
+    SearchHit,
 )
 from latticedb.embedding import (
     hash_embed as _hash_embed,
@@ -180,6 +181,7 @@ __all__ = [
     "IndexStats",
     "HierarchyStats",
     "SnapshotDeltaInfo",
+    "SearchHit",
     # Exceptions
     "LatticeError",
     "LatticeIOError",

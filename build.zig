@@ -750,6 +750,30 @@ pub fn build(b: *std.Build) void {
         const atc27_fork_step = b.step("atc27-agent-fork-bench", "Run parallel speculative agent CoW fork rollout benchmark under live parent writes");
         atc27_fork_step.dependOn(&run_atc27_fork.step);
 
+        // Search Relevance & Latency Independent Ablation Benchmark
+        const search_ablation_module = b.createModule(.{
+            .root_source_file = b.path("tests/benchmark/search_ablation_benchmark.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "lattice", .module = bench_lib_module },
+            },
+        });
+        search_ablation_module.addImport("compat", compat_module);
+        search_ablation_module.link_libc = true;
+        linkPlatformAccel(search_ablation_module);
+
+        const search_ablation_exe = b.addExecutable(.{
+            .name = "search-ablation-benchmark",
+            .root_module = search_ablation_module,
+        });
+        const run_search_ablation = b.addRunArtifact(search_ablation_exe);
+        if (b.args) |args| {
+            run_search_ablation.addArgs(args);
+        }
+        const search_ablation_step = b.step("search-ablation-benchmark", "Run independent IR relevance & latency ablation across all 5 search improvements");
+        search_ablation_step.dependOn(&run_search_ablation.step);
+
         // Compile every benchmark without running one.
         //
         // The benchmarks are built by no other step, so an API they use can be
@@ -776,6 +800,7 @@ pub fn build(b: *std.Build) void {
             atc27_fault_exe,
             atc27_overlay_exe,
             atc27_fork_exe,
+            search_ablation_exe,
         }) |exe| {
             bench_build_step.dependOn(&exe.step);
         }

@@ -412,3 +412,15 @@ class SnapshotDeltaInfo:
     expected_target_crc32c: int
     delta_crc32c: int
     savings_ratio: float
+
+
+@dataclass(frozen=True)
+class SearchHit:
+    """Ranked result returned by :meth:`Database.search`."""
+
+    rank: int
+    node_id: int
+    score: float
+    lexical_score: float
+    vector_distance: Optional[float] = None
+    snippet: Optional[str] = None

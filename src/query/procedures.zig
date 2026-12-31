@@ -20,6 +20,7 @@ pub const Procedure = enum {
     ppr,
     shortest_path,
     retrieve_context,
+    search,
     page_rank,
     louvain,
     leiden,
@@ -37,6 +38,7 @@ pub const Procedure = enum {
         .ppr,
         .shortest_path,
         .retrieve_context,
+        .search,
         .page_rank,
         .louvain,
         .leiden,
@@ -57,6 +59,7 @@ pub const Procedure = enum {
             .ppr => "algo.ppr",
             .shortest_path => "algo.shortestPath",
             .retrieve_context => "db.retrieveContext",
+            .search => "db.search",
             .page_rank => "algo.pageRank",
             .louvain => "algo.louvain",
             .leiden => "algo.leiden",
@@ -89,7 +92,7 @@ pub const Procedure = enum {
             .hierarchy_refresh,
             .hierarchy_dirty,
             => 0,
-            .ppr, .retrieve_context => 1,
+            .ppr, .retrieve_context, .search => 1,
             .shortest_path => 2,
         };
     }
@@ -98,7 +101,7 @@ pub const Procedure = enum {
         return switch (self) {
             .labels, .relationship_types, .property_keys, .indexes, .metrics => 0,
             .page_rank, .louvain, .leiden, .wcc, .degree, .hierarchy_refresh, .hierarchy_dirty => 1,
-            .ppr, .retrieve_context => 2,
+            .ppr, .retrieve_context, .search => 2,
             .shortest_path => 3,
         };
     }
@@ -109,7 +112,7 @@ pub const Procedure = enum {
             .page_rank, .louvain, .leiden, .wcc, .degree, .hierarchy_refresh, .hierarchy_dirty => "([options])",
             .ppr => "(seeds[, options])",
             .shortest_path => "(source, target[, options])",
-            .retrieve_context => "(queryText[, options])",
+            .retrieve_context, .search => "(queryText[, options])",
         };
     }
 
@@ -124,6 +127,7 @@ pub const Procedure = enum {
             .ppr => &.{ "node", "nodeId", "score", "hop", "isSeed" },
             .shortest_path => &.{ "step", "node", "nodeId", "edge", "edgeId", "relationshipType" },
             .retrieve_context => &.{ "rank", "node", "nodeId", "score", "hop", "isSeed", "renderedText", "estimatedTokens" },
+            .search => &.{ "rank", "node", "nodeId", "score", "lexicalScore", "vectorDistance", "snippet" },
             .page_rank => &.{ "node", "nodeId", "score", "rank" },
             .louvain, .leiden => &.{ "node", "nodeId", "communityId", "communitySize", "modularity" },
             .wcc => &.{ "node", "nodeId", "componentId", "componentSize" },
@@ -138,6 +142,7 @@ pub const Procedure = enum {
         return switch (self) {
             .ppr,
             .retrieve_context,
+            .search,
             .page_rank,
             .louvain,
             .leiden,

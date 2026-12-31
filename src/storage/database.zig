@@ -69,6 +69,7 @@ pub const EdgeRef = edge_mod.EdgeRef;
 pub const EdgeRefIterator = edge_mod.EdgeStore.EdgeRefIterator;
 pub const CompactStats = page_manager.TruncateStats;
 const context_mod = lattice.graph.context;
+const search_mod = lattice.graph.search;
 const analytics_mod = lattice.graph.analytics;
 const diff_mod = lattice.graph.diff;
 const entity_resolution_mod = lattice.graph.entity_resolution;
@@ -6249,7 +6250,7 @@ pub const Database = struct {
     /// kind discriminators, so there is nothing extra to create or load for them.
     /// Null means that tree does not exist yet, which is to say nothing has ever
     /// been declared.
-    fn ftsCatalog(self: *Self) ?FtsCatalog {
+    pub fn ftsCatalog(self: *Self) ?FtsCatalog {
         const tree = if (self.property_index_catalog_tree) |*t| t else return null;
         return FtsCatalog.init(tree);
     }
@@ -6318,11 +6319,11 @@ pub const Database = struct {
         );
     }
 
-    fn ftsIndexFor(self: *Self, definition: FtsDefinition) FtsIndex {
+    pub fn ftsIndexFor(self: *Self, definition: FtsDefinition) FtsIndex {
         return self.ftsIndexForWithOptions(definition, null);
     }
 
-    fn ftsDefinitionFor(
+    pub fn ftsDefinitionFor(
         self: *Self,
         kind: FtsEntityKind,
         scope: []const u8,
@@ -8527,7 +8528,7 @@ pub const Database = struct {
         }
     }
 
-    fn getTxnOverlay(self: *Self, txn: *const Transaction) ?*TxnOverlay {
+    pub fn getTxnOverlay(self: *Self, txn: *const Transaction) ?*TxnOverlay {
         return self.txn_overlays.getPtr(txn.id);
     }
 
@@ -14127,6 +14128,27 @@ pub const Database = struct {
         options: context_mod.ContextOptions,
     ) DatabaseError!context_mod.ContextResult {
         return context_mod.retrieveContextInTxn(allocator, self, txn, options);
+    }
+
+    /// Unified multi-field BM25F + Phrase Proximity + Quorum WAND + HNSW Vector RRF + Graph Authority & Diversity search.
+    pub fn search(
+        self: *Self,
+        allocator: Allocator,
+        query_text: []const u8,
+        options: search_mod.SearchOptions,
+    ) DatabaseError!search_mod.SearchResult {
+        return search_mod.searchInTxn(allocator, self, null, query_text, options);
+    }
+
+    /// Transaction-aware unified hybrid & graph-ranked search.
+    pub fn searchInTxn(
+        self: *Self,
+        allocator: Allocator,
+        txn: ?*Transaction,
+        query_text: []const u8,
+        options: search_mod.SearchOptions,
+    ) DatabaseError!search_mod.SearchResult {
+        return search_mod.searchInTxn(allocator, self, txn, query_text, options);
     }
 
     /// Run Global PageRank over a CSR graph snapshot.

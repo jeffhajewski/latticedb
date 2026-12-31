@@ -73,6 +73,7 @@ from latticedb.types import (
     BackupStats,
     BlobsGcStats,
     ChangefeedStatus,
+    SearchHit,
     CheckpointStats,
     ContextResult,
     FtsSearchResult,
@@ -2492,6 +2493,145 @@ class Database:
             delta_crc32c=int(raw_info.delta_crc32c),
             savings_ratio=float(raw_info.savings_ratio),
         )
+
+    def search(
+        self,
+        query_text: str,
+        *,
+        label: Optional[str] = None,
+        limit: int = 10,
+        fields: Optional[Union[Mapping[str, float], Sequence[str]]] = None,
+        auto_field_weights: Optional[bool] = None,
+        enable_lexical: Optional[bool] = None,
+        enable_bm25f: Optional[bool] = None,
+        proximity_boost: Optional[float] = None,
+        proximity_window: Optional[int] = None,
+        min_should_match: Optional[float] = None,
+        quorum_min_terms: Optional[int] = None,
+        fuzzy_fallback: Optional[bool] = None,
+        enable_vector: Optional[bool] = None,
+        vector_property: Optional[str] = None,
+        query_vector: Optional[Union[Sequence[float], "NDArray[np.float32]"]] = None,
+        use_local_embed: Optional[bool] = None,
+        embed_model: Optional[str] = None,
+        use_hash_embed: Optional[bool] = None,
+        rrf_k: Optional[float] = None,
+        lexical_weight: Optional[float] = None,
+        vector_weight: Optional[float] = None,
+        use_local_rerank: Optional[bool] = None,
+        rerank_model: Optional[str] = None,
+        rerank_property: Optional[str] = None,
+        authority_weight: Optional[float] = None,
+        authority_edge: Optional[str] = None,
+        parent_edge: Optional[str] = None,
+        parent_incoming: Optional[bool] = None,
+        max_per_parent: Optional[int] = None,
+        mmr_lambda: Optional[float] = None,
+        filter_property: Optional[str] = None,
+        filter_value: Optional[Any] = None,
+        highlight_property: Optional[str] = None,
+    ) -> List[SearchHit]:
+        """Run unified multi-field ``BM25F``, hybrid RRF, and graph-aware search.
+
+        Executes ``CALL db.search($q, $opts)`` combining positional phrase
+        proximity, multi-field Robertson ``BM25F``, quorum WAND matching,
+        optional HNSW vector fusion + local GGUF cross-encoder reranking,
+        incoming-edge structural authority, parent-container deduplication,
+        and lazy snippet highlighting over string or ``Span`` properties.
+        """
+        if self._handle is None:
+            raise RuntimeError("Database is not open")
+
+        opts: Dict[str, Any] = {"limit": int(limit)}
+        if label is not None:
+            opts["label"] = label
+        if fields is not None:
+            if isinstance(fields, Mapping):
+                opts["fields"] = {str(k): float(v) for k, v in fields.items()}
+            else:
+                opts["fields"] = [str(f) for f in fields]
+        if auto_field_weights is not None:
+            opts["auto_field_weights"] = bool(auto_field_weights)
+        if enable_lexical is not None:
+            opts["enable_lexical"] = bool(enable_lexical)
+        if enable_bm25f is not None:
+            opts["enable_bm25f"] = bool(enable_bm25f)
+        if proximity_boost is not None:
+            opts["proximity_boost"] = float(proximity_boost)
+        if proximity_window is not None:
+            opts["proximity_window"] = int(proximity_window)
+        if min_should_match is not None:
+            opts["min_should_match"] = float(min_should_match)
+        if quorum_min_terms is not None:
+            opts["quorum_min_terms"] = int(quorum_min_terms)
+        if fuzzy_fallback is not None:
+            opts["fuzzy_fallback"] = bool(fuzzy_fallback)
+        if enable_vector is not None:
+            opts["enable_vector"] = bool(enable_vector)
+        if vector_property is not None:
+            opts["vector_property"] = vector_property
+        if query_vector is not None:
+            if _is_numpy_array(query_vector):
+                opts["query_vector"] = [float(x) for x in query_vector.tolist()]  # type: ignore[union-attr]
+            else:
+                opts["query_vector"] = [float(x) for x in query_vector]
+        if use_local_embed is not None:
+            opts["use_local_embed"] = bool(use_local_embed)
+        if embed_model is not None:
+            opts["embed_model"] = embed_model
+        if use_hash_embed is not None:
+            opts["use_hash_embed"] = bool(use_hash_embed)
+        if rrf_k is not None:
+            opts["rrf_k"] = float(rrf_k)
+        if lexical_weight is not None:
+            opts["lexical_weight"] = float(lexical_weight)
+        if vector_weight is not None:
+            opts["vector_weight"] = float(vector_weight)
+        if use_local_rerank is not None:
+            opts["use_local_rerank"] = bool(use_local_rerank)
+        if rerank_model is not None:
+            opts["rerank_model"] = rerank_model
+        if rerank_property is not None:
+            opts["rerank_property"] = rerank_property
+        if authority_weight is not None:
+            opts["authority_weight"] = float(authority_weight)
+        if authority_edge is not None:
+            opts["authority_edge"] = authority_edge
+        if parent_edge is not None:
+            opts["parent_edge"] = parent_edge
+        if parent_incoming is not None:
+            opts["parent_incoming"] = bool(parent_incoming)
+        if max_per_parent is not None:
+            opts["max_per_parent"] = int(max_per_parent)
+        if mmr_lambda is not None:
+            opts["mmr_lambda"] = float(mmr_lambda)
+        if filter_property is not None:
+            opts["filter_property"] = filter_property
+            opts["filter_value"] = filter_value
+        if highlight_property is not None:
+            opts["highlight_property"] = highlight_property
+
+        cypher = (
+            "CALL db.search($q, $opts) "
+            "YIELD rank, nodeId, score, lexicalScore, vectorDistance, snippet "
+            "RETURN rank, nodeId, score, lexicalScore, vectorDistance, snippet"
+        )
+        res = self.query(cypher, parameters={"q": query_text, "opts": opts})
+        hits: List[SearchHit] = []
+        for row in res:
+            vdist_raw = row.get("vectorDistance")
+            snip_raw = row.get("snippet")
+            hits.append(
+                SearchHit(
+                    rank=int(row["rank"]),  # type: ignore[arg-type]
+                    node_id=int(row["nodeId"]),  # type: ignore[arg-type]
+                    score=float(row["score"]),  # type: ignore[arg-type]
+                    lexical_score=float(row["lexicalScore"]),  # type: ignore[arg-type]
+                    vector_distance=float(vdist_raw) if isinstance(vdist_raw, (int, float)) else None,
+                    snippet=str(snip_raw) if isinstance(snip_raw, str) else None,
+                )
+            )
+        return hits
 
 
 def deserialize(

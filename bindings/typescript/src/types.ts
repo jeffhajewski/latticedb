@@ -771,3 +771,53 @@ export interface SnapshotDeltaInfo {
   deltaCrc32c: number;
   savingsRatio: number;
 }
+
+/**
+ * Options for unified multi-field `BM25F`, hybrid RRF, and graph-aware search ({@link Database.search}).
+ */
+export interface SearchOptions {
+  label?: string;
+  limit?: number;
+  fields?: Record<string, number> | string[];
+  autoFieldWeights?: boolean;
+  enableLexical?: boolean;
+  enableBm25f?: boolean;
+  proximityBoost?: number;
+  proximityWindow?: number;
+  minShouldMatch?: number;
+  quorumMinTerms?: number;
+  fuzzyFallback?: boolean;
+  enableVector?: boolean;
+  vectorProperty?: string;
+  queryVector?: Float32Array | number[];
+  useLocalEmbed?: boolean;
+  embedModel?: string;
+  useHashEmbed?: boolean;
+  rrfK?: number;
+  lexicalWeight?: number;
+  vectorWeight?: number;
+  useLocalRerank?: boolean;
+  rerankModel?: string;
+  rerankProperty?: string;
+  authorityWeight?: number;
+  authorityEdge?: string;
+  parentEdge?: string;
+  parentIncoming?: boolean;
+  maxPerParent?: number;
+  mmrLambda?: number;
+  filterProperty?: string;
+  filterValue?: PropertyValue;
+  highlightProperty?: string;
+}
+
+/**
+ * Ranked hit returned by {@link Database.search}.
+ */
+export interface SearchHit {
+  rank: number;
+  nodeId: bigint;
+  score: number;
+  lexicalScore: number;
+  vectorDistance: number | null;
+  snippet: string | null;
+}

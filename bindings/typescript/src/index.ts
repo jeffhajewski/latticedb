@@ -138,6 +138,8 @@ export {
   HierarchyOptions,
   HierarchyStats,
   SnapshotDeltaInfo,
+  SearchOptions,
+  SearchHit,
 } from './types';
 import {
   hashEmbed as embeddingHashEmbed,

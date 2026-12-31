@@ -45,6 +45,7 @@ const property_index_mod = @import("../../graph/property_index.zig");
 const fts_catalog_mod = @import("../../fts/catalog.zig");
 const symbols = @import("../../graph/symbols.zig");
 const context_mod = @import("../../graph/context.zig");
+const search_mod = @import("../../graph/search.zig");
 const analytics_mod = @import("../../graph/analytics.zig");
 const community_hierarchy_mod = @import("../../graph/community_hierarchy.zig");
 const expand_ops = @import("expand.zig");
@@ -210,6 +211,10 @@ pub const ProcedureCall = struct {
             },
             .retrieve_context => {
                 try self.computeRetrieveContext(row, ctx, &rows);
+                return rows.toOwnedSlice(self.allocator) catch return OperatorError.OutOfMemory;
+            },
+            .search => {
+                try self.computeSearch(row, ctx, &rows);
                 return rows.toOwnedSlice(self.allocator) catch return OperatorError.OutOfMemory;
             },
             .page_rank => {
@@ -1007,6 +1012,196 @@ pub const ProcedureCall = struct {
         }
     }
 
+    fn computeSearch(self: *Self, row: *const Row, ctx: *ExecutionContext, rows: *AnswerRows) OperatorError!void {
+        const arg0_loc = self.arguments[0].getLocation();
+        const q_val = try self.evalArg(0, row, ctx);
+        const query_text: []const u8 = switch (q_val) {
+            .string_val => |s| s,
+            .null_val => "",
+            else => return ctx.fail(OperatorError.TypeError, arg0_loc, "db.search() queryText must be a string", .{}),
+        };
+
+        var opts = search_mod.SearchOptions{};
+        var field_weights_buf: std.ArrayList(search_mod.FieldWeight) = .empty;
+        defer field_weights_buf.deinit(self.allocator);
+        var vec_buf: std.ArrayList(f32) = .empty;
+        defer vec_buf.deinit(self.allocator);
+
+        if (self.arguments.len >= 2) {
+            const loc = self.arguments[1].getLocation();
+            const opts_val = try self.evalArg(1, row, ctx);
+            if (opts_val != .null_val) {
+                if (opts_val != .map_val) {
+                    return ctx.fail(OperatorError.TypeError, loc, "db.search() options must be a map", .{});
+                }
+                const entries = opts_val.map_val;
+
+                if (mapLookup(entries, "label", "")) |v| {
+                    if (v == .string_val and v.string_val.len > 0) opts.label = v.string_val;
+                }
+                if (mapLookup(entries, "limit", "maxResults") orelse mapLookup(entries, "max_results", "")) |v| {
+                    const i = extractInt(v) orelse return ctx.fail(OperatorError.TypeError, loc, "db.search() `limit` must be an integer", .{});
+                    opts.limit = @intCast(std.math.clamp(i, 0, 10_000));
+                }
+                if (mapLookup(entries, "fields", "")) |v| {
+                    switch (v) {
+                        .map_val => |fmap| {
+                            for (fmap) |fe| {
+                                const w = extractFloat(fe.value) orelse return ctx.fail(OperatorError.TypeError, loc, "db.search() `fields` map values must be numeric weights", .{});
+                                field_weights_buf.append(self.allocator, .{
+                                    .property = fe.key,
+                                    .weight = @floatCast(@max(0.0, w)),
+                                }) catch return OperatorError.OutOfMemory;
+                            }
+                        },
+                        .list_val => |flist| {
+                            for (flist) |fe| {
+                                if (fe != .string_val) return ctx.fail(OperatorError.TypeError, loc, "db.search() `fields` list elements must be strings", .{});
+                                field_weights_buf.append(self.allocator, .{
+                                    .property = fe.string_val,
+                                    .weight = 1.0,
+                                }) catch return OperatorError.OutOfMemory;
+                            }
+                        },
+                        .null_val => {},
+                        else => return ctx.fail(OperatorError.TypeError, loc, "db.search() `fields` must be a map of {{property: weight}} or list of properties", .{}),
+                    }
+                }
+                if (mapLookup(entries, "auto_field_weights", "autoFieldWeights")) |v| {
+                    if (v == .bool_val) opts.auto_field_weights = v.bool_val;
+                }
+                if (mapLookup(entries, "enable_lexical", "enableLexical")) |v| {
+                    if (v == .bool_val) opts.enable_lexical = v.bool_val;
+                }
+                if (mapLookup(entries, "enable_bm25f", "enableBm25f")) |v| {
+                    if (v == .bool_val) opts.enable_bm25f = v.bool_val;
+                }
+                if (mapLookup(entries, "proximity_boost", "proximityBoost")) |v| {
+                    if (extractFloat(v)) |f| opts.proximity_boost = @floatCast(@max(0.0, f));
+                }
+                if (mapLookup(entries, "proximity_window", "proximityWindow")) |v| {
+                    if (extractInt(v)) |i| opts.proximity_window = @intCast(std.math.clamp(i, 1, 512));
+                }
+                if (mapLookup(entries, "min_should_match", "minShouldMatch")) |v| {
+                    if (extractFloat(v)) |f| opts.min_should_match = @floatCast(std.math.clamp(f, 0.01, 1.0));
+                }
+                if (mapLookup(entries, "quorum_min_terms", "quorumMinTerms")) |v| {
+                    if (extractInt(v)) |i| opts.quorum_min_terms = @intCast(std.math.clamp(i, 1, 64));
+                }
+                if (mapLookup(entries, "fuzzy_fallback", "fuzzyFallback")) |v| {
+                    if (v == .bool_val) opts.fuzzy_fallback = v.bool_val;
+                }
+                if (mapLookup(entries, "enable_vector", "enableVector")) |v| {
+                    if (v == .bool_val) opts.enable_vector = v.bool_val;
+                }
+                if (mapLookup(entries, "vector_property", "vectorProperty")) |v| {
+                    if (v == .string_val and v.string_val.len > 0) opts.vector_property = v.string_val;
+                }
+                if (mapLookup(entries, "query_vector", "queryVector")) |v| {
+                    switch (v) {
+                        .vector_val => |vec| opts.query_vector = vec,
+                        .list_val => |list| {
+                            for (list) |elem| {
+                                const f = extractFloat(elem) orelse return ctx.fail(OperatorError.TypeError, loc, "db.search() `query_vector` elements must be numbers", .{});
+                                vec_buf.append(self.allocator, @floatCast(f)) catch return OperatorError.OutOfMemory;
+                            }
+                            opts.query_vector = vec_buf.items;
+                        },
+                        .null_val => {},
+                        else => return ctx.fail(OperatorError.TypeError, loc, "db.search() `query_vector` must be a list of numbers", .{}),
+                    }
+                }
+                if (mapLookup(entries, "use_local_embed", "useLocalEmbed")) |v| {
+                    if (v == .bool_val) opts.use_local_embed = v.bool_val;
+                }
+                if (mapLookup(entries, "embed_model", "embedModel")) |v| {
+                    if (v == .string_val and v.string_val.len > 0) {
+                        opts.embed_model = v.string_val;
+                        opts.use_local_embed = true;
+                    }
+                }
+                if (mapLookup(entries, "use_hash_embed", "useHashEmbed")) |v| {
+                    if (v == .bool_val) opts.use_hash_embed = v.bool_val;
+                }
+                if (mapLookup(entries, "rrf_k", "rrfK")) |v| {
+                    if (extractFloat(v)) |f| opts.rrf_k = @max(1.0, f);
+                }
+                if (mapLookup(entries, "lexical_weight", "lexicalWeight")) |v| {
+                    if (extractFloat(v)) |f| opts.lexical_weight = @max(0.0, f);
+                }
+                if (mapLookup(entries, "vector_weight", "vectorWeight")) |v| {
+                    if (extractFloat(v)) |f| opts.vector_weight = @max(0.0, f);
+                }
+                if (mapLookup(entries, "use_local_rerank", "useLocalRerank") orelse mapLookup(entries, "rerank", "")) |v| {
+                    if (v == .bool_val) opts.use_local_rerank = v.bool_val;
+                }
+                if (mapLookup(entries, "rerank_model", "rerankModel")) |v| {
+                    if (v == .string_val and v.string_val.len > 0) {
+                        opts.rerank_model = v.string_val;
+                        opts.use_local_rerank = true;
+                    }
+                }
+                if (mapLookup(entries, "rerank_property", "rerankProperty")) |v| {
+                    if (v == .string_val and v.string_val.len > 0) opts.rerank_property = v.string_val;
+                }
+                if (mapLookup(entries, "authority_weight", "authorityWeight")) |v| {
+                    if (extractFloat(v)) |f| opts.authority_weight = @floatCast(@max(0.0, f));
+                }
+                if (mapLookup(entries, "authority_edge", "authorityEdge") orelse mapLookup(entries, "authority_edge_type", "authorityEdgeType")) |v| {
+                    if (v == .string_val and v.string_val.len > 0) opts.authority_edge_type = v.string_val;
+                }
+                if (mapLookup(entries, "parent_edge", "parentEdge") orelse mapLookup(entries, "parent_edge_type", "parentEdgeType")) |v| {
+                    if (v == .string_val and v.string_val.len > 0) opts.parent_edge_type = v.string_val;
+                }
+                if (mapLookup(entries, "parent_incoming", "parentIncoming")) |v| {
+                    if (v == .bool_val) opts.parent_incoming = v.bool_val;
+                }
+                if (mapLookup(entries, "max_per_parent", "maxPerParent")) |v| {
+                    if (extractInt(v)) |i| opts.max_per_parent = @intCast(std.math.clamp(i, 0, 1_000));
+                }
+                if (mapLookup(entries, "mmr_lambda", "mmrLambda")) |v| {
+                    if (extractFloat(v)) |f| opts.mmr_lambda = @floatCast(std.math.clamp(f, 0.0, 1.0));
+                }
+                if (mapLookup(entries, "filter_property", "filterProperty")) |v| {
+                    if (v == .string_val and v.string_val.len > 0) opts.filter_property = v.string_val;
+                }
+                if (mapLookup(entries, "filter_value", "filterValue")) |v| {
+                    opts.filter_value = v.toPropertyValue(ctx.row_arena.allocator()) catch return OperatorError.OutOfMemory;
+                }
+                if (mapLookup(entries, "highlight_property", "highlightProperty") orelse mapLookup(entries, "highlight_field", "highlightField")) |v| {
+                    if (v == .string_val and v.string_val.len > 0) opts.highlight_property = v.string_val;
+                }
+            }
+        }
+        opts.fields = field_weights_buf.items;
+
+        var res = self.database.searchInTxn(self.allocator, ctx.txn, query_text, opts) catch |err| {
+            return ctx.storageFailure(err, "running db.search()", .{});
+        };
+        defer res.deinit();
+
+        for (res.hits, 0..) |item, idx| {
+            const snippet_copy = if (item.snippet.len > 0)
+                (ctx.row_arena.allocator().dupe(u8, item.snippet) catch return OperatorError.OutOfMemory)
+            else
+                "";
+            const vec_dist_val: core_types.PropertyValue = if (item.vector_distance >= 0.0)
+                .{ .float_val = @as(f64, item.vector_distance) }
+            else
+                .null_val;
+
+            try self.addSlotRow(rows, &.{
+                .{ .property = .{ .int_val = @intCast(idx + 1) } },
+                .{ .node_ref = item.node_id },
+                .{ .property = .{ .int_val = @intCast(item.node_id) } },
+                .{ .property = .{ .float_val = item.score } },
+                .{ .property = .{ .float_val = @as(f64, item.lexical_score) } },
+                .{ .property = vec_dist_val },
+                .{ .property = .{ .string_val = snippet_copy } },
+            });
+        }
+    }
+
     // ========================================================================
     // CSR Graph Analytics Procedures (`algo.pageRank`, `algo.louvain`,
     // `algo.leiden`, `algo.wcc`, `algo.degree`)
@@ -1392,6 +1587,7 @@ test "procedures are found by name in any case" {
     try std.testing.expectEqual(Procedure.ppr, Procedure.find("ALGO.PPR").?);
     try std.testing.expectEqual(Procedure.shortest_path, Procedure.find("algo.shortestpath").?);
     try std.testing.expectEqual(Procedure.retrieve_context, Procedure.find("db.retrievecontext").?);
+    try std.testing.expectEqual(Procedure.search, Procedure.find("DB.SEARCH").?);
     try std.testing.expectEqual(Procedure.page_rank, Procedure.find("ALGO.PAGERANK").?);
     try std.testing.expectEqual(Procedure.louvain, Procedure.find("algo.louvain").?);
     try std.testing.expectEqual(Procedure.leiden, Procedure.find("ALGO.LEIDEN").?);

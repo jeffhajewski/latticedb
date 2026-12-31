@@ -1,0 +1,44 @@
+====================================================================================================================================
+Paper 1 (ATC '27) Experiment E10: Parallel Speculative Coding-Agent Rollouts (Best-of-N) Under Live Parent Writes
+ Corpus: Real Linux Kernel 7.5-rc1 (541 C files, 24000 functions, 72000 edges, 17.97 MiB raw source / 13.37 MiB sliced bodies)
+ Checkpointed Footprint: SQLite 3 WAL = 37.25 MiB (seed 0.13s) | LatticeDB (16B Spans + LZ4 BLOBS) = 25.65 MiB (seed 0.22s, 1.45x smaller)
+ Concurrency: 8 rollout worker pthreads + 1 active live parent writer thread (commits every 4 ms + periodic checkpoints)
+====================================================================================================================================
+
+--- Best-of-N = 1 Parallel Speculative Agent Candidates (10 Modified Functions + 4 New Helpers + 12 Edges + 20x 2-Hop Eval Each) ---
+Branching & Merge Mechanism    | Branch ms | Rollout ms | Merge ms  | Total ms   | Peak +MiB | Inodes | Parent Tx(p50/99) | Merged
+-------------------------------+-----------+------------+-----------+------------+-----------+--------+------------------+-------
+SQLite 3 + Full File Copy      |      7.19 |       2.59 |      2.06 |      11.83 |      0.09 |      3 | 3(1.8/3.8ms)     | PASS  
+SQLite 3 + APFS clonefile(2)   |      1.29 |      13.97 |      2.88 |      18.14 |      0.06 |      3 | 5(0.1/2.1ms)     | PASS  
+POSIX fork(2) VM CoW + IPC     |      1.98 |       1.28 |      0.44 |       3.70 |     29.61 |      0 | 3(0.1/0.1ms)     | PASS  
+LatticeDB fork()+SharedCowFile |      0.64 |       0.49 |      5.24 |       6.36 |      0.41 |      0 | 3(0.0/0.1ms)     | PASS  
+  -> Speedup (LatticeDB fork+SharedCowFile vs Full Copy / APFS clonefile / POSIX fork): 1.86x / 2.85x / 0.58x
+
+--- Best-of-N = 8 Parallel Speculative Agent Candidates (10 Modified Functions + 4 New Helpers + 12 Edges + 20x 2-Hop Eval Each) ---
+Branching & Merge Mechanism    | Branch ms | Rollout ms | Merge ms  | Total ms   | Peak +MiB | Inodes | Parent Tx(p50/99) | Merged
+-------------------------------+-----------+------------+-----------+------------+-----------+--------+------------------+-------
+SQLite 3 + Full File Copy      |     62.40 |      14.86 |     15.95 |      93.21 |      1.27 |     24 | 7(0.1/61.2ms)    | PASS  
+SQLite 3 + APFS clonefile(2)   |      2.61 |      10.57 |     49.42 |      62.60 |      0.14 |     24 | 13(0.2/10.3ms)   | PASS  
+POSIX fork(2) VM CoW + IPC     |      4.10 |       1.37 |      0.46 |       5.94 |     58.70 |      0 | 3(0.1/3.6ms)     | PASS  
+LatticeDB fork()+SharedCowFile |      0.98 |       3.47 |     30.91 |      35.36 |     14.16 |      0 | 10(0.1/1.4ms)    | PASS  
+  -> Speedup (LatticeDB fork+SharedCowFile vs Full Copy / APFS clonefile / POSIX fork): 2.64x / 1.77x / 0.17x
+
+--- Best-of-N = 32 Parallel Speculative Agent Candidates (10 Modified Functions + 4 New Helpers + 12 Edges + 20x 2-Hop Eval Each) ---
+Branching & Merge Mechanism    | Branch ms | Rollout ms | Merge ms  | Total ms   | Peak +MiB | Inodes | Parent Tx(p50/99) | Merged
+-------------------------------+-----------+------------+-----------+------------+-----------+--------+------------------+-------
+SQLite 3 + Full File Copy      |    194.99 |      23.48 |     70.45 |     288.91 |      3.31 |     96 | 19(0.2/197.4ms)  | PASS  
+SQLite 3 + APFS clonefile(2)   |      3.56 |      80.26 |    163.34 |     247.17 |      0.81 |     96 | 48(0.1/6.8ms)    | PASS  
+POSIX fork(2) VM CoW + IPC     |     15.21 |       6.19 |      0.55 |      21.96 |    187.91 |      0 | 6(0.3/2.8ms)     | PASS  
+LatticeDB fork()+SharedCowFile |      2.39 |      14.72 |    120.72 |     137.84 |     51.00 |      0 | 32(0.0/1.8ms)    | PASS  
+  -> Speedup (LatticeDB fork+SharedCowFile vs Full Copy / APFS clonefile / POSIX fork): 2.10x / 1.79x / 0.16x
+
+--- Best-of-N = 64 Parallel Speculative Agent Candidates (10 Modified Functions + 4 New Helpers + 12 Edges + 20x 2-Hop Eval Each) ---
+Branching & Merge Mechanism    | Branch ms | Rollout ms | Merge ms  | Total ms   | Peak +MiB | Inodes | Parent Tx(p50/99) | Merged
+-------------------------------+-----------+------------+-----------+------------+-----------+--------+------------------+-------
+SQLite 3 + Full File Copy      |    588.22 |     154.46 |    129.75 |     872.43 |      4.11 |    192 | 57(0.1/589.9ms)  | PASS  
+SQLite 3 + APFS clonefile(2)   |      5.61 |     160.74 |    299.97 |     466.31 |      1.47 |    192 | 89(0.1/6.6ms)    | PASS  
+POSIX fork(2) VM CoW + IPC     |     41.44 |      13.06 |      0.52 |      55.02 |    336.73 |      0 | 10(2.3/4.7ms)    | PASS  
+LatticeDB fork()+SharedCowFile |      4.69 |      31.66 |    243.97 |     280.32 |     77.52 |      0 | 61(0.1/3.4ms)    | PASS  
+  -> Speedup (LatticeDB fork+SharedCowFile vs Full Copy / APFS clonefile / POSIX fork): 3.11x / 1.66x / 0.20x
+
+Overall Speculative Rollout Verification: ALL CHECKS PASSED

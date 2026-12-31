@@ -1,0 +1,58 @@
+==============================================================================================================================
+Paper 1 (ATC '27) Experiment E9: Encrypted Cloud Sync Showdown & Zero-Knowledge HTTP/S3 Relay
+ Corpus: Real Linux Kernel 7.5-rc1 (422 C files, 18,000 functions, 54,000 edges, 13.22 MiB raw files / 9.71 MiB sliced bodies)
+ Vaults: SQLite 3 = 26.92 MiB | LatticeDB LENC Encrypted = 18.14 MiB (LSM1 manifest = 36.0 KiB, ciphertext entropy = 7.9998 bits/B)
+==============================================================================================================================
+
+--- W1: Hotfix (5 edited C functions across 5 files) ---
+Encrypted Sync Architecture            |  Upload KiB |  vs Full |    Dirty Blks | S3 Objs | Key-Free |  Time ms
+------------------------------------------------------------------------------------------------------------------
+1. GPG AES-256 + rsync --checksum      |     27568.1 |  100.00% |      match 0B |       1 |      Yes |    714.6
+2. Post-Encrypt FastCDC (16 KiB)       |     27568.1 |  100.00% |       587/587 |       1 |      Yes |    632.3
+3. Pre-Encrypt FastCDC (Restic-style)  |       322.2 |    1.17% |         5/441 |     442 |   Client |    641.5
+4. 4 KB Page-Encrypted SQLite (no Span) |        20.4 |    0.07% |        5/6892 |       1 |      Yes |      2.0
+5. LatticeDB LENC + LSD1 (Spans x LENC) |        56.7 |    0.31% |       14/4600 |       1 |      Yes |     16.6
+  -> Bandwidth reduction (LatticeDB Spans x LENC vs GPG+rsync / Page-Encrypted SQLite): 485.9x / 0.4x (full vault sizes: GPG=26.92 MiB, LENC=18.14 MiB)
+
+--- W2: Shifted-Offset File Edit (25 files +128B header, 1049 shifted subspans) ---
+Encrypted Sync Architecture            |  Upload KiB |  vs Full |    Dirty Blks | S3 Objs | Key-Free |  Time ms
+------------------------------------------------------------------------------------------------------------------
+1. GPG AES-256 + rsync --checksum      |     27660.1 |  100.00% |      match 0B |       1 |      Yes |    671.3
+2. Post-Encrypt FastCDC (16 KiB)       |     27660.1 |  100.00% |       589/589 |       1 |      Yes |    615.9
+3. Pre-Encrypt FastCDC (Restic-style)  |      7507.0 |   27.14% |       121/444 |     445 |   Client |    616.1
+4. 4 KB Page-Encrypted SQLite (no Span) |      1606.7 |    5.75% |      397/6915 |       1 |      Yes |      2.1
+5. LatticeDB LENC + LSD1 (Spans x LENC) |      1356.1 |    7.12% |      335/4718 |       1 |      Yes |     21.4
+  -> Bandwidth reduction (LatticeDB Spans x LENC vs GPG+rsync / Page-Encrypted SQLite): 20.4x / 1.2x (full vault sizes: GPG=27.01 MiB, LENC=18.61 MiB)
+
+--- W3: Graph Metadata Triage (1,000 scattered 1B `reviewed=1` updates, 0B text edit) ---
+Encrypted Sync Architecture            |  Upload KiB |  vs Full |    Dirty Blks | S3 Objs | Key-Free |  Time ms
+------------------------------------------------------------------------------------------------------------------
+1. GPG AES-256 + rsync --checksum      |     27660.1 |  100.00% |      match 0B |       1 |      Yes |    719.0
+2. Post-Encrypt FastCDC (16 KiB)       |     27660.1 |  100.00% |       589/589 |       1 |      Yes |    613.1
+3. Pre-Encrypt FastCDC (Restic-style)  |     11818.3 |   42.73% |       189/444 |     445 |   Client |    623.1
+4. 4 KB Page-Encrypted SQLite (no Span) |      4034.9 |   14.45% |      997/6915 |       1 |      Yes |      1.9
+5. LatticeDB LENC + LSD1 (Spans x LENC) |      1518.0 |    7.97% |      375/4718 |       1 |      Yes |     21.2
+  -> Bandwidth reduction (LatticeDB Spans x LENC vs GPG+rsync / Page-Encrypted SQLite): 18.2x / 2.7x (full vault sizes: GPG=27.01 MiB, LENC=18.61 MiB)
+
+--- W4: Prune & Compaction (1,500 detach-deleted symbols + blobs_gc + checkpoint) ---
+Encrypted Sync Architecture            |  Upload KiB |  vs Full |    Dirty Blks | S3 Objs | Key-Free |  Time ms
+------------------------------------------------------------------------------------------------------------------
+1. GPG AES-256 + rsync --checksum      |     27660.1 |  100.00% |      match 0B |       1 |      Yes |    717.0
+2. Post-Encrypt FastCDC (16 KiB)       |     27660.1 |  100.00% |       570/570 |       1 |      Yes |    615.1
+3. Pre-Encrypt FastCDC (Restic-style)  |      2693.2 |    9.74% |        42/444 |     445 |   Client |    612.7
+4. 4 KB Page-Encrypted SQLite (no Span) |      2246.1 |    8.04% |      555/6915 |       1 |      Yes |      2.1
+5. LatticeDB LENC + LSD1 (Spans x LENC) |      5084.2 |   26.68% |     1256/4718 |       1 |      Yes |     23.4
+  -> Bandwidth reduction (LatticeDB Spans x LENC vs GPG+rsync / Page-Encrypted SQLite): 5.4x / 0.4x (full vault sizes: GPG=27.01 MiB, LENC=18.61 MiB)
+
+==============================================================================================================================
+Part B: Live Zero-Knowledge Loopback HTTP/S3 Relay & Two-Device Offline Divergent Merge
+==============================================================================================================================
+  [1] Bootstrap v1 Upload (Device A -> Relay):     5371.6 KiB (1327 LENC blocks, 8.2 ms)
+  [2] Server Zero-Knowledge Ciphertext Audit:    magic=LENC, entropy=7.9998 bits/B, leaked C tokens=0 (PASS)
+  [3] Device A Offline Push (v1 -> v2 LSD1):        153.9 KiB (2.82% of 5.33 MiB vault, 38/1340 blocks, 5.1 ms)
+  [4] Relay Security & Concurrency Guards:       1-bit tamper -> HTTP 400 | stale ETag -> HTTP 409 | stale base CRC -> HTTP 400 (PASS)
+  [5] Device B Rebase + merge_fork + Push v3:       149.8 KiB (2.75% of vault, remapped 50 colliding IDs, 47.7 ms)
+  [6] Device A Incremental Pull (v2 -> v3 LSD1):    149.8 KiB (2.75% of vault, 7.0 ms)
+  [7] Converged Decrypted Graph Verification:    total_symbols=4,100 (A_edit=100, B_edit=100, A_add=50, B_add=50, Span text intact: PASS)
+
+Overall Encrypted Sync & Zero-Knowledge Relay Status: ALL CHECKS PASSED

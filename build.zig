@@ -702,6 +702,54 @@ pub fn build(b: *std.Build) void {
         const atc27_git_step = b.step("atc27-linux-git-bench", "Run libgit2 custom ODB backend (LatticeDB vs SQLite vs Git) on Linux kernel");
         atc27_git_step.dependOn(&run_atc27_git.step);
 
+        // Crash-dirty read-only forensic & container mount recovery (`OverlayVfs` vs SQLite 3) (Paper 1 ATC '27 E12)
+        const atc27_overlay_module = b.createModule(.{
+            .target = target,
+            .optimize = .ReleaseFast,
+            .link_libc = true,
+        });
+        atc27_overlay_module.addCSourceFile(.{
+            .file = b.path("tests/benchmark/paper_evals/01_atc27_storage/readonly_crash_overlay_bench.c"),
+            .flags = &.{ "-std=gnu11", "-O2" },
+        });
+        atc27_overlay_module.addIncludePath(b.path("include"));
+        atc27_overlay_module.linkLibrary(capi_bench_lib);
+        atc27_overlay_module.linkSystemLibrary("sqlite3", .{});
+        const atc27_overlay_exe = b.addExecutable(.{
+            .name = "atc27-overlay-recovery-bench",
+            .root_module = atc27_overlay_module,
+        });
+        const run_atc27_overlay = b.addRunArtifact(atc27_overlay_exe);
+        if (b.args) |args| {
+            run_atc27_overlay.addArgs(args);
+        }
+        const atc27_overlay_step = b.step("atc27-overlay-recovery-bench", "Run crash-dirty read-only OverlayVfs vs SQLite 3 recovery benchmark");
+        atc27_overlay_step.dependOn(&run_atc27_overlay.step);
+
+        // Parallel speculative coding-agent rollouts (`fork()` + `SharedCowFile` vs APFS clonefile / POSIX fork) (Paper 1 ATC '27 E10)
+        const atc27_fork_module = b.createModule(.{
+            .target = target,
+            .optimize = .ReleaseFast,
+            .link_libc = true,
+        });
+        atc27_fork_module.addCSourceFile(.{
+            .file = b.path("tests/benchmark/paper_evals/01_atc27_storage/speculative_agent_fork_bench.c"),
+            .flags = &.{ "-std=gnu11", "-O2" },
+        });
+        atc27_fork_module.addIncludePath(b.path("include"));
+        atc27_fork_module.linkLibrary(capi_bench_lib);
+        atc27_fork_module.linkSystemLibrary("sqlite3", .{});
+        const atc27_fork_exe = b.addExecutable(.{
+            .name = "atc27-agent-fork-bench",
+            .root_module = atc27_fork_module,
+        });
+        const run_atc27_fork = b.addRunArtifact(atc27_fork_exe);
+        if (b.args) |args| {
+            run_atc27_fork.addArgs(args);
+        }
+        const atc27_fork_step = b.step("atc27-agent-fork-bench", "Run parallel speculative agent CoW fork rollout benchmark under live parent writes");
+        atc27_fork_step.dependOn(&run_atc27_fork.step);
+
         // Compile every benchmark without running one.
         //
         // The benchmarks are built by no other step, so an API they use can be
@@ -726,6 +774,8 @@ pub fn build(b: *std.Build) void {
             atc27_sqlite_exe,
             atc27_vlog_exe,
             atc27_fault_exe,
+            atc27_overlay_exe,
+            atc27_fork_exe,
         }) |exe| {
             bench_build_step.dependOn(&exe.step);
         }

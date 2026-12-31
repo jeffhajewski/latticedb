@@ -82,11 +82,25 @@ else
   "${PY_BIN}" "${SCRIPT_DIR}/quipu_longmemeval_eval.py" --max-sessions 300 | tee "${OUT_DIR}/repro_e6_longmemeval_quick.txt"
 fi
 
-echo "[7/8] Q4 + Q5: LENC Per-Page AEAD + Key-Free LSD1 Deltas + 500-Trial Tamper Audit..."
+echo "[7/10] Q4 + Q5 + E9: LENC Per-Page AEAD + Key-Free LSD1 Deltas + Blind HTTP Relay + Tamper Audit..."
 "${PY_BIN}" "${SCRIPT_DIR}/lenc_overhead_and_tamper_eval.py" | tee "${OUT_DIR}/repro_lenc_security.txt"
 "${PY_BIN}" "${SCRIPT_DIR}/encrypted_delta_eval.py" | tee "${OUT_DIR}/repro_encrypted_delta.txt"
+"${PY_BIN}" "${SCRIPT_DIR}/encrypted_sync_relay_eval.py" | tee "${OUT_DIR}/repro_e9_encrypted_sync_relay.txt"
 
-echo "[8/8] E7 (+ optional E8): Comparative SQLite 3 vs LatticeDB FaultVfs Audit & libgit2 Linux ODB..."
+echo "[8/10] E10 + E12: 64-Way Live-Parent Speculative Agent Forks & Crash-Dirty Read-Only OverlayVfs Recovery..."
+zig build atc27-agent-fork-bench | tee "${OUT_DIR}/repro_e10_agent_forks.txt"
+zig build atc27-overlay-recovery-bench | tee "${OUT_DIR}/repro_e12_overlay_recovery.txt"
+
+echo "[9/10] E11 (optional if uv + kuzu/duckdb/lmdb available): Embedded Engines Head-to-Head..."
+if command -v uv >/dev/null 2>&1; then
+  PYTHONPATH="${REPO_ROOT}/bindings/python/src" LATTICE_LIB_PATH="${REPO_ROOT}/zig-out/lib/liblattice.dylib" \
+    uv run --python 3.13 --with kuzu --with duckdb --with lmdb \
+    python "${SCRIPT_DIR}/embedded_engines_kuzu_duckdb_eval.py" | tee "${OUT_DIR}/repro_e11_kuzu_duckdb.txt"
+else
+  echo "  [skip E11] Install uv to run Kuzu + DuckDB + LMDB head-to-head benchmark."
+fi
+
+echo "[10/10] E7 (+ optional E8): Comparative SQLite 3 vs LatticeDB FaultVfs Audit & libgit2 Linux ODB..."
 if [[ "${MODE}" == "full" ]]; then
   zig build atc27-fault-vfs-bench | tee "${OUT_DIR}/repro_e7_sqlite_fault_vfs.txt"
 else

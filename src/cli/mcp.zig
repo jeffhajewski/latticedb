@@ -3931,7 +3931,9 @@ test "mcp: resolveMcpPaths and --print-config output for claude, cursor, codex, 
         .watch_dir = "/workspace/app",
     })).?;
     defer watch_repo.deinit(allocator);
-    try std.testing.expectEqualStrings("/workspace/app/.lattice/memory.ltdb", watch_repo.db_path);
+    const expected_watch_db = try std.fs.path.join(allocator, &.{ "/workspace/app", ".lattice", "memory.ltdb" });
+    defer allocator.free(expected_watch_db);
+    try std.testing.expectEqualStrings(expected_watch_db, watch_repo.db_path);
     try std.testing.expectEqualStrings("/workspace/app", watch_repo.watch_dir.?);
 
     // 4. Explicit path is preserved alongside --watch

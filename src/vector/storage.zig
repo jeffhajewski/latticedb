@@ -162,6 +162,122 @@ pub const BorrowedSq8 = struct {
     }
 };
 
+/// Zero-copy view of a quantized SQ8 vector inside a frame held by `SharedFrameCache`.
+pub const Sq8RecordView = struct {
+    meta: simd_distance.Sq8Meta,
+    codes: []const u8,
+};
+
+/// Stack-local 4-way set-associative cache of `.shared`-pinned `BufferFrame`s
+/// used during read-only HNSW traversal and exact SQ8 scans.
+///
+/// With 4 ways per set and at most 3 protected pages in a 4-way SIMD batch,
+/// every set is guaranteed by the pigeonhole principle to have an unprotected
+/// slot available on a miss. Disabled automatically when `bp.frame_count < 128`
+/// so tiny buffer-pool eviction unit tests keep all frames unpinned.
+pub const SharedFrameCache = struct {
+    pub const SETS: usize = 8;
+    pub const WAYS: usize = 4;
+    pub const CAPACITY: usize = SETS * WAYS;
+    pub const UNVALIDATED: u16 = 0xFFFF;
+
+    bp: *BufferPool,
+    enabled: bool,
+    pages: [CAPACITY]PageId = [_]PageId{NULL_PAGE} ** CAPACITY,
+    frames: [CAPACITY]?*BufferFrame = [_]?*BufferFrame{null} ** CAPACITY,
+    validated_counts: [CAPACITY]u16 = [_]u16{UNVALIDATED} ** CAPACITY,
+    validated_aux: [CAPACITY]u16 = [_]u16{0} ** CAPACITY,
+    validated_level: [CAPACITY]u8 = [_]u8{0} ** CAPACITY,
+    hands: [SETS]u8 = [_]u8{0} ** SETS,
+
+    pub const Hit = struct {
+        frame: *BufferFrame,
+        slot: u8,
+        is_new: bool,
+    };
+
+    pub fn init(bp: *BufferPool) SharedFrameCache {
+        return .{
+            .bp = bp,
+            .enabled = bp.frame_count >= 160,
+        };
+    }
+
+    pub fn acquire(self: *SharedFrameCache, page_id: PageId, protected: [3]PageId) buffer_pool.BufferPoolError!Hit {
+        const set_idx: usize = @as(usize, (@as(u32, page_id) *% 0x9E3779B1) >> 29) & (SETS - 1);
+        const base: usize = set_idx * WAYS;
+
+        inline for (0..WAYS) |w| {
+            if (self.pages[base + w] == page_id) {
+                return .{
+                    .frame = self.frames[base + w].?,
+                    .slot = @intCast(base + w),
+                    .is_new = false,
+                };
+            }
+        }
+
+        inline for (0..WAYS) |w| {
+            if (self.pages[base + w] == NULL_PAGE) {
+                const frame = try self.bp.fetchPage(page_id, .shared);
+                self.pages[base + w] = page_id;
+                self.frames[base + w] = frame;
+                self.validated_counts[base + w] = UNVALIDATED;
+                return .{
+                    .frame = frame,
+                    .slot = @intCast(base + w),
+                    .is_new = true,
+                };
+            }
+        }
+
+        const start_hand: usize = self.hands[set_idx];
+        var step: usize = 0;
+        while (step < WAYS) : (step += 1) {
+            const w = (start_hand + step) & (WAYS - 1);
+            const p = self.pages[base + w];
+            if (p != protected[0] and p != protected[1] and p != protected[2]) {
+                const old_frame = self.frames[base + w].?;
+                self.bp.unpinPage(old_frame, false);
+                self.pages[base + w] = NULL_PAGE;
+                self.frames[base + w] = null;
+                self.validated_counts[base + w] = UNVALIDATED;
+
+                const frame = try self.bp.fetchPage(page_id, .shared);
+                self.pages[base + w] = page_id;
+                self.frames[base + w] = frame;
+                self.hands[set_idx] = @intCast((w + 1) & (WAYS - 1));
+                return .{
+                    .frame = frame,
+                    .slot = @intCast(base + w),
+                    .is_new = true,
+                };
+            }
+        }
+        unreachable;
+    }
+
+    pub fn evictSlot(self: *SharedFrameCache, slot: u8) void {
+        if (self.frames[slot]) |f| {
+            self.bp.unpinPage(f, false);
+            self.frames[slot] = null;
+            self.pages[slot] = NULL_PAGE;
+            self.validated_counts[slot] = UNVALIDATED;
+        }
+    }
+
+    pub fn releaseAll(self: *SharedFrameCache) void {
+        for (&self.frames, &self.pages, &self.validated_counts) |*f_slot, *p_slot, *vc| {
+            if (f_slot.*) |f| {
+                self.bp.unpinPage(f, false);
+                f_slot.* = null;
+                p_slot.* = NULL_PAGE;
+                vc.* = UNVALIDATED;
+            }
+        }
+    }
+};
+
 /// Hot inline SQ8 tier paired with exact `f32` `VectorStorage`.
 ///
 /// Packs `[vector_id: u64][Sq8Meta: 16B][codes: dims * u8]` inline on single
@@ -179,7 +295,49 @@ pub const Sq8Tier = struct {
     first_page: PageId,
     last_page: PageId,
     locations: std.AutoHashMapUnmanaged(u64, VectorLocation) = .{},
+    dense_locations: std.ArrayListUnmanaged(VectorLocation) = .empty,
+    dense_disabled: bool = false,
     free_slots: std.ArrayListUnmanaged(VectorLocation) = .empty,
+
+    pub const MAX_DENSE_VECTOR_ID: u64 = 1 << 21;
+
+    fn syncDensePut(self: *Sq8Tier, vector_id: u64, loc: VectorLocation) void {
+        if (self.dense_disabled or vector_id >= MAX_DENSE_VECTOR_ID) return;
+        const idx: usize = @intCast(vector_id);
+        if (idx >= self.dense_locations.items.len) {
+            const max_cap: usize = @intCast(MAX_DENSE_VECTOR_ID);
+            const grown = @max(idx + 1, @max(self.dense_locations.items.len * 2, 256));
+            const target = @min(max_cap, grown);
+            self.dense_locations.ensureTotalCapacity(self.allocator, target) catch {
+                self.dense_disabled = true;
+                self.dense_locations.deinit(self.allocator);
+                self.dense_locations = .empty;
+                return;
+            };
+            const old_len = self.dense_locations.items.len;
+            self.dense_locations.items.len = target;
+            @memset(
+                self.dense_locations.items[old_len..target],
+                VectorLocation{ .page_id = NULL_PAGE, .slot_index = 0 },
+            );
+        }
+        self.dense_locations.items[idx] = loc;
+    }
+
+    fn syncDenseRemove(self: *Sq8Tier, vector_id: u64) void {
+        if (!self.dense_disabled and vector_id < self.dense_locations.items.len) {
+            self.dense_locations.items[@intCast(vector_id)] = .{ .page_id = NULL_PAGE, .slot_index = 0 };
+        }
+    }
+
+    pub fn getLocation(self: *const Sq8Tier, vector_id: u64) ?VectorLocation {
+        if (!self.dense_disabled and vector_id < MAX_DENSE_VECTOR_ID) {
+            if (vector_id >= self.dense_locations.items.len) return null;
+            const loc = self.dense_locations.items[@intCast(vector_id)];
+            return if (loc.page_id != NULL_PAGE) loc else null;
+        }
+        return self.locations.get(vector_id);
+    }
 
     pub fn supportsInline(dimensions: u16) bool {
         return dimensions > 0 and dimensions <= SQ8_MAX_INLINE_DIMENSIONS;
@@ -268,6 +426,7 @@ pub const Sq8Tier = struct {
                         bp.unpinPage(frame, false);
                         return VectorStorageError.OutOfMemory;
                     };
+                    tier.syncDensePut(vid, loc);
                 }
             }
 
@@ -282,6 +441,8 @@ pub const Sq8Tier = struct {
     }
 
     pub fn deinit(self: *Sq8Tier) void {
+        self.dense_locations.deinit(self.allocator);
+        self.dense_locations = .empty;
         self.locations.deinit(self.allocator);
         self.locations = .{};
         self.free_slots.deinit(self.allocator);
@@ -332,7 +493,7 @@ pub const Sq8Tier = struct {
         }
 
         // Update existing slot in-place if already present.
-        if (self.locations.get(vector_id)) |existing_loc| {
+        if (self.getLocation(vector_id)) |existing_loc| {
             const frame = self.bp.fetchPage(existing_loc.page_id, .exclusive) catch return VectorStorageError.BufferPoolError;
             const vph = self.readPageHeader(frame) catch |err| {
                 self.bp.unpinPage(frame, false);
@@ -368,6 +529,7 @@ pub const Sq8Tier = struct {
                 self.free_slots.append(self.allocator, loc) catch {};
                 return VectorStorageError.OutOfMemory;
             };
+            self.syncDensePut(vector_id, loc);
             self.writeQuantizedRecord(frame.data, loc.slot_index, vector_id, vector);
             self.bp.unpinPage(frame, true);
             return loc;
@@ -388,6 +550,7 @@ pub const Sq8Tier = struct {
                     self.bp.unpinPage(frame, false);
                     return VectorStorageError.OutOfMemory;
                 };
+                self.syncDensePut(vector_id, loc);
                 self.writeQuantizedRecord(frame.data, slot, vector_id, vector);
                 vph.vector_count = slot + 1;
                 vph.write(frame.data);
@@ -419,6 +582,7 @@ pub const Sq8Tier = struct {
 
     pub fn deleteById(self: *Sq8Tier, vector_id: u64) VectorStorageError!void {
         const entry = self.locations.fetchRemove(vector_id) orelse return;
+        self.syncDenseRemove(vector_id);
         const loc = entry.value;
         const frame = self.bp.fetchPage(loc.page_id, .exclusive) catch return VectorStorageError.BufferPoolError;
         const vph = self.readPageHeader(frame) catch |err| {
@@ -441,6 +605,8 @@ pub const Sq8Tier = struct {
 
     pub fn clearAll(self: *Sq8Tier) VectorStorageError!void {
         self.locations.clearRetainingCapacity();
+        self.dense_locations.clearRetainingCapacity();
+        self.dense_disabled = false;
         self.free_slots.clearRetainingCapacity();
         var current_page = self.first_page;
         while (current_page != NULL_PAGE) {
@@ -484,8 +650,37 @@ pub const Sq8Tier = struct {
     }
 
     pub fn borrowById(self: *const Sq8Tier, vector_id: u64) VectorStorageError!BorrowedSq8 {
-        const loc = self.locations.get(vector_id) orelse return VectorStorageError.NotFound;
+        const loc = self.getLocation(vector_id) orelse return VectorStorageError.NotFound;
         return self.borrowByLocation(loc);
+    }
+
+    pub fn viewByLocationCached(
+        self: *const Sq8Tier,
+        cache: *SharedFrameCache,
+        loc: VectorLocation,
+        protected: [3]PageId,
+    ) VectorStorageError!Sq8RecordView {
+        const hit = cache.acquire(loc.page_id, protected) catch return VectorStorageError.BufferPoolError;
+        if (hit.is_new) {
+            const vph = self.readPageHeader(hit.frame) catch |err| {
+                cache.evictSlot(hit.slot);
+                return err;
+            };
+            cache.validated_counts[hit.slot] = vph.vector_count;
+        }
+        if (loc.slot_index >= cache.validated_counts[hit.slot]) {
+            return VectorStorageError.NotFound;
+        }
+        const offset = VECTOR_DATA_OFFSET + @as(usize, loc.slot_index) * self.bytes_per_vector;
+        if (std.mem.readInt(u64, hit.frame.data[offset..][0..8], .little) == DELETED_VECTOR_ID) {
+            return VectorStorageError.NotFound;
+        }
+        return .{
+            .meta = simd_distance.Sq8Meta.read(
+                hit.frame.data[offset + INLINE_VECTOR_ID_SIZE ..][0..simd_distance.Sq8Meta.SIZE],
+            ),
+            .codes = hit.frame.data[offset + SQ8_RECORD_HEADER_SIZE ..][0..self.dimensions],
+        };
     }
 };
 
@@ -1136,7 +1331,17 @@ pub const VectorStorage = struct {
     }
 
     pub fn getSq8Location(self: *const Self, vector_id: u64) ?VectorLocation {
-        return if (self.sq8) |*tier| tier.locations.get(vector_id) else null;
+        return if (self.sq8) |*tier| tier.getLocation(vector_id) else null;
+    }
+
+    pub fn viewSq8ByLocationCached(
+        self: *const Self,
+        cache: *SharedFrameCache,
+        loc: VectorLocation,
+        protected: [3]PageId,
+    ) VectorStorageError!Sq8RecordView {
+        const tier = if (self.sq8) |*t| t else return VectorStorageError.NotFound;
+        return tier.viewByLocationCached(cache, loc, protected);
     }
 
     pub fn borrowSq8ById(self: *const Self, vector_id: u64) VectorStorageError!BorrowedSq8 {

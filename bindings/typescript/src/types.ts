@@ -787,6 +787,7 @@ export interface SearchOptions {
   minShouldMatch?: number;
   quorumMinTerms?: number;
   fuzzyFallback?: boolean;
+  prefixLastToken?: boolean;
   enableVector?: boolean;
   vectorProperty?: string;
   queryVector?: Float32Array | number[];
@@ -796,6 +797,7 @@ export interface SearchOptions {
   rrfK?: number;
   lexicalWeight?: number;
   vectorWeight?: number;
+  scoreCalibrationWeight?: number;
   useLocalRerank?: boolean;
   rerankModel?: string;
   rerankProperty?: string;
@@ -807,6 +809,11 @@ export interface SearchOptions {
   mmrLambda?: number;
   filterProperty?: string;
   filterValue?: PropertyValue;
+  filterMin?: PropertyValue;
+  filterMax?: PropertyValue;
+  filterMinInclusive?: boolean;
+  filterMaxInclusive?: boolean;
+  filterIn?: PropertyValue[];
   highlightProperty?: string;
 }
 

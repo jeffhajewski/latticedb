@@ -2509,6 +2509,7 @@ class Database:
         min_should_match: Optional[float] = None,
         quorum_min_terms: Optional[int] = None,
         fuzzy_fallback: Optional[bool] = None,
+        prefix_last_token: Optional[bool] = None,
         enable_vector: Optional[bool] = None,
         vector_property: Optional[str] = None,
         query_vector: Optional[Union[Sequence[float], "NDArray[np.float32]"]] = None,
@@ -2518,6 +2519,7 @@ class Database:
         rrf_k: Optional[float] = None,
         lexical_weight: Optional[float] = None,
         vector_weight: Optional[float] = None,
+        score_calibration_weight: Optional[float] = None,
         use_local_rerank: Optional[bool] = None,
         rerank_model: Optional[str] = None,
         rerank_property: Optional[str] = None,
@@ -2529,6 +2531,11 @@ class Database:
         mmr_lambda: Optional[float] = None,
         filter_property: Optional[str] = None,
         filter_value: Optional[Any] = None,
+        filter_min: Optional[Any] = None,
+        filter_max: Optional[Any] = None,
+        filter_min_inclusive: Optional[bool] = None,
+        filter_max_inclusive: Optional[bool] = None,
+        filter_in: Optional[Sequence[Any]] = None,
         highlight_property: Optional[str] = None,
     ) -> List[SearchHit]:
         """Run unified multi-field ``BM25F``, hybrid RRF, and graph-aware search.
@@ -2566,6 +2573,8 @@ class Database:
             opts["quorum_min_terms"] = int(quorum_min_terms)
         if fuzzy_fallback is not None:
             opts["fuzzy_fallback"] = bool(fuzzy_fallback)
+        if prefix_last_token is not None:
+            opts["prefix_last_token"] = bool(prefix_last_token)
         if enable_vector is not None:
             opts["enable_vector"] = bool(enable_vector)
         if vector_property is not None:
@@ -2587,6 +2596,8 @@ class Database:
             opts["lexical_weight"] = float(lexical_weight)
         if vector_weight is not None:
             opts["vector_weight"] = float(vector_weight)
+        if score_calibration_weight is not None:
+            opts["score_calibration_weight"] = float(score_calibration_weight)
         if use_local_rerank is not None:
             opts["use_local_rerank"] = bool(use_local_rerank)
         if rerank_model is not None:
@@ -2607,7 +2618,18 @@ class Database:
             opts["mmr_lambda"] = float(mmr_lambda)
         if filter_property is not None:
             opts["filter_property"] = filter_property
-            opts["filter_value"] = filter_value
+            if filter_value is not None:
+                opts["filter_value"] = filter_value
+            if filter_min is not None:
+                opts["filter_min"] = filter_min
+            if filter_max is not None:
+                opts["filter_max"] = filter_max
+            if filter_min_inclusive is not None:
+                opts["filter_min_inclusive"] = bool(filter_min_inclusive)
+            if filter_max_inclusive is not None:
+                opts["filter_max_inclusive"] = bool(filter_max_inclusive)
+            if filter_in is not None:
+                opts["filter_in"] = list(filter_in)
         if highlight_property is not None:
             opts["highlight_property"] = highlight_property
 

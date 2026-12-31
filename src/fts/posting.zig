@@ -251,6 +251,177 @@ comptime {
     std.debug.assert(DATA_OFFSET == HEADER_END_V2 + SKIP_POINTER_AREA_SIZE_V2);
 }
 
+// ============================================================================
+// Self-Validating Block-Max WAND (`BMW1`) Summary in Reserved v2 Skip Area
+// ============================================================================
+//
+// `fts_posting` v2 pages reserve 252 unused bytes at `data[40..292]`
+// (`HEADER_END_V2..DATA_OFFSET`). Older releases ignore those bytes on read,
+// clear them on `removeEntry`, and increment `header.num_entries` without
+// touching `tracked_entries` on append. Storing `(tracked_entries,
+// tracked_data_end)` beside 64-posting `(start_offset, entry_count, max_tf,
+// min_dl)` block summaries makes the metadata 100% self-validating, +0 bytes on
+// disk, and backwards/forwards compatible without raising `min_reader_version`.
+
+pub const BMW_MAGIC: u32 = 0x424D5731; // "BMW1"
+pub const BMW_BLOCK_ENTRIES: u16 = 64;
+pub const MAX_BMW_BLOCKS: usize = 28;
+const BMW_HEADER_OFFSET: usize = HEADER_END_V2; // 40
+const BMW_HEADER_SIZE: usize = 20;
+const BMW_BLOCKS_OFFSET: usize = BMW_HEADER_OFFSET + BMW_HEADER_SIZE; // 60
+const BMW_BLOCK_SIZE: usize = 8;
+
+comptime {
+    std.debug.assert(BMW_BLOCKS_OFFSET + MAX_BMW_BLOCKS * BMW_BLOCK_SIZE <= DATA_OFFSET);
+}
+
+pub const BlockMaxEntry = struct {
+    start_offset: u16,
+    entry_count: u16,
+    /// `0xFFFF` means saturated `u16`; callers fall back to `page_max_tf`.
+    max_tf: u16,
+    /// Conservative lower bound (`<= actual doc_length`, minimum `1`).
+    min_dl: u16,
+};
+
+pub const BmwPageSummary = struct {
+    tracked_entries: u32,
+    tracked_data_end: u16,
+    block_count: u16,
+    page_max_tf: u32,
+    page_min_dl: u32,
+
+    pub fn readValid(data: []const u8, meta: PostingPageMeta) ?BmwPageSummary {
+        if (meta.layout != .v2 or meta.data_start != DATA_OFFSET or meta.num_entries == 0) return null;
+        const magic = std.mem.readInt(u32, data[BMW_HEADER_OFFSET..][0..4], .little);
+        if (magic != BMW_MAGIC) return null;
+        const tracked_entries = std.mem.readInt(u32, data[BMW_HEADER_OFFSET + 4 ..][0..4], .little);
+        const tracked_data_end = std.mem.readInt(u16, data[BMW_HEADER_OFFSET + 8 ..][0..2], .little);
+        const block_count = std.mem.readInt(u16, data[BMW_HEADER_OFFSET + 10 ..][0..2], .little);
+        if (tracked_entries != meta.num_entries or
+            @as(u32, tracked_data_end) != meta.data_end or
+            block_count == 0 or
+            block_count > MAX_BMW_BLOCKS)
+        {
+            return null;
+        }
+        const page_max_tf = std.mem.readInt(u32, data[BMW_HEADER_OFFSET + 12 ..][0..4], .little);
+        const page_min_dl = std.mem.readInt(u32, data[BMW_HEADER_OFFSET + 16 ..][0..4], .little);
+        if (page_max_tf == 0 or page_min_dl == 0) return null;
+        return .{
+            .tracked_entries = tracked_entries,
+            .tracked_data_end = tracked_data_end,
+            .block_count = block_count,
+            .page_max_tf = page_max_tf,
+            .page_min_dl = page_min_dl,
+        };
+    }
+
+    pub fn readBlock(data: []const u8, idx: usize) BlockMaxEntry {
+        const off = BMW_BLOCKS_OFFSET + idx * BMW_BLOCK_SIZE;
+        return .{
+            .start_offset = std.mem.readInt(u16, data[off..][0..2], .little),
+            .entry_count = std.mem.readInt(u16, data[off + 2 ..][0..2], .little),
+            .max_tf = std.mem.readInt(u16, data[off + 4 ..][0..2], .little),
+            .min_dl = std.mem.readInt(u16, data[off + 6 ..][0..2], .little),
+        };
+    }
+
+    fn writeBlock(data: []u8, idx: usize, blk: BlockMaxEntry) void {
+        const off = BMW_BLOCKS_OFFSET + idx * BMW_BLOCK_SIZE;
+        std.mem.writeInt(u16, data[off..][0..2], blk.start_offset, .little);
+        std.mem.writeInt(u16, data[off + 2 ..][0..2], blk.entry_count, .little);
+        std.mem.writeInt(u16, data[off + 4 ..][0..2], blk.max_tf, .little);
+        std.mem.writeInt(u16, data[off + 6 ..][0..2], blk.min_dl, .little);
+    }
+
+    fn writeHeader(self: BmwPageSummary, data: []u8) void {
+        std.mem.writeInt(u32, data[BMW_HEADER_OFFSET..][0..4], BMW_MAGIC, .little);
+        std.mem.writeInt(u32, data[BMW_HEADER_OFFSET + 4 ..][0..4], self.tracked_entries, .little);
+        std.mem.writeInt(u16, data[BMW_HEADER_OFFSET + 8 ..][0..2], self.tracked_data_end, .little);
+        std.mem.writeInt(u16, data[BMW_HEADER_OFFSET + 10 ..][0..2], self.block_count, .little);
+        std.mem.writeInt(u32, data[BMW_HEADER_OFFSET + 12 ..][0..4], self.page_max_tf, .little);
+        std.mem.writeInt(u32, data[BMW_HEADER_OFFSET + 16 ..][0..4], self.page_min_dl, .little);
+    }
+
+    fn initSingleBlock(
+        data: []u8,
+        num_entries: u32,
+        data_end: u32,
+        max_tf: u32,
+        min_dl: u32,
+    ) void {
+        if (num_entries == 0 or num_entries > std.math.maxInt(u16) or data_end > PAGE_SIZE) return;
+        const safe_tf = @max(max_tf, 1);
+        const safe_dl = @max(min_dl, 1);
+        writeBlock(data, 0, .{
+            .start_offset = @intCast(DATA_OFFSET),
+            .entry_count = @intCast(num_entries),
+            .max_tf = @intCast(@min(safe_tf, std.math.maxInt(u16))),
+            .min_dl = @intCast(@min(safe_dl, std.math.maxInt(u16))),
+        });
+        (BmwPageSummary{
+            .tracked_entries = num_entries,
+            .tracked_data_end = @intCast(data_end),
+            .block_count = 1,
+            .page_max_tf = safe_tf,
+            .page_min_dl = safe_dl,
+        }).writeHeader(data);
+    }
+
+    fn recordAppend(
+        data: []u8,
+        meta_before: PostingPageMeta,
+        entry_offset: usize,
+        new_data_end: u32,
+        term_freq: u32,
+        doc_length_hint: u32,
+    ) void {
+        if (meta_before.layout != .v2 or meta_before.data_start != DATA_OFFSET or new_data_end > PAGE_SIZE) return;
+        const safe_tf: u32 = @max(term_freq, 1);
+        const safe_dl: u32 = if (doc_length_hint > 0) doc_length_hint else 1;
+        const tf_u16: u16 = @intCast(@min(safe_tf, std.math.maxInt(u16)));
+        const dl_u16: u16 = @intCast(@min(safe_dl, std.math.maxInt(u16)));
+
+        if (meta_before.num_entries == 0) {
+            @memset(data[HEADER_END_V2..DATA_OFFSET], 0);
+            initSingleBlock(data, 1, new_data_end, safe_tf, safe_dl);
+            return;
+        }
+
+        var summary = readValid(data, meta_before) orelse return;
+        const last_idx: usize = summary.block_count - 1;
+        var last_blk = readBlock(data, last_idx);
+
+        if (last_blk.entry_count < BMW_BLOCK_ENTRIES or summary.block_count == MAX_BMW_BLOCKS) {
+            if (last_blk.entry_count == std.math.maxInt(u16)) {
+                // Overflowed u16 block entry count (unreachable on 4 KB pages); invalidate summary.
+                std.mem.writeInt(u32, data[BMW_HEADER_OFFSET..][0..4], 0, .little);
+                return;
+            }
+            last_blk.entry_count += 1;
+            if (tf_u16 > last_blk.max_tf) last_blk.max_tf = tf_u16;
+            if (dl_u16 < last_blk.min_dl) last_blk.min_dl = dl_u16;
+            writeBlock(data, last_idx, last_blk);
+        } else {
+            const new_idx: usize = summary.block_count;
+            writeBlock(data, new_idx, .{
+                .start_offset = @intCast(entry_offset),
+                .entry_count = 1,
+                .max_tf = tf_u16,
+                .min_dl = dl_u16,
+            });
+            summary.block_count += 1;
+        }
+
+        summary.tracked_entries = meta_before.num_entries + 1;
+        summary.tracked_data_end = @intCast(new_data_end);
+        if (safe_tf > summary.page_max_tf) summary.page_max_tf = safe_tf;
+        if (safe_dl < summary.page_min_dl) summary.page_min_dl = safe_dl;
+        summary.writeHeader(data);
+    }
+};
+
 /// Posting list storage manager
 pub const PostingStore = struct {
     allocator: Allocator,
@@ -387,7 +558,8 @@ pub const PostingStore = struct {
         header.flags |= POSTING_PAGE_FLAG_V2_LAYOUT;
         @memcpy(data[0..@sizeOf(PageHeader)], std.mem.asBytes(&header));
 
-        // Initialize posting page header
+        // Initialize posting page header and clear v2 skip/BMW area
+        @memset(data[HEADER_END_V2..DATA_OFFSET], 0);
         const posting_header = PostingPageHeader{
             .token_id = token_id,
             .num_entries = 0,
@@ -430,6 +602,25 @@ pub const PostingStore = struct {
         new_entry: PostingEntry,
         store_positions: bool,
     ) PostingError!struct { head: PageId, tail: PageId } {
+        return self.spillInlineAndAppendWithDocLen(
+            inline_bytes,
+            inline_entries,
+            inline_has_positions,
+            new_entry,
+            store_positions,
+            0,
+        );
+    }
+
+    pub fn spillInlineAndAppendWithDocLen(
+        self: *Self,
+        inline_bytes: []const u8,
+        inline_entries: u32,
+        inline_has_positions: bool,
+        new_entry: PostingEntry,
+        store_positions: bool,
+        new_doc_length: u32,
+    ) PostingError!struct { head: PageId, tail: PageId } {
         if (inline_bytes.len > PAGE_DATA_CAPACITY) return PostingError.InvalidData;
         const head = try self.createList();
         errdefer self.freeList(head) catch {};
@@ -439,8 +630,13 @@ pub const PostingStore = struct {
                 return PostingError.BufferPoolError;
             };
             var meta = self.readPageMeta(frame.data, false);
+            var inline_max_tf: u32 = 1;
             if (inline_bytes.len > 0) {
                 @memcpy(frame.data[DATA_OFFSET..][0..inline_bytes.len], inline_bytes);
+                var scan_it = InlinePostingIterator.init(inline_bytes, inline_entries, inline_has_positions);
+                while (scan_it.next() catch null) |ie| {
+                    if (ie.term_freq > inline_max_tf) inline_max_tf = ie.term_freq;
+                }
             }
             meta.num_entries = inline_entries;
             meta.data_start = @intCast(DATA_OFFSET);
@@ -451,10 +647,13 @@ pub const PostingStore = struct {
                 meta.flags &= ~POSTING_ENTRY_FLAG_HAS_POSITIONS;
             }
             meta.write(frame.data);
+            if (inline_entries > 0) {
+                BmwPageSummary.initSingleBlock(frame.data, inline_entries, meta.data_end, inline_max_tf, 1);
+            }
             self.bp.unpinPage(frame, true);
         }
 
-        const tail = try self.appendAt(head, head, head, new_entry, store_positions);
+        const tail = try self.appendAtWithDocLen(head, head, head, new_entry, store_positions, new_doc_length);
         return .{ .head = head, .tail = tail };
     }
 
@@ -502,6 +701,18 @@ pub const PostingStore = struct {
         tail_hint: PageId,
         entry: PostingEntry,
         store_positions: bool,
+    ) PostingError!PageId {
+        return self.appendAtWithDocLen(head, stamp, tail_hint, entry, store_positions, 0);
+    }
+
+    pub fn appendAtWithDocLen(
+        self: *Self,
+        head: PageId,
+        stamp: TokenId,
+        tail_hint: PageId,
+        entry: PostingEntry,
+        store_positions: bool,
+        doc_length_hint: u32,
     ) PostingError!PageId {
         const wants_positions = store_positions and entry.positions != null;
         var encode_buf: [PAGE_DATA_CAPACITY]u8 = undefined;
@@ -575,13 +786,22 @@ pub const PostingStore = struct {
             }
             if (stamp != 0) posting_header.token_id = stamp;
 
-            // Write entry
+            // Write entry and update self-validating BMW1 summary
+            const meta_before = posting_header;
             @memcpy(data[current_end..][0..encode_len], encode_buf[0..encode_len]);
 
             // Update header
             posting_header.num_entries += 1;
             posting_header.data_end = @intCast(current_end + encode_len);
             posting_header.write(data);
+            BmwPageSummary.recordAppend(
+                data,
+                meta_before,
+                current_end,
+                posting_header.data_end,
+                entry.term_freq,
+                doc_length_hint,
+            );
 
             self.bp.unpinPage(frame, true);
             return current_page;
@@ -918,6 +1138,207 @@ pub const PostingIterator = struct {
             self.current_offset = offset;
             self.store.bp.unpinPage(frame, false);
             return;
+        }
+    }
+
+    /// Get the next posting entry whose BM25 upper bound can strictly exceed
+    /// `threshold`, using self-validating `BMW1` page and 64-entry block summaries
+    /// to skip entire 4 KB pages and 64-entry varint blocks without decoding them.
+    ///
+    /// `scorer` must provide `fn score(self, term_freq: u32, doc_length: u32) f32`
+    /// where `score` increases with `term_freq` and decreases with `doc_length`.
+    pub fn nextAboveThreshold(
+        self: *Self,
+        scorer: anytype,
+        threshold: f32,
+    ) PostingError!?PostingEntry {
+        while (true) {
+            if (self.batch_pos < self.batch_len) {
+                const e = self.batch[self.batch_pos];
+                self.batch_pos += 1;
+                if (scorer.score(e.term_freq, @max(e.term_freq, 1)) <= threshold) continue;
+                return .{ .doc_id = e.doc_id, .term_freq = e.term_freq, .positions = null };
+            }
+            try self.refillAboveThreshold(scorer, threshold);
+            if (self.batch_len == 0) return null;
+        }
+    }
+
+    fn refillAboveThreshold(
+        self: *Self,
+        scorer: anytype,
+        threshold: f32,
+    ) PostingError!void {
+        self.batch_len = 0;
+        self.batch_pos = 0;
+        while (!self.done and self.batch_len == 0) {
+            const frame = self.store.bp.fetchPage(self.current_page, .shared) catch {
+                return PostingError.BufferPoolError;
+            };
+            const data = frame.data;
+            const header = self.store.readPageMeta(data, true);
+
+            // Fast whole-page BMW1 skip when at the start of a page (or whole-page upper bound <= threshold).
+            const maybe_bmw = BmwPageSummary.readValid(data, header);
+            if (maybe_bmw) |bmw| {
+                if (self.entries_read < header.num_entries and
+                    scorer.score(bmw.page_max_tf, bmw.page_min_dl) <= threshold)
+                {
+                    self.entries_read = header.num_entries;
+                }
+            }
+
+            if (self.entries_read >= header.num_entries) {
+                const next_page = header.next_page;
+                self.store.bp.unpinPage(frame, false);
+                if (next_page == 0) {
+                    self.done = true;
+                    return;
+                }
+                if (self.page_budget == 0) return PostingError.InvalidData;
+                self.page_budget -= 1;
+                const next_frame = self.store.bp.fetchPage(next_page, .shared) catch {
+                    return PostingError.BufferPoolError;
+                };
+                const next_header = self.store.readPageMeta(next_frame.data, false);
+                self.store.bp.unpinPage(next_frame, false);
+                if (next_header.data_start > PAGE_SIZE) return PostingError.InvalidData;
+                self.current_page = next_page;
+                self.entries_read = 0;
+                self.current_offset = next_header.data_start;
+                self.total_entries = next_header.num_entries;
+                self.data_start = next_header.data_start;
+                self.has_positions = next_header.hasPositions();
+                continue;
+            }
+
+            const page_has_positions = header.hasPositions();
+            if (maybe_bmw) |bmw| {
+                // Locate the 64-entry BMW1 block containing `self.entries_read`,
+                // skipping any 64-entry blocks whose `score(max_tf, min_dl) <= threshold`!
+                var cum_entries: u32 = 0;
+                var b_idx: usize = 0;
+                while (b_idx < bmw.block_count and self.batch_len < BATCH_SIZE) : (b_idx += 1) {
+                    const blk = BmwPageSummary.readBlock(data, b_idx);
+                    const blk_end_entries = cum_entries + blk.entry_count;
+                    if (self.entries_read >= blk_end_entries) {
+                        cum_entries = blk_end_entries;
+                        continue;
+                    }
+
+                    const blk_max_tf: u32 = if (blk.max_tf == std.math.maxInt(u16))
+                        bmw.page_max_tf
+                    else
+                        blk.max_tf;
+                    const blk_min_dl: u32 = @max(@as(u32, blk.min_dl), 1);
+
+                    if (scorer.score(blk_max_tf, blk_min_dl) <= threshold) {
+                        // Jump straight past this entire block without decoding varints!
+                        self.entries_read = blk_end_entries;
+                        if (b_idx + 1 < bmw.block_count) {
+                            const next_blk = BmwPageSummary.readBlock(data, b_idx + 1);
+                            self.current_offset = next_blk.start_offset;
+                        } else {
+                            self.current_offset = header.data_end;
+                        }
+                        cum_entries = blk_end_entries;
+                        continue;
+                    }
+
+                    // Decode remaining postings in this qualifying block.
+                    var offset = self.current_offset;
+                    while (self.entries_read < blk_end_entries and
+                        self.entries_read < header.num_entries and
+                        self.batch_len < BATCH_SIZE)
+                    {
+                        if (offset >= PAGE_SIZE) {
+                            self.store.bp.unpinPage(frame, false);
+                            return PostingError.InvalidData;
+                        }
+                        const doc_result = decodeVarint(data[offset..]);
+                        offset += doc_result.bytes;
+                        if (offset >= PAGE_SIZE) {
+                            self.store.bp.unpinPage(frame, false);
+                            return PostingError.InvalidData;
+                        }
+                        const freq_result = decodeVarint(data[offset..]);
+                        offset += freq_result.bytes;
+                        if (page_has_positions) {
+                            if (offset >= PAGE_SIZE) {
+                                self.store.bp.unpinPage(frame, false);
+                                return PostingError.InvalidData;
+                            }
+                            const pos_count_result = decodeVarint(data[offset..]);
+                            offset += pos_count_result.bytes;
+                            for (0..@intCast(pos_count_result.value)) |_| {
+                                if (offset >= PAGE_SIZE) {
+                                    self.store.bp.unpinPage(frame, false);
+                                    return PostingError.InvalidData;
+                                }
+                                offset += decodeVarint(data[offset..]).bytes;
+                            }
+                        }
+                        self.entries_read += 1;
+                        const tf: u32 = @intCast(freq_result.value);
+                        const entry_min_dl = @max(blk_min_dl, @max(tf, 1));
+                        if (scorer.score(tf, entry_min_dl) > threshold) {
+                            self.batch[self.batch_len] = .{
+                                .doc_id = doc_result.value,
+                                .term_freq = tf,
+                            };
+                            self.batch_len += 1;
+                        }
+                    }
+                    self.current_offset = offset;
+                    cum_entries = blk_end_entries;
+                    if (self.batch_len >= BATCH_SIZE) break;
+                }
+                self.store.bp.unpinPage(frame, false);
+                continue;
+            }
+
+            // Fallback when page has no valid BMW1 summary (v1 page or post-delete page).
+            var offset = self.current_offset;
+            while (self.entries_read < header.num_entries and self.batch_len < BATCH_SIZE) {
+                if (offset >= PAGE_SIZE) {
+                    self.store.bp.unpinPage(frame, false);
+                    return PostingError.InvalidData;
+                }
+                const doc_result = decodeVarint(data[offset..]);
+                offset += doc_result.bytes;
+                if (offset >= PAGE_SIZE) {
+                    self.store.bp.unpinPage(frame, false);
+                    return PostingError.InvalidData;
+                }
+                const freq_result = decodeVarint(data[offset..]);
+                offset += freq_result.bytes;
+                if (page_has_positions) {
+                    if (offset >= PAGE_SIZE) {
+                        self.store.bp.unpinPage(frame, false);
+                        return PostingError.InvalidData;
+                    }
+                    const pos_count_result = decodeVarint(data[offset..]);
+                    offset += pos_count_result.bytes;
+                    for (0..@intCast(pos_count_result.value)) |_| {
+                        if (offset >= PAGE_SIZE) {
+                            self.store.bp.unpinPage(frame, false);
+                            return PostingError.InvalidData;
+                        }
+                        offset += decodeVarint(data[offset..]).bytes;
+                    }
+                }
+                self.entries_read += 1;
+                const tf: u32 = @intCast(freq_result.value);
+                if (scorer.score(tf, @max(tf, 1)) > threshold) {
+                    self.batch[self.batch_len] = .{
+                        .doc_id = doc_result.value,
+                        .term_freq = tf,
+                    };
+                    self.batch_len += 1;
+                }
+            }
+            self.current_offset = offset;
+            self.store.bp.unpinPage(frame, false);
         }
     }
 

@@ -116,6 +116,44 @@ describe('Unified Multi-Field Hybrid & Graph-Aware Database.search', () => {
       expect(hybridHits[0]!.nodeId).toBe(canonicalId);
       expect(hybridHits[0]!.snippet).toContain('<em>');
       expect(hybridHits.some((h) => h.nodeId === siblingId)).toBe(false);
+
+      // 3. Last-token B+Tree prefix autocomplete + ordered range & IN pre-filters
+      await db.createNodePropertyIndex('Symbol', 'updated_at');
+      await db.createNodePropertyIndex('Symbol', 'tier');
+      await db.write(async (txn) => {
+        await txn.setProperty(canonicalId, 'updated_at', 250);
+        await txn.setProperty(canonicalId, 'tier', 'critical');
+        await txn.setProperty(siblingId, 'updated_at', 260);
+        await txn.setProperty(siblingId, 'tier', 'helper');
+      });
+
+      const prefixHits = await db.search('checkpoint vfs_overl', {
+        label: 'Symbol',
+        minShouldMatch: 1.0,
+        fuzzyFallback: false,
+        prefixLastToken: true,
+        enableVector: false,
+      });
+      expect(prefixHits).toHaveLength(1);
+      expect(prefixHits[0]!.nodeId).toBe(canonicalId);
+
+      const rangeHits = await db.search('readonly overlay', {
+        label: 'Symbol',
+        filterProperty: 'updated_at',
+        filterMin: 200,
+        filterMax: 300,
+        scoreCalibrationWeight: 0.5,
+        queryVector: new Float32Array([1.0, 0.0, 0.0, 0.0]),
+      });
+      expect(rangeHits.map((h) => h.nodeId)).toEqual([canonicalId, siblingId]);
+
+      const inHits = await db.search('overlay', {
+        label: 'Symbol',
+        filterProperty: 'tier',
+        filterIn: ['critical'],
+        enableVector: false,
+      });
+      expect(inHits.map((h) => h.nodeId)).toEqual([canonicalId]);
     } finally {
       await db.close();
     }

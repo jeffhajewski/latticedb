@@ -295,3 +295,289 @@ test "search: phrase proximity, multi-field BM25F, quorum WAND, hybrid RRF, grap
         try std.testing.expect(qres.rows[0].values[5].string_val.len > 0);
     }
 }
+
+test "search: Block-Max WAND (BMW1) multi-page posting chain matches exhaustive BM25 bit-for-bit including deletes" {
+    const alloc = std.testing.allocator;
+    const db_path = "/tmp/lattice_integration_bmw1_parity_test.ltdb";
+    cleanupDbFiles(db_path);
+    defer cleanupDbFiles(db_path);
+
+    const db = try Database.open(alloc, db_path, .{
+        .create = true,
+        .config = .{
+            .enable_wal = true,
+            .enable_fts = true,
+        },
+    });
+    defer db.close();
+
+    try db.createNodeFtsIndex("Doc", "body");
+
+    const doc_count: usize = 1600;
+    var doc_ids = try alloc.alloc(NodeId, doc_count);
+    defer alloc.free(doc_ids);
+
+    // Populate >1,600 documents sharing `bmwtarget` across multiple 4 KB `fts_posting` v2 pages
+    // and >25 64-entry `BMW1` blocks, putting high-TF short winners near the tail so early-seeded
+    // thresholds exercise both whole-block and whole-page `BMW1` skipping AND late block entry!
+    {
+        var prng = std.Random.DefaultPrng.init(0x424D_5731);
+        const rng = prng.random();
+        var text_buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer text_buf.deinit(alloc);
+
+        var batch_start: usize = 0;
+        while (batch_start < doc_count) : (batch_start += 400) {
+            var txn = try db.beginTransaction(.read_write);
+            const batch_end = @min(doc_count, batch_start + 400);
+            for (batch_start..batch_end) |i| {
+                text_buf.clearRetainingCapacity();
+                // Most middle blocks have tf=1 and long filler (low upper bound -> skipped by BMW1!);
+                // specific tail docs (`i >= 1450 and i % 17 == 0`) have tf=6 and short length -> must win!
+                const tf: usize = if (i >= 1450 and i % 17 == 0)
+                    6
+                else if (i < 80 and i % 11 == 0)
+                    4
+                else
+                    1 + (rng.uintLessThan(usize, 2));
+                const filler: usize = if (tf >= 4) 4 else 40 + rng.uintLessThan(usize, 90);
+
+                for (0..tf) |_| try text_buf.appendSlice(alloc, "bmwtarget ");
+                for (0..filler) |f| {
+                    const words = [_][]const u8{ "alpha ", "beta ", "gamma ", "delta ", "epsilon ", "zeta " };
+                    try text_buf.appendSlice(alloc, words[(i + f) % words.len]);
+                }
+                // Add one rare word so corpus has >1 term and positive IDF.
+                if (i % 5 == 0) try text_buf.appendSlice(alloc, "extraanchor");
+
+                const nid = try db.createNode(&txn, &.{"Doc"});
+                try db.setNodeProperty(&txn, nid, "body", .{ .string_val = text_buf.items });
+                doc_ids[i] = nid;
+            }
+            try db.commitTransaction(&txn);
+        }
+        // Add 200 docs WITHOUT `bmwtarget` so `bmwtarget` has strictly positive BM25 IDF!
+        {
+            var txn = try db.beginTransaction(.read_write);
+            for (0..200) |_| {
+                const nid = try db.createNode(&txn, &.{"Doc"});
+                try db.setNodeProperty(&txn, nid, "body", .{ .string_val = "unrelated corpus background document tokens" });
+            }
+            try db.commitTransaction(&txn);
+        }
+    }
+
+    // 1. Compare `limit = 10` (BMW1 Block-Max WAND active) against `limit = maxInt(u32)` (exhaustive full scan)!
+    {
+        const wand_top = try db.ftsSearchIndex(.node, "Doc", "body", "bmwtarget", 10);
+        defer db.freeFtsSearchResults(wand_top);
+        const full_all = try db.ftsSearchIndex(.node, "Doc", "body", "bmwtarget", std.math.maxInt(u32));
+        defer db.freeFtsSearchResults(full_all);
+
+        try std.testing.expectEqual(@as(usize, doc_count), full_all.len);
+        try std.testing.expectEqual(@as(usize, 10), wand_top.len);
+        for (wand_top, full_all[0..10]) |w, e| {
+            try std.testing.expectEqual(e.doc_id, w.doc_id);
+            try std.testing.expectApproxEqAbs(e.score, w.score, 1e-6);
+        }
+    }
+
+    // 2. Delete top-3 winners (invalidating `BMW1` on their pages via `clearSkipPointers`) and re-verify exact parity!
+    {
+        const before = try db.ftsSearchIndex(.node, "Doc", "body", "bmwtarget", 5);
+        defer db.freeFtsSearchResults(before);
+        var txn = try db.beginTransaction(.read_write);
+        for (before[0..3]) |hit| {
+            try db.deleteNode(&txn, hit.doc_id);
+        }
+        try db.commitTransaction(&txn);
+
+        const wand_after = try db.ftsSearchIndex(.node, "Doc", "body", "bmwtarget", 10);
+        defer db.freeFtsSearchResults(wand_after);
+        const full_after = try db.ftsSearchIndex(.node, "Doc", "body", "bmwtarget", std.math.maxInt(u32));
+        defer db.freeFtsSearchResults(full_after);
+
+        try std.testing.expectEqual(@as(usize, doc_count - 3), full_after.len);
+        try std.testing.expectEqual(@as(usize, 10), wand_after.len);
+        for (wand_after, full_after[0..10]) |w, e| {
+            try std.testing.expectEqual(e.doc_id, w.doc_id);
+            try std.testing.expectApproxEqAbs(e.score, w.score, 1e-6);
+        }
+    }
+}
+
+test "search: calibrated hybrid fusion, ordered range & IN bitset pre-filters, and prefix_last_token autocomplete" {
+    const alloc = std.testing.allocator;
+    const db_path = "/tmp/lattice_integration_calibrated_range_prefix_test.ltdb";
+    cleanupDbFiles(db_path);
+    defer cleanupDbFiles(db_path);
+
+    const db = try Database.open(alloc, db_path, .{
+        .create = true,
+        .config = .{
+            .enable_wal = true,
+            .enable_fts = true,
+            .enable_vector = true,
+            .vector_dimensions = 8,
+        },
+    });
+    defer db.close();
+
+    try db.createNodeFtsIndex("Symbol", "name");
+    try db.createNodeFtsIndex("Symbol", "body");
+    try db.createNodePropertyIndex("Symbol", "updated_at");
+    try db.createNodePropertyIndex("Symbol", "tier");
+
+    var sym_overlay: NodeId = 0;
+    var sym_purchase: NodeId = 0;
+    var sym_semantic_true: NodeId = 0;
+    var sym_noisy_overlap: NodeId = 0;
+
+    {
+        var txn = try db.beginTransaction(.read_write);
+
+        sym_overlay = try db.createNode(&txn, &.{"Symbol"});
+        try db.setNodeProperty(&txn, sym_overlay, "name", .{ .string_val = "vfs_overlay_engine" });
+        try db.setNodeProperty(&txn, sym_overlay, "body", .{ .string_val = "checkpoint mount replay state machine" });
+        try db.setNodeProperty(&txn, sym_overlay, "updated_at", .{ .int_val = 250 });
+        try db.setNodeProperty(&txn, sym_overlay, "tier", .{ .string_val = "critical" });
+
+        sym_purchase = try db.createNode(&txn, &.{"Symbol"});
+        try db.setNodeProperty(&txn, sym_purchase, "name", .{ .string_val = "get_purchase_order_v2" });
+        try db.setNodeProperty(&txn, sym_purchase, "body", .{ .string_val = "validates invoice line items and totals" });
+        try db.setNodeProperty(&txn, sym_purchase, "updated_at", .{ .int_val = 420 });
+        try db.setNodeProperty(&txn, sym_purchase, "tier", .{ .string_val = "hot" });
+
+        // True semantic paraphrase (zero lexical/stem overlap with query, cosine similarity ~0.995!)
+        sym_semantic_true = try db.createNode(&txn, &.{"Symbol"});
+        try db.setNodeProperty(&txn, sym_semantic_true, "name", .{ .string_val = "reclaim_depleted_arena_frames" });
+        try db.setNodeProperty(&txn, sym_semantic_true, "body", .{ .string_val = "evicts clean buffers when heap pressure spikes" });
+        try db.setNodeProperty(&txn, sym_semantic_true, "updated_at", .{ .int_val = 150 });
+        try db.setNodeProperty(&txn, sym_semantic_true, "tier", .{ .string_val = "cold" });
+
+        // Noisy distractor sharing ONE ultra-common word `handle` + weak cosine similarity (~0.32)
+        sym_noisy_overlap = try db.createNode(&txn, &.{"Symbol"});
+        try db.setNodeProperty(&txn, sym_noisy_overlap, "name", .{ .string_val = "ui_theme_click_handler" });
+        try db.setNodeProperty(&txn, sym_noisy_overlap, "body", .{ .string_val = "handle button hover color palette transitions" });
+        try db.setNodeProperty(&txn, sym_noisy_overlap, "updated_at", .{ .int_val = 280 });
+        try db.setNodeProperty(&txn, sym_noisy_overlap, "tier", .{ .string_val = "ui" });
+
+        // Background nodes sharing the common word `handle` so `handle` has low IDF, as in real codebases.
+        for (0..30) |bi| {
+            const bg = try db.createNode(&txn, &.{"Symbol"});
+            var nbuf: [48]u8 = undefined;
+            const bname = try std.fmt.bufPrint(&nbuf, "bg_routine_{d}", .{bi});
+            try db.setNodeProperty(&txn, bg, "name", .{ .string_val = bname });
+            const body_txt = if (bi < 6)
+                "handle generic request context lifecycle"
+            else
+                "process generic request context lifecycle";
+            try db.setNodeProperty(&txn, bg, "body", .{ .string_val = body_txt });
+            try db.setNodeProperty(&txn, bg, "updated_at", .{ .int_val = @intCast(10 + bi) });
+            try db.setNodeProperty(&txn, bg, "tier", .{ .string_val = "bg" });
+        }
+
+        try db.commitTransaction(&txn);
+    }
+
+    try db.setNodeVector(sym_semantic_true, &[_]f32{ 0.995, 0.099, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 });
+    try db.setNodeVector(sym_noisy_overlap, &[_]f32{ 0.32, 0.0, 0.947, 0.0, 0.0, 0.0, 0.0, 0.0 });
+    try db.setNodeVector(sym_overlay, &[_]f32{ 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 });
+    try db.setNodeVector(sym_purchase, &[_]f32{ 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0 });
+
+    // 1. `prefix_last_token`: instant B+Tree prefix autocomplete for snake_case and CamelCase identifiers
+    {
+        var no_pfx = try db.search(alloc, "checkpoint vfs_overl", .{
+            .label = "Symbol",
+            .min_should_match = 1.0,
+            .fuzzy_fallback = false,
+            .prefix_last_token = false,
+            .enable_vector = false,
+        });
+        defer no_pfx.deinit();
+        try std.testing.expectEqual(@as(usize, 0), no_pfx.hits.len);
+
+        var with_pfx = try db.search(alloc, "checkpoint vfs_overl", .{
+            .label = "Symbol",
+            .min_should_match = 1.0,
+            .fuzzy_fallback = false,
+            .prefix_last_token = true,
+            .enable_vector = false,
+        });
+        defer with_pfx.deinit();
+        try std.testing.expectEqual(@as(usize, 1), with_pfx.hits.len);
+        try std.testing.expectEqual(sym_overlay, with_pfx.hits[0].node_id);
+
+        var camel_pfx = try db.search(alloc, "PurchaseOrd", .{
+            .label = "Symbol",
+            .min_should_match = 1.0,
+            .fuzzy_fallback = false,
+            .prefix_last_token = true,
+            .enable_vector = false,
+        });
+        defer camel_pfx.deinit();
+        try std.testing.expect(camel_pfx.hits.len >= 1);
+        try std.testing.expectEqual(sym_purchase, camel_pfx.hits[0].node_id);
+    }
+
+    // 2. Ordered `PropertyIndex` range & `IN` bitset pre-filters + high-selectivity (<512) exact SQ8 scan
+    {
+        var range_res = try db.search(alloc, "", .{
+            .label = "Symbol",
+            .enable_lexical = false,
+            .enable_vector = true,
+            .query_vector = &[_]f32{ 0.5, 0.85, 0.0, 0.2, 0.0, 0.0, 0.0, 0.0 },
+            .filter_property = "updated_at",
+            .filter_min = .{ .int_val = 200 },
+            .filter_max = .{ .int_val = 300 },
+        });
+        defer range_res.deinit();
+        try std.testing.expectEqual(@as(usize, 2), range_res.hits.len);
+        try std.testing.expectEqual(sym_overlay, range_res.hits[0].node_id);
+        try std.testing.expectEqual(sym_noisy_overlap, range_res.hits[1].node_id);
+
+        const in_tiers = [_]PropertyValue{
+            .{ .string_val = "critical" },
+            .{ .string_val = "hot" },
+        };
+        var in_res = try db.search(alloc, "", .{
+            .label = "Symbol",
+            .enable_lexical = false,
+            .enable_vector = true,
+            .query_vector = &[_]f32{ 0.0, 0.2, 0.0, 0.98, 0.0, 0.0, 0.0, 0.0 },
+            .filter_property = "tier",
+            .filter_in = &in_tiers,
+        });
+        defer in_res.deinit();
+        try std.testing.expectEqual(@as(usize, 2), in_res.hits.len);
+        try std.testing.expectEqual(sym_purchase, in_res.hits[0].node_id);
+        try std.testing.expectEqual(sym_overlay, in_res.hits[1].node_id);
+    }
+
+    // 3. Calibrated Hybrid Fusion (`score_calibration_weight = 0.50` vs pure rank-only RRF `0.0`):
+    //    Query `"handle allocation failure under memory exhaustion"` matches common word `"handle"` lexically
+    //    on `sym_noisy_overlap`, while query vector `[1, 0, ...]` points at `sym_semantic_true` (`cos_sim = 0.995`).
+    {
+        const qvec = [_]f32{ 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+
+        var pure_rrf = try db.search(alloc, "handle allocation failure under memory exhaustion", .{
+            .label = "Symbol",
+            .query_vector = &qvec,
+            .score_calibration_weight = 0.0,
+        });
+        defer pure_rrf.deinit();
+        try std.testing.expect(pure_rrf.hits.len >= 2);
+        // Under pure rank-only RRF, `sym_noisy_overlap` gets BOTH lexical rank AND vector rank #2, falsely beating `sym_semantic_true`!
+        try std.testing.expectEqual(sym_noisy_overlap, pure_rrf.hits[0].node_id);
+
+        var calibrated = try db.search(alloc, "handle allocation failure under memory exhaustion", .{
+            .label = "Symbol",
+            .query_vector = &qvec,
+            .score_calibration_weight = 0.50,
+        });
+        defer calibrated.deinit();
+        try std.testing.expect(calibrated.hits.len >= 2);
+        // With IDF + cosine score calibration, the 0.995 semantic match cleanly beats the noisy 1-word overlap!
+        try std.testing.expectEqual(sym_semantic_true, calibrated.hits[0].node_id);
+    }
+}

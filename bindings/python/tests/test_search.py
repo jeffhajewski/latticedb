@@ -106,3 +106,46 @@ def test_database_search_multifield_quorum_hybrid_authority_and_dedup(tmp_path: 
         assert hybrid_hits[0].snippet is not None
         assert "<em>" in hybrid_hits[0].snippet
         assert all(h.node_id != sibling.id for h in hybrid_hits)
+
+        # 3. Last-token B+Tree prefix autocomplete + ordered range & IN pre-filters
+        db.create_node_property_index("Symbol", "updated_at")
+        db.create_node_property_index("Symbol", "tier")
+        with db.write() as txn:
+            txn.set_property(canonical.id, "updated_at", 250)
+            txn.set_property(canonical.id, "tier", "critical")
+            txn.set_property(sibling.id, "updated_at", 260)
+            txn.set_property(sibling.id, "tier", "helper")
+            txn.set_property(mock_stub.id, "updated_at", 900)
+            txn.set_property(mock_stub.id, "tier", "mock")
+            txn.commit()
+
+        prefix_hits = db.search(
+            "checkpoint vfs_overl",
+            label="Symbol",
+            min_should_match=1.0,
+            fuzzy_fallback=False,
+            prefix_last_token=True,
+            enable_vector=False,
+        )
+        assert len(prefix_hits) == 1
+        assert prefix_hits[0].node_id == canonical.id
+
+        range_hits = db.search(
+            "readonly overlay",
+            label="Symbol",
+            filter_property="updated_at",
+            filter_min=200,
+            filter_max=300,
+            score_calibration_weight=0.5,
+            query_vector=np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+        )
+        assert [h.node_id for h in range_hits] == [canonical.id, sibling.id]
+
+        in_hits = db.search(
+            "overlay",
+            label="Symbol",
+            filter_property="tier",
+            filter_in=["critical", "mock"],
+            enable_vector=False,
+        )
+        assert {h.node_id for h in in_hits} == {canonical.id, mock_stub.id}

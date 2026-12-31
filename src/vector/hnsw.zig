@@ -31,6 +31,8 @@ const BufferPool = buffer_pool.BufferPool;
 const VectorStorage = vec_storage.VectorStorage;
 const VectorLocation = vec_storage.VectorLocation;
 const BorrowedSq8 = vec_storage.BorrowedSq8;
+const SharedFrameCache = vec_storage.SharedFrameCache;
+const Sq8RecordView = vec_storage.Sq8RecordView;
 const LatchMode = locking.LatchMode;
 
 pub const NodeId = types.NodeId;
@@ -105,15 +107,15 @@ pub const Filter = struct {
     }
 };
 
-/// A binary heap of search results, nearest first or furthest first, over
-/// a list kept between searches.
-fn ResultHeap(comptime furthest_first: bool) type {
+/// A binary heap of items carrying `.distance: f32`, nearest first or furthest
+/// first, over an `ArrayListUnmanaged` kept between searches.
+fn TypedHeap(comptime Item: type, comptime furthest_first: bool) type {
     return struct {
-        items: std.ArrayListUnmanaged(SearchResult) = .empty,
+        items: std.ArrayListUnmanaged(Item) = .empty,
 
         const Heap = @This();
 
-        fn above(a: SearchResult, b: SearchResult) bool {
+        fn above(a: Item, b: Item) bool {
             return if (furthest_first) a.distance > b.distance else a.distance < b.distance;
         }
 
@@ -121,23 +123,23 @@ fn ResultHeap(comptime furthest_first: bool) type {
             return self.items.items.len;
         }
 
-        fn top(self: *const Heap) ?SearchResult {
+        fn top(self: *const Heap) ?Item {
             return if (self.items.items.len == 0) null else self.items.items[0];
         }
 
-        fn push(self: *Heap, allocator: Allocator, item: SearchResult) Allocator.Error!void {
+        fn push(self: *Heap, allocator: Allocator, item: Item) Allocator.Error!void {
             try self.items.append(allocator, item);
             const xs = self.items.items;
             var i = xs.len - 1;
             while (i > 0) {
                 const parent = (i - 1) / 2;
                 if (!above(xs[i], xs[parent])) break;
-                std.mem.swap(SearchResult, &xs[i], &xs[parent]);
+                std.mem.swap(Item, &xs[i], &xs[parent]);
                 i = parent;
             }
         }
 
-        fn pop(self: *Heap) ?SearchResult {
+        fn pop(self: *Heap) ?Item {
             const xs = self.items.items;
             if (xs.len == 0) return null;
             const out = xs[0];
@@ -151,7 +153,7 @@ fn ResultHeap(comptime furthest_first: bool) type {
                 var best = l;
                 if (l + 1 < ys.len and above(ys[l + 1], ys[l])) best = l + 1;
                 if (!above(ys[best], ys[i])) break;
-                std.mem.swap(SearchResult, &ys[i], &ys[best]);
+                std.mem.swap(Item, &ys[i], &ys[best]);
                 i = best;
             }
             return out;
@@ -167,6 +169,10 @@ fn ResultHeap(comptime furthest_first: bool) type {
     };
 }
 
+fn ResultHeap(comptime furthest_first: bool) type {
+    return TypedHeap(SearchResult, furthest_first);
+}
+
 /// Candidate produced by the SQ8 beam stage, carrying its guaranteed
 /// exact-distance lower bound `sq8_distance - err_bound` for branch-and-bound
 /// finalist rescoring.
@@ -176,44 +182,81 @@ const Sq8Candidate = struct {
     lower_bound: f32,
 };
 
+const MAX_DENSE_VECTOR_ID: u64 = 1 << 21;
+
 /// What one layer search works in: kept by the index between searches so a
 /// search allocates nothing once these have grown to its beam.
 const SearchScratch = struct {
     candidates: ResultHeap(false) = .{},
     results: ResultHeap(true) = .{},
-    visited: std.AutoHashMapUnmanaged(u64, void) = .empty,
-    sq8_bounds: std.AutoHashMapUnmanaged(u64, f32) = .empty,
+    sq8_results: TypedHeap(Sq8Candidate, true) = .{},
+    visited_epochs: std.ArrayListUnmanaged(u32) = .empty,
+    epoch: u32 = 0,
+    visited_overflow: std.AutoHashMapUnmanaged(u64, void) = .empty,
     sq8_beam: std.ArrayListUnmanaged(Sq8Candidate) = .empty,
 
-    /// A search that visits more than this many nodes (one that a filter
-    /// made walk much of the graph) gives the visited set back afterwards
-    /// rather than keep it for every later search.
+    /// A search that visits more than this many sparse overflow nodes gives
+    /// the overflow hash set back afterwards rather than keep it forever.
     const KEEP_VISITED: u32 = 1 << 14;
 
     fn reset(self: *SearchScratch) void {
         self.candidates.clear();
         self.results.clear();
-        self.visited.clearRetainingCapacity();
-        self.sq8_bounds.clearRetainingCapacity();
+        self.sq8_results.clear();
+        self.visited_overflow.clearRetainingCapacity();
         self.sq8_beam.clearRetainingCapacity();
     }
 
-    fn trim(self: *SearchScratch, allocator: Allocator) void {
-        if (self.visited.capacity() > KEEP_VISITED) {
-            self.visited.deinit(allocator);
-            self.visited = .empty;
+    fn prepareSearch(self: *SearchScratch, allocator: Allocator, dense_hint: usize) void {
+        self.candidates.clear();
+        self.results.clear();
+        self.sq8_results.clear();
+        self.visited_overflow.clearRetainingCapacity();
+
+        const capped_hint = @min(dense_hint, @as(usize, @intCast(MAX_DENSE_VECTOR_ID)));
+        if (capped_hint > self.visited_epochs.items.len) {
+            const grown = @max(capped_hint, @max(self.visited_epochs.items.len * 2, 256));
+            const target = @min(@as(usize, @intCast(MAX_DENSE_VECTOR_ID)), grown);
+            if (self.visited_epochs.ensureTotalCapacity(allocator, target)) |_| {
+                const old_len = self.visited_epochs.items.len;
+                self.visited_epochs.items.len = target;
+                @memset(self.visited_epochs.items[old_len..target], 0);
+            } else |_| {}
         }
-        if (self.sq8_bounds.capacity() > KEEP_VISITED) {
-            self.sq8_bounds.deinit(allocator);
-            self.sq8_bounds = .empty;
+
+        self.epoch +%= 1;
+        if (self.epoch == 0) {
+            @memset(self.visited_epochs.items, 0);
+            self.epoch = 1;
+        }
+    }
+
+    /// Returns `true` if `node_id` was already visited in the current search,
+    /// or marks it visited and returns `false`.
+    fn markVisited(self: *SearchScratch, allocator: Allocator, node_id: u64) Allocator.Error!bool {
+        if (node_id < self.visited_epochs.items.len) {
+            const idx: usize = @intCast(node_id);
+            if (self.visited_epochs.items[idx] == self.epoch) return true;
+            self.visited_epochs.items[idx] = self.epoch;
+            return false;
+        }
+        const gop = try self.visited_overflow.getOrPut(allocator, node_id);
+        return gop.found_existing;
+    }
+
+    fn trim(self: *SearchScratch, allocator: Allocator) void {
+        if (self.visited_overflow.capacity() > KEEP_VISITED) {
+            self.visited_overflow.deinit(allocator);
+            self.visited_overflow = .empty;
         }
     }
 
     fn deinit(self: *SearchScratch, allocator: Allocator) void {
         self.candidates.deinit(allocator);
         self.results.deinit(allocator);
-        self.visited.deinit(allocator);
-        self.sq8_bounds.deinit(allocator);
+        self.sq8_results.deinit(allocator);
+        self.visited_epochs.deinit(allocator);
+        self.visited_overflow.deinit(allocator);
         self.sq8_beam.deinit(allocator);
     }
 };
@@ -808,30 +851,84 @@ const ConnectionPool = struct {
         defer self.bp.unpinPage(frame, false);
 
         const hdr = try self.readPageHeader(frame, null);
-        if (loc.slot_index >= hdr.slot_count or layer > hdr.pool_level) return HnswError.StorageError;
-        const slot_offset = POOL_DATA_OFFSET + @as(usize, loc.slot_index) * @as(usize, hdr.slot_size);
+        return parseConnectionsFromFrame(frame.data, hdr.slot_count, hdr.slot_size, hdr.pool_level, loc.slot_index, layer, buf);
+    }
 
-        const layer_count = frame.data[slot_offset];
+    fn getConnectionsIntoCached(
+        self: *Self,
+        cache: *SharedFrameCache,
+        loc: ConnectionLocation,
+        layer: u8,
+        buf: []u64,
+    ) HnswError![]u64 {
+        if (!cache.enabled) return self.getConnectionsInto(loc, layer, buf);
+
+        const no_prot = [3]PageId{ NULL_PAGE, NULL_PAGE, NULL_PAGE };
+        const hit = cache.acquire(loc.page_id, no_prot) catch |err| switch (err) {
+            buffer_pool.BufferPoolError.InvalidPageId => return HnswError.StorageError,
+            else => return HnswError.BufferPoolError,
+        };
+        if (hit.is_new) {
+            if (!self.bp.pm.isValidPage(loc.page_id)) {
+                cache.evictSlot(hit.slot);
+                return HnswError.StorageError;
+            }
+            const hdr = self.readPageHeader(hit.frame, null) catch |err| {
+                cache.evictSlot(hit.slot);
+                return err;
+            };
+            cache.validated_counts[hit.slot] = hdr.slot_count;
+            cache.validated_aux[hit.slot] = hdr.slot_size;
+            cache.validated_level[hit.slot] = hdr.pool_level;
+        }
+        return parseConnectionsFromFrame(
+            hit.frame.data,
+            cache.validated_counts[hit.slot],
+            cache.validated_aux[hit.slot],
+            cache.validated_level[hit.slot],
+            loc.slot_index,
+            layer,
+            buf,
+        );
+    }
+
+    fn parseConnectionsFromFrame(
+        frame_data: []const u8,
+        slot_count: u16,
+        slot_size: u16,
+        pool_level: u8,
+        slot_index: u16,
+        layer: u8,
+        buf: []u64,
+    ) HnswError![]u64 {
+        if (slot_index >= slot_count or layer > pool_level) return HnswError.StorageError;
+        const slot_offset = POOL_DATA_OFFSET + @as(usize, slot_index) * @as(usize, slot_size);
+
+        const layer_count = frame_data[slot_offset];
         if (layer_count == 0) {
             return buf[0..0];
         }
 
         var offset = slot_offset + 1;
-        const slot_end = slot_offset + @as(usize, hdr.slot_size);
+        const slot_end = slot_offset + @as(usize, slot_size);
         var i: u8 = 0;
         while (i < layer_count and offset < slot_end) : (i += 1) {
             if (offset + 3 > slot_end) return HnswError.StorageError;
-            const layer_num = frame.data[offset];
-            const count = std.mem.readInt(u16, frame.data[offset + 1 ..][0..2], .little);
+            const layer_num = frame_data[offset];
+            const count = std.mem.readInt(u16, frame_data[offset + 1 ..][0..2], .little);
             offset += 3;
             const neighbors_end = offset + @as(usize, count) * @sizeOf(u64);
-            if (layer_num > hdr.pool_level or neighbors_end > slot_end or count > buf.len) {
+            if (layer_num > pool_level or neighbors_end > slot_end or count > buf.len) {
                 return HnswError.StorageError;
             }
 
             if (layer_num == layer) {
-                for (0..count) |j| {
-                    buf[j] = std.mem.readInt(u64, frame.data[offset + j * 8 ..][0..8], .little);
+                if (comptime @import("builtin").cpu.arch.endian() == .little) {
+                    @memcpy(std.mem.sliceAsBytes(buf[0..count]), frame_data[offset..neighbors_end]);
+                } else {
+                    for (0..count) |j| {
+                        buf[j] = std.mem.readInt(u64, frame_data[offset + j * 8 ..][0..8], .little);
+                    }
                 }
                 return buf[0..count];
             }
@@ -963,6 +1060,9 @@ pub const HnswIndex = struct {
 
     // Node registry: vector_id -> HnswNodeEntry
     nodes: std.AutoHashMap(u64, HnswNodeEntry),
+    /// Direct O(1) slot array mirroring `nodes` for dense `vector_id < MAX_DENSE_VECTOR_ID`.
+    dense_nodes: std.ArrayListUnmanaged(DenseNodeSlot) = .empty,
+    dense_disabled: bool = false,
 
     // Connection pool for packed connection storage
     connection_pool: ConnectionPool,
@@ -1027,6 +1127,22 @@ pub const HnswIndex = struct {
         ids: [MAX_NEIGHBORS]u64,
     };
 
+    const DenseNodeSlot = struct {
+        present: bool = false,
+        max_layer: u8 = 0,
+        vector_loc: VectorLocation = .{ .page_id = NULL_PAGE, .slot_index = 0 },
+        connections_loc: ConnectionLocation = .{ .page_id = NULL_PAGE, .slot_index = 0 },
+
+        fn toEntry(self: DenseNodeSlot, vector_id: u64) HnswNodeEntry {
+            return .{
+                .vector_id = vector_id,
+                .max_layer = self.max_layer,
+                .vector_loc = self.vector_loc,
+                .connections_loc = self.connections_loc,
+            };
+        }
+    };
+
     /// What a mutation has to restore besides neighbour lists.
     const Snapshot = struct {
         entry_point: ?u64,
@@ -1074,6 +1190,7 @@ pub const HnswIndex = struct {
         self.unsaved.deinit(self.allocator);
         self.journal.deinit(self.allocator);
         self.connection_pool.deinit();
+        self.dense_nodes.deinit(self.allocator);
         self.nodes.deinit();
     }
 
@@ -1159,8 +1276,71 @@ pub const HnswIndex = struct {
         try self.connection_pool.setConnections(loc, 0, layer, new);
     }
 
+    fn syncDensePut(self: *Self, vector_id: u64, entry: HnswNodeEntry) void {
+        if (self.dense_disabled or vector_id >= MAX_DENSE_VECTOR_ID) return;
+        const idx: usize = @intCast(vector_id);
+        if (idx >= self.dense_nodes.items.len) {
+            const max_cap: usize = @intCast(MAX_DENSE_VECTOR_ID);
+            const grown = @max(idx + 1, @max(self.dense_nodes.items.len * 2, 256));
+            const target = @min(max_cap, grown);
+            self.dense_nodes.ensureTotalCapacity(self.allocator, target) catch {
+                self.dense_disabled = true;
+                self.dense_nodes.deinit(self.allocator);
+                self.dense_nodes = .empty;
+                return;
+            };
+            const old_len = self.dense_nodes.items.len;
+            self.dense_nodes.items.len = target;
+            @memset(self.dense_nodes.items[old_len..target], DenseNodeSlot{});
+        }
+        self.dense_nodes.items[idx] = .{
+            .present = true,
+            .max_layer = entry.max_layer,
+            .vector_loc = entry.vector_loc,
+            .connections_loc = entry.connections_loc,
+        };
+    }
+
+    fn putNodeEntry(self: *Self, vector_id: u64, entry: HnswNodeEntry) HnswError!void {
+        self.nodes.put(vector_id, entry) catch return HnswError.OutOfMemory;
+        self.syncDensePut(vector_id, entry);
+    }
+
+    fn removeNodeEntry(self: *Self, vector_id: u64) void {
+        _ = self.nodes.remove(vector_id);
+        if (!self.dense_disabled and vector_id < self.dense_nodes.items.len) {
+            self.dense_nodes.items[@intCast(vector_id)].present = false;
+        }
+    }
+
+    fn clearNodeEntries(self: *Self) void {
+        self.nodes.clearRetainingCapacity();
+        self.dense_nodes.clearRetainingCapacity();
+        self.dense_disabled = false;
+    }
+
+    pub fn containsNode(self: *const Self, vector_id: u64) bool {
+        if (!self.dense_disabled and vector_id < MAX_DENSE_VECTOR_ID) {
+            if (vector_id >= self.dense_nodes.items.len) return false;
+            return self.dense_nodes.items[@intCast(vector_id)].present;
+        }
+        return self.nodes.contains(vector_id);
+    }
+
+    fn denseHintLen(self: *const Self) usize {
+        if (!self.dense_disabled and self.dense_nodes.items.len > 0) {
+            return self.dense_nodes.items.len;
+        }
+        return 0;
+    }
+
     /// Get a node entry by ID
-    pub fn getNode(self: *Self, vector_id: u64) ?HnswNodeEntry {
+    pub fn getNode(self: *const Self, vector_id: u64) ?HnswNodeEntry {
+        if (!self.dense_disabled and vector_id < MAX_DENSE_VECTOR_ID) {
+            if (vector_id >= self.dense_nodes.items.len) return null;
+            const slot = self.dense_nodes.items[@intCast(vector_id)];
+            return if (slot.present) slot.toEntry(vector_id) else null;
+        }
         return self.nodes.get(vector_id);
     }
 
@@ -1232,7 +1412,7 @@ pub const HnswIndex = struct {
         errdefer releaseSq8Batch(buf[0..count]);
         for (neighbor_ids) |nid| {
             if (count >= buf.len) break;
-            if (!self.nodes.contains(nid)) continue;
+            if (!self.containsNode(nid)) continue;
             const borrowed = self.vector_storage.borrowSq8ById(nid) catch |err| return switch (err) {
                 error.OutOfMemory => HnswError.OutOfMemory,
                 error.BufferPoolError => HnswError.BufferPoolError,
@@ -1242,6 +1422,118 @@ pub const HnswIndex = struct {
             count += 1;
         }
         return count;
+    }
+
+    fn viewNodeSq8Cached(
+        self: *const Self,
+        sq8_cache: *SharedFrameCache,
+        node_id: u64,
+    ) HnswError!Sq8RecordView {
+        const loc = self.vector_storage.getSq8Location(node_id) orelse return HnswError.NotFound;
+        const no_prot = [3]PageId{ NULL_PAGE, NULL_PAGE, NULL_PAGE };
+        return self.vector_storage.viewSq8ByLocationCached(sq8_cache, loc, no_prot) catch |err| switch (err) {
+            error.NotFound => HnswError.NotFound,
+            error.OutOfMemory => HnswError.OutOfMemory,
+            error.BufferPoolError => HnswError.BufferPoolError,
+            else => HnswError.StorageError,
+        };
+    }
+
+    /// Evaluates SQ8 distances (and optional exact-distance lower bounds) for
+    /// `neighbor_ids`, writing valid live IDs into `out_ids` and distances into
+    /// `out_dist` / `out_lower`. Uses `sq8_cache` 4-at-a-time when enabled so
+    /// repeat visits to hot `VSQ8` pages incur zero buffer-pool lock/pin cycles.
+    fn evalNeighborSq8Batch(
+        self: *Self,
+        pq: simd_distance.PreparedSq8Query,
+        sq8_cache: ?*SharedFrameCache,
+        neighbor_ids: []const u64,
+        out_ids: []u64,
+        out_dist: []f32,
+        out_lower: ?[]f32,
+    ) HnswError!usize {
+        if (sq8_cache) |cache| {
+            if (cache.enabled) {
+                var locs: [MAX_NEIGHBORS]VectorLocation = undefined;
+                var count: usize = 0;
+                for (neighbor_ids) |nid| {
+                    if (count >= out_ids.len or count >= MAX_NEIGHBORS) break;
+                    if (!self.containsNode(nid)) continue;
+                    const loc = self.vector_storage.getSq8Location(nid) orelse return HnswError.StorageError;
+                    out_ids[count] = nid;
+                    locs[count] = loc;
+                    count += 1;
+                }
+
+                var i: usize = 0;
+                while (i + 4 <= count) : (i += 4) {
+                    const p0 = locs[i + 0].page_id;
+                    const p1 = locs[i + 1].page_id;
+                    const p2 = locs[i + 2].page_id;
+
+                    const v0 = self.vector_storage.viewSq8ByLocationCached(
+                        cache,
+                        locs[i + 0],
+                        .{ NULL_PAGE, NULL_PAGE, NULL_PAGE },
+                    ) catch |err| return mapSq8StorageErr(err);
+                    const v1 = self.vector_storage.viewSq8ByLocationCached(
+                        cache,
+                        locs[i + 1],
+                        .{ p0, NULL_PAGE, NULL_PAGE },
+                    ) catch |err| return mapSq8StorageErr(err);
+                    const v2 = self.vector_storage.viewSq8ByLocationCached(
+                        cache,
+                        locs[i + 2],
+                        .{ p0, p1, NULL_PAGE },
+                    ) catch |err| return mapSq8StorageErr(err);
+                    const v3 = self.vector_storage.viewSq8ByLocationCached(
+                        cache,
+                        locs[i + 3],
+                        .{ p0, p1, p2 },
+                    ) catch |err| return mapSq8StorageErr(err);
+
+                    const metas = [4]simd_distance.Sq8Meta{ v0.meta, v1.meta, v2.meta, v3.meta };
+                    const codes = [4][]const u8{ v0.codes, v1.codes, v2.codes, v3.codes };
+                    const dists = simd_distance.sq8DistanceBatch4(pq, metas, codes);
+                    inline for (0..4) |k| {
+                        out_dist[i + k] = dists[k];
+                        if (out_lower) |lb| {
+                            lb[i + k] = dists[k] - simd_distance.sq8ErrorBound(pq, metas[k]);
+                        }
+                    }
+                }
+                const no_prot = [3]PageId{ NULL_PAGE, NULL_PAGE, NULL_PAGE };
+                while (i < count) : (i += 1) {
+                    const v = self.vector_storage.viewSq8ByLocationCached(cache, locs[i], no_prot) catch |err| {
+                        return mapSq8StorageErr(err);
+                    };
+                    const d = simd_distance.sq8Distance(pq, v.meta, v.codes);
+                    out_dist[i] = d;
+                    if (out_lower) |lb| {
+                        lb[i] = d - simd_distance.sq8ErrorBound(pq, v.meta);
+                    }
+                }
+                return count;
+            }
+        }
+
+        var batch_buf: [MAX_NEIGHBORS]Sq8BatchEntry = undefined;
+        const capped = neighbor_ids[0..@min(neighbor_ids.len, @min(out_ids.len, MAX_NEIGHBORS))];
+        const count = try self.borrowNeighborSq8(capped, &batch_buf);
+        batchComputeSq8Distances(pq, batch_buf[0..count], out_dist[0..count], if (out_lower) |lb| lb[0..count] else null);
+        releaseSq8Batch(batch_buf[0..count]);
+        for (batch_buf[0..count], 0..) |be, idx| {
+            out_ids[idx] = be.neighbor_id;
+        }
+        return count;
+    }
+
+    fn mapSq8StorageErr(err: vec_storage.VectorStorageError) HnswError {
+        return switch (err) {
+            error.OutOfMemory => HnswError.OutOfMemory,
+            error.BufferPoolError => HnswError.BufferPoolError,
+            else => HnswError.StorageError,
+        };
     }
 
     fn releaseSq8Batch(entries: []const Sq8BatchEntry) void {
@@ -1475,7 +1767,7 @@ pub const HnswIndex = struct {
                 if (used[idx]) continue;
                 if (candidate.node_id == target_id) continue;
                 // A link to an id no longer in the index is no neighbour.
-                if (!self.nodes.contains(candidate.node_id)) continue;
+                if (!self.containsNode(candidate.node_id)) continue;
                 out_buf[selected_len] = candidate.node_id;
                 selected_len += 1;
             }
@@ -1516,7 +1808,7 @@ pub const HnswIndex = struct {
                 used[idx] = true;
                 continue;
             }
-            if (!self.nodes.contains(candidate.node_id)) continue;
+            if (!self.containsNode(candidate.node_id)) continue;
             const cand_sq8 = try self.borrowNodeSq8(candidate.node_id);
             const cand_stats = simd_distance.computeSq8CodeStats(metric, cand_sq8.codes);
 
@@ -1563,7 +1855,7 @@ pub const HnswIndex = struct {
                 if (selected_len >= limit) break;
                 if (used[idx]) continue;
                 if (candidate.node_id == target_id) continue;
-                if (!self.nodes.contains(candidate.node_id)) continue;
+                if (!self.containsNode(candidate.node_id)) continue;
                 out_buf[selected_len] = candidate.node_id;
                 selected_len += 1;
             }
@@ -1866,9 +2158,6 @@ pub const HnswIndex = struct {
 
             var current = self.entry_point.?;
             var current_layer: i16 = @intCast(self.max_layer);
-            while (current_layer > 0) : (current_layer -= 1) {
-                current = try self.searchLayerGreedySq8(pq, current, @intCast(current_layer), &sq8_eval);
-            }
 
             // Ensure oversampling headroom in cheap hot SQ8 when k approaches ef.
             const oversampled: u32 = @max(@as(u32, ef), @as(u32, k_ef) +| @max(@as(u32, k_ef) / 2, 16));
@@ -1879,7 +2168,35 @@ pub const HnswIndex = struct {
             const scratch = self.takeScratch(&local);
             defer self.giveScratch(scratch);
 
-            const sq8_beam = try self.searchLayerIntoSq8(scratch, pq, current, 0, sq8_ef, filter, &sq8_eval);
+            const sq8_beam = blk: {
+                var conn_cache = SharedFrameCache.init(self.bp);
+                defer conn_cache.releaseAll();
+                var sq8_cache = SharedFrameCache.init(self.bp);
+                defer sq8_cache.releaseAll();
+
+                while (current_layer > 0) : (current_layer -= 1) {
+                    current = try self.searchLayerGreedySq8Cached(
+                        pq,
+                        current,
+                        @intCast(current_layer),
+                        &conn_cache,
+                        &sq8_cache,
+                        &sq8_eval,
+                    );
+                }
+                break :blk try self.searchLayerIntoSq8Cached(
+                    self.allocator,
+                    scratch,
+                    pq,
+                    current,
+                    0,
+                    sq8_ef,
+                    filter,
+                    &conn_cache,
+                    &sq8_cache,
+                    &sq8_eval,
+                );
+            };
             const results = try self.rescoreSq8Beam(scratch, search_query, sq8_beam, k, max_distance, &f32_rescored);
             self.last_sq8_evaluated.store(sq8_eval, .release);
             self.last_f32_rescored.store(f32_rescored, .release);
@@ -2070,23 +2387,33 @@ pub const HnswIndex = struct {
             scratch.reset();
 
             scratch.sq8_beam.ensureTotalCapacity(self.allocator, ids.len) catch return HnswError.OutOfMemory;
-            var sq8_batch: [MAX_NEIGHBORS]Sq8BatchEntry = undefined;
-            var dist_buf: [MAX_NEIGHBORS]f32 = undefined;
-            var lower_buf: [MAX_NEIGHBORS]f32 = undefined;
-            var start: usize = 0;
-            while (start < ids.len) {
-                const chunk = ids[start..@min(ids.len, start + MAX_NEIGHBORS)];
-                start += chunk.len;
-                const count = try self.borrowNeighborSq8(chunk, &sq8_batch);
-                batchComputeSq8Distances(pq, sq8_batch[0..count], dist_buf[0..count], lower_buf[0..count]);
-                releaseSq8Batch(sq8_batch[0..count]);
-                sq8_eval += count;
-                for (sq8_batch[0..count], dist_buf[0..count], lower_buf[0..count]) |be, dist, lb| {
-                    scratch.sq8_beam.appendAssumeCapacity(.{
-                        .node_id = be.neighbor_id,
-                        .distance = dist,
-                        .lower_bound = lb,
-                    });
+            {
+                var sq8_cache = SharedFrameCache.init(self.bp);
+                defer sq8_cache.releaseAll();
+
+                var eval_ids: [MAX_NEIGHBORS]u64 = undefined;
+                var dist_buf: [MAX_NEIGHBORS]f32 = undefined;
+                var lower_buf: [MAX_NEIGHBORS]f32 = undefined;
+                var start: usize = 0;
+                while (start < ids.len) {
+                    const chunk = ids[start..@min(ids.len, start + MAX_NEIGHBORS)];
+                    start += chunk.len;
+                    const count = try self.evalNeighborSq8Batch(
+                        pq,
+                        &sq8_cache,
+                        chunk,
+                        &eval_ids,
+                        &dist_buf,
+                        &lower_buf,
+                    );
+                    sq8_eval += count;
+                    for (eval_ids[0..count], dist_buf[0..count], lower_buf[0..count]) |nid, dist, lb| {
+                        scratch.sq8_beam.appendAssumeCapacity(.{
+                            .node_id = nid,
+                            .distance = dist,
+                            .lower_bound = lb,
+                        });
+                    }
                 }
             }
             const results = try self.rescoreSq8Beam(scratch, pq.q_eff, scratch.sq8_beam.items, k, max_distance, &f32_rescored);
@@ -2227,11 +2554,9 @@ pub const HnswIndex = struct {
         filter: ?Filter,
     ) HnswError![]const SearchResult {
         const entry_node = self.getNode(entry) orelse return HnswError.NotFound;
-        scratch.reset();
+        scratch.prepareSearch(allocator, self.denseHintLen());
         const candidates = &scratch.candidates;
         const results = &scratch.results;
-        const visited = &scratch.visited;
-        visited.ensureTotalCapacity(allocator, @as(u32, @intCast(ef)) * 2) catch return HnswError.OutOfMemory;
 
         // Initialize with entry point
         const entry_dist = try self.distanceTo(query, entry_node.vector_loc);
@@ -2240,7 +2565,7 @@ pub const HnswIndex = struct {
         if (filter == null or filter.?.allows(entry)) {
             results.push(allocator, entry_result) catch return HnswError.OutOfMemory;
         }
-        visited.put(allocator, entry, {}) catch return HnswError.OutOfMemory;
+        _ = scratch.markVisited(allocator, entry) catch return HnswError.OutOfMemory;
 
         // Stack buffers for batch processing
         var sl_conn_buf: [MAX_NEIGHBORS]u64 = undefined;
@@ -2263,8 +2588,8 @@ pub const HnswIndex = struct {
             // Phase 1: Filter — collect unvisited neighbor IDs, mark visited
             var unvisited_count: usize = 0;
             for (neighbors) |neighbor| {
-                const gop = visited.getOrPut(allocator, neighbor) catch return HnswError.OutOfMemory;
-                if (gop.found_existing) continue;
+                const already = scratch.markVisited(allocator, neighbor) catch return HnswError.OutOfMemory;
+                if (already) continue;
                 unvisited_buf[unvisited_count] = neighbor;
                 unvisited_count += 1;
             }
@@ -2313,9 +2638,30 @@ pub const HnswIndex = struct {
         layer: u8,
         sq8_eval_out: ?*u64,
     ) HnswError!u64 {
+        var conn_cache = SharedFrameCache.init(self.bp);
+        defer conn_cache.releaseAll();
+        var sq8_cache = SharedFrameCache.init(self.bp);
+        defer sq8_cache.releaseAll();
+        return self.searchLayerGreedySq8Cached(pq, entry, layer, &conn_cache, &sq8_cache, sq8_eval_out);
+    }
+
+    fn searchLayerGreedySq8Cached(
+        self: *Self,
+        pq: simd_distance.PreparedSq8Query,
+        entry: u64,
+        layer: u8,
+        conn_cache: *SharedFrameCache,
+        sq8_cache: *SharedFrameCache,
+        sq8_eval_out: ?*u64,
+    ) HnswError!u64 {
         var current = entry;
         var current_node = self.getNode(entry) orelse return HnswError.NotFound;
         var current_dist = blk: {
+            if (sq8_cache.enabled) {
+                const view = try self.viewNodeSq8Cached(sq8_cache, entry);
+                if (sq8_eval_out) |cnt| cnt.* += 1;
+                break :blk simd_distance.sq8Distance(pq, view.meta, view.codes);
+            }
             const entry_sq8 = try self.borrowNodeSq8(entry);
             defer entry_sq8.release();
             if (sq8_eval_out) |cnt| cnt.* += 1;
@@ -2323,23 +2669,21 @@ pub const HnswIndex = struct {
         };
 
         var conn_buf: [MAX_NEIGHBORS]u64 = undefined;
-        var batch_buf: [MAX_NEIGHBORS]Sq8BatchEntry = undefined;
+        var eval_ids: [MAX_NEIGHBORS]u64 = undefined;
         var dist_buf: [MAX_NEIGHBORS]f32 = undefined;
 
         var improved = true;
         while (improved) {
             improved = false;
-            const neighbors = try self.connection_pool.getConnectionsInto(current_node.connections_loc, layer, &conn_buf);
-            const count = try self.borrowNeighborSq8(neighbors, &batch_buf);
-            batchComputeSq8Distances(pq, batch_buf[0..count], dist_buf[0..count], null);
-            releaseSq8Batch(batch_buf[0..count]);
+            const neighbors = try self.connection_pool.getConnectionsIntoCached(conn_cache, current_node.connections_loc, layer, &conn_buf);
+            const count = try self.evalNeighborSq8Batch(pq, sq8_cache, neighbors, &eval_ids, &dist_buf, null);
             if (sq8_eval_out) |cnt| cnt.* += count;
 
-            for (batch_buf[0..count], dist_buf[0..count]) |be, dist| {
+            for (eval_ids[0..count], dist_buf[0..count]) |nid, dist| {
                 if (dist < current_dist) {
-                    const next_node = self.getNode(be.neighbor_id) orelse continue;
+                    const next_node = self.getNode(nid) orelse continue;
                     if (layer > next_node.max_layer) continue;
-                    current = be.neighbor_id;
+                    current = nid;
                     current_node = next_node;
                     current_dist = dist;
                     improved = true;
@@ -2392,34 +2736,72 @@ pub const HnswIndex = struct {
         filter: ?Filter,
         sq8_eval_out: ?*u64,
     ) HnswError![]Sq8Candidate {
-        _ = self.getNode(entry) orelse return HnswError.NotFound;
-        scratch.reset();
-        const candidates = &scratch.candidates;
-        const results = &scratch.results;
-        const visited = &scratch.visited;
-        const bounds = &scratch.sq8_bounds;
-        visited.ensureTotalCapacity(allocator, @as(u32, @intCast(ef)) * 2) catch return HnswError.OutOfMemory;
-        bounds.ensureTotalCapacity(allocator, @as(u32, @intCast(ef)) * 2) catch return HnswError.OutOfMemory;
+        var conn_cache = SharedFrameCache.init(self.bp);
+        defer conn_cache.releaseAll();
+        var sq8_cache = SharedFrameCache.init(self.bp);
+        defer sq8_cache.releaseAll();
+        return self.searchLayerIntoSq8Cached(
+            allocator,
+            scratch,
+            pq,
+            entry,
+            layer,
+            ef,
+            filter,
+            &conn_cache,
+            &sq8_cache,
+            sq8_eval_out,
+        );
+    }
 
+    fn searchLayerIntoSq8Cached(
+        self: *Self,
+        allocator: Allocator,
+        scratch: *SearchScratch,
+        pq: simd_distance.PreparedSq8Query,
+        entry: u64,
+        layer: u8,
+        ef: u16,
+        filter: ?Filter,
+        conn_cache: *SharedFrameCache,
+        sq8_cache: *SharedFrameCache,
+        sq8_eval_out: ?*u64,
+    ) HnswError![]Sq8Candidate {
+        _ = self.getNode(entry) orelse return HnswError.NotFound;
+        scratch.prepareSearch(allocator, self.denseHintLen());
+        const candidates = &scratch.candidates;
+        const results = &scratch.sq8_results;
+
+        const EntryInfo = struct { dist: f32, lb: f32 };
         const entry_info = blk: {
+            if (sq8_cache.enabled) {
+                const view = try self.viewNodeSq8Cached(sq8_cache, entry);
+                if (sq8_eval_out) |cnt| cnt.* += 1;
+                const d = simd_distance.sq8Distance(pq, view.meta, view.codes);
+                const lb = d - simd_distance.sq8ErrorBound(pq, view.meta);
+                break :blk EntryInfo{ .dist = d, .lb = lb };
+            }
             const entry_sq8 = try self.borrowNodeSq8(entry);
             defer entry_sq8.release();
             if (sq8_eval_out) |cnt| cnt.* += 1;
             const d = simd_distance.sq8Distance(pq, entry_sq8.meta, entry_sq8.codes);
             const lb = d - simd_distance.sq8ErrorBound(pq, entry_sq8.meta);
-            break :blk .{ .dist = d, .lb = lb };
+            break :blk EntryInfo{ .dist = d, .lb = lb };
         };
         const entry_result = SearchResult{ .node_id = entry, .distance = entry_info.dist };
         candidates.push(allocator, entry_result) catch return HnswError.OutOfMemory;
         if (filter == null or filter.?.allows(entry)) {
-            results.push(allocator, entry_result) catch return HnswError.OutOfMemory;
-            bounds.put(allocator, entry, entry_info.lb) catch return HnswError.OutOfMemory;
+            results.push(allocator, .{
+                .node_id = entry,
+                .distance = entry_info.dist,
+                .lower_bound = entry_info.lb,
+            }) catch return HnswError.OutOfMemory;
         }
-        visited.put(allocator, entry, {}) catch return HnswError.OutOfMemory;
+        _ = scratch.markVisited(allocator, entry) catch return HnswError.OutOfMemory;
 
         var sl_conn_buf: [MAX_NEIGHBORS]u64 = undefined;
         var unvisited_buf: [MAX_NEIGHBORS]u64 = undefined;
-        var batch_buf: [MAX_NEIGHBORS]Sq8BatchEntry = undefined;
+        var eval_ids: [MAX_NEIGHBORS]u64 = undefined;
         var dist_buf: [MAX_NEIGHBORS]f32 = undefined;
         var lower_buf: [MAX_NEIGHBORS]f32 = undefined;
 
@@ -2431,34 +2813,40 @@ pub const HnswIndex = struct {
 
             const node = self.getNode(closest.node_id) orelse continue;
             if (layer > node.max_layer) continue;
-            const neighbors = try self.connection_pool.getConnectionsInto(node.connections_loc, layer, &sl_conn_buf);
+            const neighbors = try self.connection_pool.getConnectionsIntoCached(conn_cache, node.connections_loc, layer, &sl_conn_buf);
 
             var unvisited_count: usize = 0;
             for (neighbors) |neighbor| {
-                const gop = visited.getOrPut(allocator, neighbor) catch return HnswError.OutOfMemory;
-                if (gop.found_existing) continue;
+                const already = scratch.markVisited(allocator, neighbor) catch return HnswError.OutOfMemory;
+                if (already) continue;
                 unvisited_buf[unvisited_count] = neighbor;
                 unvisited_count += 1;
             }
             if (unvisited_count == 0) continue;
 
-            const batch_count = try self.borrowNeighborSq8(unvisited_buf[0..unvisited_count], &batch_buf);
-            batchComputeSq8Distances(pq, batch_buf[0..batch_count], dist_buf[0..batch_count], lower_buf[0..batch_count]);
-            releaseSq8Batch(batch_buf[0..batch_count]);
+            const batch_count = try self.evalNeighborSq8Batch(
+                pq,
+                sq8_cache,
+                unvisited_buf[0..unvisited_count],
+                &eval_ids,
+                &dist_buf,
+                &lower_buf,
+            );
             if (sq8_eval_out) |cnt| cnt.* += batch_count;
 
-            for (batch_buf[0..batch_count], dist_buf[0..batch_count], lower_buf[0..batch_count]) |be, dist, lb| {
+            for (eval_ids[0..batch_count], dist_buf[0..batch_count], lower_buf[0..batch_count]) |nid, dist, lb| {
                 const current_furthest = if (results.top()) |r| r.distance else 0;
                 if (results.count() < ef or dist < current_furthest) {
-                    const result = SearchResult{ .node_id = be.neighbor_id, .distance = dist };
+                    const result = SearchResult{ .node_id = nid, .distance = dist };
                     candidates.push(allocator, result) catch return HnswError.OutOfMemory;
-                    if (filter == null or filter.?.allows(be.neighbor_id)) {
-                        results.push(allocator, result) catch return HnswError.OutOfMemory;
-                        bounds.put(allocator, be.neighbor_id, lb) catch return HnswError.OutOfMemory;
+                    if (filter == null or filter.?.allows(nid)) {
+                        results.push(allocator, .{
+                            .node_id = nid,
+                            .distance = dist,
+                            .lower_bound = lb,
+                        }) catch return HnswError.OutOfMemory;
                         if (results.count() > ef) {
-                            if (results.pop()) |evicted| {
-                                _ = bounds.remove(evicted.node_id);
-                            }
+                            _ = results.pop();
                         }
                     }
                 }
@@ -2471,11 +2859,7 @@ pub const HnswIndex = struct {
         var i = scratch.sq8_beam.items.len;
         while (results.pop()) |r| {
             i -= 1;
-            scratch.sq8_beam.items[i] = .{
-                .node_id = r.node_id,
-                .distance = r.distance,
-                .lower_bound = bounds.get(r.node_id) orelse r.distance,
-            };
+            scratch.sq8_beam.items[i] = r;
         }
         return scratch.sq8_beam.items;
     }
@@ -2493,7 +2877,7 @@ pub const HnswIndex = struct {
     /// leaves the graph worse connected than the one that was saved.
     pub fn holdsVector(self: *Self, vector_id: u64, vector: []const f32) bool {
         if (vector.len != self.config.dimensions) return false;
-        const existing = self.nodes.get(vector_id) orelse return false;
+        const existing = self.getNode(vector_id) orelse return false;
 
         var norm_buf: [4096]f32 = undefined;
         const stored_form = if (self.config.metric == .cosine) blk: {
@@ -2542,14 +2926,14 @@ pub const HnswIndex = struct {
         // this id again, possibly on layers it no longer reaches. Clear them
         // first; this is the rare case of an id removed and then re-added
         // before the next save.
-        if (self.dangling.contains(vector_id) and !self.nodes.contains(vector_id)) {
+        if (self.dangling.contains(vector_id) and !self.containsNode(vector_id)) {
             try self.unlinkDangling();
         }
 
         const snapshot = self.beginMutation();
         defer self.endMutation();
 
-        if (self.nodes.get(vector_id)) |existing| {
+        if (self.getNode(vector_id)) |existing| {
             return self.replace(existing, store_vector, snapshot);
         }
 
@@ -2562,7 +2946,7 @@ pub const HnswIndex = struct {
 
         errdefer {
             self.rollback(snapshot);
-            _ = self.nodes.remove(vector_id);
+            self.removeNodeEntry(vector_id);
         }
         try self.insertGraph(vector_id, vector_loc, connections_loc, level, store_vector);
     }
@@ -2756,7 +3140,7 @@ pub const HnswIndex = struct {
                 self.entry_point == null or
                 self.max_layer >= WAVE_MAX_LAYERS or
                 items.len - idx < 24 or
-                self.nodes.contains(items[idx].vector_id) or
+                self.containsNode(items[idx].vector_id) or
                 self.dangling.contains(items[idx].vector_id))
             {
                 try self.insert(items[idx].vector_id, items[idx].vector);
@@ -2767,7 +3151,7 @@ pub const HnswIndex = struct {
             var wave_len: usize = 0;
             while (idx + wave_len < items.len and wave_len < wave_cap) {
                 const cand = items[idx + wave_len];
-                if (self.nodes.contains(cand.vector_id) or self.dangling.contains(cand.vector_id)) break;
+                if (self.containsNode(cand.vector_id) or self.dangling.contains(cand.vector_id)) break;
                 var dup_in_wave = false;
                 for (slots[0..wave_len]) |prev| {
                     if (prev.vector_id == cand.vector_id) {
@@ -2844,7 +3228,7 @@ pub const HnswIndex = struct {
 
                 errdefer {
                     self.rollback(snapshot);
-                    _ = self.nodes.remove(slot.vector_id);
+                    self.removeNodeEntry(slot.vector_id);
                 }
 
                 const entry = HnswNodeEntry{
@@ -2853,7 +3237,7 @@ pub const HnswIndex = struct {
                     .vector_loc = vector_loc,
                     .connections_loc = connections_loc,
                 };
-                self.nodes.put(slot.vector_id, entry) catch return HnswError.OutOfMemory;
+                try self.putNodeEntry(slot.vector_id, entry);
                 self.markUnsaved(slot.vector_id);
 
                 var l: i16 = slot.top_search_layer;
@@ -2908,7 +3292,7 @@ pub const HnswIndex = struct {
 
         errdefer {
             self.rollback(snapshot);
-            self.nodes.put(vector_id, existing) catch {};
+            self.putNodeEntry(vector_id, existing) catch {};
             self.markUnsaved(vector_id);
         }
         _ = (try self.detach(vector_id, .replace)) orelse return HnswError.NotFound;
@@ -2927,7 +3311,7 @@ pub const HnswIndex = struct {
         if (!types.isValidVectorDimensions(self.config.dimensions) or vector.len != self.config.dimensions) {
             return HnswError.DimensionMismatch;
         }
-        if (self.nodes.contains(vector_id)) return HnswError.StorageError;
+        if (self.containsNode(vector_id)) return HnswError.StorageError;
         const stored_id = self.vector_storage.getVectorId(vector_loc) catch return HnswError.StorageError;
         if (stored_id != vector_id) return HnswError.StorageError;
 
@@ -2948,7 +3332,7 @@ pub const HnswIndex = struct {
         errdefer self.connection_pool.freeSlot(connections_loc) catch {};
         errdefer {
             self.rollback(snapshot);
-            _ = self.nodes.remove(vector_id);
+            self.removeNodeEntry(vector_id);
         }
         try self.insertGraph(vector_id, vector_loc, connections_loc, level, search_vector);
     }
@@ -2969,7 +3353,7 @@ pub const HnswIndex = struct {
         };
 
         // Register node
-        self.nodes.put(vector_id, entry) catch return HnswError.OutOfMemory;
+        try self.putNodeEntry(vector_id, entry);
         self.markUnsaved(vector_id);
 
         // First vector becomes entry point
@@ -3096,14 +3480,14 @@ pub const HnswIndex = struct {
     /// already skips ids that are not in the node map, and saving them never
     /// reaches the tree, so a saved index is the same as before.
     fn detach(self: *Self, vector_id: u64, mode: DetachMode) HnswError!?HnswNodeEntry {
-        const removed_entry = self.nodes.get(vector_id) orelse return null;
+        const removed_entry = self.getNode(vector_id) orelse return null;
 
         if (mode == .remove) {
             // Remember the id before changing anything, so a failure to
             // remember it cannot leave links to it behind.
             self.dangling.put(self.allocator, vector_id, {}) catch return HnswError.OutOfMemory;
         }
-        _ = self.nodes.remove(vector_id);
+        self.removeNodeEntry(vector_id);
         self.markUnsaved(vector_id);
 
         var own_buf: [MAX_NEIGHBORS]u64 = undefined;
@@ -3113,7 +3497,7 @@ pub const HnswIndex = struct {
             const layer_u8: u8 = @intCast(layer);
             const own = try self.connection_pool.getConnectionsInto(removed_entry.connections_loc, layer_u8, &own_buf);
             for (own) |neighbor_id| {
-                const neighbor = self.nodes.get(neighbor_id) orelse continue;
+                const neighbor = self.getNode(neighbor_id) orelse continue;
                 if (layer_u8 > neighbor.max_layer) continue;
                 const list = try self.connection_pool.getConnectionsInto(neighbor.connections_loc, layer_u8, &list_buf);
                 if (std.mem.indexOfScalar(u64, list, vector_id) == null) continue;
@@ -3314,10 +3698,10 @@ pub const HnswIndex = struct {
         const snapshot = self.beginMutation();
         defer self.endMutation();
 
-        const removed_entry = self.nodes.get(vector_id) orelse return;
+        const removed_entry = self.getNode(vector_id) orelse return;
         errdefer {
             self.rollback(snapshot);
-            self.nodes.put(vector_id, removed_entry) catch {};
+            self.putNodeEntry(vector_id, removed_entry) catch {};
             self.markUnsaved(vector_id);
         }
         _ = try self.detach(vector_id, .remove);
@@ -3416,7 +3800,7 @@ pub const HnswIndex = struct {
         self.dangling.clearRetainingCapacity();
         self.unsaved.clearRetainingCapacity();
         self.needs_full_save = true;
-        self.nodes.clearRetainingCapacity();
+        self.clearNodeEntries();
         if (self.bp.pm.read_only) {
             self.connection_pool.pool_heads.clearRetainingCapacity();
             self.connection_pool.clearFreeSlots();
@@ -3547,7 +3931,7 @@ pub const HnswIndex = struct {
         @memcpy(meta_copy[0..meta_len], meta_val.?);
         try self.deserializeMetadata(meta_copy[0..meta_len]);
 
-        self.nodes.clearRetainingCapacity();
+        self.clearNodeEntries();
         if (self.vector_count > 0 and self.vector_count <= 1_000_000) {
             self.nodes.ensureTotalCapacity(@intCast(self.vector_count)) catch {};
         }
@@ -3582,6 +3966,7 @@ pub const HnswIndex = struct {
             const gop = self.nodes.getOrPut(vector_id) catch return HnswError.OutOfMemory;
             if (gop.found_existing) return HnswError.StorageError;
             gop.value_ptr.* = node_entry;
+            self.syncDensePut(vector_id, node_entry);
         }
 
         if (self.vector_count != self.nodes.count()) return HnswError.StorageError;

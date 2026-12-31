@@ -605,6 +605,7 @@ pub const FtsIndex = struct {
         }
 
         // 3. Update dictionary and posting lists for each term
+        const doc_token_len: u32 = @intCast(tokens.len);
         var encode_buf: [posting_mod.PAGE_DATA_CAPACITY]u8 = undefined;
         var iter = term_infos.iterator();
         while (iter.next()) |entry| {
@@ -672,12 +673,13 @@ pub const FtsIndex = struct {
                     }
 
                     // Spill inline postings + new entry onto a dedicated 4 KB posting page!
-                    const spilled = self.posting_store.spillInlineAndAppend(
+                    const spilled = self.posting_store.spillInlineAndAppendWithDocLen(
                         rec.inlineSlice(),
                         rec.entry.doc_freq,
                         rec.inline_has_positions,
                         posting_entry,
                         rec.inline_has_positions,
+                        doc_token_len,
                     ) catch {
                         return FtsError.PostingError;
                     };
@@ -720,12 +722,13 @@ pub const FtsIndex = struct {
             // their id; from their first append here they carry the head.
             dict_entry.token_id = dict_entry.posting_page;
 
-            dict_entry.tail_page = self.posting_store.appendAt(
+            dict_entry.tail_page = self.posting_store.appendAtWithDocLen(
                 dict_entry.posting_page,
                 dict_entry.token_id,
                 dict_entry.tail_page,
                 posting_entry,
                 entry_store_positions,
+                doc_token_len,
             ) catch {
                 return FtsError.PostingError;
             };
@@ -1149,22 +1152,91 @@ pub const FtsIndex = struct {
             return &[_]ScoredDoc{};
         }
 
+        const prepared = self.scorer.prepareTerm(self.doc_lengths.stats, rec.entry.doc_freq);
+        const prune_min = @max(@as(usize, @min(limit, 1 << 20)) * 4, 64);
+
+        // Streaming Block-Max WAND (`BMW1`) path on long paged posting lists:
+        // seeds `TopK` from the first `seed_len` allowed postings, then skips
+        // entire 64-posting varint blocks and entire 4 KB posting pages whose
+        // `(max_tf, min_dl)` upper bound cannot beat `top`'s dynamic root threshold!
+        if (!rec.isInline() and
+            limit < std.math.maxInt(u32) and
+            rec.entry.doc_freq > prune_min and
+            prepared.canPruneUpperBound())
+        {
+            var top = try TopK.init(self.allocator, limit, rec.entry.doc_freq);
+            defer top.deinit(self.allocator);
+
+            var iter = self.posting_store.iterate(rec.entry.posting_page) catch return FtsError.PostingError;
+            defer iter.deinit();
+
+            const seed_cap = @max(@as(usize, limit) * 2, 64);
+            var chunk_ids: ArrayListUnmanaged(DocId) = .empty;
+            defer chunk_ids.deinit(self.allocator);
+            var chunk_tfs: ArrayListUnmanaged(u32) = .empty;
+            defer chunk_tfs.deinit(self.allocator);
+
+            while (chunk_ids.items.len < seed_cap) {
+                const entry = (iter.next() catch return FtsError.PostingError) orelse break;
+                if (filter) |f| {
+                    if (!f.allows(entry.doc_id)) continue;
+                }
+                chunk_ids.append(self.allocator, entry.doc_id) catch return FtsError.OutOfMemory;
+                chunk_tfs.append(self.allocator, entry.term_freq) catch return FtsError.OutOfMemory;
+            }
+
+            if (chunk_ids.items.len > 0) {
+                const seed_lengths = try self.lookupLengths(chunk_ids.items);
+                defer self.allocator.free(seed_lengths);
+                for (chunk_ids.items, chunk_tfs.items, seed_lengths) |doc_id, tf, len_opt| {
+                    const dl = len_opt orelse continue;
+                    top.add(.{ .doc_id = doc_id, .score = prepared.score(tf, dl) });
+                }
+            }
+
+            const wand_chunk_cap: usize = 256;
+            while (true) {
+                chunk_ids.clearRetainingCapacity();
+                chunk_tfs.clearRetainingCapacity();
+
+                while (chunk_ids.items.len < wand_chunk_cap) {
+                    const maybe_entry = if (top.len >= top.limit and top.limit > 0)
+                        (iter.nextAboveThreshold(prepared, top.items[0].doc.score) catch return FtsError.PostingError)
+                    else
+                        (iter.next() catch return FtsError.PostingError);
+                    const entry = maybe_entry orelse break;
+                    if (filter) |f| {
+                        if (!f.allows(entry.doc_id)) continue;
+                    }
+                    if (!top.canBeatRoot(prepared.maxScore(entry.term_freq))) continue;
+                    chunk_ids.append(self.allocator, entry.doc_id) catch return FtsError.OutOfMemory;
+                    chunk_tfs.append(self.allocator, entry.term_freq) catch return FtsError.OutOfMemory;
+                }
+
+                if (chunk_ids.items.len == 0) break;
+
+                const cand_lengths = try self.lookupLengths(chunk_ids.items);
+                defer self.allocator.free(cand_lengths);
+                for (chunk_ids.items, chunk_tfs.items, cand_lengths) |doc_id, tf, len_opt| {
+                    const dl = len_opt orelse continue;
+                    top.add(.{ .doc_id = doc_id, .score = prepared.score(tf, dl) });
+                }
+            }
+
+            return top.finish(self.allocator);
+        }
+
         var postings = try self.readRecordPostingsFiltered(&rec, filter);
         defer postings.deinit(self.allocator);
         if (postings.len == 0) return &[_]ScoredDoc{};
 
         const doc_ids = postings.items(.doc_id);
         const term_freqs = postings.items(.term_freq);
-        const prepared = self.scorer.prepareTerm(self.doc_lengths.stats, rec.entry.doc_freq);
 
         var top = try TopK.init(self.allocator, limit, postings.len);
         defer top.deinit(self.allocator);
 
-        // Two-stage exact WAND upper-bound pruning on long posting lists:
-        // seed `top` from the first `seed_len` postings, then skip `fts_lengths`
-        // B+Tree lookups for any remaining posting whose mathematical BM25 upper
-        // bound (`dl = tf`) cannot strictly beat the min-heap root.
-        const prune_min = @max(@as(usize, @min(limit, 1 << 20)) * 4, 64);
+        // Two-stage exact WAND upper-bound pruning on inline / unpruned posting lists:
         if (limit < std.math.maxInt(u32) and postings.len > prune_min and prepared.canPruneUpperBound()) {
             const seed_len = @min(postings.len, @max(@as(usize, limit) * 2, 32));
             const seed_lengths = try self.lookupLengths(doc_ids[0..seed_len]);

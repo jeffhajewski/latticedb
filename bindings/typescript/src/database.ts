@@ -1068,6 +1068,7 @@ export class Database {
     if (options.minShouldMatch !== undefined) optsMap.minShouldMatch = options.minShouldMatch;
     if (options.quorumMinTerms !== undefined) optsMap.quorumMinTerms = options.quorumMinTerms;
     if (options.fuzzyFallback !== undefined) optsMap.fuzzyFallback = options.fuzzyFallback;
+    if (options.prefixLastToken !== undefined) optsMap.prefixLastToken = options.prefixLastToken;
     if (options.enableVector !== undefined) optsMap.enableVector = options.enableVector;
     if (options.vectorProperty !== undefined) optsMap.vectorProperty = options.vectorProperty;
     if (options.queryVector !== undefined) {
@@ -1079,6 +1080,9 @@ export class Database {
     if (options.rrfK !== undefined) optsMap.rrfK = options.rrfK;
     if (options.lexicalWeight !== undefined) optsMap.lexicalWeight = options.lexicalWeight;
     if (options.vectorWeight !== undefined) optsMap.vectorWeight = options.vectorWeight;
+    if (options.scoreCalibrationWeight !== undefined) {
+      optsMap.scoreCalibrationWeight = options.scoreCalibrationWeight;
+    }
     if (options.useLocalRerank !== undefined) optsMap.useLocalRerank = options.useLocalRerank;
     if (options.rerankModel !== undefined) optsMap.rerankModel = options.rerankModel;
     if (options.rerankProperty !== undefined) optsMap.rerankProperty = options.rerankProperty;
@@ -1090,7 +1094,16 @@ export class Database {
     if (options.mmrLambda !== undefined) optsMap.mmrLambda = options.mmrLambda;
     if (options.filterProperty !== undefined) {
       optsMap.filterProperty = options.filterProperty;
-      optsMap.filterValue = options.filterValue ?? null;
+      if (options.filterValue !== undefined) optsMap.filterValue = options.filterValue;
+      if (options.filterMin !== undefined) optsMap.filterMin = options.filterMin;
+      if (options.filterMax !== undefined) optsMap.filterMax = options.filterMax;
+      if (options.filterMinInclusive !== undefined) {
+        optsMap.filterMinInclusive = options.filterMinInclusive;
+      }
+      if (options.filterMaxInclusive !== undefined) {
+        optsMap.filterMaxInclusive = options.filterMaxInclusive;
+      }
+      if (options.filterIn !== undefined) optsMap.filterIn = [...options.filterIn];
     }
     if (options.highlightProperty !== undefined) {
       optsMap.highlightProperty = options.highlightProperty;

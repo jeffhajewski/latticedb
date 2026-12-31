@@ -1026,6 +1026,8 @@ pub const ProcedureCall = struct {
         defer field_weights_buf.deinit(self.allocator);
         var vec_buf: std.ArrayList(f32) = .empty;
         defer vec_buf.deinit(self.allocator);
+        var filter_in_buf: std.ArrayList(core_types.PropertyValue) = .empty;
+        defer filter_in_buf.deinit(self.allocator);
 
         if (self.arguments.len >= 2) {
             const loc = self.arguments[1].getLocation();
@@ -1091,6 +1093,9 @@ pub const ProcedureCall = struct {
                 if (mapLookup(entries, "fuzzy_fallback", "fuzzyFallback")) |v| {
                     if (v == .bool_val) opts.fuzzy_fallback = v.bool_val;
                 }
+                if (mapLookup(entries, "prefix_last_token", "prefixLastToken")) |v| {
+                    if (v == .bool_val) opts.prefix_last_token = v.bool_val;
+                }
                 if (mapLookup(entries, "enable_vector", "enableVector")) |v| {
                     if (v == .bool_val) opts.enable_vector = v.bool_val;
                 }
@@ -1132,6 +1137,9 @@ pub const ProcedureCall = struct {
                 if (mapLookup(entries, "vector_weight", "vectorWeight")) |v| {
                     if (extractFloat(v)) |f| opts.vector_weight = @max(0.0, f);
                 }
+                if (mapLookup(entries, "score_calibration_weight", "scoreCalibrationWeight")) |v| {
+                    if (extractFloat(v)) |f| opts.score_calibration_weight = std.math.clamp(f, 0.0, 1.0);
+                }
                 if (mapLookup(entries, "use_local_rerank", "useLocalRerank") orelse mapLookup(entries, "rerank", "")) |v| {
                     if (v == .bool_val) opts.use_local_rerank = v.bool_val;
                 }
@@ -1166,7 +1174,38 @@ pub const ProcedureCall = struct {
                     if (v == .string_val and v.string_val.len > 0) opts.filter_property = v.string_val;
                 }
                 if (mapLookup(entries, "filter_value", "filterValue")) |v| {
-                    opts.filter_value = v.toPropertyValue(ctx.row_arena.allocator()) catch return OperatorError.OutOfMemory;
+                    if (v != .null_val) {
+                        opts.filter_value = v.toPropertyValue(ctx.row_arena.allocator()) catch return OperatorError.OutOfMemory;
+                    }
+                }
+                if (mapLookup(entries, "filter_min", "filterMin")) |v| {
+                    if (v != .null_val) {
+                        opts.filter_min = v.toPropertyValue(ctx.row_arena.allocator()) catch return OperatorError.OutOfMemory;
+                    }
+                }
+                if (mapLookup(entries, "filter_max", "filterMax")) |v| {
+                    if (v != .null_val) {
+                        opts.filter_max = v.toPropertyValue(ctx.row_arena.allocator()) catch return OperatorError.OutOfMemory;
+                    }
+                }
+                if (mapLookup(entries, "filter_min_inclusive", "filterMinInclusive")) |v| {
+                    if (v == .bool_val) opts.filter_min_inclusive = v.bool_val;
+                }
+                if (mapLookup(entries, "filter_max_inclusive", "filterMaxInclusive")) |v| {
+                    if (v == .bool_val) opts.filter_max_inclusive = v.bool_val;
+                }
+                if (mapLookup(entries, "filter_in", "filterIn")) |v| {
+                    switch (v) {
+                        .list_val => |lst| {
+                            for (lst) |elem| {
+                                const pv = elem.toPropertyValue(ctx.row_arena.allocator()) catch return OperatorError.OutOfMemory;
+                                filter_in_buf.append(self.allocator, pv) catch return OperatorError.OutOfMemory;
+                            }
+                            opts.filter_in = filter_in_buf.items;
+                        },
+                        .null_val => {},
+                        else => return ctx.fail(OperatorError.TypeError, loc, "db.search() `filter_in` must be a list", .{}),
+                    }
                 }
                 if (mapLookup(entries, "highlight_property", "highlightProperty") orelse mapLookup(entries, "highlight_field", "highlightField")) |v| {
                     if (v == .string_val and v.string_val.len > 0) opts.highlight_property = v.string_val;

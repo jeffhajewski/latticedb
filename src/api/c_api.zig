@@ -1059,6 +1059,17 @@ pub const lattice_vector_metric = enum(u8) {
     _,
 };
 
+/// Values of lattice_open_options_v6.vector_quantization and lattice_node_vector_index_options.quantization.
+pub const lattice_vector_quantization = enum(u8) {
+    /// The file's quantization, or sq8 for a new index.
+    default = 0,
+    sq8 = 1,
+    sq4 = 2,
+    bq1 = 3,
+    f32 = 4,
+    _,
+};
+
 /// Versioned open options with durability settings and the vector index's
 /// metric and build parameters. Every field of v4 keeps its meaning.
 pub const lattice_open_options_v5 = extern struct {
@@ -1089,6 +1100,40 @@ pub const lattice_open_options_v5 = extern struct {
     /// The number of events (LAST) or milliseconds (AGE) to keep.
     changefeed_retention_value: u64 = 0,
 };
+
+pub const lattice_open_options_v6 = extern struct {
+    struct_size: usize = @sizeOf(lattice_open_options_v6),
+    create: bool = false,
+    read_only: bool = false,
+    cache_size_mb: u32 = 100,
+    page_size: u32 = 4096,
+    enable_vector: bool = false,
+    vector_dimensions: u16 = 128,
+    enable_wal: bool = true,
+    enable_adjacency_cache: bool = false,
+    lock: bool = true,
+    sync_mode: u8 = 0,
+    full_fsync: u8 = 0,
+    vector_metric: u8 = 0,
+    vector_m: u16 = 0,
+    vector_ef_construction: u16 = 0,
+    changefeed_retention: u8 = 0,
+    changefeed_retention_value: u64 = 0,
+    vector_quantization: u8 = 0,
+};
+
+pub const lattice_node_vector_index_options = extern struct {
+    dimensions: u16 = 0,
+    metric: u8 = 0,
+    quantization: u8 = 0,
+    m: u16 = 0,
+    ef_construction: u16 = 0,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(lattice_node_vector_index_options) == 8);
+    std.debug.assert(@offsetOf(lattice_open_options_v6, "vector_quantization") == @sizeOf(lattice_open_options_v5));
+}
 
 /// Values of lattice_open_options_v5.changefeed_retention.
 pub const lattice_changefeed_retention = enum(u8) {
@@ -2096,6 +2141,18 @@ fn buildOpenOptionsV5(options: ?*const lattice_open_options_v5) DatabaseError!Op
         else
             changefeed_mod.Retention.fromMode(opts.changefeed_retention, opts.changefeed_retention_value) orelse
                 return DatabaseError.InvalidArgument;
+
+        if (opts.struct_size >= @sizeOf(lattice_open_options_v6)) {
+            const opts_v6: *const lattice_open_options_v6 = @ptrCast(opts);
+            zig_options.config.vector_quantization = switch (@as(lattice_vector_quantization, @enumFromInt(opts_v6.vector_quantization))) {
+                .default => null,
+                .sq8 => .sq8,
+                .sq4 => .sq4,
+                .bq1 => .bq1,
+                .f32 => .f32,
+                _ => return DatabaseError.InvalidArgument,
+            };
+        }
     }
 
     return zig_options;
@@ -2219,6 +2276,19 @@ pub export fn lattice_open_v5(
     return openDatabase(path, zig_options, db_out);
 }
 
+pub export fn lattice_open_v6(
+    path: [*c]const u8,
+    options: ?*const lattice_open_options_v6,
+    db_out: *?*lattice_database,
+) lattice_error {
+    const v5_ptr: ?*const lattice_open_options_v5 = if (options) |opts| blk: {
+        if (opts.struct_size < @sizeOf(lattice_open_options_v6)) return .err_invalid_arg;
+        break :blk @ptrCast(opts);
+    } else null;
+    const zig_options = buildOpenOptionsV5(v5_ptr) catch |err| return mapDatabaseError(err);
+    return openDatabase(path, zig_options, db_out);
+}
+
 /// Open or create an encrypted-at-rest database vault (XChaCha20-Poly1305 AEAD).
 pub export fn lattice_open_encrypted(
     path: [*c]const u8,
@@ -2233,6 +2303,20 @@ pub export fn lattice_open_encrypted(
     var zig_options = buildOpenOptionsV5(options) catch |err| return mapDatabaseError(err);
     zig_options.encryption_key = encryption_key[0..key_len];
     return openDatabase(path, zig_options, out);
+}
+
+pub export fn lattice_open_encrypted_v6(
+    path: [*c]const u8,
+    encryption_key: [*c]const u8,
+    key_len: usize,
+    options: ?*const lattice_open_options_v6,
+    db_out: ?*?*lattice_database,
+) lattice_error {
+    const v5_ptr: ?*const lattice_open_options_v5 = if (options) |opts| blk: {
+        if (opts.struct_size < @sizeOf(lattice_open_options_v6)) return .err_invalid_arg;
+        break :blk @ptrCast(opts);
+    } else null;
+    return lattice_open_encrypted(path, encryption_key, key_len, v5_ptr, db_out);
 }
 
 /// Close a database
@@ -3219,6 +3303,46 @@ pub export fn lattice_node_vector_index_create(
         .metric = zig_metric,
         .m = if (m == 0) 16 else m,
         .ef_construction = if (ef_construction == 0) 200 else ef_construction,
+    }) catch |err| return mapDatabaseError(err);
+    return .ok;
+}
+
+pub export fn lattice_node_vector_index_create_with_options(
+    db: ?*lattice_database,
+    label: [*c]const u8,
+    property: [*c]const u8,
+    options: ?*const lattice_node_vector_index_options,
+) lattice_error {
+    const db_handle = acquireDb(db) orelse return .err_invalid_arg;
+    defer releaseDb(db_handle);
+    const label_slice = cStrToSlice(label) orelse return .err_invalid_arg;
+    const property_slice = cStrToSlice(property) orelse return .err_invalid_arg;
+    const opts = options orelse return .err_invalid_arg;
+
+    const zig_metric: lattice.storage.page.FileHeader.VectorMetric = switch (@as(lattice_vector_metric, @enumFromInt(opts.metric))) {
+        .default, .cosine => .cosine,
+        .euclidean => .euclidean,
+        .dot_product => .dot_product,
+        _ => return .err_invalid_arg,
+    };
+    const zig_quant: lattice.storage.page.FileHeader.VectorQuantization = switch (@as(lattice_vector_quantization, @enumFromInt(opts.quantization))) {
+        .default, .sq8 => .sq8,
+        .sq4 => .sq4,
+        .bq1 => .bq1,
+        .f32 => .f32,
+        _ => return .err_invalid_arg,
+    };
+
+    db_handle.rwlock.lock();
+    defer db_handle.rwlock.unlock();
+    const active = ensureActiveDbLocked(db_handle);
+    if (active != .ok) return active;
+    db_handle.db.createNodeVectorIndex(label_slice, property_slice, .{
+        .dimensions = opts.dimensions,
+        .metric = zig_metric,
+        .quantization = zig_quant,
+        .m = if (opts.m == 0) 16 else opts.m,
+        .ef_construction = if (opts.ef_construction == 0) 200 else opts.ef_construction,
     }) catch |err| return mapDatabaseError(err);
     return .ok;
 }

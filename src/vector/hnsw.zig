@@ -1389,6 +1389,10 @@ pub const HnswIndex = struct {
         };
     }
 
+    fn hotKind(self: *const Self) simd_distance.QuantKind {
+        return self.vector_storage.hotQuantKind() orelse .sq8;
+    }
+
     fn isCompactSq8Mode(self: *const Self) bool {
         return (self.compact_sq8_only or self.vector_storage.isCompactSq8Only()) and self.vector_storage.hasSq8();
     }
@@ -1445,7 +1449,7 @@ pub const HnswIndex = struct {
     /// repeat visits to hot `VSQ8` pages incur zero buffer-pool lock/pin cycles.
     fn evalNeighborSq8Batch(
         self: *Self,
-        pq: simd_distance.PreparedSq8Query,
+        pq: *const simd_distance.PreparedHotQuery,
         sq8_cache: ?*SharedFrameCache,
         neighbor_ids: []const u64,
         out_ids: []u64,
@@ -1494,11 +1498,11 @@ pub const HnswIndex = struct {
 
                     const metas = [4]simd_distance.Sq8Meta{ v0.meta, v1.meta, v2.meta, v3.meta };
                     const codes = [4][]const u8{ v0.codes, v1.codes, v2.codes, v3.codes };
-                    const dists = simd_distance.sq8DistanceBatch4(pq, metas, codes);
+                    const dists = simd_distance.hotDistanceBatch4(pq, metas, codes);
                     inline for (0..4) |k| {
                         out_dist[i + k] = dists[k];
                         if (out_lower) |lb| {
-                            lb[i + k] = dists[k] - simd_distance.sq8ErrorBound(pq, metas[k]);
+                            lb[i + k] = dists[k] - simd_distance.hotErrorBound(pq, metas[k]);
                         }
                     }
                 }
@@ -1507,10 +1511,10 @@ pub const HnswIndex = struct {
                     const v = self.vector_storage.viewSq8ByLocationCached(cache, locs[i], no_prot) catch |err| {
                         return mapSq8StorageErr(err);
                     };
-                    const d = simd_distance.sq8Distance(pq, v.meta, v.codes);
+                    const d = simd_distance.hotDistance(pq, v.meta, v.codes);
                     out_dist[i] = d;
                     if (out_lower) |lb| {
-                        lb[i] = d - simd_distance.sq8ErrorBound(pq, v.meta);
+                        lb[i] = d - simd_distance.hotErrorBound(pq, v.meta);
                     }
                 }
                 return count;
@@ -1541,7 +1545,7 @@ pub const HnswIndex = struct {
     }
 
     fn batchComputeSq8Distances(
-        pq: simd_distance.PreparedSq8Query,
+        pq: *const simd_distance.PreparedHotQuery,
         entries: []const Sq8BatchEntry,
         out_dist: []f32,
         out_lower: ?[]f32,
@@ -1561,20 +1565,20 @@ pub const HnswIndex = struct {
                 entries[i + 2].borrowed.codes,
                 entries[i + 3].borrowed.codes,
             };
-            const dists = simd_distance.sq8DistanceBatch4(pq, metas, codes);
+            const dists = simd_distance.hotDistanceBatch4(pq, metas, codes);
             inline for (0..4) |k| {
                 out_dist[i + k] = dists[k];
                 if (out_lower) |lb| {
-                    lb[i + k] = dists[k] - simd_distance.sq8ErrorBound(pq, metas[k]);
+                    lb[i + k] = dists[k] - simd_distance.hotErrorBound(pq, metas[k]);
                 }
             }
         }
         while (i < n) : (i += 1) {
             const meta = entries[i].borrowed.meta;
-            const d = simd_distance.sq8Distance(pq, meta, entries[i].borrowed.codes);
+            const d = simd_distance.hotDistance(pq, meta, entries[i].borrowed.codes);
             out_dist[i] = d;
             if (out_lower) |lb| {
-                lb[i] = d - simd_distance.sq8ErrorBound(pq, meta);
+                lb[i] = d - simd_distance.hotErrorBound(pq, meta);
             }
         }
     }
@@ -1785,6 +1789,7 @@ pub const HnswIndex = struct {
         out_buf: []u64,
     ) HnswError![]u64 {
         const metric = self.sq8Metric();
+        const kind = self.hotKind();
         var selected_len: usize = 0;
         var selected_sq8_buf: [MAX_NEIGHBORS]BorrowedSq8 = undefined;
         var selected_stats_buf: [MAX_NEIGHBORS]simd_distance.Sq8CodeStats = undefined;
@@ -1810,7 +1815,7 @@ pub const HnswIndex = struct {
             }
             if (!self.containsNode(candidate.node_id)) continue;
             const cand_sq8 = try self.borrowNodeSq8(candidate.node_id);
-            const cand_stats = simd_distance.computeSq8CodeStats(metric, cand_sq8.codes);
+            const cand_stats = simd_distance.computeHotCodeStats(kind, metric, cand_sq8.meta, cand_sq8.codes);
 
             var is_diverse = true;
             for (selected_sq8_buf[0..selected_sq8_len], selected_stats_buf[0..selected_sq8_len]) |sel_sq8, sel_stats| {
@@ -1823,7 +1828,9 @@ pub const HnswIndex = struct {
                     is_diverse = false;
                     break;
                 }
-                const dist_to_selected = simd_distance.sq8PairDistanceWithStats(
+                const dist_to_selected = simd_distance.hotPairDistanceWithStats(
+                    kind,
+                    self.config.dimensions,
                     metric,
                     cand_sq8.meta,
                     cand_sq8.codes,
@@ -2150,8 +2157,9 @@ pub const HnswIndex = struct {
         const ef = @max(requested_ef, k_ef);
 
         if (self.vector_storage.hasSq8()) {
-            var norm_buf: [4096]f32 = undefined;
-            const pq = simd_distance.PreparedSq8Query.init(self.sq8Metric(), query, norm_buf[0..query.len]);
+            const kind = self.hotKind();
+            var q_scratch = simd_distance.HotQueryScratch{};
+            const pq = simd_distance.PreparedHotQuery.init(kind, self.sq8Metric(), query, &q_scratch);
             const search_query = pq.q_eff;
             var sq8_eval: u64 = 0;
             var f32_rescored: u64 = 0;
@@ -2159,8 +2167,14 @@ pub const HnswIndex = struct {
             var current = self.entry_point.?;
             var current_layer: i16 = @intCast(self.max_layer);
 
-            // Ensure oversampling headroom in cheap hot SQ8 when k approaches ef.
-            const oversampled: u32 = @max(@as(u32, ef), @as(u32, k_ef) +| @max(@as(u32, k_ef) / 2, 16));
+            // Ensure oversampling headroom in the hot quantized tier:
+            // SQ8 uses 1.5x k, SQ4 uses 2x k, and BQ1 uses 4x k / 1.5x ef so
+            // 1-bit HNSW collects enough finalists in L1/L2 cache before cold f32 rescoring.
+            const oversampled: u32 = switch (kind) {
+                .sq8 => @max(@as(u32, ef), @as(u32, k_ef) +| @max(@as(u32, k_ef) / 2, 16)),
+                .sq4 => @max(@as(u32, ef), @as(u32, k_ef) *| 2 +| 16),
+                .bq1 => @max(@as(u32, ef) +| (@as(u32, ef) / 2), @as(u32, k_ef) *| 4),
+            };
             const sq8_ef: u16 = @intCast(@min(oversampled, std.math.maxInt(u16)));
 
             var local: SearchScratch = .{};
@@ -2176,7 +2190,7 @@ pub const HnswIndex = struct {
 
                 while (current_layer > 0) : (current_layer -= 1) {
                     current = try self.searchLayerGreedySq8Cached(
-                        pq,
+                        &pq,
                         current,
                         @intCast(current_layer),
                         &conn_cache,
@@ -2187,7 +2201,7 @@ pub const HnswIndex = struct {
                 break :blk try self.searchLayerIntoSq8Cached(
                     self.allocator,
                     scratch,
-                    pq,
+                    &pq,
                     current,
                     0,
                     sq8_ef,
@@ -2197,7 +2211,11 @@ pub const HnswIndex = struct {
                     &sq8_eval,
                 );
             };
-            const results = try self.rescoreSq8Beam(scratch, search_query, sq8_beam, k, max_distance, &f32_rescored);
+            const bq1_cap: ?usize = if (kind == .bq1 and max_distance == null)
+                @max(@as(usize, k) *| 4, 48)
+            else
+                null;
+            const results = try self.rescoreSq8Beam(scratch, search_query, sq8_beam, k, max_distance, bq1_cap, &f32_rescored);
             self.last_sq8_evaluated.store(sq8_eval, .release);
             self.last_f32_rescored.store(f32_rescored, .release);
             return results;
@@ -2241,6 +2259,7 @@ pub const HnswIndex = struct {
         sq8_beam: []Sq8Candidate,
         k: u32,
         max_distance: ?f32,
+        rescore_cap: ?usize,
         f32_rescored_out: ?*u64,
     ) HnswError![]SearchResult {
         if (sq8_beam.len == 0 or k == 0) {
@@ -2261,22 +2280,34 @@ pub const HnswIndex = struct {
             return out;
         }
 
-        // Sort candidates by analytical lower bound ascending so we can stop
-        // rescoring the instant `lower_bound > kth_exact` (or `> max_distance`).
-        std.mem.sort(Sq8Candidate, sq8_beam, {}, struct {
-            fn lessThan(_: void, a: Sq8Candidate, b: Sq8Candidate) bool {
-                if (a.lower_bound != b.lower_bound) return a.lower_bound < b.lower_bound;
-                return a.distance < b.distance;
-            }
-        }.lessThan);
+        if (rescore_cap != null) {
+            // For BQ1 oversampled beams, order by asymmetric 1-bit x 8-bit distance
+            // so the top `rescore_cap` finalists are rescored against cold exact `f32`.
+            std.mem.sort(Sq8Candidate, sq8_beam, {}, struct {
+                fn lessThan(_: void, a: Sq8Candidate, b: Sq8Candidate) bool {
+                    if (a.distance != b.distance) return a.distance < b.distance;
+                    return a.lower_bound < b.lower_bound;
+                }
+            }.lessThan);
+        } else {
+            // Sort candidates by analytical lower bound ascending so we can stop
+            // rescoring the instant `lower_bound > kth_exact` (or `> max_distance`).
+            std.mem.sort(Sq8Candidate, sq8_beam, {}, struct {
+                fn lessThan(_: void, a: Sq8Candidate, b: Sq8Candidate) bool {
+                    if (a.lower_bound != b.lower_bound) return a.lower_bound < b.lower_bound;
+                    return a.distance < b.distance;
+                }
+            }.lessThan);
+        }
 
         const target_count: usize = @min(@as(usize, k), sq8_beam.len);
+        const max_eval: usize = if (rescore_cap) |cap| @min(sq8_beam.len, @max(cap, target_count)) else sq8_beam.len;
         const exact_best = &scratch.results;
         exact_best.clear();
 
         var unrescored_tail_start: ?usize = null;
 
-        for (sq8_beam, 0..) |cand, idx| {
+        for (sq8_beam[0..max_eval], 0..) |cand, idx| {
             if (max_distance) |cutoff| {
                 if (cand.lower_bound > cutoff) {
                     // Every remaining candidate has exact_dist >= lower_bound > cutoff.
@@ -2284,7 +2315,7 @@ pub const HnswIndex = struct {
                     break;
                 }
             }
-            if (exact_best.count() >= target_count and cand.lower_bound > exact_best.top().?.distance) {
+            if (rescore_cap == null and exact_best.count() >= target_count and cand.lower_bound > exact_best.top().?.distance) {
                 // Every remaining candidate has exact_dist >= lower_bound > kth_exact.
                 break;
             }
@@ -2375,8 +2406,9 @@ pub const HnswIndex = struct {
         // than `k`, evaluate all `ids` in hot SQ8 and rescore only branch-and-bound
         // finalists with exact `f32` (100% mathematically exact).
         if (self.vector_storage.hasSq8() and ids.len > @as(usize, k) +| 4) {
-            var norm_buf: [4096]f32 = undefined;
-            const pq = simd_distance.PreparedSq8Query.init(self.sq8Metric(), query, norm_buf[0..query.len]);
+            const kind = self.hotKind();
+            var q_scratch = simd_distance.HotQueryScratch{};
+            const pq = simd_distance.PreparedHotQuery.init(kind, self.sq8Metric(), query, &q_scratch);
             var sq8_eval: u64 = 0;
             var f32_rescored: u64 = 0;
 
@@ -2399,7 +2431,7 @@ pub const HnswIndex = struct {
                     const chunk = ids[start..@min(ids.len, start + MAX_NEIGHBORS)];
                     start += chunk.len;
                     const count = try self.evalNeighborSq8Batch(
-                        pq,
+                        &pq,
                         &sq8_cache,
                         chunk,
                         &eval_ids,
@@ -2416,7 +2448,7 @@ pub const HnswIndex = struct {
                     }
                 }
             }
-            const results = try self.rescoreSq8Beam(scratch, pq.q_eff, scratch.sq8_beam.items, k, max_distance, &f32_rescored);
+            const results = try self.rescoreSq8Beam(scratch, pq.q_eff, scratch.sq8_beam.items, k, max_distance, null, &f32_rescored);
             self.last_sq8_evaluated.store(sq8_eval, .release);
             self.last_f32_rescored.store(f32_rescored, .release);
             return results;
@@ -2633,7 +2665,7 @@ pub const HnswIndex = struct {
 
     fn searchLayerGreedySq8(
         self: *Self,
-        pq: simd_distance.PreparedSq8Query,
+        pq: *const simd_distance.PreparedHotQuery,
         entry: u64,
         layer: u8,
         sq8_eval_out: ?*u64,
@@ -2647,7 +2679,7 @@ pub const HnswIndex = struct {
 
     fn searchLayerGreedySq8Cached(
         self: *Self,
-        pq: simd_distance.PreparedSq8Query,
+        pq: *const simd_distance.PreparedHotQuery,
         entry: u64,
         layer: u8,
         conn_cache: *SharedFrameCache,
@@ -2660,12 +2692,12 @@ pub const HnswIndex = struct {
             if (sq8_cache.enabled) {
                 const view = try self.viewNodeSq8Cached(sq8_cache, entry);
                 if (sq8_eval_out) |cnt| cnt.* += 1;
-                break :blk simd_distance.sq8Distance(pq, view.meta, view.codes);
+                break :blk simd_distance.hotDistance(pq, view.meta, view.codes);
             }
             const entry_sq8 = try self.borrowNodeSq8(entry);
             defer entry_sq8.release();
             if (sq8_eval_out) |cnt| cnt.* += 1;
-            break :blk simd_distance.sq8Distance(pq, entry_sq8.meta, entry_sq8.codes);
+            break :blk simd_distance.hotDistance(pq, entry_sq8.meta, entry_sq8.codes);
         };
 
         var conn_buf: [MAX_NEIGHBORS]u64 = undefined;
@@ -2695,7 +2727,7 @@ pub const HnswIndex = struct {
 
     fn searchLayerSq8AsResults(
         self: *Self,
-        pq: simd_distance.PreparedSq8Query,
+        pq: *const simd_distance.PreparedHotQuery,
         entry: u64,
         layer: u8,
         ef: u16,
@@ -2715,7 +2747,7 @@ pub const HnswIndex = struct {
     fn searchLayerIntoSq8(
         self: *Self,
         scratch: *SearchScratch,
-        pq: simd_distance.PreparedSq8Query,
+        pq: *const simd_distance.PreparedHotQuery,
         entry: u64,
         layer: u8,
         ef: u16,
@@ -2729,7 +2761,7 @@ pub const HnswIndex = struct {
         self: *Self,
         allocator: Allocator,
         scratch: *SearchScratch,
-        pq: simd_distance.PreparedSq8Query,
+        pq: *const simd_distance.PreparedHotQuery,
         entry: u64,
         layer: u8,
         ef: u16,
@@ -2758,7 +2790,7 @@ pub const HnswIndex = struct {
         self: *Self,
         allocator: Allocator,
         scratch: *SearchScratch,
-        pq: simd_distance.PreparedSq8Query,
+        pq: *const simd_distance.PreparedHotQuery,
         entry: u64,
         layer: u8,
         ef: u16,
@@ -2777,15 +2809,15 @@ pub const HnswIndex = struct {
             if (sq8_cache.enabled) {
                 const view = try self.viewNodeSq8Cached(sq8_cache, entry);
                 if (sq8_eval_out) |cnt| cnt.* += 1;
-                const d = simd_distance.sq8Distance(pq, view.meta, view.codes);
-                const lb = d - simd_distance.sq8ErrorBound(pq, view.meta);
+                const d = simd_distance.hotDistance(pq, view.meta, view.codes);
+                const lb = d - simd_distance.hotErrorBound(pq, view.meta);
                 break :blk EntryInfo{ .dist = d, .lb = lb };
             }
             const entry_sq8 = try self.borrowNodeSq8(entry);
             defer entry_sq8.release();
             if (sq8_eval_out) |cnt| cnt.* += 1;
-            const d = simd_distance.sq8Distance(pq, entry_sq8.meta, entry_sq8.codes);
-            const lb = d - simd_distance.sq8ErrorBound(pq, entry_sq8.meta);
+            const d = simd_distance.hotDistance(pq, entry_sq8.meta, entry_sq8.codes);
+            const lb = d - simd_distance.hotErrorBound(pq, entry_sq8.meta);
             break :blk EntryInfo{ .dist = d, .lb = lb };
         };
         const entry_result = SearchResult{ .node_id = entry, .distance = entry_info.dist };
@@ -2887,14 +2919,16 @@ pub const HnswIndex = struct {
         } else vector;
 
         if (self.isCompactSq8Mode()) {
+            const kind = self.hotKind();
+            const cbytes = kind.codeBytes(@intCast(stored_form.len));
             var q_codes: [4096]u8 = undefined;
-            const q_meta = simd_distance.quantizeSq8(self.sq8Metric(), stored_form, q_codes[0..stored_form.len]);
+            const q_meta = simd_distance.quantizeHot(kind, self.sq8Metric(), stored_form, q_codes[0..cbytes]);
             const existing_sq8 = self.borrowNodeSq8(vector_id) catch return false;
             defer existing_sq8.release();
             return existing_sq8.meta.offset == q_meta.offset and
                 existing_sq8.meta.scale == q_meta.scale and
                 existing_sq8.meta.flags == q_meta.flags and
-                std.mem.eql(u8, existing_sq8.codes, q_codes[0..stored_form.len]);
+                std.mem.eql(u8, existing_sq8.codes, q_codes[0..cbytes]);
         }
 
         const borrowed = self.vector_storage.borrowColdByLocation(existing.vector_loc) catch return false;
@@ -2985,8 +3019,9 @@ pub const HnswIndex = struct {
         var scratch: SearchScratch = .{};
         defer scratch.deinit(work_alloc);
 
-        var pq_norm_buf: [4096]f32 = undefined;
+        var q_scratch = simd_distance.HotQueryScratch{};
         var stack_cands: [512]SearchResult = undefined;
+        const kind = ctx.hnsw.hotKind();
 
         while (true) {
             const idx = ctx.next_idx.fetchAdd(1, .monotonic);
@@ -2999,8 +3034,8 @@ pub const HnswIndex = struct {
                 simd_distance.normalize(search_vec);
             }
 
-            const pq: simd_distance.PreparedSq8Query = if (ctx.use_sq8)
-                simd_distance.PreparedSq8Query.init(ctx.hnsw.sq8Metric(), search_vec, pq_norm_buf[0..ctx.dims])
+            const pq: simd_distance.PreparedHotQuery = if (ctx.use_sq8)
+                simd_distance.PreparedHotQuery.init(kind, ctx.hnsw.sq8Metric(), search_vec, &q_scratch)
             else
                 undefined;
 
@@ -3008,7 +3043,7 @@ pub const HnswIndex = struct {
             var cur_layer: i16 = @intCast(ctx.snap_max_layer);
             while (cur_layer > slot.level) : (cur_layer -= 1) {
                 current = (if (ctx.use_sq8)
-                    ctx.hnsw.searchLayerGreedySq8(pq, current, @intCast(cur_layer), null)
+                    ctx.hnsw.searchLayerGreedySq8(&pq, current, @intCast(cur_layer), null)
                 else
                     ctx.hnsw.searchLayerGreedy(search_vec, current, @intCast(cur_layer))) catch |err| {
                     slot.err = err;
@@ -3027,7 +3062,7 @@ pub const HnswIndex = struct {
                     const sq8_found = ctx.hnsw.searchLayerIntoSq8WithAlloc(
                         work_alloc,
                         &scratch,
-                        pq,
+                        &pq,
                         current,
                         layer_u8,
                         ctx.hnsw.config.ef_construction,
@@ -3367,9 +3402,9 @@ pub const HnswIndex = struct {
 
         var current = self.entry_point.?;
         const use_sq8 = self.vector_storage.hasSq8();
-        var pq_norm_buf: [4096]f32 = undefined;
-        const pq: simd_distance.PreparedSq8Query = if (use_sq8)
-            simd_distance.PreparedSq8Query.init(self.sq8Metric(), search_vector, pq_norm_buf[0..search_vector.len])
+        var q_scratch = simd_distance.HotQueryScratch{};
+        const pq: simd_distance.PreparedHotQuery = if (use_sq8)
+            simd_distance.PreparedHotQuery.init(self.hotKind(), self.sq8Metric(), search_vector, &q_scratch)
         else
             undefined;
 
@@ -3377,7 +3412,7 @@ pub const HnswIndex = struct {
         var current_layer: i16 = @intCast(self.max_layer);
         while (current_layer > level) : (current_layer -= 1) {
             current = if (use_sq8)
-                try self.searchLayerGreedySq8(pq, current, @intCast(current_layer), null)
+                try self.searchLayerGreedySq8(&pq, current, @intCast(current_layer), null)
             else
                 try self.searchLayerGreedy(search_vector, current, @intCast(current_layer));
         }
@@ -3389,7 +3424,7 @@ pub const HnswIndex = struct {
 
             // Find ef_construction nearest neighbors
             const candidates = if (use_sq8)
-                try self.searchLayerSq8AsResults(pq, current, layer_u8, self.config.ef_construction)
+                try self.searchLayerSq8AsResults(&pq, current, layer_u8, self.config.ef_construction)
             else
                 try self.searchLayer(search_vector, current, layer_u8, self.config.ef_construction);
             defer self.allocator.free(candidates);
@@ -3549,6 +3584,8 @@ pub const HnswIndex = struct {
 
             if (self.vector_storage.hasSq8()) {
                 const metric = self.sq8Metric();
+                const kind = self.hotKind();
+                const dims = self.config.dimensions;
                 const node_sq8 = try self.borrowNodeSq8(node_id);
                 defer node_sq8.release();
 
@@ -3561,7 +3598,9 @@ pub const HnswIndex = struct {
                     defer cand_sq8.release();
                     candidates_buf[candidate_count] = .{
                         .node_id = candidate_id,
-                        .distance = simd_distance.sq8PairDistance(
+                        .distance = simd_distance.hotPairDistance(
+                            kind,
+                            dims,
                             metric,
                             node_sq8.meta,
                             node_sq8.codes,
@@ -3585,7 +3624,9 @@ pub const HnswIndex = struct {
                     for (kept_buf[0..kept]) |kept_id| {
                         const kept_sq8 = try self.borrowNodeSq8(kept_id);
                         defer kept_sq8.release();
-                        const d = simd_distance.sq8PairDistance(
+                        const d = simd_distance.hotPairDistance(
+                            kind,
+                            dims,
                             metric,
                             cand_sq8.meta,
                             cand_sq8.codes,

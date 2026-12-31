@@ -146,7 +146,9 @@ comptime {
     _ = &c_api.lattice_open_v3;
     _ = &c_api.lattice_open_v4;
     _ = &c_api.lattice_open_v5;
+    _ = &c_api.lattice_open_v6;
     _ = &c_api.lattice_open_encrypted;
+    _ = &c_api.lattice_open_encrypted_v6;
     _ = &c_api.lattice_close;
     _ = &c_api.lattice_begin;
     _ = &c_api.lattice_commit;
@@ -178,6 +180,7 @@ comptime {
     _ = &c_api.lattice_fts_search_filtered_txn;
     _ = &c_api.lattice_node_fts_index_create_with_options;
     _ = &c_api.lattice_edge_fts_index_create_with_options;
+    _ = &c_api.lattice_node_vector_index_create_with_options;
     _ = &c_api.lattice_blob_put;
     _ = &c_api.lattice_span_read;
     _ = &c_api.lattice_blobs_gc;
@@ -307,6 +310,7 @@ pub const EdgeRef = storage.database.EdgeRef;
 pub const NodeVectorIndexConfig = Database.NodeVectorIndexConfig;
 pub const VectorSearchResult = storage.database.VectorSearchResult;
 pub const VectorMetric = storage.database.VectorMetric;
+pub const VectorQuantization = storage.database.VectorQuantization;
 pub const VectorFilter = storage.database.VectorFilter;
 pub const FtsIndexOptions = storage.database.FtsIndexOptions;
 pub const FtsSearchResult = storage.database.FtsSearchResult;

@@ -232,6 +232,8 @@ export interface CreateEdgeOptions {
 export interface VectorIndexOptions {
   /** Distance metric (default: `'cosine'`) */
   metric?: 'cosine' | 'euclidean' | 'dot_product';
+  /** Hot-tier quantization (`'sq8'` default, `'sq4'`, `'bq1'` for `dimensions >= 1024`, or `'f32'`) */
+  quantization?: 'sq8' | 'sq4' | 'bq1' | 'f32';
   /** HNSW connections per node, 2..32 (default: 16) */
   m?: number;
   /** HNSW build candidate list size, 1..4096 (default: 200) */

@@ -7,6 +7,7 @@ const types = lattice.core.types;
 const rdf_options = @import("rdf/options.zig");
 const page_manager = lattice.storage.page_manager;
 const VectorMetric = lattice.storage.database.VectorMetric;
+const VectorQuantization = lattice.storage.database.VectorQuantization;
 const Retention = lattice.stream.changefeed.Retention;
 
 /// Managed array list for allocator tracking
@@ -279,8 +280,9 @@ pub const Args = struct {
     /// Whether --vector-dims was given. Opening an existing database without
     /// it takes the dimensions from the file.
     vector_dims_set: bool = false,
-    /// --vector-metric, --vector-m and --vector-ef-construction, for `create`.
+    /// --vector-metric, --vector-quantization, --vector-m and --vector-ef-construction, for `create`.
     vector_metric: ?VectorMetric = null,
+    vector_quantization: ?VectorQuantization = null,
     vector_m: ?u16 = null,
     vector_ef_construction: ?u16 = null,
     enable_fts: bool = true,
@@ -397,6 +399,9 @@ pub const Args = struct {
                 } else if (std.mem.startsWith(u8, arg, "--vector-metric=")) {
                     const value = arg["--vector-metric=".len..];
                     args.vector_metric = VectorMetric.fromName(value) orelse return error.InvalidVectorMetric;
+                } else if (std.mem.startsWith(u8, arg, "--vector-quantization=")) {
+                    const value = arg["--vector-quantization=".len..];
+                    args.vector_quantization = VectorQuantization.fromName(value) orelse return error.InvalidVectorQuantization;
                 } else if (std.mem.startsWith(u8, arg, "--vector-m=")) {
                     const value = arg["--vector-m=".len..];
                     const m = std.fmt.parseInt(u16, value, 10) catch return error.InvalidVectorM;
@@ -623,7 +628,7 @@ pub const Args = struct {
         // otherwise be ignored without a word: a database created with
         // --vector-dims and no --enable-vector has no vector index.
         if (!args.enable_vector and (args.vector_dims_set or args.vector_metric != null or
-            args.vector_m != null or args.vector_ef_construction != null))
+            args.vector_quantization != null or args.vector_m != null or args.vector_ef_construction != null))
         {
             return error.VectorOptionWithoutEnableVector;
         }
@@ -648,6 +653,7 @@ pub const Error = error{
     InvalidTimestamp,
     InvalidVectorDims,
     InvalidVectorMetric,
+    InvalidVectorQuantization,
     InvalidVectorM,
     InvalidVectorEfConstruction,
     InvalidChangefeedRetention,

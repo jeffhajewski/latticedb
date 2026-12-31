@@ -26,6 +26,7 @@ const PageId = types.PageId;
 const NULL_PAGE = types.NULL_PAGE;
 const PageHeader = page.PageHeader;
 const PageType = page.PageType;
+const VectorQuantization = page.FileHeader.VectorQuantization;
 const BufferPool = buffer_pool.BufferPool;
 const BufferFrame = buffer_pool.BufferFrame;
 const LatchMode = locking.LatchMode;
@@ -108,9 +109,46 @@ const INLINE_VECTOR_ID_SIZE: usize = 8;
 const OVERFLOW_HEAD_RECORD_SIZE: u32 = 16;
 const OVERFLOW_LAYOUT_MAGIC: u32 = 0x564F_4631; // "VOF1"
 const SQ8_LAYOUT_MAGIC: u32 = 0x5653_5138; // "VSQ8"
+const SQ4_LAYOUT_MAGIC: u32 = 0x5653_5134; // "VSQ4"
+const BQ1_LAYOUT_MAGIC: u32 = 0x5653_4231; // "VSB1"
 const SQ8_RECORD_HEADER_SIZE: usize = INLINE_VECTOR_ID_SIZE + simd_distance.Sq8Meta.SIZE;
 pub const SQ8_MAX_INLINE_DIMENSIONS: u16 = @intCast(PAGE_SIZE - VECTOR_DATA_OFFSET - SQ8_RECORD_HEADER_SIZE);
 const DELETED_VECTOR_ID: u64 = 0;
+
+fn hotLayoutMagic(kind: simd_distance.QuantKind) u32 {
+    return switch (kind) {
+        .sq8 => SQ8_LAYOUT_MAGIC,
+        .sq4 => SQ4_LAYOUT_MAGIC,
+        .bq1 => BQ1_LAYOUT_MAGIC,
+    };
+}
+
+fn quantKindFromMagic(magic: u32) ?simd_distance.QuantKind {
+    return switch (magic) {
+        SQ8_LAYOUT_MAGIC => .sq8,
+        SQ4_LAYOUT_MAGIC => .sq4,
+        BQ1_LAYOUT_MAGIC => .bq1,
+        else => null,
+    };
+}
+
+pub fn quantKindForMode(quantization: VectorQuantization) ?simd_distance.QuantKind {
+    return switch (quantization) {
+        .sq8 => .sq8,
+        .sq4 => .sq4,
+        .bq1 => .bq1,
+        .f32 => null,
+        _ => .sq8,
+    };
+}
+
+fn modeForQuantKind(kind: simd_distance.QuantKind) VectorQuantization {
+    return switch (kind) {
+        .sq8 => .sq8,
+        .sq4 => .sq4,
+        .bq1 => .bq1,
+    };
+}
 
 /// Vector payload overflow page header (after base PageHeader)
 const VectorOverflowPageHeader = struct {
@@ -146,15 +184,16 @@ pub const VectorLayout = enum {
     overflow,
 };
 
-/// Zero-copy view of a quantized SQ8 record inside a pinned 4 KB buffer frame.
+/// Zero-copy view of a quantized hot-tier record (`SQ8`, `SQ4`, or `BQ1`) inside a pinned 4 KB buffer frame.
 pub const BorrowedSq8 = struct {
+    kind: simd_distance.QuantKind = .sq8,
     meta: simd_distance.Sq8Meta,
     codes: []const u8,
     frame: *BufferFrame,
     bp: *BufferPool,
 
     pub fn dequantize(self: BorrowedSq8, out: []f32) void {
-        simd_distance.dequantizeSq8(self.meta, self.codes, out);
+        simd_distance.dequantizeHot(self.kind, self.meta, self.codes, out);
     }
 
     pub fn release(self: BorrowedSq8) void {
@@ -288,7 +327,9 @@ pub const SharedFrameCache = struct {
 pub const Sq8Tier = struct {
     allocator: Allocator,
     bp: *BufferPool,
+    kind: simd_distance.QuantKind = .sq8,
     dimensions: u16,
+    code_bytes: u16,
     metric: simd_distance.Sq8Metric,
     bytes_per_vector: u32,
     vectors_per_page: u16,
@@ -339,12 +380,20 @@ pub const Sq8Tier = struct {
         return self.locations.get(vector_id);
     }
 
+    pub fn supportsInlineKind(kind: simd_distance.QuantKind, dimensions: u16) bool {
+        return dimensions > 0 and kind.codeBytes(dimensions) <= SQ8_MAX_INLINE_DIMENSIONS;
+    }
+
     pub fn supportsInline(dimensions: u16) bool {
-        return dimensions > 0 and dimensions <= SQ8_MAX_INLINE_DIMENSIONS;
+        return supportsInlineKind(.sq8, dimensions);
+    }
+
+    pub fn bytesPerRecordKind(kind: simd_distance.QuantKind, dimensions: u16) u32 {
+        return @as(u32, SQ8_RECORD_HEADER_SIZE) + @as(u32, @intCast(kind.codeBytes(dimensions)));
     }
 
     pub fn bytesPerRecord(dimensions: u16) u32 {
-        return @as(u32, SQ8_RECORD_HEADER_SIZE) + @as(u32, dimensions);
+        return bytesPerRecordKind(.sq8, dimensions);
     }
 
     pub fn init(
@@ -353,18 +402,31 @@ pub const Sq8Tier = struct {
         dimensions: u16,
         metric: simd_distance.Sq8Metric,
     ) VectorStorageError!Sq8Tier {
-        if (!supportsInline(dimensions)) return VectorStorageError.VectorTooLarge;
-        const bpv = bytesPerRecord(dimensions);
+        return initKind(allocator, bp, dimensions, metric, .sq8);
+    }
+
+    pub fn initKind(
+        allocator: Allocator,
+        bp: *BufferPool,
+        dimensions: u16,
+        metric: simd_distance.Sq8Metric,
+        kind: simd_distance.QuantKind,
+    ) VectorStorageError!Sq8Tier {
+        if (!supportsInlineKind(kind, dimensions)) return VectorStorageError.VectorTooLarge;
+        const cbytes: u16 = @intCast(kind.codeBytes(dimensions));
+        const bpv = bytesPerRecordKind(kind, dimensions);
         const vpp: u16 = @intCast((PAGE_SIZE - VECTOR_DATA_OFFSET) / bpv);
         const first_page = bp.pm.allocatePage() catch return VectorStorageError.IoError;
         const frame = bp.fetchPage(first_page, .exclusive) catch return VectorStorageError.BufferPoolError;
-        writeSq8PageHeader(frame, dimensions, bpv);
+        writeHotPageHeader(frame, kind, dimensions, bpv);
         bp.unpinPage(frame, true);
 
         return .{
             .allocator = allocator,
             .bp = bp,
+            .kind = kind,
             .dimensions = dimensions,
+            .code_bytes = cbytes,
             .metric = metric,
             .bytes_per_vector = bpv,
             .vectors_per_page = vpp,
@@ -380,16 +442,41 @@ pub const Sq8Tier = struct {
         dimensions: u16,
         metric: simd_distance.Sq8Metric,
     ) VectorStorageError!Sq8Tier {
-        if (!supportsInline(dimensions)) return VectorStorageError.VectorTooLarge;
-        if (!bp.pm.isValidPage(first_page)) return VectorStorageError.Corruption;
+        return openKind(allocator, bp, first_page, dimensions, metric, .sq8);
+    }
 
-        const bpv = bytesPerRecord(dimensions);
+    pub fn openKind(
+        allocator: Allocator,
+        bp: *BufferPool,
+        first_page: PageId,
+        dimensions: u16,
+        metric: simd_distance.Sq8Metric,
+        expected_kind: ?simd_distance.QuantKind,
+    ) VectorStorageError!Sq8Tier {
+        if (!bp.pm.isValidPage(first_page)) return VectorStorageError.Corruption;
+        const detected_kind: simd_distance.QuantKind = blk: {
+            const first_frame = bp.fetchPage(first_page, .shared) catch return VectorStorageError.BufferPoolError;
+            defer bp.unpinPage(first_frame, false);
+            if (first_frame.data[0] != @intFromEnum(PageType.vector_data)) return VectorStorageError.Corruption;
+            const head_vph = VectorPageHeader.read(first_frame.data);
+            const k = quantKindFromMagic(head_vph._reserved) orelse return VectorStorageError.Corruption;
+            if (expected_kind) |exp| {
+                if (k != exp) return VectorStorageError.Corruption;
+            }
+            break :blk k;
+        };
+        if (!supportsInlineKind(detected_kind, dimensions)) return VectorStorageError.VectorTooLarge;
+
+        const cbytes: u16 = @intCast(detected_kind.codeBytes(dimensions));
+        const bpv = bytesPerRecordKind(detected_kind, dimensions);
         const vpp: u16 = @intCast((PAGE_SIZE - VECTOR_DATA_OFFSET) / bpv);
 
         var tier = Sq8Tier{
             .allocator = allocator,
             .bp = bp,
+            .kind = detected_kind,
             .dimensions = dimensions,
+            .code_bytes = cbytes,
             .metric = metric,
             .bytes_per_vector = bpv,
             .vectors_per_page = vpp,
@@ -449,7 +536,12 @@ pub const Sq8Tier = struct {
         self.free_slots = .empty;
     }
 
-    fn writeSq8PageHeader(frame: *BufferFrame, dimensions: u16, bytes_per_vector: u32) void {
+    fn writeHotPageHeader(
+        frame: *BufferFrame,
+        kind: simd_distance.QuantKind,
+        dimensions: u16,
+        bytes_per_vector: u32,
+    ) void {
         frame.data[0] = @intFromEnum(PageType.vector_data);
         frame.data[1] = 0;
         std.mem.writeInt(u16, frame.data[2..4], 0, .little);
@@ -459,7 +551,7 @@ pub const Sq8Tier = struct {
             .vector_count = 0,
             .bytes_per_vector = bytes_per_vector,
             .next_page = NULL_PAGE,
-            ._reserved = SQ8_LAYOUT_MAGIC,
+            ._reserved = hotLayoutMagic(kind),
         };
         vph.write(frame.data);
     }
@@ -467,7 +559,7 @@ pub const Sq8Tier = struct {
     fn readPageHeader(self: *const Sq8Tier, frame: *const BufferFrame) VectorStorageError!VectorPageHeader {
         if (frame.data[0] != @intFromEnum(PageType.vector_data)) return VectorStorageError.Corruption;
         const vph = VectorPageHeader.read(frame.data);
-        if (vph._reserved != SQ8_LAYOUT_MAGIC) return VectorStorageError.Corruption;
+        if (vph._reserved != hotLayoutMagic(self.kind)) return VectorStorageError.Corruption;
         if (vph.dimensions != self.dimensions or vph.bytes_per_vector != self.bytes_per_vector) {
             return VectorStorageError.DimensionMismatch;
         }
@@ -481,8 +573,8 @@ pub const Sq8Tier = struct {
     fn writeQuantizedRecord(self: *const Sq8Tier, frame_data: []u8, slot: u16, vector_id: u64, vector: []const f32) void {
         const offset = VECTOR_DATA_OFFSET + @as(usize, slot) * self.bytes_per_vector;
         const meta_slice = frame_data[offset + INLINE_VECTOR_ID_SIZE ..][0..simd_distance.Sq8Meta.SIZE];
-        const codes_slice = frame_data[offset + SQ8_RECORD_HEADER_SIZE ..][0..self.dimensions];
-        const meta = simd_distance.quantizeSq8(self.metric, vector, codes_slice);
+        const codes_slice = frame_data[offset + SQ8_RECORD_HEADER_SIZE ..][0..self.code_bytes];
+        const meta = simd_distance.quantizeHot(self.kind, self.metric, vector, codes_slice);
         std.mem.writeInt(u64, frame_data[offset..][0..8], vector_id, .little);
         meta.write(meta_slice);
     }
@@ -573,7 +665,7 @@ pub const Sq8Tier = struct {
                 self.bp.unpinPage(frame, true);
 
                 frame = self.bp.fetchPage(new_page, .exclusive) catch return VectorStorageError.BufferPoolError;
-                writeSq8PageHeader(frame, self.dimensions, self.bytes_per_vector);
+                writeHotPageHeader(frame, self.kind, self.dimensions, self.bytes_per_vector);
                 current_page = new_page;
                 self.last_page = new_page;
             }
@@ -640,8 +732,9 @@ pub const Sq8Tier = struct {
             return VectorStorageError.NotFound;
         }
         const meta = simd_distance.Sq8Meta.read(frame.data[offset + INLINE_VECTOR_ID_SIZE ..][0..simd_distance.Sq8Meta.SIZE]);
-        const codes = frame.data[offset + SQ8_RECORD_HEADER_SIZE ..][0..self.dimensions];
+        const codes = frame.data[offset + SQ8_RECORD_HEADER_SIZE ..][0..self.code_bytes];
         return .{
+            .kind = self.kind,
             .meta = meta,
             .codes = codes,
             .frame = frame,
@@ -679,7 +772,7 @@ pub const Sq8Tier = struct {
             .meta = simd_distance.Sq8Meta.read(
                 hit.frame.data[offset + INLINE_VECTOR_ID_SIZE ..][0..simd_distance.Sq8Meta.SIZE],
             ),
-            .codes = hit.frame.data[offset + SQ8_RECORD_HEADER_SIZE ..][0..self.dimensions],
+            .codes = hit.frame.data[offset + SQ8_RECORD_HEADER_SIZE ..][0..self.code_bytes],
         };
     }
 };
@@ -705,8 +798,10 @@ pub const VectorStorage = struct {
     /// one borrow to the next. Allocated on the first overflow borrow.
     scratch: ?*ScratchPool = null,
     scratch_mutex: compat.Mutex = .{},
-    /// Optional hot inline SQ8 tier paired with this exact `f32` storage.
+    /// Optional hot inline quantized tier (`SQ8`, `SQ4`, or `BQ1`) paired with exact `f32` storage.
     sq8: ?Sq8Tier = null,
+    /// Configured quantization mode for this storage instance.
+    quantization: VectorQuantization = .sq8,
     /// True when only `VSQ8` pages are stored on disk (`first_page == sq8.?.first_page`),
     /// cutting vector storage pages by ~4-5x while dequantizing `BorrowedSq8` on demand
     /// for `getByLocation` / `borrowByLocation`.
@@ -846,13 +941,13 @@ pub const VectorStorage = struct {
         return false;
     }
 
-    fn isSq8HeadPage(bp: *BufferPool, first_page: PageId) VectorStorageError!bool {
+    fn detectHotHeadKind(bp: *BufferPool, first_page: PageId) VectorStorageError!?simd_distance.QuantKind {
         if (!bp.pm.isValidPage(first_page)) return VectorStorageError.Corruption;
         const frame = bp.fetchPage(first_page, .shared) catch return VectorStorageError.BufferPoolError;
         defer bp.unpinPage(frame, false);
         if (frame.data[0] != @intFromEnum(PageType.vector_data)) return VectorStorageError.Corruption;
         const vph = VectorPageHeader.read(frame.data);
-        return vph._reserved == SQ8_LAYOUT_MAGIC;
+        return quantKindFromMagic(vph._reserved);
     }
 
     pub fn overflowPagesPerVector(self: *const Self) u64 {
@@ -1003,10 +1098,26 @@ pub const VectorStorage = struct {
         if (compact_sq8_only and Sq8Tier.supportsInline(dimensions)) {
             return Self.initCompactSq8(allocator, bp, dimensions, metric);
         }
+        return Self.initTwoTierQuantized(allocator, bp, dimensions, metric, .sq8);
+    }
+
+    pub fn initTwoTierQuantized(
+        allocator: Allocator,
+        bp: *BufferPool,
+        dimensions: u16,
+        metric: simd_distance.Sq8Metric,
+        quantization: VectorQuantization,
+    ) !Self {
+        if (quantization == .sq8 and envCompactSq8Enabled() and Sq8Tier.supportsInline(dimensions)) {
+            return Self.initCompactSq8(allocator, bp, dimensions, metric);
+        }
         var storage = try Self.init(allocator, bp, dimensions);
         errdefer storage.deinit();
-        if (Sq8Tier.supportsInline(dimensions)) {
-            storage.sq8 = try Sq8Tier.init(allocator, bp, dimensions, metric);
+        storage.quantization = quantization;
+        if (quantKindForMode(quantization)) |kind| {
+            if (Sq8Tier.supportsInlineKind(kind, dimensions)) {
+                storage.sq8 = try Sq8Tier.initKind(allocator, bp, dimensions, metric, kind);
+            }
         }
         return storage;
     }
@@ -1036,12 +1147,36 @@ pub const VectorStorage = struct {
         metric: simd_distance.Sq8Metric,
         allow_rebuild: bool,
     ) !Self {
+        return Self.openTwoTierQuantized(
+            allocator,
+            bp,
+            first_page,
+            sq8_first_page,
+            sq8_sync_valid,
+            dimensions,
+            metric,
+            .sq8,
+            allow_rebuild,
+        );
+    }
+
+    pub fn openTwoTierQuantized(
+        allocator: Allocator,
+        bp: *BufferPool,
+        first_page: PageId,
+        sq8_first_page: PageId,
+        sq8_sync_valid: bool,
+        dimensions: u16,
+        metric: simd_distance.Sq8Metric,
+        quantization: VectorQuantization,
+        allow_rebuild: bool,
+    ) !Self {
         try validateDimensions(dimensions);
-        if (try isSq8HeadPage(bp, first_page)) {
+        if (try detectHotHeadKind(bp, first_page)) |compact_kind| {
             if (sq8_first_page != NULL_PAGE and sq8_first_page != first_page) {
                 return VectorStorageError.Corruption;
             }
-            const tier = try Sq8Tier.open(allocator, bp, first_page, dimensions, metric);
+            const tier = try Sq8Tier.openKind(allocator, bp, first_page, dimensions, metric, compact_kind);
             return Self{
                 .allocator = allocator,
                 .bp = bp,
@@ -1052,29 +1187,37 @@ pub const VectorStorage = struct {
                 .last_page = tier.last_page,
                 .layout = .inline_data,
                 .sq8 = tier,
+                .quantization = modeForQuantKind(compact_kind),
                 .compact_sq8_only = true,
             };
         }
 
         var storage = try Self.open(allocator, bp, first_page, dimensions);
         errdefer storage.deinit();
+        storage.quantization = quantization;
 
-        if (sq8_first_page != NULL_PAGE and Sq8Tier.supportsInline(dimensions)) {
-            if (!sq8_sync_valid) {
-                if (allow_rebuild) {
-                    if (Sq8Tier.open(allocator, bp, sq8_first_page, dimensions, metric)) |tier| {
+        if (quantKindForMode(quantization)) |kind| {
+            if (Sq8Tier.supportsInlineKind(kind, dimensions)) {
+                if (sq8_first_page != NULL_PAGE) {
+                    if (!sq8_sync_valid) {
+                        if (allow_rebuild) {
+                            if (Sq8Tier.openKind(allocator, bp, sq8_first_page, dimensions, metric, kind)) |tier| {
+                                storage.sq8 = tier;
+                            } else |err| {
+                                if (err == VectorStorageError.OutOfMemory) return err;
+                            }
+                            try storage.rebuildHotFromF32(metric, quantization);
+                        }
+                    } else if (Sq8Tier.openKind(allocator, bp, sq8_first_page, dimensions, metric, kind)) |tier| {
                         storage.sq8 = tier;
                     } else |err| {
                         if (err == VectorStorageError.OutOfMemory) return err;
+                        if (allow_rebuild) {
+                            try storage.rebuildHotFromF32(metric, quantization);
+                        }
                     }
-                    try storage.rebuildSq8FromF32(metric);
-                }
-            } else if (Sq8Tier.open(allocator, bp, sq8_first_page, dimensions, metric)) |tier| {
-                storage.sq8 = tier;
-            } else |err| {
-                if (err == VectorStorageError.OutOfMemory) return err;
-                if (allow_rebuild) {
-                    try storage.rebuildSq8FromF32(metric);
+                } else if (allow_rebuild) {
+                    try storage.rebuildHotFromF32(metric, quantization);
                 }
             }
         }
@@ -1086,8 +1229,28 @@ pub const VectorStorage = struct {
         live_sq8_count: usize,
     };
 
+    fn isMetaValidForKind(kind: simd_distance.QuantKind, dimensions: u16, meta: simd_distance.Sq8Meta) bool {
+        if (!std.math.isFinite(meta.offset) or
+            !std.math.isFinite(meta.scale) or
+            meta.scale < 0.0 or
+            std.math.isNan(meta.l2_err) or
+            meta.l2_err < 0.0)
+        {
+            return false;
+        }
+        return switch (kind) {
+            .sq8, .sq4 => (meta.flags & ~@as(u32, simd_distance.Sq8Meta.FLAG_ZERO_VECTOR)) == 0,
+            .bq1 => (meta.flags >> 1) <= dimensions,
+        };
+    }
+
+    pub const TwoTierVerifyResult = struct {
+        storage: Self,
+        stats: TwoTierVerifyStats,
+    };
+
     /// Structurally verify the persisted exact `f32` vector page chain (inline
-    /// or `VOF1` overflow chains), the hot inline `VSQ8` page chain (when
+    /// or `VOF1` overflow chains), the hot inline quantized page chain (when
     /// `sq8_first_page != NULL_PAGE`), and live-ID set parity between the two
     /// tiers (when `sq8_sync_valid` is true).
     pub fn verifyTwoTierIntegrity(
@@ -1098,16 +1261,39 @@ pub const VectorStorage = struct {
         sq8_sync_valid: bool,
         dimensions: u16,
         metric: simd_distance.Sq8Metric,
-    ) VectorStorageError!struct { storage: Self, stats: TwoTierVerifyStats } {
+    ) VectorStorageError!TwoTierVerifyResult {
+        return verifyTwoTierIntegrityQuantized(
+            allocator,
+            bp,
+            first_page,
+            sq8_first_page,
+            sq8_sync_valid,
+            dimensions,
+            metric,
+            .sq8,
+        );
+    }
+
+    pub fn verifyTwoTierIntegrityQuantized(
+        allocator: Allocator,
+        bp: *BufferPool,
+        first_page: PageId,
+        sq8_first_page: PageId,
+        sq8_sync_valid: bool,
+        dimensions: u16,
+        metric: simd_distance.Sq8Metric,
+        quantization: VectorQuantization,
+    ) VectorStorageError!TwoTierVerifyResult {
         try validateDimensions(dimensions);
-        if (try isSq8HeadPage(bp, first_page)) {
-            if (!Sq8Tier.supportsInline(dimensions)) return VectorStorageError.Corruption;
+        if (try detectHotHeadKind(bp, first_page)) |compact_kind| {
+            if (!Sq8Tier.supportsInlineKind(compact_kind, dimensions)) return VectorStorageError.Corruption;
             if (sq8_first_page != NULL_PAGE and (sq8_first_page != first_page or !sq8_sync_valid)) {
                 return VectorStorageError.Corruption;
             }
 
-            const sq8_bpv = Sq8Tier.bytesPerRecord(dimensions);
+            const sq8_bpv = Sq8Tier.bytesPerRecordKind(compact_kind, dimensions);
             const sq8_vpp: u16 = @intCast((PAGE_SIZE - VECTOR_DATA_OFFSET) / sq8_bpv);
+            const expected_magic = hotLayoutMagic(compact_kind);
 
             var visited_sq8: std.AutoHashMapUnmanaged(PageId, void) = .{};
             defer visited_sq8.deinit(allocator);
@@ -1124,7 +1310,7 @@ pub const VectorStorage = struct {
 
                 if (frame.data[0] != @intFromEnum(PageType.vector_data)) return VectorStorageError.Corruption;
                 const vph = VectorPageHeader.read(frame.data);
-                if (vph._reserved != SQ8_LAYOUT_MAGIC or
+                if (vph._reserved != expected_magic or
                     vph.dimensions != dimensions or
                     vph.bytes_per_vector != sq8_bpv or
                     vph.vector_count > sq8_vpp or
@@ -1144,13 +1330,7 @@ pub const VectorStorage = struct {
                         const meta = simd_distance.Sq8Meta.read(
                             frame.data[offset + INLINE_VECTOR_ID_SIZE ..][0..simd_distance.Sq8Meta.SIZE],
                         );
-                        if (!std.math.isFinite(meta.offset) or
-                            !std.math.isFinite(meta.scale) or
-                            meta.scale < 0.0 or
-                            std.math.isNan(meta.l2_err) or
-                            meta.l2_err < 0.0 or
-                            (meta.flags & ~@as(u32, simd_distance.Sq8Meta.FLAG_ZERO_VECTOR)) != 0)
-                        {
+                        if (!isMetaValidForKind(compact_kind, dimensions, meta)) {
                             return VectorStorageError.Corruption;
                         }
                     }
@@ -1158,7 +1338,7 @@ pub const VectorStorage = struct {
                 sq8_page = vph.next_page;
             }
 
-            const tier = try Sq8Tier.open(allocator, bp, first_page, dimensions, metric);
+            const tier = try Sq8Tier.openKind(allocator, bp, first_page, dimensions, metric, compact_kind);
             const live_count = live_sq8_ids.count();
             return .{
                 .storage = Self{
@@ -1171,6 +1351,7 @@ pub const VectorStorage = struct {
                     .last_page = tier.last_page,
                     .layout = .inline_data,
                     .sq8 = tier,
+                    .quantization = modeForQuantKind(compact_kind),
                     .compact_sq8_only = true,
                 },
                 .stats = .{
@@ -1182,6 +1363,7 @@ pub const VectorStorage = struct {
 
         var storage = try Self.open(allocator, bp, first_page, dimensions);
         errdefer storage.deinit();
+        storage.quantization = quantization;
 
         var visited_pages: std.AutoHashMapUnmanaged(PageId, void) = .{};
         defer visited_pages.deinit(allocator);
@@ -1249,11 +1431,13 @@ pub const VectorStorage = struct {
 
         var live_sq8_count: usize = 0;
         if (sq8_first_page != NULL_PAGE) {
-            if (!Sq8Tier.supportsInline(dimensions)) return VectorStorageError.Corruption;
+            const expected_kind = quantKindForMode(quantization) orelse return VectorStorageError.Corruption;
+            if (!Sq8Tier.supportsInlineKind(expected_kind, dimensions)) return VectorStorageError.Corruption;
             if (!bp.pm.isValidPage(sq8_first_page)) return VectorStorageError.Corruption;
 
-            const sq8_bpv = Sq8Tier.bytesPerRecord(dimensions);
+            const sq8_bpv = Sq8Tier.bytesPerRecordKind(expected_kind, dimensions);
             const sq8_vpp: u16 = @intCast((PAGE_SIZE - VECTOR_DATA_OFFSET) / sq8_bpv);
+            const expected_magic = hotLayoutMagic(expected_kind);
 
             var live_sq8_ids: std.AutoHashMapUnmanaged(u64, void) = .{};
             defer live_sq8_ids.deinit(allocator);
@@ -1268,7 +1452,7 @@ pub const VectorStorage = struct {
 
                 if (frame.data[0] != @intFromEnum(PageType.vector_data)) return VectorStorageError.Corruption;
                 const vph = VectorPageHeader.read(frame.data);
-                if (vph._reserved != SQ8_LAYOUT_MAGIC or
+                if (vph._reserved != expected_magic or
                     vph.dimensions != dimensions or
                     vph.bytes_per_vector != sq8_bpv or
                     vph.vector_count > sq8_vpp or
@@ -1288,13 +1472,7 @@ pub const VectorStorage = struct {
                         const meta = simd_distance.Sq8Meta.read(
                             frame.data[offset + INLINE_VECTOR_ID_SIZE ..][0..simd_distance.Sq8Meta.SIZE],
                         );
-                        if (!std.math.isFinite(meta.offset) or
-                            !std.math.isFinite(meta.scale) or
-                            meta.scale < 0.0 or
-                            std.math.isNan(meta.l2_err) or
-                            meta.l2_err < 0.0 or
-                            (meta.flags & ~@as(u32, simd_distance.Sq8Meta.FLAG_ZERO_VECTOR)) != 0)
-                        {
+                        if (!isMetaValidForKind(expected_kind, dimensions, meta)) {
                             return VectorStorageError.Corruption;
                         }
                     }
@@ -1309,7 +1487,7 @@ pub const VectorStorage = struct {
                 while (f32_it.next()) |vid| {
                     if (!live_sq8_ids.contains(vid.*)) return VectorStorageError.Corruption;
                 }
-                storage.sq8 = try Sq8Tier.open(allocator, bp, sq8_first_page, dimensions, metric);
+                storage.sq8 = try Sq8Tier.openKind(allocator, bp, sq8_first_page, dimensions, metric, expected_kind);
             }
         }
 
@@ -1324,6 +1502,15 @@ pub const VectorStorage = struct {
 
     pub fn hasSq8(self: *const Self) bool {
         return self.sq8 != null;
+    }
+
+    pub fn hotQuantKind(self: *const Self) ?simd_distance.QuantKind {
+        return if (self.sq8) |tier| tier.kind else null;
+    }
+
+    pub fn quantizationMode(self: *const Self) VectorQuantization {
+        if (self.sq8) |tier| return modeForQuantKind(tier.kind);
+        return self.quantization;
     }
 
     pub fn sq8FirstPage(self: *const Self) PageId {
@@ -1361,19 +1548,34 @@ pub const VectorStorage = struct {
         }
     }
 
-    /// Populate or resynchronize the hot SQ8 tier from all live exact `f32`
+    /// Populate or resynchronize the hot quantized tier from all live exact `f32`
     /// records using cold buffer-pool fetches so the scan does not evict hot pages.
     pub fn rebuildSq8FromF32(self: *Self, metric: simd_distance.Sq8Metric) VectorStorageError!void {
-        if (!Sq8Tier.supportsInline(self.dimensions)) return;
+        return self.rebuildHotFromF32(metric, self.quantization);
+    }
+
+    pub fn rebuildHotFromF32(
+        self: *Self,
+        metric: simd_distance.Sq8Metric,
+        quantization: VectorQuantization,
+    ) VectorStorageError!void {
+        self.quantization = quantization;
+        const kind = quantKindForMode(quantization) orelse return;
+        if (!Sq8Tier.supportsInlineKind(kind, self.dimensions)) return;
         if (self.compact_sq8_only) {
             if (self.sq8) |*tier| tier.metric = metric;
             return;
         }
         if (self.sq8) |*tier| {
-            tier.metric = metric;
-            try tier.clearAll();
+            if (tier.kind == kind) {
+                tier.metric = metric;
+                try tier.clearAll();
+            } else {
+                tier.deinit();
+                self.sq8 = try Sq8Tier.initKind(self.allocator, self.bp, self.dimensions, metric, kind);
+            }
         } else {
-            self.sq8 = try Sq8Tier.init(self.allocator, self.bp, self.dimensions, metric);
+            self.sq8 = try Sq8Tier.initKind(self.allocator, self.bp, self.dimensions, metric, kind);
         }
 
         const vec_buf = self.allocator.alloc(f32, self.dimensions) catch return VectorStorageError.OutOfMemory;
@@ -1411,8 +1613,8 @@ pub const VectorStorage = struct {
         try validateDimensions(dimensions);
         if (!bp.pm.isValidPage(first_page)) return VectorStorageError.Corruption;
 
-        if (try isSq8HeadPage(bp, first_page)) {
-            const tier = try Sq8Tier.open(allocator, bp, first_page, dimensions, .cosine);
+        if (try detectHotHeadKind(bp, first_page)) |compact_kind| {
+            const tier = try Sq8Tier.openKind(allocator, bp, first_page, dimensions, .cosine, compact_kind);
             return Self{
                 .allocator = allocator,
                 .bp = bp,
@@ -1423,6 +1625,7 @@ pub const VectorStorage = struct {
                 .last_page = tier.last_page,
                 .layout = .inline_data,
                 .sq8 = tier,
+                .quantization = modeForQuantKind(compact_kind),
                 .compact_sq8_only = true,
             };
         }
@@ -2237,8 +2440,8 @@ pub const VectorStorage = struct {
                     const meta = simd_distance.Sq8Meta.read(
                         frame.data[offset + INLINE_VECTOR_ID_SIZE ..][0..simd_distance.Sq8Meta.SIZE],
                     );
-                    const codes = frame.data[offset + SQ8_RECORD_HEADER_SIZE ..][0..tier.dimensions];
-                    simd_distance.dequantizeSq8(meta, codes, vector_buf);
+                    const codes = frame.data[offset + SQ8_RECORD_HEADER_SIZE ..][0..tier.code_bytes];
+                    simd_distance.dequantizeHot(tier.kind, meta, codes, vector_buf);
                     if (!callback(vector_id, vector_buf)) {
                         self.bp.unpinPage(frame, false);
                         return;

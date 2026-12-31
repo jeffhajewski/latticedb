@@ -100,9 +100,15 @@ pub const INLINE_FTS_READER_VERSION: u16 = 6;
 /// identifier queries or filter `\x01` trigram keys from dictionary walks.
 pub const FTS_SUBTOKENS_READER_VERSION: u16 = 6;
 
+/// The `min_reader_version` of a file whose vector index configures a non-default
+/// hot quantization tier (`SQ4`, `BQ1`, or `f32`-only). Default `SQ8` indexes do
+/// not set this reason bit.
+pub const VECTOR_QUANTIZATION_READER_VERSION: u16 = 6;
+
 comptime {
     std.debug.assert(MIN_READER_VERSION < REASONS_READER_VERSION);
     std.debug.assert(INLINE_FTS_READER_VERSION <= FORMAT_VERSION);
+    std.debug.assert(VECTOR_QUANTIZATION_READER_VERSION <= FORMAT_VERSION);
     std.debug.assert(REASONS_READER_VERSION < ORDERED_ID_KEYS_READER_VERSION);
     std.debug.assert(ORDERED_ID_KEYS_READER_VERSION < BLOBS_READER_VERSION);
     std.debug.assert(BLOBS_READER_VERSION <= FORMAT_VERSION);
@@ -243,6 +249,9 @@ pub const VectorDimension = u16;
 
 /// Maximum supported vector dimensions
 pub const MAX_VECTOR_DIMENSIONS: VectorDimension = 4096;
+
+/// Minimum vector dimensions required for 1-bit Binary Quantization (`BQ1`).
+pub const BQ1_MIN_VECTOR_DIMENSIONS: VectorDimension = 1024;
 
 /// Vector dimension validation error
 pub const VectorDimensionError = error{

@@ -149,22 +149,30 @@ buffers during insert and search, so `init` lowers a larger value to 64. With
 
 **What a database lets you choose.** A database builds its index from its
 configuration when the index is created: `dimensions`, `metric`, `m` (2 to 32,
-with `m_max0 = 2 × m`) and `ef_construction` (1 to 4096), defaulting to cosine,
-16, 32 and 200. In Zig these are `DatabaseConfig.vector_dimensions`,
-`vector_metric`, `vector_m` and `vector_ef_construction`; the C API's
-`lattice_open_options_v5`, the bindings and `lattice create`
-(`--vector-metric=cosine|euclidean|dot_product`, `--vector-m`, `--vector-ef-construction`)
-pass the same values.
+with `m_max0 = 2 × m`), `ef_construction` (1 to 4096), and `quantization`
+(`sq8`, `sq4`, `bq1`, or `f32`), defaulting to cosine, 16, 32, 200, and `sq8`.
+In Zig these are `DatabaseConfig.vector_dimensions`, `vector_metric`,
+`vector_m`, `vector_ef_construction`, and `vector_quantization`; the C API's
+`lattice_open_options_v6` (`lattice_open_v6` / `lattice_open_encrypted_v6`),
+the language bindings, and `lattice create`
+(`--vector-metric=cosine|euclidean|dot_product`, `--vector-m`,
+`--vector-ef-construction`, `--vector-quantization=sq8|sq4|bq1|f32`) pass the
+same values. Binary quantization (`bq1`) requires `dimensions >= 1024` and is
+rejected with `InvalidArgument` (`LATTICE_ERROR_INVALID_ARG`) on smaller
+embeddings.
 
-The file's header records all five from the moment the index exists, and every
+The file's header records all six from the moment the index exists, and every
 later open builds the index from what the file records, whatever the options say,
 so a database with vectors opens, and recovers its log, without being told its
-dimensions. An option that contradicts the file (a different dimension count,
-metric, `m` or `ef_construction`) is refused with `VectorConfigMismatch`
-(`LATTICE_ERROR_CONFIG_MISMATCH`) before anything is read, rather than reading the
-pages with the wrong layout. None of them can be changed afterwards: `m` decides
-the layout of the index's pages and the metric what its distances mean. To change
-them, export the database and import it into one created with the new settings.
+dimensions or quantization tier. An option that contradicts the file (a
+different dimension count, metric, `m`, `ef_construction`, or `quantization`)
+is refused with `VectorConfigMismatch` (`LATTICE_ERROR_CONFIG_MISMATCH`) before
+anything is read, rather than reading the pages with the wrong layout. None of
+them can be changed afterwards: `m` and `quantization` decide the layout of the
+index's pages and the metric what its distances mean. Creating a non-default
+`sq4`, `bq1`, or `f32` index raises `min_reader_version` to 6 with the
+`vector_quantization` (`0x100`) reason bit, while default `sq8` indexes keep
+format-5 reader compatibility untouched.
 
 A file written by 0.16.0 has no such record. Its index can only be the one 0.16.0
 built (cosine, 16, 32, 200), so the dimension count is read from its first vector
@@ -186,9 +194,11 @@ Each scoped index is persisted in `VectorCatalog` (`VDEF` records in the catalog
 B+Tree, guarded by the `scoped_vector_indexes` minimum-reader reason) with its
 own independent:
 - `dimensions` (`1..4096`), `metric` (`cosine`, `euclidean`, `dot_product`), `m`
-  (`2..32`), and `ef_construction` (`1..4096`)
-- Two-tier `VectorStorage` (`VSQ8` hot quantized traversal pages + cold exact
-  `f32` pages) and `HnswIndex` B+Tree / connection-pool pages
+  (`2..32`), `ef_construction` (`1..4096`), and `quantization` (`sq8`, `sq4`,
+  `bq1` for `dimensions >= 1024`, or `f32`)
+- Hot quantized traversal tier (`VSQ8`, `VSQ4`, or `VSB1`, omitted when `f32`
+  is chosen) paired with cold exact `f32` pages and `HnswIndex` B+Tree /
+  connection-pool pages (`lattice_node_vector_index_create_with_options`)
 
 Nodes can carry multiple embeddings simultaneously (for example `Doc.title_vec`
 and `Doc.body_vec`), mutated either through Cypher (`CREATE`, `MERGE`, `SET`,
@@ -339,39 +349,134 @@ The graph itself is stored apart from the vectors:
   vector page chain the first time a store needs it, so storing a vector reuses
   a deleted record without scanning the chain.
 
-### Two-Tier `VSQ8` Hot Tier and Exact `f32` Cold Tier
+### Multi-Tier Hot Quantization (`SQ8`, `SQ4`, `BQ1`) and Exact `f32` Cold Tier
 
-For all inline-eligible dimensions (up to 3,960 dimensions on 4 KB pages),
-`VectorStorage` maintains a two-tier layout that shrinks the active HNSW
-traversal working set by ~4x with **zero recall loss**:
+LatticeDB separates the compact **hot traversal tier** kept in the buffer pool during HNSW graph walks from the **cold exact `f32` tier** left untouched on disk until final candidate rescoring. You can choose among four modes per database or per scoped `(Label, property)` vector index:
 
-1. **Hot `VSQ8` tier (`vector_sq8` chain, layout marker `0x5653_5138`)**:
-   stores per-vector affine scalar-quantized `u8` codes alongside a 16-byte
-   `Sq8Meta` header (`offset: f32`, `scale: f32`, `sum_q: u32`,
-   `norm_sq: f32` / `flags`), padded to 4-byte alignment.
-2. **Cold exact `f32` tier (`vector_data` chain + `VOF1` overflow pages)**:
-   retains the full-precision `f32` vectors untouched on disk.
+| Mode | Bits / Dim | Hot Layout Marker | Public Dimension Range | Hot Record Size (`D` dims) | Stage-2 Exact `f32` Rescoring |
+|------|------------|-------------------|------------------------|----------------------------|-------------------------------|
+| **`sq8` (default)** | 8-bit (`u8`) | `VSQ8` (`0x5653_5138`) | `1..3960` (falls back to `f32` above `3960`) | `24 + align4(D)` B | Analytical lower-bound pruning via `fetchPageCold` |
+| **`sq4` (opt-in)** | 4-bit nibble | `VSQ4` (`0x5653_5134`) | `1..4096` | `24 + align4(ceil(D/2))` B | Analytical lower-bound pruning via `fetchPageCold` |
+| **`bq1` (opt-in)** | 1-bit (`u64` words) | `VSB1` (`0x5653_4231`) | **`1024..4096` only** | `24 + 8 × ceil(D/64)` B | `1.5× ef` oversampled beam + top-`max(4k, 48)` `fetchPageCold` |
+| **`f32` (opt-in)** | 32-bit float | None (single-tier) | `1..4096` | `8 + 4D` B (or `VOF1` overflow `> 1016-D`) | Direct exact `f32` distance on every hop |
 
-Search runs in two stages:
+#### How Each Hot Tier Works
 
-- **Stage 1 (Hot `VSQ8` HNSW traversal):** Upper-layer greedy descent and
-  layer-0 beam search (`ef_search`) read only `VSQ8` pages, scoring 4 neighbors
-  at a time with SIMD integer dot-product and L2 kernels.
-- **Stage 2 (Analytical branch-and-bound `f32` rescoring):** For every
-  shortlisted candidate, LatticeDB computes a rigorous mathematical lower
-  distance bound (`d_lower`) from the candidate's quantization step error bound
-  and sorts candidates by `d_lower`. Exact `f32` pages are fetched via
-  `BufferPool.fetchPageCold` (so cold `f32` reads do not set the clock reference
-  bit or evict hot HNSW/`VSQ8`/B+Tree pages) **only** while
-  `d_lower <= kth_exact_distance`. Provably dominated candidates skip `f32` I/O
-  entirely while guaranteeing the exact same top-`k` ranking as pure `f32`
-  rescoring.
+1. **`SQ8` (Default 8-bit affine scalar quantization):**
+   Stores per-vector `u8` codes (`0..255`) alongside a 16-byte `Sq8Meta` header (`offset: f32`, `scale: f32`, `l2_err: f32`, `flags: u32`). During HNSW search, 4 neighbors are scored simultaneously in SIMD (`sq8DistanceBatch4`), and Stage 2 computes a strict triangle-inequality lower bound `d_lower` from `l2_err`. Exact `f32` pages are read through `BufferPool.fetchPageCold` (recycling one scratch frame without sweeping the Clock eviction hand) **only** while `d_lower <= kth_exact_distance`.
+2. **`SQ4` (Hadamard-rotated 4-bit packed nibbles):**
+   Before quantizing to 16 nibble levels (`0..15`, two coordinates per byte), LatticeDB rotates the vector in place using a deterministic, zero-training base-4 block Walsh-Hadamard + Rademacher transform (`B ∈ {64, 16, 4, 1}`, exact power-of-two IEEE-754 scales `0.125, 0.25, 0.5, 1.0`). Because the transform is strictly orthogonal (`RᵀR = I`), inner products and L2 distances are preserved identically while high-kurtosis Transformer "rogue outlier dimensions" are spread evenly across all coordinates instead of crushing 4-bit dynamic range. At query time, the rotated query is split once into `q_even` and `q_odd` slices so `dotSq4F32Batch4` scores packed bytes with bitwise mask/shift SIMD and zero byte-shuffle instructions.
+3. **`BQ1` (Hadamard-rotated 1-bit codes + 8-bit bit-sliced query `@popCount`, `dimensions >= 1024`):**
+   Applies the same zero-training base-4 Walsh-Hadamard rotation, thresholds at the rotated coordinate mean, and stores optimal 2-level least-squares centroids `(offset = c₀, scale = c₁ - c₀)` plus `popcount << 1` in `Sq8Meta`. Rather than binarizing the query (symmetric 1×1 Hamming), `PreparedHotQuery` bit-slices the rotated query into **eight 64-bit bit-planes (`[8][64]u64`)**, retaining full 8-bit query coordinate weights while scoring 4 database vectors at a time using hardware 64-bit `AND` + `@popCount`. Because 1-bit L2 bounds are too wide for branch-and-bound pruning, `BQ1` widens the hot 1-bit beam by `1.5×` (minimum `4k`) and cold-rescores the top `max(4k, 48)` finalists against exact `f32` pages.
 
-Older Format-5 databases without a `VSQ8` chain continue to search directly over
-`f32`, and `lattice compact` populates the `VSQ8` hot tier automatically online.
-`lattice check` verifies both tiers (`f32`/`VOF1` chains, `VSQ8` headers and
-`Sq8Meta` invariants, cross-chain cycle absence, `f32 <-> VSQ8` live-ID parity,
-and HNSW node count parity).
+Older Format-5 databases without a hot quantized chain continue to search directly over `f32`, and `lattice compact` populates the hot tier automatically online. `lattice check` verifies both tiers (`f32`/`VOF1` chains, `VSQ8`/`VSQ4`/`VSB1` headers and `Sq8Meta` invariants, cross-chain cycle absence, live-ID parity, and HNSW node count parity).
+
+#### Configuring Quantization Across CLI and SDKs
+
+**CLI**
+```bash
+lattice create --path=kb.ltdb --enable-vector --vector-dims=1536 --vector-quantization=sq4
+lattice create --path=big.ltdb --enable-vector --vector-dims=1536 --vector-quantization=bq1
+```
+
+**Python**
+```python
+with Database("kb.ltdb", create=True, enable_vector=True,
+              vector_dimensions=1536, vector_quantization="sq4") as db:
+    db.create_vector_index("Chunk", "vec1024", dimensions=1024, quantization="bq1")
+```
+
+**TypeScript**
+```typescript
+const db = new Database("kb.ltdb", {
+  create: true,
+  enableVector: true,
+  vectorDimensions: 1536,
+  vectorQuantization: "sq4",
+});
+await db.open();
+await db.createVectorIndex("Chunk", "vec1024", { dimensions: 1024, quantization: "bq1" });
+```
+
+### Empirical Quantization Evaluation (`zig build vector-quantization-benchmark`)
+
+All tables below come from [vector_quantization_benchmark.zig](../../../../tests/benchmark/vector_quantization_benchmark.zig) (`ReleaseFast`, Apple Silicon NVMe, `M = 16`, `ef_construction = 128`, `k = 10`, cosine metric, exact brute-force ground truth).
+
+#### 1. Hot-Tier Packing Density and Active RAM Footprint (`10,000` vectors)
+
+| Dimensions | Common Models | `f32` (Vecs/Pg · Hot MiB) | `SQ8` (Vecs/Pg · Hot MiB) | `SQ4` (Vecs/Pg · Hot MiB) | `BQ1` (Vecs/Pg · Hot MiB) |
+|-----------:|---------------|--------------------------:|--------------------------:|--------------------------:|--------------------------:|
+| **384-D** | `bge-small`, `MiniLM` | `2 / pg` · `19.53 MiB` | **`9 / pg` · `4.34 MiB`** (`4.5×`) | `18 / pg` · `2.17 MiB` (`9.0×`) | *Gated (`< 1024-D`)* |
+| **768-D** | `bge-base`, `nomic-embed` | `1 / pg` · `39.06 MiB` | **`5 / pg` · `7.81 MiB`** (`5.0×`) | `9 / pg` · `4.34 MiB` (`9.0×`) | *Gated (`< 1024-D`)* |
+| **1024-D** | `bge-large`, `voyage-3` | `overflow` · `78.28 MiB` | **`3 / pg` · `13.02 MiB`** (`6.0×`) | `7 / pg` · `5.58 MiB` (`14.0×`) | **`26 / pg` · `1.50 MiB` (`52.2×`)** |
+| **1536-D** | `text-embedding-3-small` | `overflow` · `78.28 MiB` | **`2 / pg` · `19.53 MiB`** (`4.0×`) | `5 / pg` · `7.81 MiB` (`10.0×`) | **`18 / pg` · `2.17 MiB` (`36.1×`)** |
+
+Above `1,016` dimensions, raw `f32` vectors exceed a single 4 KB page and spill into `VOF1` overflow page chains (`~8.2 KB` across a head record + 2 overflow pages at `1024-D` and `1536-D`), whereas `SQ8`, `SQ4`, and `BQ1` remain 100% inline on single 4 KB hot pages up to `3960-D` (`4096-D` for `SQ4`/`BQ1`).
+
+#### 2. Warm-Cache Build Speed, Search Latency, and Recall (`10,000` vectors, `150` queries)
+
+| Dimensions | Mode | Build (`vec/s`) | `ef=64` `p50 / p95` | `ef=64` `Recall@10` | `ef=128` `p50 / p95` | `ef=128` `Recall@10` | `MRR@10` |
+|-----------:|------|----------------:|--------------------:|--------------------:|---------------------:|---------------------:|---------:|
+| **384-D** | `f32` | `2,290` | `73 / 86 µs` | `100.00%` | `169 / 191 µs` | `100.00%` | `1.000` |
+| **384-D** | **`SQ8` (default)** | **`3,012`** | **`67 / 78 µs`** | **`100.00%`** | **`140 / 150 µs`** | **`100.00%`** | **`1.000`** |
+| **384-D** | `SQ4` | `3,106` | `88 / 102 µs` | `99.80%` | `173 / 187 µs` | `99.80%` | `0.993` |
+| **768-D** | `f32` | `1,252` | `146 / 173 µs` | `100.00%` | `319 / 346 µs` | `100.00%` | `1.000` |
+| **768-D** | **`SQ8` (default)** | **`1,925`** | **`96 / 108 µs`** | **`100.00%`** | **`200 / 211 µs`** | **`100.00%`** | **`1.000`** |
+| **768-D** | `SQ4` | `2,080` | `128 / 144 µs` | `99.93%` | `244 / 262 µs` | `99.93%` | `1.000` |
+| **1024-D** | `f32` | `625` | `330 / 392 µs` | `100.00%` | `727 / 804 µs` | `100.00%` | `1.000` |
+| **1024-D** | **`SQ8` (default)** | **`1,441`** | **`122 / 137 µs`** | **`100.00%`** | **`247 / 271 µs`** | **`100.00%`** | **`1.000`** |
+| **1024-D** | `SQ4` | `1,650` | `162 / 177 µs` | `99.87%` | `307 / 331 µs` | `99.87%` | `1.000` |
+| **1024-D** | **`BQ1` (opt-in)** | **`3,450`** | **`100 / 128 µs`** | `96.40%` | **`178 / 197 µs`** | `96.40%` | **`1.000`** |
+| **1536-D** | `f32` | `450` | `405 / 453 µs` | `100.00%` | `906 / 993 µs` | `100.00%` | `1.000` |
+| **1536-D** | **`SQ8` (default)** | **`1,056`** | **`159 / 175 µs`** | **`100.00%`** | **`324 / 349 µs`** | **`100.00%`** | **`1.000`** |
+| **1536-D** | `SQ4` | `1,221` | `212 / 238 µs` | `99.80%` | `395 / 416 µs` | `99.87%` | `1.000` |
+| **1536-D** | **`BQ1` (opt-in)** | **`3,019`** | **`116 / 164 µs`** | `92.60%` | **`183 / 228 µs`** | **`97.13%`** | **`1.000`** |
+
+> **Why is `SQ8` slightly faster than `SQ4` when the whole index fits in RAM?**
+> Because `SQ8` uses 256 quantization steps instead of 16, its analytical error bound `l2_err` is ~9× tighter. During Stage-2 exact `f32` rescoring, `SQ8`'s tight `d_lower` prunes ~75% of beam candidates without reading their cold `f32` pages, whereas `SQ4`'s wider bound checks ~3.5× more cold `f32` candidates to guarantee `99.8–99.9%` exact-equivalent recall. That is why **`SQ8` remains the default** whenever the hot tier fits in cache.
+
+#### 3. Why `BQ1` Is Restricted to `dimensions >= 1024` (Anisotropic Rogue-Spike Stress Test)
+
+Real Transformer embeddings (`BERT`, `BGE`, `OpenAI`) exhibit a shared mean cone bias plus a handful of high-kurtosis "rogue outlier dimensions" (`10×` standard deviation spikes carrying ~40–50% of L2 energy). Testing anisotropic rogue-spike embeddings across dimensions reveals both why Hadamard rotation is required and why `BQ1` is gated below `1024-D`:
+
+| Dimensions | `f32` `Recall@10` | `SQ8` `Recall@10` | `SQ4` (Hadamard) | `BQ1` (Hadamard + 8×1) | Unrotated Naive 1-Bit Sign | Public API Status |
+|-----------:|------------------:|------------------:|-----------------:|-----------------------:|---------------------------:|-------------------|
+| **384-D** | `99.87%` | `99.93%` | `99.67%` | `62.20%` *(internal)* | `21.73%` | **Blocked (`< 1024-D`)** |
+| **768-D** | `100.00%` | `100.00%` | `100.00%` | `85.60%` *(internal)* | `61.47%` | **Blocked (`< 1024-D`)** |
+| **1024-D** | `100.00%` | `100.00%` | `100.00%` | **`94.20%`** | `72.87%` | **Allowed (`>= 1024-D`)** |
+| **1536-D** | `100.00%` | `100.00%` | `100.00%` | **`96.00%`** | `75.27%` | **Allowed (`>= 1024-D`)** |
+
+At `384-D` and `768-D`, 1-bit sign hyperplanes lack angular resolution on anisotropic manifolds (`62.2%` and `85.6%` even after Hadamard rotation + cold `f32` rescoring). Starting at **`1024-D`**, concentration of measure combined with zero-training base-4 Walsh-Hadamard rotation lifts `BQ1` into the `94.2%–96.0%` band (`+20.7` to `+21.3` points higher than unrotated 1-bit sign!). Meanwhile, **`SQ4` holds `99.67%–100.00%` across every dimension** from `384-D` to `1536-D`.
+
+#### 4. The Three On-Disk Memory Regimes (`12,000 × 1536-D` Persisted `.ltdb`, `ef_search = 64`)
+
+Reopening the exact same persisted `12,000`-vector `1536-D` `.ltdb` files under three `BufferPool` budgets (`36 MiB`, `14 MiB`, and `6.5 MiB`) shows the exact working-set crossover where each quantized tier wins:
+
+| Buffer Pool Budget | Mode | `.ltdb` File | Hot Working Set | Pool Hit % | Disk Misses / q | Cold Recycles / q | `p50 / p95` Latency | `Recall@10` |
+|--------------------|------|-------------:|----------------:|-----------:|----------------:|------------------:|--------------------:|------------:|
+| **36 MiB (Desktop)** | `f32` | `97.66 MiB` | `97.66 MiB` | `62.71%` | `936.1` | `0.0` | `1,550 / 2,072 µs` | `100.00%` |
+| **36 MiB (Desktop)** | **`sq8` (Winner)** | `121.09 MiB` | **`27.16 MiB`** | **`97.44%`** | **`24.0`** | **`13.7`** | **`206 / 276 µs`** | **`100.00%`** |
+| **36 MiB (Desktop)** | `sq4` | `107.03 MiB` | `13.09 MiB` | `93.48%` | `71.2` | `48.0` | `280 / 354 µs` | `99.90%` |
+| **36 MiB (Desktop)** | `bq1` | `100.26 MiB` | `6.32 MiB` | `93.43%` | `54.1` | `5.9` | `200 / 281 µs` | `86.50%` |
+| **14 MiB (Constrained)** | `f32` | `97.66 MiB` | `97.66 MiB` | `44.99%` | `1,380.9` | `0.0` | `1,944 / 5,918 µs` | `100.00%` |
+| **14 MiB (Constrained)** | `sq8` | `121.09 MiB` | `27.16 MiB` *(spills)* | `55.62%` | `415.9` | `56.5` | `683 / 924 µs` | `100.00%` |
+| **14 MiB (Constrained)** | **`sq4` (Winner)** | `107.03 MiB` | **`13.09 MiB` *(fits!)*** | **`88.53%`** | **`125.3`** | **`125.3` *(0 hot misses)*** | **`300 / 349 µs` (`2.3×` vs `sq8`)** | **`99.90%`** |
+| **14 MiB (Constrained)** | `bq1` | `100.26 MiB` | `6.32 MiB` *(fits!)* | `91.34%` | `71.3` | `71.3` | `207 / 286 µs` | `86.50%` |
+| **6.5 MiB (Edge / Tight)** | `f32` | `97.66 MiB` | `97.66 MiB` | `38.12%` | `1,553.5` | `0.0` | `1,938 / 2,978 µs` | `100.00%` |
+| **6.5 MiB (Edge / Tight)** | `sq8` | `121.09 MiB` | `27.16 MiB` *(spills)* | `27.02%` | `683.8` | `56.5` | `1,094 / 1,473 µs` | `100.00%` |
+| **6.5 MiB (Edge / Tight)** | `sq4` | `107.03 MiB` | `13.09 MiB` *(spills)* | `50.67%` | `539.2` | `191.4` | `724 / 895 µs` | `99.90%` |
+| **6.5 MiB (Edge / Tight)** | **`bq1` (Winner)** | `100.26 MiB` | **`6.32 MiB` *(fits!)*** | **`88.34%`** | **`96.0`** | **`96.0` *(0 hot misses)*** | **`224 / 320 µs` (`4.9×` vs `sq8`)** | `86.50%` (`97%` @ `ef=128`) |
+
+Notice the `Misses/q == ColdRec/q` signature when a quantized tier fits inside the buffer pool (`125.3 == 125.3` for `sq4` at `14 MiB`, and `96.0 == 96.0` for `bq1` at `6.5 MiB`): **100% of HNSW graph navigation runs with zero disk faults**, and every disk read is a final Stage-2 `fetchPageCold` rescore that recycles one scratch frame without evicting a single hot vector or neighbor-list page.
+
+#### 5. When and Why to Choose Each Setting
+
+| Choose This Mode | When Your Workload Looks Like This | What You Gain | What You Trade Off |
+|------------------|------------------------------------|---------------|--------------------|
+| **`sq8` (Default)** | General-purpose local/server RAG across any dimension (`64`–`3960-D`) when `~1 B × D × N` fits in your buffer pool | **`100.0%` exact-equivalent `Recall@10`**, fastest warm-cache search (tight lower bound skips ~75% of cold `f32` reads), `4–6×` less hot RAM than `f32`, format-5 compatible | `~20%` larger `.ltdb` file on disk (stores hot `VSQ8` alongside cold `f32`); spills cache `2×` sooner than `sq4` |
+| **`sq4` (Opt-in)** | Large `384`–`1536-D` corpora on memory-constrained laptops/containers where `SQ8` overflows the buffer pool | **`2.0–2.5×` smaller hot RAM than `SQ8`** (`10–14×` smaller than `f32`), **`2.3×` faster on-disk queries** when `SQ4` fits in pool and `SQ8` spills, while keeping **`99.7–100.0%` `Recall@10`** across all dimensions | ~25–33% slower than `SQ8` *when both fit completely in RAM* (wider 4-bit error bound rescores more cold `f32` candidates); raises `min_reader_version` to 6 |
+| **`bq1` (Opt-in, `dims >= 1024`)** | Multi-hundred-thousand or multi-million high-dimensional embeddings (`1024-D` `voyage-3`/`bge-large`, `1536-D`+ OpenAI) under tight RAM or bulk-ingest SLAs | **`8.7–9.0×` smaller hot RAM than `SQ8`** (`36–52×` smaller than `f32`), **`2.8–3.0×` faster HNSW index builds** (`6.7×` vs `f32`), **`4.9×` faster tight-pool queries**, fastest warm search (`ef=128` in `183 µs` with `97.1%` recall & `1.000` MRR) | `~3–6%` `Recall@10` drop at `ef=128` (`~7–13%` at `ef=64`, so pair `bq1` with `ef_search = 128` when recall-sensitive); disallowed below `1024-D` |
+| **`f32` (Opt-in)** | Tiny datasets (`< 10k` low-dim vectors) where avoiding the `+12–25%` two-tier disk overhead matters more than RAM or build speed | Zero auxiliary hot-tier pages on disk (`97.7 MiB` vs `121.1 MiB` for `12k × 1536-D`), zero quantization metadata | **`4–52×` larger active RAM working set**, **`2.3–6.7×` slower HNSW builds**, and severe SSD thrashing above `1,016-D` due to `VOF1` overflow page chains |
 
 ## Performance Characteristics
 
@@ -519,7 +624,7 @@ Implementation details:
 
 ## Future Enhancements
 
-1. **Sub-byte / product quantization**: Optional PQ or binary quantization tiers
-   for multi-million-vector datasets where even 1 byte per dimension exceeds RAM
+1. **Product quantization (PQ) codebooks**: Optional sub-bit codebook compression
+   for sub-1024-D multi-million-vector datasets below `SQ4`'s 0.5 byte/dim floor
 2. **Parallel bulk HNSW construction**: Multi-threaded graph construction during
    initial bulk loads

@@ -158,4 +158,83 @@ describe('Unified Multi-Field Hybrid & Graph-Aware Database.search', () => {
       await db.close();
     }
   });
+
+  it('supports opt-in SQ4 and BQ1 (>=1024-D) quantization and enforces the BQ1 dimension guard', async () => {
+    const badDb = new Database(path.join(tmpDir, 'bad_bq1.ltdb'), {
+      create: true,
+      enableVectors: true,
+      vectorDimensions: 384,
+      vectorQuantization: 'bq1',
+    });
+    await expect(badDb.open()).rejects.toThrow();
+
+    const dbPath = path.join(tmpDir, 'quant_modes.ltdb');
+    const q384 = new Float32Array(384);
+    const q1024 = new Float32Array(1024);
+    for (let i = 0; i < 384; i++) q384[i] = Math.sin(i * 0.13) + 0.2;
+    for (let i = 0; i < 1024; i++) q1024[i] = Math.cos(i * 0.07) + 0.3;
+
+    const db = new Database(dbPath, {
+      create: true,
+      enableVectors: true,
+      vectorDimensions: 384,
+      vectorQuantization: 'sq4',
+    });
+    await db.open();
+    let targetId = 0n;
+    try {
+      await expect(
+        db.createNodeVectorIndex('Doc', 'vec768', 768, { quantization: 'bq1' })
+      ).rejects.toThrow();
+
+      await db.createNodeVectorIndex('Doc', 'vec1024', 1024, { quantization: 'bq1' });
+      await db.createNodeFtsIndex('Doc', 'body');
+
+      await db.write(async (txn) => {
+        const target = await txn.createNode({
+          labels: ['Doc'],
+          properties: {
+            body: 'wal checkpoint durability verification',
+            vec1024: q1024,
+          },
+        });
+        await txn.setVector(target.id, 'embedding', q384);
+        targetId = target.id;
+
+        for (let k = 1; k <= 12; k++) {
+          const n384 = new Float32Array(384);
+          const n1024 = new Float32Array(1024);
+          for (let i = 0; i < 384; i++) n384[i] = Math.cos(i * 0.31 + k);
+          for (let i = 0; i < 1024; i++) n1024[i] = Math.sin(i * 0.19 + k);
+          const other = await txn.createNode({
+            labels: ['Doc'],
+            properties: {
+              body: 'unrelated background noise',
+              vec1024: n1024,
+            },
+          });
+          await txn.setVector(other.id, 'embedding', n384);
+        }
+      });
+    } finally {
+      await db.close();
+    }
+
+    const reopened = new Database(dbPath);
+    await reopened.open();
+    try {
+      const sq4Hits = await reopened.vectorSearch(q384, { k: 3 });
+      expect(sq4Hits[0]!.nodeId).toBe(targetId);
+
+      const bq1Hits = await reopened.search('checkpoint durability', {
+        label: 'Doc',
+        vectorProperty: 'vec1024',
+        queryVector: q1024,
+        limit: 3,
+      });
+      expect(bq1Hits[0]!.nodeId).toBe(targetId);
+    } finally {
+      await reopened.close();
+    }
+  });
 });

@@ -581,3 +581,115 @@ test "search: calibrated hybrid fusion, ordered range & IN bitset pre-filters, a
         try std.testing.expectEqual(sym_semantic_true, calibrated.hits[0].node_id);
     }
 }
+
+test "search: opt-in SQ4 and BQ1 (>=1024-D) persistence, dimension guard, and recall" {
+    const alloc = std.testing.allocator;
+    const db_path = "/tmp/lattice_integration_quant_modes_test.ltdb";
+    cleanupDbFiles(db_path);
+    defer cleanupDbFiles(db_path);
+
+    // 1. DatabaseConfig rejects BQ1 when vector_dimensions < 1024.
+    try std.testing.expectError(
+        lattice.DatabaseError.InvalidArgument,
+        Database.open(alloc, ":memory:", .{
+            .create = true,
+            .config = .{
+                .enable_vector = true,
+                .vector_dimensions = 384,
+                .vector_quantization = .bq1,
+            },
+        }),
+    );
+
+    // 2. Global SQ4 index at 384-D + scoped BQ1 index at 1024-D persist and reopen cleanly.
+    var target_sq4_id: NodeId = 0;
+    var target_bq1_id: NodeId = 0;
+    var q384: [384]f32 = undefined;
+    var q1024: [1024]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(0x2026_1024_0384);
+    const rnd = prng.random();
+    for (&q384) |*x| x.* = 0.25 + (rnd.float(f32) * 2.0 - 1.0);
+    for (&q1024) |*x| x.* = 0.35 + (rnd.float(f32) * 2.0 - 1.0);
+
+    {
+        const db = try Database.open(alloc, db_path, .{
+            .create = true,
+            .config = .{
+                .enable_vector = true,
+                .vector_dimensions = 384,
+                .vector_quantization = .sq4,
+            },
+        });
+        defer db.close();
+
+        // Scoped BQ1 index below 1024-D is also rejected.
+        try std.testing.expectError(
+            lattice.DatabaseError.InvalidArgument,
+            db.createNodeVectorIndex("Chunk", "vec768", .{
+                .dimensions = 768,
+                .quantization = .bq1,
+            }),
+        );
+
+        // Scoped BQ1 index at 1024-D succeeds and packs 26 vectors per 4 KB page!
+        try db.createNodeVectorIndex("Chunk", "vec1024", .{
+            .dimensions = 1024,
+            .metric = .cosine,
+            .quantization = .bq1,
+        });
+        try db.createNodeFtsIndex("Chunk", "body");
+
+        // Verify hot-tier page densities: 384-D SQ4 = 18/page (vs 10 SQ8); 1024-D BQ1 = 26/page (vs 3 SQ8)!
+        try std.testing.expectEqual(@as(u16, 18), db.vector_storage.?.sq8.?.vectors_per_page);
+        try std.testing.expectEqual(@as(u16, 26), db.scoped_vector_indexes.items[0].vector_storage.sq8.?.vectors_per_page);
+
+        var v384: [384]f32 = undefined;
+        var v1024: [1024]f32 = undefined;
+        for (0..40) |idx| {
+            const nid = try db.createNode(null, &.{"Chunk"});
+            if (idx == 17) {
+                target_sq4_id = nid;
+                target_bq1_id = nid;
+                for (0..384) |d| v384[d] = q384[d] + (rnd.float(f32) - 0.5) * 0.04;
+                for (0..1024) |d| v1024[d] = q1024[d] + (rnd.float(f32) - 0.5) * 0.05;
+                try db.setNodeProperty(null, nid, "body", .{ .string_val = "target wal checkpoint durability proof" });
+            } else {
+                for (0..384) |d| v384[d] = 0.25 + (rnd.float(f32) * 2.0 - 1.0);
+                for (0..1024) |d| v1024[d] = 0.35 + (rnd.float(f32) * 2.0 - 1.0);
+                try db.setNodeProperty(null, nid, "body", .{ .string_val = "unrelated background helper routine" });
+            }
+            try db.setNodeVector(nid, &v384);
+            try db.setNodeProperty(null, nid, "vec1024", .{ .vector_val = &v1024 });
+        }
+    }
+
+    // 3. Reopen from disk without specifying vector_quantization (reads persisted SQ4 & BQ1 modes).
+    {
+        // Conflicting quantization option on reopen must fail with VectorConfigMismatch.
+        try std.testing.expectError(
+            lattice.DatabaseError.VectorConfigMismatch,
+            Database.open(alloc, db_path, .{
+                .config = .{ .vector_quantization = .sq8 },
+            }),
+        );
+
+        const db = try Database.open(alloc, db_path, .{});
+        defer db.close();
+
+        try std.testing.expectEqual(lattice.VectorQuantization.sq4, db.vectorConfig().?.quantization);
+        const sq4_res = try db.vectorSearch(&q384, 5, null);
+        defer db.freeVectorSearchResults(sq4_res);
+        try std.testing.expect(sq4_res.len >= 1);
+        try std.testing.expectEqual(target_sq4_id, sq4_res[0].node_id);
+
+        var bq1_hybrid = try db.search(alloc, "checkpoint durability", .{
+            .label = "Chunk",
+            .vector_property = "vec1024",
+            .query_vector = &q1024,
+            .limit = 5,
+        });
+        defer bq1_hybrid.deinit();
+        try std.testing.expect(bq1_hybrid.hits.len >= 1);
+        try std.testing.expectEqual(target_bq1_id, bq1_hybrid.hits[0].node_id);
+    }
+}

@@ -109,7 +109,8 @@ pub const FileHeader = extern struct {
     vector_dimensions: u16,
     /// `VectorMetric` of the index, meaningful when `vector_dimensions` is set.
     vector_metric: u8,
-    reserved2: u8,
+    /// `VectorQuantization` of the index (`0` = default `sq8`, `2` = `sq4`, `3` = `bq1`, `4` = `f32`).
+    vector_quantization: u8,
     /// The id the next node created will get. Never lowered, so a deleted
     /// node's id is not handed out again. 0 when not stored.
     next_node_id: u64,
@@ -179,6 +180,9 @@ pub const FileHeader = extern struct {
         /// or `\x01`-prefixed 3-gram infix postings stored in `fts_dict`:
         /// older releases neither split identifier queries nor skip `\x01` keys.
         pub const fts_subtokens_trigrams: u16 = 0x80;
+        /// A vector index configured with opt-in `SQ4`, `BQ1`, or `f32`-only
+        /// hot-tier quantization (`VSQ4` / `VSB1` pages or disabled `VSQ8`).
+        pub const vector_quantization: u16 = 0x100;
 
         pub const all = [_]struct { bit: u16, name: []const u8, version: u16 }{
             .{ .bit = vector_index, .name = "vector index settings", .version = types.REASONS_READER_VERSION },
@@ -189,6 +193,7 @@ pub const FileHeader = extern struct {
             .{ .bit = blobs, .name = "content-addressed blobs", .version = types.BLOBS_READER_VERSION },
             .{ .bit = inline_fts_postings, .name = "inline full-text postings", .version = types.INLINE_FTS_READER_VERSION },
             .{ .bit = fts_subtokens_trigrams, .name = "full-text sub-tokens and trigrams", .version = types.FTS_SUBTOKENS_READER_VERSION },
+            .{ .bit = vector_quantization, .name = "vector quantization mode", .version = types.VECTOR_QUANTIZATION_READER_VERSION },
         };
 
         /// The reader version `reasons` (one bit or several) require: the
@@ -235,6 +240,47 @@ pub const FileHeader = extern struct {
         }
     };
 
+    /// Hot-tier quantization paired with cold exact `f32` storage.
+    /// `sq8` (8-bit scalar quantization) is the default. `bq1` (1-bit Hadamard
+    /// binary quantization) requires `dimensions >= 1024`.
+    pub const VectorQuantization = enum(u8) {
+        sq8 = 1,
+        sq4 = 2,
+        bq1 = 3,
+        f32 = 4,
+        _,
+
+        pub fn name(self: VectorQuantization) []const u8 {
+            return switch (self) {
+                .sq8 => "sq8",
+                .sq4 => "sq4",
+                .bq1 => "bq1",
+                .f32 => "f32",
+                _ => "unknown",
+            };
+        }
+
+        pub fn fromName(text: []const u8) ?VectorQuantization {
+            inline for (.{
+                VectorQuantization.sq8,
+                VectorQuantization.sq4,
+                VectorQuantization.bq1,
+                VectorQuantization.f32,
+            }) |q| {
+                if (std.ascii.eqlIgnoreCase(text, comptime q.name())) return q;
+            }
+            return null;
+        }
+
+        pub fn isValidForDimensions(self: VectorQuantization, dimensions: u16) bool {
+            return switch (self) {
+                .sq8, .sq4, .f32 => true,
+                .bq1 => dimensions >= types.BQ1_MIN_VECTOR_DIMENSIONS,
+                _ => false,
+            };
+        }
+    };
+
     /// The vector index's configuration as the file records it.
     pub const VectorConfig = struct {
         dimensions: u16,
@@ -242,17 +288,18 @@ pub const FileHeader = extern struct {
         m: u16,
         m_max0: u16,
         ef_construction: u16,
+        quantization: VectorQuantization = .sq8,
 
         /// What every database with vectors written before format 4 used:
         /// 0.16.0 could set only the dimensions.
         pub fn legacy(dimensions: u16) VectorConfig {
-            return .{ .dimensions = dimensions, .metric = .cosine, .m = 16, .m_max0 = 32, .ef_construction = 200 };
+            return .{ .dimensions = dimensions, .metric = .cosine, .m = 16, .m_max0 = 32, .ef_construction = 200, .quantization = .sq8 };
         }
 
         /// Whether a release that predates format 4 would read the index
         /// correctly. It assumes cosine and m = 16 whatever the file holds.
         pub fn legacyReadable(self: VectorConfig) bool {
-            return self.metric == .cosine and self.m == 16 and self.m_max0 == 32;
+            return self.metric == .cosine and self.m == 16 and self.m_max0 == 32 and self.quantization == .sq8;
         }
     };
 
@@ -277,7 +324,7 @@ pub const FileHeader = extern struct {
         self.extension_magic = EXTENSION_MAGIC;
         self.vector_dimensions = 0;
         self.vector_metric = 0;
-        self.reserved2 = 0;
+        self.vector_quantization = 0;
         self.next_node_id = 0;
         self.vector_m = 0;
         self.vector_m_max0 = 0;
@@ -314,6 +361,7 @@ pub const FileHeader = extern struct {
         h ^= @truncate(self.wal_frame_count);
         h ^= @truncate(self.node_count);
         h ^= @truncate(self.next_node_id);
+        h ^= @as(u32, self.vector_quantization) << 8;
         const tag: u16 = @truncate(h ^ (h >> 16));
         return if (tag == 0) 1 else tag;
     }
@@ -346,12 +394,22 @@ pub const FileHeader = extern struct {
             .cosine, .euclidean, .dot_product => {},
             _ => return null,
         }
+        const quant: VectorQuantization = if (self.vector_quantization == 0)
+            .sq8
+        else
+            @enumFromInt(self.vector_quantization);
+        switch (quant) {
+            .sq8, .sq4, .bq1, .f32 => {},
+            _ => return null,
+        }
+        if (!quant.isValidForDimensions(self.vector_dimensions)) return null;
         return .{
             .dimensions = self.vector_dimensions,
             .metric = metric,
             .m = self.vector_m,
             .m_max0 = self.vector_m_max0,
             .ef_construction = self.vector_ef_construction,
+            .quantization = quant,
         };
     }
 
@@ -362,10 +420,12 @@ pub const FileHeader = extern struct {
         if (!self.hasExtension()) self.resetExtension();
         self.vector_dimensions = config.dimensions;
         self.vector_metric = @intFromEnum(config.metric);
+        self.vector_quantization = if (config.quantization == .sq8) 0 else @intFromEnum(config.quantization);
         self.vector_m = config.m;
         self.vector_m_max0 = config.m_max0;
         self.vector_ef_construction = config.ef_construction;
         if (!config.legacyReadable()) self.raiseMinReader(ReaderReason.vector_index);
+        if (config.quantization != .sq8) self.raiseMinReader(ReaderReason.vector_quantization);
     }
 
     /// Require a reader that understands `reason` (a `ReaderReason` bit),
@@ -438,7 +498,7 @@ pub const FileHeader = extern struct {
             .extension_magic = EXTENSION_MAGIC,
             .vector_dimensions = 0,
             .vector_metric = 0,
-            .reserved2 = 0,
+            .vector_quantization = 0,
             .next_node_id = 0,
             .vector_m = 0,
             .vector_m_max0 = 0,

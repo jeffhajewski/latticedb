@@ -276,6 +276,21 @@ typedef enum {
     LATTICE_VECTOR_METRIC_DOT_PRODUCT = 3
 } lattice_vector_metric;
 
+/* Hot-tier vector quantization paired with cold exact f32 storage. */
+typedef enum {
+    /* The quantization the database file records, or SQ8 for a new index. */
+    LATTICE_VECTOR_QUANTIZATION_DEFAULT = 0,
+    /* 8-bit scalar quantization (1 byte/dim) + cold exact f32 finalist rescoring. */
+    LATTICE_VECTOR_QUANTIZATION_SQ8 = 1,
+    /* 4-bit nibble quantization (0.5 bytes/dim) + cold exact f32 finalist rescoring. */
+    LATTICE_VECTOR_QUANTIZATION_SQ4 = 2,
+    /* 1-bit Hadamard binary quantization (0.125 bytes/dim) + cold exact f32 rescoring.
+     * Restricted strictly to vector_dimensions >= 1024 (else LATTICE_ERROR_INVALID_ARG). */
+    LATTICE_VECTOR_QUANTIZATION_BQ1 = 3,
+    /* Single-tier exact 32-bit float storage with no quantized hot tier. */
+    LATTICE_VECTOR_QUANTIZATION_F32 = 4
+} lattice_vector_quantization;
+
 /* How much of the changefeed (__lattice_changes) to keep
  * (lattice_open_options_v5.changefeed_retention). The database file records
  * its policy; retention drops the oldest events at checkpoints and on
@@ -352,6 +367,33 @@ typedef struct {
 /* Default open options v5 */
 #define LATTICE_OPEN_OPTIONS_V5_DEFAULT { sizeof(lattice_open_options_v5), false, false, 100, 4096, false, 128, true, false, true, 0, 0, 0, 0, 0, 0, 0 }
 
+/* Open options v6: extends v5 with vector_quantization (a lattice_vector_quantization;
+ * 0 = DEFAULT -> SQ8 for a new index, or the file's recorded mode). Passing a v6
+ * struct pointer cast to const lattice_open_options_v5* is also accepted by
+ * lattice_open_v5, lattice_open_encrypted, and lattice_deserialize_v5. */
+typedef struct {
+    size_t struct_size;     /* Must be sizeof(lattice_open_options_v6) */
+    bool create;
+    bool read_only;
+    uint32_t cache_size_mb;
+    uint32_t page_size;
+    bool enable_vector;
+    uint16_t vector_dimensions;
+    bool enable_wal;
+    bool enable_adjacency_cache;
+    bool lock;
+    uint8_t sync_mode;
+    uint8_t full_fsync;
+    uint8_t vector_metric;
+    uint16_t vector_m;
+    uint16_t vector_ef_construction;
+    uint8_t changefeed_retention;
+    uint64_t changefeed_retention_value;
+    uint8_t vector_quantization; /* A lattice_vector_quantization (default: 0) */
+} lattice_open_options_v6;
+
+#define LATTICE_OPEN_OPTIONS_V6_DEFAULT { sizeof(lattice_open_options_v6), false, false, 100, 4096, false, 128, true, false, true, 0, 0, 0, 0, 0, 0, 0, 0 }
+
 /*
  * Database operations
  */
@@ -399,6 +441,12 @@ lattice_error lattice_open_v5(
     lattice_database** db_out
 );
 
+lattice_error lattice_open_v6(
+    const char* path,
+    const lattice_open_options_v6* options,
+    lattice_database** db_out
+);
+
 /* Open or create an encrypted-at-rest database vault (XChaCha20-Poly1305 AEAD).
  *
  * `encryption_key` is an arbitrary secret or passphrase of `key_len` bytes
@@ -416,6 +464,14 @@ lattice_error lattice_open_encrypted(
     const uint8_t* encryption_key,
     size_t key_len,
     const lattice_open_options_v5* options,
+    lattice_database** db_out
+);
+
+lattice_error lattice_open_encrypted_v6(
+    const char* path,
+    const uint8_t* encryption_key,
+    size_t key_len,
+    const lattice_open_options_v6* options,
     lattice_database** db_out
 );
 
@@ -796,6 +852,14 @@ lattice_error lattice_node_fts_index_exists(
  * coexist on the same database and on the same label under different property
  * names. Existing nodes carrying the label and a finite numeric list or vector
  * of matching dimensions on `property` are indexed immediately. */
+typedef struct {
+    uint16_t dimensions;      /* Vector dimensions, 1..4096 (BQ1 requires >= 1024) */
+    uint8_t metric;           /* A lattice_vector_metric (0 defaults to COSINE) */
+    uint8_t quantization;     /* A lattice_vector_quantization (0 defaults to SQ8) */
+    uint16_t m;               /* HNSW connections per node, 2..32 (0 defaults to 16) */
+    uint16_t ef_construction; /* HNSW build candidate list size, 1..4096 (0 defaults to 200) */
+} lattice_node_vector_index_options;
+
 lattice_error lattice_node_vector_index_create(
     lattice_database* db,
     const char* label,
@@ -804,6 +868,13 @@ lattice_error lattice_node_vector_index_create(
     uint8_t metric,
     uint16_t m,
     uint16_t ef_construction
+);
+
+lattice_error lattice_node_vector_index_create_with_options(
+    lattice_database* db,
+    const char* label,
+    const char* property,
+    const lattice_node_vector_index_options* options
 );
 
 lattice_error lattice_node_vector_index_drop(

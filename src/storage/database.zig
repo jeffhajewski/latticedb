@@ -140,6 +140,7 @@ const HnswConfig = hnsw_mod.HnswConfig;
 const HnswError = hnsw_mod.HnswError;
 pub const VectorSearchResult = hnsw_mod.SearchResult;
 pub const VectorMetric = page_mod.FileHeader.VectorMetric;
+pub const VectorQuantization = page_mod.FileHeader.VectorQuantization;
 pub const VectorConfig = page_mod.FileHeader.VectorConfig;
 /// Which nodes a filtered vector search may return; see `vectorSearchWhere`.
 pub const VectorFilter = hnsw_mod.Filter;
@@ -469,6 +470,10 @@ pub const DatabaseConfig = struct {
     /// HNSW candidate list size while building, 1..4096, for a new index.
     /// Null means the file's, or 200. Fixed once the index exists.
     vector_ef_construction: ?u16 = null,
+    /// Hot-tier vector quantization for a new index (`sq8`, `sq4`, `bq1`, or `f32`).
+    /// Null means the file's, or `sq8` (8-bit scalar quantization + cold `f32` rescore).
+    /// `bq1` (1-bit Hadamard binary quantization) requires `vector_dimensions >= 1024`.
+    vector_quantization: ?VectorQuantization = null,
     /// Keep an in-memory adjacency cache. Only `getOutgoingEdgesCached` reads
     /// it; the query engine and the C API do not, so for them it speeds up
     /// nothing and costs a hash lookup for each committed edge change.
@@ -642,6 +647,8 @@ pub fn effectiveEncryptionKey(options: OpenOptions) ?[]const u8 {
 /// The vector configuration the open options ask for, for a new index.
 fn requestedVectorConfig(config: DatabaseConfig) DatabaseError!VectorConfig {
     if (!types.isValidVectorDimensions(config.vector_dimensions)) return DatabaseError.InvalidArgument;
+    const quantization = config.vector_quantization orelse .sq8;
+    if (!quantization.isValidForDimensions(config.vector_dimensions)) return DatabaseError.InvalidArgument;
     const m = config.vector_m orelse 16;
     const ef_construction = config.vector_ef_construction orelse 200;
     return .{
@@ -650,6 +657,7 @@ fn requestedVectorConfig(config: DatabaseConfig) DatabaseError!VectorConfig {
         .m = m,
         .m_max0 = 2 * m,
         .ef_construction = ef_construction,
+        .quantization = quantization,
     };
 }
 
@@ -666,6 +674,17 @@ fn validateVectorOptions(config: DatabaseConfig) DatabaseError!void {
         .cosine, .euclidean, .dot_product => {},
         _ => return DatabaseError.InvalidArgument,
     };
+    if (config.vector_quantization) |quant| {
+        switch (quant) {
+            .sq8, .sq4, .bq1, .f32 => {},
+            _ => return DatabaseError.InvalidArgument,
+        }
+        if (config.enable_vector and config.vector_dimensions != 0 and
+            !quant.isValidForDimensions(config.vector_dimensions))
+        {
+            return DatabaseError.InvalidArgument;
+        }
+    }
     if (config.vector_m) |m| if (m < 2 or m > 32) return DatabaseError.InvalidArgument;
     if (config.vector_ef_construction) |ef| if (ef < 1 or ef > 4096) return DatabaseError.InvalidArgument;
 }
@@ -683,6 +702,7 @@ fn checkVectorOptions(config: DatabaseConfig, file: VectorConfig) DatabaseError!
         return DatabaseError.VectorConfigMismatch;
     }
     if (config.vector_metric) |metric| if (metric != file.metric) return DatabaseError.VectorConfigMismatch;
+    if (config.vector_quantization) |quant| if (quant != file.quantization) return DatabaseError.VectorConfigMismatch;
     if (config.vector_m) |m| if (m != file.m) return DatabaseError.VectorConfigMismatch;
     if (config.vector_ef_construction) |ef| if (ef != file.ef_construction) return DatabaseError.VectorConfigMismatch;
 }
@@ -2055,8 +2075,8 @@ pub const Database = struct {
                 _ => .cosine,
             };
             if (header.vector_segment_page != NULL_PAGE) {
-                // Open existing vector storage (and its persisted hot SQ8 tier if present)
-                self.vector_storage = VectorStorage.openTwoTier(
+                // Open existing vector storage (and its persisted hot quantized tier if present)
+                self.vector_storage = VectorStorage.openTwoTierQuantized(
                     allocator,
                     &self.buffer_pool,
                     header.vector_segment_page,
@@ -2064,15 +2084,17 @@ pub const Database = struct {
                     header.isSq8SyncTagValid(),
                     vc.dimensions,
                     sq8_metric,
+                    vc.quantization,
                     !options.read_only,
                 ) catch |err| return mapVectorStorageError(err);
             } else {
-                // Create new two-tier (hot SQ8 + exact f32) vector storage
-                self.vector_storage = VectorStorage.initTwoTier(
+                // Create new two-tier (hot quantized + exact f32) vector storage
+                self.vector_storage = VectorStorage.initTwoTierQuantized(
                     allocator,
                     &self.buffer_pool,
                     vc.dimensions,
                     sq8_metric,
+                    vc.quantization,
                 ) catch |err| return mapVectorStorageError(err);
             }
 
@@ -2824,6 +2846,7 @@ pub const Database = struct {
         fork_config.enable_wal = self.wal != null;
         fork_config.changefeed_retention = null;
         fork_config.vector_metric = null;
+        fork_config.vector_quantization = null;
         fork_config.vector_m = null;
         fork_config.vector_ef_construction = null;
 
@@ -3152,23 +3175,27 @@ pub const Database = struct {
 
         try self.reclaimUnreachableFts();
         if (self.vector_storage) |*vs| {
-            if (!vs.hasSq8() and vector_storage_mod.Sq8Tier.supportsInline(vs.dimensions)) {
-                const sq8_metric: vector_distance.Sq8Metric = if (self.hnsw_index) |*hnsw| switch (hnsw.config.metric) {
-                    .cosine => .cosine,
-                    .euclidean => .euclidean,
-                    .inner_product => .inner_product,
-                } else .cosine;
-                vs.rebuildSq8FromF32(sq8_metric) catch |err| return mapVectorStorageError(err);
+            if (vector_storage_mod.quantKindForMode(vs.quantization)) |qkind| {
+                if (!vs.hasSq8() and vector_storage_mod.Sq8Tier.supportsInlineKind(qkind, vs.dimensions)) {
+                    const sq8_metric: vector_distance.Sq8Metric = if (self.hnsw_index) |*hnsw| switch (hnsw.config.metric) {
+                        .cosine => .cosine,
+                        .euclidean => .euclidean,
+                        .inner_product => .inner_product,
+                    } else .cosine;
+                    vs.rebuildHotFromF32(sq8_metric, vs.quantization) catch |err| return mapVectorStorageError(err);
+                }
             }
         }
         for (self.scoped_vector_indexes.items) |inst| {
-            if (!inst.vector_storage.hasSq8() and vector_storage_mod.Sq8Tier.supportsInline(inst.vector_storage.dimensions)) {
-                const sq8_metric: vector_distance.Sq8Metric = switch (inst.hnsw_index.config.metric) {
-                    .cosine => .cosine,
-                    .euclidean => .euclidean,
-                    .inner_product => .inner_product,
-                };
-                inst.vector_storage.rebuildSq8FromF32(sq8_metric) catch |err| return mapVectorStorageError(err);
+            if (vector_storage_mod.quantKindForMode(inst.definition.quantization)) |qkind| {
+                if (!inst.vector_storage.hasSq8() and vector_storage_mod.Sq8Tier.supportsInlineKind(qkind, inst.vector_storage.dimensions)) {
+                    const sq8_metric: vector_distance.Sq8Metric = switch (inst.hnsw_index.config.metric) {
+                        .cosine => .cosine,
+                        .euclidean => .euclidean,
+                        .inner_product => .inner_product,
+                    };
+                    inst.vector_storage.rebuildHotFromF32(sq8_metric, inst.definition.quantization) catch |err| return mapVectorStorageError(err);
+                }
             }
         }
         try self.persistHnswIndex();
@@ -10823,6 +10850,10 @@ pub const Database = struct {
     /// The vector index's configuration, or null when the database has none.
     pub fn vectorConfig(self: *const Self) ?VectorConfig {
         const hnsw = if (self.hnsw_index) |*h| h else return null;
+        const quantization: VectorQuantization = if (self.vector_storage) |*vs|
+            vs.quantizationMode()
+        else
+            .sq8;
         return .{
             .dimensions = hnsw.config.dimensions,
             .metric = switch (hnsw.config.metric) {
@@ -10833,6 +10864,7 @@ pub const Database = struct {
             .m = hnsw.config.m,
             .m_max0 = hnsw.config.m_max0,
             .ef_construction = hnsw.config.ef_construction,
+            .quantization = quantization,
         };
     }
 
@@ -11182,6 +11214,7 @@ pub const Database = struct {
         metric: VectorMetric = .cosine,
         m: u16 = 16,
         ef_construction: u16 = 200,
+        quantization: VectorQuantization = .sq8,
     };
 
     pub const NodeVectorIndexInfo = struct {
@@ -11189,6 +11222,7 @@ pub const Database = struct {
         property: []u8,
         dimensions: u16,
         metric: VectorMetric,
+        quantization: VectorQuantization = .sq8,
         m: u16,
         ef_construction: u16,
         has_sq8: bool,
@@ -11297,7 +11331,7 @@ pub const Database = struct {
 
             const sq8_metric = sq8MetricFor(def.metric);
             inst.definition = def;
-            inst.vector_storage = VectorStorage.openTwoTier(
+            inst.vector_storage = VectorStorage.openTwoTierQuantized(
                 self.allocator,
                 &self.buffer_pool,
                 def.vector_first_page,
@@ -11305,6 +11339,7 @@ pub const Database = struct {
                 def.isSq8SyncValid(),
                 def.dimensions,
                 sq8_metric,
+                def.quantization,
                 !read_only,
             ) catch |err| return mapVectorStorageError(err);
             errdefer inst.vector_storage.deinit();
@@ -11358,7 +11393,7 @@ pub const Database = struct {
                 inst.hnsw_index.saveToTree(&inst.hnsw_tree, .big) catch return DatabaseError.IoError;
             }
             const sq8_page = inst.vector_storage.sq8FirstPage();
-            const sq8_tag: u16 = if (sq8_page != NULL_PAGE) vector_catalog_mod.SQ8_SYNC_VALID_TAG else 0;
+            const sq8_tag: u16 = if (sq8_page != NULL_PAGE) vector_catalog_mod.syncTagForQuantization(inst.definition.quantization) else 0;
             const tree_root = inst.hnsw_tree.getRootPage();
             if (inst.definition.vector_first_page != inst.vector_storage.first_page or
                 inst.definition.vector_sq8_first_page != sq8_page or
@@ -11385,11 +11420,12 @@ pub const Database = struct {
             inst.deinit();
 
             const sq8_metric = sq8MetricFor(def.metric);
-            inst.vector_storage = VectorStorage.initTwoTier(
+            inst.vector_storage = VectorStorage.initTwoTierQuantized(
                 self.allocator,
                 &self.buffer_pool,
                 def.dimensions,
                 sq8_metric,
+                def.quantization,
             ) catch |err| return mapVectorStorageError(err);
             inst.hnsw_tree = BTree.init(self.allocator, &self.buffer_pool) catch return DatabaseError.IoError;
             inst.hnsw_index = HnswIndex.init(
@@ -11402,7 +11438,10 @@ pub const Database = struct {
             inst.hnsw_index.saveToTree(&inst.hnsw_tree, .big) catch return DatabaseError.IoError;
             inst.definition.vector_first_page = inst.vector_storage.first_page;
             inst.definition.vector_sq8_first_page = inst.vector_storage.sq8FirstPage();
-            inst.definition.sq8_sync_tag = if (inst.definition.vector_sq8_first_page != NULL_PAGE) vector_catalog_mod.SQ8_SYNC_VALID_TAG else 0;
+            inst.definition.sq8_sync_tag = if (inst.definition.vector_sq8_first_page != NULL_PAGE)
+                vector_catalog_mod.syncTagForQuantization(def.quantization)
+            else
+                0;
             inst.definition.hnsw_tree_root = inst.hnsw_tree.getRootPage();
             catalog.update(inst.definition) catch |err| return mapVectorCatalogError(err);
         }
@@ -11590,6 +11629,13 @@ pub const Database = struct {
             .cosine, .euclidean, .dot_product => {},
             _ => return DatabaseError.InvalidArgument,
         }
+        switch (config.quantization) {
+            .sq8, .sq4, .bq1, .f32 => {},
+            _ => return DatabaseError.InvalidArgument,
+        }
+        if (!config.quantization.isValidForDimensions(config.dimensions)) {
+            return DatabaseError.InvalidArgument;
+        }
         if (self.active_writer_txn_id != null) return DatabaseError.TransactionConflict;
         if (self.hnsw_index != null and std.mem.eql(u8, property, "embedding")) {
             return DatabaseError.AlreadyExists;
@@ -11611,11 +11657,12 @@ pub const Database = struct {
         errdefer if (owned_inst) self.allocator.destroy(inst);
 
         const sq8_metric = sq8MetricFor(config.metric);
-        inst.vector_storage = VectorStorage.initTwoTier(
+        inst.vector_storage = VectorStorage.initTwoTierQuantized(
             self.allocator,
             &self.buffer_pool,
             config.dimensions,
             sq8_metric,
+            config.quantization,
         ) catch |err| return mapVectorStorageError(err);
         errdefer if (owned_inst) {
             inst.vector_storage.freeAllPages() catch {};
@@ -11628,16 +11675,18 @@ pub const Database = struct {
         };
 
         const sq8_page = inst.vector_storage.sq8FirstPage();
+        const valid_tag = vector_catalog_mod.syncTagForQuantization(config.quantization);
         inst.definition = .{
             .kind = .node,
             .scope_id = scope_id,
             .property_id = property_id,
             .dimensions = config.dimensions,
             .metric = config.metric,
+            .quantization = config.quantization,
             .m = config.m,
             .m_max0 = config.m * 2,
             .ef_construction = config.ef_construction,
-            .sq8_sync_tag = if (sq8_page != NULL_PAGE) vector_catalog_mod.SQ8_SYNC_VALID_TAG else 0,
+            .sq8_sync_tag = if (sq8_page != NULL_PAGE) valid_tag else 0,
             .vector_first_page = inst.vector_storage.first_page,
             .vector_sq8_first_page = sq8_page,
             .hnsw_tree_root = inst.hnsw_tree.getRootPage(),
@@ -11658,7 +11707,7 @@ pub const Database = struct {
         inst.hnsw_index.saveToTree(&inst.hnsw_tree, .big) catch return DatabaseError.IoError;
         inst.definition.vector_first_page = inst.vector_storage.first_page;
         inst.definition.vector_sq8_first_page = inst.vector_storage.sq8FirstPage();
-        inst.definition.sq8_sync_tag = if (inst.definition.vector_sq8_first_page != NULL_PAGE) vector_catalog_mod.SQ8_SYNC_VALID_TAG else 0;
+        inst.definition.sq8_sync_tag = if (inst.definition.vector_sq8_first_page != NULL_PAGE) valid_tag else 0;
         inst.definition.hnsw_tree_root = inst.hnsw_tree.getRootPage();
 
         catalog.create(inst.definition) catch |err| return mapVectorCatalogError(err);
@@ -11670,6 +11719,9 @@ pub const Database = struct {
         owned_inst = false;
 
         self.page_manager.raiseMinReaderVersion(page_mod.FileHeader.ReaderReason.ordered_property_index);
+        if (config.quantization != .sq8) {
+            self.page_manager.raiseMinReaderVersion(page_mod.FileHeader.ReaderReason.vector_quantization);
+        }
         try self.sync();
         self.page_manager.sync() catch return DatabaseError.IoError;
         if (self.query_cache) |cache| cache.bumpSchemaVersion();
@@ -11772,6 +11824,7 @@ pub const Database = struct {
                 .property = owned_prop,
                 .dimensions = inst.definition.dimensions,
                 .metric = inst.definition.metric,
+                .quantization = inst.definition.quantization,
                 .m = inst.definition.m,
                 .ef_construction = inst.definition.ef_construction,
                 .has_sq8 = inst.vector_storage.hasSq8(),

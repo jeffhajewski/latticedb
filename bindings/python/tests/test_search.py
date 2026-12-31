@@ -5,9 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 import latticedb
-from latticedb import SearchHit
+from latticedb import LatticeInvalidArgError, SearchHit
 
 
 def test_database_search_multifield_quorum_hybrid_authority_and_dedup(tmp_path: Path) -> None:
@@ -149,3 +150,68 @@ def test_database_search_multifield_quorum_hybrid_authority_and_dedup(tmp_path: 
             enable_vector=False,
         )
         assert {h.node_id for h in in_hits} == {canonical.id, mock_stub.id}
+
+
+def test_opt_in_sq4_and_bq1_vector_quantization(tmp_path: Path) -> None:
+    # BQ1 below 1024 dimensions is rejected on both Database open and scoped vector index creation.
+    with pytest.raises(LatticeInvalidArgError):
+        with latticedb.Database(
+            tmp_path / "bad_bq1.ltdb",
+            create=True,
+            enable_vectors=True,
+            vector_dimensions=384,
+            vector_quantization="bq1",
+        ):
+            pass
+
+    db_path = tmp_path / "quant_modes.ltdb"
+    rng = np.random.default_rng(20261231)
+    q384 = (0.2 + rng.standard_normal(384)).astype(np.float32)
+    q1024 = (0.3 + rng.standard_normal(1024)).astype(np.float32)
+
+    with latticedb.Database(
+        db_path,
+        create=True,
+        enable_vectors=True,
+        vector_dimensions=384,
+        vector_quantization="sq4",
+    ) as db:
+        with pytest.raises(LatticeInvalidArgError):
+            db.create_node_vector_index("Doc", "vec512", 512, quantization="bq1")
+
+        db.create_node_vector_index("Doc", "vec1024", 1024, quantization="bq1")
+        db.create_node_fts_index("Doc", "body")
+
+        with db.write() as txn:
+            target = txn.create_node(
+                labels=["Doc"],
+                properties={
+                    "body": "wal checkpoint durability verification",
+                    "vec1024": q1024,
+                },
+            )
+            txn.set_vector(target.id, "embedding", q384)
+            for _ in range(15):
+                other = txn.create_node(
+                    labels=["Doc"],
+                    properties={
+                        "body": "unrelated background noise",
+                        "vec1024": (0.3 + rng.standard_normal(1024)).astype(np.float32),
+                    },
+                )
+                txn.set_vector(other.id, "embedding", (0.2 + rng.standard_normal(384)).astype(np.float32))
+            txn.commit()
+            target_id = target.id
+
+    with latticedb.Database(db_path) as reopened:
+        sq4_hits = reopened.vector_search(q384, k=3)
+        assert sq4_hits[0].node_id == target_id
+
+        bq1_hits = reopened.search(
+            "checkpoint durability",
+            label="Doc",
+            vector_property="vec1024",
+            query_vector=q1024,
+            limit=3,
+        )
+        assert bq1_hits[0].node_id == target_id

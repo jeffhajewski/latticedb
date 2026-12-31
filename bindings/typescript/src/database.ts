@@ -39,6 +39,7 @@ import {
   DatabaseHandle,
   SyncMode,
   VectorMetric,
+  VectorQuantization,
   ChangefeedRetention,
   ChangefeedStatus,
   LatticeChangesTrimmedError,
@@ -104,6 +105,11 @@ export interface DatabaseOptions {
    * (negative dot product). Unset means the file's, or cosine.
    */
   vectorMetric?: VectorMetric;
+  /**
+   * Hot-tier quantization for a new vector index: `'sq8'` (default), `'sq4'`,
+   * `'bq1'` (requires `vectorDimensions >= 1024`), or `'f32'`.
+   */
+  vectorQuantization?: VectorQuantization;
   /** HNSW connections per node for a new index, 2..32. Unset: the file's, or 16. */
   vectorM?: number;
   /** HNSW build candidate list size for a new index, 1..4096. Unset: the file's, or 200. */
@@ -218,6 +224,7 @@ export class Database {
       syncMode: this.options.syncMode,
       fullFsync: this.options.fullFsync,
       vectorMetric: this.options.vectorMetric,
+      vectorQuantization: this.options.vectorQuantization,
       vectorM: this.options.vectorM,
       vectorEfConstruction: this.options.vectorEfConstruction,
       changefeedRetention: this.options.changefeedRetention,

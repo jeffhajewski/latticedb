@@ -161,6 +161,7 @@ pub fn runArgv(io: std.Io, allocator: std.mem.Allocator, argv: []const []const u
             error.InvalidFormat => output.printError(stderr, "Invalid format. Use: table, json, or csv", .{}),
             error.InvalidVectorDims => output.printError(stderr, "Invalid vector dimensions. Must be in the range 1..4096.", .{}),
             error.InvalidVectorMetric => output.printError(stderr, "Invalid vector metric. Use: cosine, euclidean or dot_product", .{}),
+            error.InvalidVectorQuantization => output.printError(stderr, "Invalid vector quantization. Use: sq8, sq4, bq1 (dims >= 1024) or f32", .{}),
             error.InvalidVectorM => output.printError(stderr, "Invalid --vector-m. Must be in the range 2..32.", .{}),
             error.InvalidVectorEfConstruction => output.printError(stderr, "Invalid --vector-ef-construction. Must be in the range 1..4096.", .{}),
             error.InvalidChangefeedRetention => output.printError(stderr, "Invalid --changefeed. Use: all, off, last:<events> or age:<duration> (such as age:7d, age:12h, age:30m).", .{}),
@@ -363,6 +364,7 @@ fn cmdCreate(
         .enable_vector = parsed_args.enable_vector,
         .vector_dimensions = parsed_args.vector_dims,
         .vector_metric = parsed_args.vector_metric,
+        .vector_quantization = parsed_args.vector_quantization,
         .vector_m = parsed_args.vector_m,
         .vector_ef_construction = parsed_args.vector_ef_construction,
         .enable_fts = parsed_args.enable_fts,
@@ -391,7 +393,8 @@ fn cmdCreate(
 
     if (parsed_args.enable_vector) {
         const metric_name = if (parsed_args.vector_metric) |metric| metric.name() else "cosine";
-        try stdout.print("  Vector index enabled (dimensions: {d}, metric: {s})\n", .{ parsed_args.vector_dims, metric_name });
+        const quant_name = if (parsed_args.vector_quantization) |quant| quant.name() else "sq8";
+        try stdout.print("  Vector index enabled (dimensions: {d}, metric: {s}, quantization: {s})\n", .{ parsed_args.vector_dims, metric_name, quant_name });
     }
     if (parsed_args.enable_fts) {
         try stdout.writeAll("  Full-text search enabled\n");
@@ -457,6 +460,7 @@ fn cmdInfo(
             if (vector_config) |config| {
                 try stdout.print("  Dimensions: {d}\n", .{config.dimensions});
                 try stdout.print("  Metric:     {s}\n", .{config.metric.name()});
+                try stdout.print("  Quantization: {s}\n", .{config.quantization.name()});
                 try stdout.print("  M:          {d}\n", .{config.m});
                 try stdout.print("  ef_construction: {d}\n", .{config.ef_construction});
             }
@@ -490,11 +494,12 @@ fn cmdInfo(
             try writeReaderReasons(stdout, reader_reasons, ",", true);
             try stdout.writeAll("],");
             if (vector_config) |config| {
-                try stdout.print("\"vector_dimensions\":{d},\"vector_metric\":\"{s}\",\"vector_m\":{d},\"vector_ef_construction\":{d},", .{
+                try stdout.print("\"vector_dimensions\":{d},\"vector_metric\":\"{s}\",\"vector_m\":{d},\"vector_ef_construction\":{d},\"vector_quantization\":\"{s}\",", .{
                     config.dimensions,
                     config.metric.name(),
                     config.m,
                     config.ef_construction,
+                    config.quantization.name(),
                 });
             }
             try stdout.print("\"fts_enabled\":{},\"changefeed_retention\":\"{s}\",\"changefeed_oldest_sequence\":{d},\"changefeed_last_sequence\":{d},\"property_indexes\":[", .{
@@ -531,6 +536,7 @@ fn cmdInfo(
                 try stdout.print("vector_metric,{s}\n", .{config.metric.name()});
                 try stdout.print("vector_m,{d}\n", .{config.m});
                 try stdout.print("vector_ef_construction,{d}\n", .{config.ef_construction});
+                try stdout.print("vector_quantization,{s}\n", .{config.quantization.name()});
             }
             try stdout.print("fts_enabled,{}\n", .{db.hasPersistedFtsIndex()});
             try stdout.print("changefeed_retention,{s}\n", .{policy});
@@ -2080,7 +2086,7 @@ fn verifyDatabaseVectorTiers(
     };
     const sq8_sync_valid = header.isSq8SyncTagValid();
 
-    var verified = lattice.vector.storage.VectorStorage.verifyTwoTierIntegrity(
+    var verified = lattice.vector.storage.VectorStorage.verifyTwoTierIntegrityQuantized(
         allocator,
         &bp,
         f32_page,
@@ -2088,6 +2094,7 @@ fn verifyDatabaseVectorTiers(
         sq8_sync_valid,
         vc.dimensions,
         sq8_metric,
+        vc.quantization,
     ) catch |err| return switch (err) {
         error.OutOfMemory => CheckError.OutOfMemory,
         error.IoError, error.BufferPoolError => CheckError.IoError,
@@ -2179,7 +2186,7 @@ fn verifyScopedVectorTiers(
             .dot_product => .inner_product,
             _ => return CheckError.InvalidDatabase,
         };
-        var verified = lattice.vector.storage.VectorStorage.verifyTwoTierIntegrity(
+        var verified = lattice.vector.storage.VectorStorage.verifyTwoTierIntegrityQuantized(
             allocator,
             &bp,
             def.vector_first_page,
@@ -2187,6 +2194,7 @@ fn verifyScopedVectorTiers(
             def.isSq8SyncValid(),
             def.dimensions,
             sq8_metric,
+            def.quantization,
         ) catch |err| return switch (err) {
             error.OutOfMemory => CheckError.OutOfMemory,
             error.IoError, error.BufferPoolError => CheckError.IoError,

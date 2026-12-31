@@ -61,6 +61,14 @@ export const enum LatticeVectorMetric {
   DotProduct = 3,
 }
 
+export const enum LatticeVectorQuantization {
+  Default = 0,
+  Sq8 = 1,
+  Sq4 = 2,
+  Bq1 = 3,
+  F32 = 4,
+}
+
 /**
  * lattice_open_options_v5.changefeed_retention values. 0 keeps the file's policy.
  */

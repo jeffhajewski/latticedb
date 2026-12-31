@@ -364,6 +364,35 @@ const LatticeOpenOptionsV5 = defineNamedType('lattice_open_options_v5', () => ko
   changefeed_retention_value: 'uint64',
 }));
 
+const LatticeOpenOptionsV6 = defineNamedType('lattice_open_options_v6', () => koffi.struct('lattice_open_options_v6', {
+  struct_size: 'uintptr_t',
+  create: 'bool',
+  read_only: 'bool',
+  cache_size_mb: 'uint32',
+  page_size: 'uint32',
+  enable_vector: 'bool',
+  vector_dimensions: 'uint16',
+  enable_wal: 'bool',
+  enable_adjacency_cache: 'bool',
+  lock: 'bool',
+  sync_mode: 'uint8',
+  full_fsync: 'uint8',
+  vector_metric: 'uint8',
+  vector_m: 'uint16',
+  vector_ef_construction: 'uint16',
+  changefeed_retention: 'uint8',
+  changefeed_retention_value: 'uint64',
+  vector_quantization: 'uint8',
+}));
+
+const LatticeNodeVectorIndexOptions = defineNamedType('lattice_node_vector_index_options', () => koffi.struct('lattice_node_vector_index_options', {
+  dimensions: 'uint16',
+  metric: 'uint8',
+  quantization: 'uint8',
+  m: 'uint16',
+  ef_construction: 'uint16',
+}));
+
 const LatticeCheckpointStats = defineNamedType('lattice_checkpoint_stats', () => koffi.struct('lattice_checkpoint_stats', {
   pages_flushed: 'uint32',
   duration_ns: 'uint64',
@@ -595,7 +624,19 @@ export interface LatticeBindings {
     options: unknown,
     db_out: unknown[]
   ) => number;
+  lattice_open_v6?: (
+    path: string,
+    options: unknown,
+    db_out: unknown[]
+  ) => number;
   lattice_open_encrypted?: (
+    path: string,
+    encryption_key: Uint8Array,
+    key_len: number,
+    options: unknown,
+    db_out: unknown[]
+  ) => number;
+  lattice_open_encrypted_v6?: (
     path: string,
     encryption_key: Uint8Array,
     key_len: number,
@@ -957,6 +998,12 @@ export interface LatticeBindings {
     metric: number,
     m: number,
     ef_construction: number
+  ) => number;
+  lattice_node_vector_index_create_with_options?: (
+    db: unknown,
+    label: string,
+    property: string,
+    options: unknown
   ) => number;
   lattice_node_vector_index_drop?: (
     db: unknown,
@@ -1620,6 +1667,7 @@ function createBindings(): LatticeBindings {
   const OpenOptionsV3Ptr = koffi.pointer(LatticeOpenOptionsV3);
   const OpenOptionsV4Ptr = koffi.pointer(LatticeOpenOptionsV4);
   const OpenOptionsV5Ptr = koffi.pointer(LatticeOpenOptionsV5);
+  const OpenOptionsV6Ptr = koffi.pointer(LatticeOpenOptionsV6);
   const CheckpointStatsPtr = koffi.pointer(LatticeCheckpointStats);
   const BackupStatsPtr = koffi.pointer(LatticeBackupStats);
   const MergeStatsPtr = koffi.pointer(LatticeMergeStats);
@@ -1679,11 +1727,23 @@ function createBindings(): LatticeBindings {
       OpenOptionsV5Ptr, // options
       koffi.out(DatabasePtrPtr), // db_out
     ]),
+    lattice_open_v6: tryOptionalFunc(lib, 'lattice_open_v6', 'int', [
+      'str', // path
+      OpenOptionsV6Ptr, // options
+      koffi.out(DatabasePtrPtr), // db_out
+    ]),
     lattice_open_encrypted: tryOptionalFunc(lib, 'lattice_open_encrypted', 'int', [
       'str', // path
       'const uint8_t*', // encryption_key
       'size_t', // key_len
       OpenOptionsV5Ptr, // options
+      koffi.out(DatabasePtrPtr), // db_out
+    ]),
+    lattice_open_encrypted_v6: tryOptionalFunc(lib, 'lattice_open_encrypted_v6', 'int', [
+      'str', // path
+      'const uint8_t*', // encryption_key
+      'size_t', // key_len
+      OpenOptionsV6Ptr, // options
       koffi.out(DatabasePtrPtr), // db_out
     ]),
     lattice_changefeed_status: tryOptionalFunc(lib, 'lattice_changefeed_status', 'int', [
@@ -2080,6 +2140,12 @@ function createBindings(): LatticeBindings {
       'uint8',
       'uint16',
       'uint16',
+    ]),
+    lattice_node_vector_index_create_with_options: tryOptionalFunc(lib, 'lattice_node_vector_index_create_with_options', 'int', [
+      DatabasePtr,
+      'str',
+      'str',
+      koffi.pointer(LatticeNodeVectorIndexOptions),
     ]),
     lattice_node_vector_index_drop: tryOptionalFunc(lib, 'lattice_node_vector_index_drop', 'int', [
       DatabasePtr,

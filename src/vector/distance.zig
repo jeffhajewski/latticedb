@@ -1594,3 +1594,1170 @@ test "4-way unrolled cosineDistance, norm, and dequantizeSq8 accuracy across emb
         try testing.expect(euclideanDistance(a, deq_buf[0..d]) <= meta.l2_err);
     }
 }
+
+// ============================================================================
+// Unified Hot-Tier Quantization: SQ8, SQ4 (4-Bit Nibble), and BQ1 (1-Bit Hadamard)
+// ============================================================================
+
+/// Hot-tier quantization layout paired with exact cold `f32` storage.
+pub const QuantKind = enum(u8) {
+    sq8 = 1,
+    sq4 = 2,
+    bq1 = 3,
+
+    /// Number of quantized payload bytes stored after the 24-byte
+    /// `[vector_id: u64][Sq8Meta: 16B]` record header.
+    pub fn codeBytes(self: QuantKind, dimensions: u16) usize {
+        const d: usize = dimensions;
+        return switch (self) {
+            .sq8 => d,
+            .sq4 => (d + 1) / 2,
+            .bq1 => ((d + 63) / 64) * 8,
+        };
+    }
+};
+
+inline fn rademacherNegate(index: usize) bool {
+    var z: u64 = (@as(u64, index) +% 1) *% 0x9E37_79B9_7F4A_7C15;
+    z = (z ^ (z >> 30)) *% 0xBF58_476D_1CE4_E5B9;
+    z = (z ^ (z >> 27)) *% 0x94D0_49BB_1331_11EB;
+    return ((z ^ (z >> 31)) & 1) != 0;
+}
+
+inline fn fwhtBlock(block: []f32, comptime block_size: usize, comptime scale: f32) void {
+    std.debug.assert(block.len == block_size);
+    var stride: usize = 1;
+    while (stride < block_size) : (stride <<= 1) {
+        var base: usize = 0;
+        while (base < block_size) : (base += stride << 1) {
+            for (0..stride) |j| {
+                const u = block[base + j];
+                const v = block[base + j + stride];
+                block[base + j] = u + v;
+                block[base + j + stride] = u - v;
+            }
+        }
+    }
+    if (scale != 1.0) {
+        for (block) |*x| x.* *= scale;
+    }
+}
+
+/// Deterministic orthogonal base-4 block Walsh-Hadamard + Rademacher rotation
+/// (`R = (1/sqrt(B)) * H_B * D_{+-1}`, `B in {64, 16, 4, 1}`).
+///
+/// Every scale factor (`0.125`, `0.25`, `0.5`, `1.0`) is an exact power of two
+/// in IEEE-754 `f32`, preserving inner products and L2 norms without training,
+/// stored centroids, or streaming drift while spreading coordinate spikes evenly
+/// across all 1-bit quantization lanes.
+pub fn hadamardRotateInPlace(vec: []f32) void {
+    for (vec, 0..) |*x, idx| {
+        if (rademacherNegate(idx)) x.* = -x.*;
+    }
+    var pos: usize = 0;
+    while (pos + 64 <= vec.len) : (pos += 64) {
+        fwhtBlock(vec[pos..][0..64], 64, 0.125);
+    }
+    while (pos + 16 <= vec.len) : (pos += 16) {
+        fwhtBlock(vec[pos..][0..16], 16, 0.25);
+    }
+    while (pos + 4 <= vec.len) : (pos += 4) {
+        fwhtBlock(vec[pos..][0..4], 4, 0.5);
+    }
+}
+
+/// Inverse transform `R^T = D_{+-1} * (1/sqrt(B)) * H_B` (`R^T * R = I`).
+pub fn hadamardUnrotateInPlace(vec: []f32) void {
+    var pos: usize = 0;
+    while (pos + 64 <= vec.len) : (pos += 64) {
+        fwhtBlock(vec[pos..][0..64], 64, 0.125);
+    }
+    while (pos + 16 <= vec.len) : (pos += 16) {
+        fwhtBlock(vec[pos..][0..16], 16, 0.25);
+    }
+    while (pos + 4 <= vec.len) : (pos += 4) {
+        fwhtBlock(vec[pos..][0..4], 4, 0.5);
+    }
+    for (vec, 0..) |*x, idx| {
+        if (rademacherNegate(idx)) x.* = -x.*;
+    }
+}
+
+inline fn readSq4Code(packed_codes: []const u8, dim_idx: usize) u8 {
+    const byte = packed_codes[dim_idx >> 1];
+    return if ((dim_idx & 1) == 0) (byte & 0x0F) else (byte >> 4);
+}
+
+/// Quantize an `f32` vector into Hadamard-rotated packed 4-bit unsigned nibbles
+/// (`0..15`, two dimensions per byte, trailing high nibble zeroed when
+/// `vector.len` is odd) plus 16-byte `Sq8Meta` with analytical L2 error bound.
+///
+/// Rotating by the orthogonal base-4 Walsh-Hadamard transform `R` before 4-bit
+/// min-max quantization flattens rogue high-kurtosis Transformer outlier
+/// dimensions without training or stored centroids, preserving all 16 nibble
+/// buckets across normal coordinates while keeping `<R q, R u> == <q, u>`.
+pub fn quantizeSq4(metric: Sq8Metric, vector: []const f32, out_packed: []u8) Sq8Meta {
+    const len = vector.len;
+    std.debug.assert(len <= 4096);
+    std.debug.assert(out_packed.len == (len + 1) / 2);
+    @memset(out_packed, 0);
+    if (len == 0) {
+        return .{ .offset = 0.0, .scale = 0.0, .l2_err = 0.0, .flags = Sq8Meta.FLAG_ZERO_VECTOR };
+    }
+
+    var inv_norm: f32 = 1.0;
+    if (metric == .cosine) {
+        const v_norm = norm(vector);
+        if (!std.math.isFinite(v_norm)) {
+            return .{ .offset = 0.0, .scale = 0.0, .l2_err = std.math.inf(f32), .flags = 0 };
+        }
+        if (v_norm == 0.0) {
+            return .{ .offset = 0.0, .scale = 0.0, .l2_err = 0.0, .flags = Sq8Meta.FLAG_ZERO_VECTOR };
+        }
+        inv_norm = 1.0 / v_norm;
+    }
+
+    var rot_buf: [4096]f32 = undefined;
+    const rot = rot_buf[0..len];
+    for (vector, 0..) |raw_v, idx| {
+        const v = raw_v * inv_norm;
+        if (!std.math.isFinite(v)) {
+            return .{ .offset = 0.0, .scale = 0.0, .l2_err = std.math.inf(f32), .flags = 0 };
+        }
+        rot[idx] = v;
+    }
+    hadamardRotateInPlace(rot);
+
+    var min_val: f32 = std.math.inf(f32);
+    var max_val: f32 = -std.math.inf(f32);
+    var max_abs: f32 = 0.0;
+    for (rot) |v| {
+        if (!std.math.isFinite(v)) {
+            return .{ .offset = 0.0, .scale = 0.0, .l2_err = std.math.inf(f32), .flags = 0 };
+        }
+        if (v < min_val) min_val = v;
+        if (v > max_val) max_val = v;
+        const av = @abs(v);
+        if (av > max_abs) max_abs = av;
+    }
+
+    const span = max_val - min_val;
+    var offset: f32 = min_val;
+    var scale: f32 = 0.0;
+
+    if (!std.math.isFinite(span)) {
+        offset = -max_abs;
+        scale = (max_abs / 15.0) * 2.0;
+        const inv_half = if (max_abs > 0.0) 7.5 / max_abs else 0.0;
+        for (rot, 0..) |v, idx| {
+            const q = std.math.clamp(v * inv_half + 7.5, 0.0, 15.0);
+            const code: u8 = @intFromFloat(@round(q));
+            if ((idx & 1) == 0) {
+                out_packed[idx >> 1] = code;
+            } else {
+                out_packed[idx >> 1] |= code << 4;
+            }
+        }
+    } else if (span > 0.0) {
+        scale = span / 15.0;
+        const inv_scale = 15.0 / span;
+        for (rot, 0..) |v, idx| {
+            const q = std.math.clamp((v - offset) * inv_scale, 0.0, 15.0);
+            const code: u8 = @intFromFloat(@round(q));
+            if ((idx & 1) == 0) {
+                out_packed[idx >> 1] = code;
+            } else {
+                out_packed[idx >> 1] |= code << 4;
+            }
+        }
+    }
+
+    if (metric == .cosine) {
+        var tilde_norm_sq: f64 = 0.0;
+        for (0..len) |idx| {
+            const code = readSq4Code(out_packed, idx);
+            const rec: f64 = @as(f64, offset) + @as(f64, scale) * @as(f64, @floatFromInt(code));
+            tilde_norm_sq += rec * rec;
+        }
+        if (tilde_norm_sq > 0.0) {
+            const inv_tilde_norm: f32 = @floatCast(1.0 / @sqrt(tilde_norm_sq));
+            offset *= inv_tilde_norm;
+            scale *= inv_tilde_norm;
+        }
+    }
+
+    var err_sq: f64 = 0.0;
+    var norm_sq: f64 = 0.0;
+    for (rot, 0..) |v, idx| {
+        const code = readSq4Code(out_packed, idx);
+        const u: f64 = v;
+        const u_tilde: f64 = @as(f64, offset) + @as(f64, scale) * @as(f64, @floatFromInt(code));
+        const diff = u - u_tilde;
+        err_sq += diff * diff;
+        norm_sq += u * u;
+    }
+    const u_norm: f32 = @floatCast(@sqrt(norm_sq));
+    const simd_slack: f32 = @as(f32, @floatFromInt(len)) * 1.0e-6 * @max(u_norm, 1.0) + 5.0e-5;
+    const l2_err: f32 = @as(f32, @floatCast(@sqrt(err_sq))) * 1.001 + simd_slack;
+
+    return .{
+        .offset = offset,
+        .scale = scale,
+        .l2_err = l2_err,
+        .flags = if (u_norm == 0.0) Sq8Meta.FLAG_ZERO_VECTOR else 0,
+    };
+}
+
+/// Reconstruct an approximate `f32` vector in original coordinates from
+/// `Sq8Meta` and Hadamard-rotated packed `SQ4` nibbles.
+pub fn dequantizeSq4(meta: Sq8Meta, packed_codes: []const u8, out: []f32) void {
+    std.debug.assert(out.len <= 4096);
+    std.debug.assert(packed_codes.len == (out.len + 1) / 2);
+    if ((meta.flags & Sq8Meta.FLAG_ZERO_VECTOR) != 0) {
+        @memset(out, 0.0);
+        return;
+    }
+    const pairs = out.len / 2;
+    for (0..pairs) |b| {
+        const byte = packed_codes[b];
+        out[2 * b] = meta.offset + meta.scale * @as(f32, @floatFromInt(byte & 0x0F));
+        out[2 * b + 1] = meta.offset + meta.scale * @as(f32, @floatFromInt(byte >> 4));
+    }
+    if ((out.len & 1) == 1) {
+        out[out.len - 1] = meta.offset + meta.scale * @as(f32, @floatFromInt(packed_codes[pairs] & 0x0F));
+    }
+    hadamardUnrotateInPlace(out);
+}
+
+/// Quantize an `f32` vector into Hadamard-rotated 1-bit codes (`u64`-aligned
+/// little-endian bitset) plus 16-byte `Sq8Meta` storing optimal 2-level
+/// least-squares centroids `(offset = c0, scale = c1 - c0)`, `popcount << 1`
+/// in `flags`, and analytical L2 error bound `l2_err`.
+pub fn quantizeBq1(metric: Sq8Metric, vector: []const f32, out_packed: []u8) Sq8Meta {
+    const len = vector.len;
+    std.debug.assert(len <= 4096);
+    std.debug.assert(out_packed.len == ((len + 63) / 64) * 8);
+    @memset(out_packed, 0);
+    if (len == 0) {
+        return .{ .offset = 0.0, .scale = 0.0, .l2_err = 0.0, .flags = Sq8Meta.FLAG_ZERO_VECTOR };
+    }
+
+    var inv_norm: f32 = 1.0;
+    if (metric == .cosine) {
+        const v_norm = norm(vector);
+        if (!std.math.isFinite(v_norm)) {
+            return .{ .offset = 0.0, .scale = 0.0, .l2_err = std.math.inf(f32), .flags = 0 };
+        }
+        if (v_norm == 0.0) {
+            return .{ .offset = 0.0, .scale = 0.0, .l2_err = 0.0, .flags = Sq8Meta.FLAG_ZERO_VECTOR };
+        }
+        inv_norm = 1.0 / v_norm;
+    }
+
+    var rot_buf: [4096]f32 = undefined;
+    const rot = rot_buf[0..len];
+    var norm_sq: f64 = 0.0;
+    for (vector, 0..) |raw_v, idx| {
+        const v = raw_v * inv_norm;
+        if (!std.math.isFinite(v)) {
+            return .{ .offset = 0.0, .scale = 0.0, .l2_err = std.math.inf(f32), .flags = 0 };
+        }
+        rot[idx] = v;
+        norm_sq += @as(f64, v) * @as(f64, v);
+    }
+    const u_norm: f32 = @floatCast(@sqrt(norm_sq));
+    if (u_norm == 0.0) {
+        return .{ .offset = 0.0, .scale = 0.0, .l2_err = 0.0, .flags = Sq8Meta.FLAG_ZERO_VECTOR };
+    }
+
+    hadamardRotateInPlace(rot);
+
+    var total_sum: f64 = 0.0;
+    for (rot) |v| total_sum += @as(f64, v);
+    const mean: f64 = total_sum / @as(f64, @floatFromInt(len));
+
+    var sum_0: f64 = 0.0;
+    var sum_1: f64 = 0.0;
+    var n_1: usize = 0;
+    for (rot, 0..) |v, idx| {
+        const vf: f64 = v;
+        if (vf >= mean) {
+            out_packed[idx >> 3] |= @as(u8, 1) << @intCast(idx & 7);
+            sum_1 += vf;
+            n_1 += 1;
+        } else {
+            sum_0 += vf;
+        }
+    }
+    const n_0: usize = len - n_1;
+
+    var offset: f32 = 0.0;
+    var scale: f32 = 0.0;
+    if (n_0 == 0) {
+        offset = @floatCast(sum_1 / @as(f64, @floatFromInt(n_1)));
+        scale = 0.0;
+    } else if (n_1 == 0) {
+        offset = @floatCast(sum_0 / @as(f64, @floatFromInt(n_0)));
+        scale = 0.0;
+    } else {
+        const c0: f64 = sum_0 / @as(f64, @floatFromInt(n_0));
+        const c1: f64 = sum_1 / @as(f64, @floatFromInt(n_1));
+        offset = @floatCast(c0);
+        scale = @max(0.0, @as(f32, @floatCast(c1 - c0)));
+    }
+
+    if (metric == .cosine) {
+        const c0_64: f64 = offset;
+        const c1_64: f64 = @as(f64, offset) + @as(f64, scale);
+        const tilde_norm_sq: f64 = @as(f64, @floatFromInt(n_0)) * c0_64 * c0_64 +
+            @as(f64, @floatFromInt(n_1)) * c1_64 * c1_64;
+        if (tilde_norm_sq > 0.0) {
+            const inv_tilde_norm: f32 = @floatCast(1.0 / @sqrt(tilde_norm_sq));
+            offset *= inv_tilde_norm;
+            scale = @max(0.0, scale * inv_tilde_norm);
+        }
+    }
+
+    var err_sq: f64 = 0.0;
+    for (rot, 0..) |v, idx| {
+        const bit_set = ((out_packed[idx >> 3] >> @intCast(idx & 7)) & 1) != 0;
+        const u_tilde: f64 = if (bit_set)
+            @as(f64, offset) + @as(f64, scale)
+        else
+            @as(f64, offset);
+        const diff: f64 = @as(f64, v) - u_tilde;
+        err_sq += diff * diff;
+    }
+    const simd_slack: f32 = @as(f32, @floatFromInt(len)) * 1.0e-6 * @max(u_norm, 1.0) + 5.0e-5;
+    const l2_err: f32 = @as(f32, @floatCast(@sqrt(err_sq))) * 1.001 + simd_slack;
+    const pop_flags: u32 = @as(u32, @intCast(n_1)) << 1;
+
+    return .{
+        .offset = offset,
+        .scale = scale,
+        .l2_err = l2_err,
+        .flags = pop_flags,
+    };
+}
+
+/// Reconstruct an approximate `f32` vector in original coordinates from
+/// `Sq8Meta` and Hadamard-rotated 1-bit `BQ1` codes.
+pub fn dequantizeBq1(meta: Sq8Meta, packed_codes: []const u8, out: []f32) void {
+    const len = out.len;
+    std.debug.assert(len <= 4096);
+    std.debug.assert(packed_codes.len == ((len + 63) / 64) * 8);
+    if ((meta.flags & Sq8Meta.FLAG_ZERO_VECTOR) != 0) {
+        @memset(out, 0.0);
+        return;
+    }
+    const high: f32 = meta.offset + meta.scale;
+    for (0..len) |idx| {
+        const bit_set = ((packed_codes[idx >> 3] >> @intCast(idx & 7)) & 1) != 0;
+        out[idx] = if (bit_set) high else meta.offset;
+    }
+    hadamardUnrotateInPlace(out);
+}
+
+pub fn quantizeHot(kind: QuantKind, metric: Sq8Metric, vector: []const f32, out_codes: []u8) Sq8Meta {
+    return switch (kind) {
+        .sq8 => quantizeSq8(metric, vector, out_codes),
+        .sq4 => quantizeSq4(metric, vector, out_codes),
+        .bq1 => quantizeBq1(metric, vector, out_codes),
+    };
+}
+
+pub fn dequantizeHot(kind: QuantKind, meta: Sq8Meta, codes: []const u8, out: []f32) void {
+    switch (kind) {
+        .sq8 => dequantizeSq8(meta, codes, out),
+        .sq4 => dequantizeSq4(meta, codes, out),
+        .bq1 => dequantizeBq1(meta, codes, out),
+    }
+}
+
+const empty_bq_planes: [8][64]u64 = [_][64]u64{[_]u64{0} ** 64} ** 8;
+
+/// Stack scratch space used once per query to prepare normalized, deinterleaved
+/// (`SQ4`), or Hadamard bit-sliced (`BQ1`) query representations with zero heap allocations.
+pub const HotQueryScratch = struct {
+    norm_buf: [4096]f32 = undefined,
+    aux_buf: [4096]f32 = undefined,
+    bq_planes: [8][64]u64 = undefined,
+};
+
+/// Precomputed query state for evaluating distances across `SQ8`, `SQ4`, or `BQ1` hot tiers.
+pub const PreparedHotQuery = struct {
+    kind: QuantKind,
+    metric: Sq8Metric,
+    dimensions: u16,
+    q_eff: []const f32,
+    base: PreparedSq8Query,
+    // SQ4 Hadamard-rotated even/odd deinterleaved query coordinates (length = dimensions / 2)
+    q_even: []const f32 = &.{},
+    q_odd: []const f32 = &.{},
+    sq4_q_sum: f32 = 0.0,
+    sq4_q_last: f32 = 0.0,
+    // BQ1 8-bit bit-sliced rotated query state
+    bq_q_hat_sum: f32 = 0.0,
+    bq_q_hat_norm_sq: f32 = 0.0,
+    bq_q_offset: f32 = 0.0,
+    bq_q_scale: f32 = 0.0,
+    bq_q_l2_err: f32 = 0.0,
+    bq_planes: *const [8][64]u64 = &empty_bq_planes,
+    bq_word_count: usize = 0,
+
+    pub fn init(
+        kind: QuantKind,
+        metric: Sq8Metric,
+        query: []const f32,
+        scratch: *HotQueryScratch,
+    ) PreparedHotQuery {
+        std.debug.assert(query.len <= 4096);
+        const dims: u16 = @intCast(query.len);
+        const base = PreparedSq8Query.init(metric, query, scratch.norm_buf[0..query.len]);
+        var out = PreparedHotQuery{
+            .kind = kind,
+            .metric = metric,
+            .dimensions = dims,
+            .q_eff = base.q_eff,
+            .base = base,
+        };
+        if (base.is_zero or query.len == 0) return out;
+
+        switch (kind) {
+            .sq8 => {},
+            .sq4 => {
+                const len = query.len;
+                var rot_buf: [4096]f32 = undefined;
+                const rot = rot_buf[0..len];
+                @memcpy(rot, base.q_eff);
+                hadamardRotateInPlace(rot);
+
+                var rot_sum: f64 = 0.0;
+                for (rot) |v| rot_sum += @as(f64, v);
+                out.sq4_q_sum = @floatCast(rot_sum);
+                out.sq4_q_last = rot[len - 1];
+
+                const pairs = len / 2;
+                const even = scratch.aux_buf[0..pairs];
+                const odd = scratch.aux_buf[pairs .. pairs * 2];
+                for (0..pairs) |b| {
+                    even[b] = rot[2 * b];
+                    odd[b] = rot[2 * b + 1];
+                }
+                out.q_even = even;
+                out.q_odd = odd;
+            },
+            .bq1 => {
+                const len = query.len;
+                const word_count = (len + 63) / 64;
+                const rot = scratch.aux_buf[0..len];
+                @memcpy(rot, base.q_eff);
+                hadamardRotateInPlace(rot);
+
+                var min_v: f32 = std.math.inf(f32);
+                var max_v: f32 = -std.math.inf(f32);
+                for (rot) |v| {
+                    if (v < min_v) min_v = v;
+                    if (v > max_v) max_v = v;
+                }
+                const span = max_v - min_v;
+                const q_off: f32 = if (std.math.isFinite(span)) min_v else 0.0;
+                const q_scale: f32 = if (std.math.isFinite(span) and span > 0.0) span / 255.0 else 0.0;
+                const inv_scale: f32 = if (q_scale > 0.0) 255.0 / span else 0.0;
+
+                inline for (0..8) |p| {
+                    @memset(scratch.bq_planes[p][0..word_count], 0);
+                }
+
+                var q_hat_sum64: f64 = 0.0;
+                var q_hat_norm_sq64: f64 = 0.0;
+                var q_err_sq64: f64 = 0.0;
+                for (rot, 0..) |v, idx| {
+                    const code: u8 = if (inv_scale > 0.0)
+                        @intFromFloat(@round(std.math.clamp((v - q_off) * inv_scale, 0.0, 255.0)))
+                    else
+                        0;
+                    const w = idx >> 6;
+                    const bit: u6 = @intCast(idx & 63);
+                    const mask: u64 = @as(u64, 1) << bit;
+                    inline for (0..8) |p| {
+                        if (((code >> @intCast(p)) & 1) != 0) {
+                            scratch.bq_planes[p][w] |= mask;
+                        }
+                    }
+                    const q_hat: f64 = @as(f64, q_off) + @as(f64, q_scale) * @as(f64, @floatFromInt(code));
+                    q_hat_sum64 += q_hat;
+                    q_hat_norm_sq64 += q_hat * q_hat;
+                    const diff = @as(f64, v) - q_hat;
+                    q_err_sq64 += diff * diff;
+                }
+
+                out.bq_q_hat_sum = @floatCast(q_hat_sum64);
+                out.bq_q_hat_norm_sq = @floatCast(q_hat_norm_sq64);
+                out.bq_q_offset = q_off;
+                out.bq_q_scale = q_scale;
+                out.bq_q_l2_err = @as(f32, @floatCast(@sqrt(q_err_sq64))) * 1.001 +
+                    @as(f32, @floatFromInt(len)) * 1.0e-6 * @max(base.q_norm, 1.0) + 5.0e-5;
+                out.bq_planes = &scratch.bq_planes;
+                out.bq_word_count = word_count;
+            },
+        }
+        return out;
+    }
+};
+
+fn dotSq4F32(pq: *const PreparedHotQuery, packed_codes: []const u8) f32 {
+    const pairs = pq.q_even.len;
+    const mask_lo: SimdU8 = @splat(0x0F);
+    const shift_hi: @Vector(SIMD_WIDTH, u3) = @splat(4);
+    var acc: SimdF32 = @splat(0.0);
+
+    var b: usize = 0;
+    while (b + SIMD_WIDTH <= pairs) : (b += SIMD_WIDTH) {
+        const raw: SimdU8 = packed_codes[b..][0..SIMD_WIDTH].*;
+        const lo: SimdF32 = @floatFromInt(raw & mask_lo);
+        const hi: SimdF32 = @floatFromInt(raw >> shift_hi);
+        acc += load(pq.q_even, b) * lo + load(pq.q_odd, b) * hi;
+    }
+    var sum = @reduce(.Add, acc);
+    while (b < pairs) : (b += 1) {
+        const byte = packed_codes[b];
+        sum += pq.q_even[b] * @as(f32, @floatFromInt(byte & 0x0F)) +
+            pq.q_odd[b] * @as(f32, @floatFromInt(byte >> 4));
+    }
+    if ((pq.dimensions & 1) == 1) {
+        sum += pq.sq4_q_last * @as(f32, @floatFromInt(packed_codes[pairs] & 0x0F));
+    }
+    return sum;
+}
+
+fn dotSq4F32Batch4(
+    pq: *const PreparedHotQuery,
+    c0: []const u8,
+    c1: []const u8,
+    c2: []const u8,
+    c3: []const u8,
+) [4]f32 {
+    const pairs = pq.q_even.len;
+    const mask_lo: SimdU8 = @splat(0x0F);
+    const shift_hi: @Vector(SIMD_WIDTH, u3) = @splat(4);
+
+    var d0: SimdF32 = @splat(0.0);
+    var d1: SimdF32 = @splat(0.0);
+    var d2: SimdF32 = @splat(0.0);
+    var d3: SimdF32 = @splat(0.0);
+
+    var b: usize = 0;
+    while (b + SIMD_WIDTH <= pairs) : (b += SIMD_WIDTH) {
+        const vq_lo = load(pq.q_even, b);
+        const vq_hi = load(pq.q_odd, b);
+
+        const r0: SimdU8 = c0[b..][0..SIMD_WIDTH].*;
+        const r1: SimdU8 = c1[b..][0..SIMD_WIDTH].*;
+        const r2: SimdU8 = c2[b..][0..SIMD_WIDTH].*;
+        const r3: SimdU8 = c3[b..][0..SIMD_WIDTH].*;
+
+        d0 += vq_lo * @as(SimdF32, @floatFromInt(r0 & mask_lo)) + vq_hi * @as(SimdF32, @floatFromInt(r0 >> shift_hi));
+        d1 += vq_lo * @as(SimdF32, @floatFromInt(r1 & mask_lo)) + vq_hi * @as(SimdF32, @floatFromInt(r1 >> shift_hi));
+        d2 += vq_lo * @as(SimdF32, @floatFromInt(r2 & mask_lo)) + vq_hi * @as(SimdF32, @floatFromInt(r2 >> shift_hi));
+        d3 += vq_lo * @as(SimdF32, @floatFromInt(r3 & mask_lo)) + vq_hi * @as(SimdF32, @floatFromInt(r3 >> shift_hi));
+    }
+
+    var res = [4]f32{
+        @reduce(.Add, d0),
+        @reduce(.Add, d1),
+        @reduce(.Add, d2),
+        @reduce(.Add, d3),
+    };
+
+    while (b < pairs) : (b += 1) {
+        const q_lo = pq.q_even[b];
+        const q_hi = pq.q_odd[b];
+        res[0] += q_lo * @as(f32, @floatFromInt(c0[b] & 0x0F)) + q_hi * @as(f32, @floatFromInt(c0[b] >> 4));
+        res[1] += q_lo * @as(f32, @floatFromInt(c1[b] & 0x0F)) + q_hi * @as(f32, @floatFromInt(c1[b] >> 4));
+        res[2] += q_lo * @as(f32, @floatFromInt(c2[b] & 0x0F)) + q_hi * @as(f32, @floatFromInt(c2[b] >> 4));
+        res[3] += q_lo * @as(f32, @floatFromInt(c3[b] & 0x0F)) + q_hi * @as(f32, @floatFromInt(c3[b] >> 4));
+    }
+    if ((pq.dimensions & 1) == 1) {
+        const q_last = pq.sq4_q_last;
+        res[0] += q_last * @as(f32, @floatFromInt(c0[pairs] & 0x0F));
+        res[1] += q_last * @as(f32, @floatFromInt(c1[pairs] & 0x0F));
+        res[2] += q_last * @as(f32, @floatFromInt(c2[pairs] & 0x0F));
+        res[3] += q_last * @as(f32, @floatFromInt(c3[pairs] & 0x0F));
+    }
+    return res;
+}
+
+fn euclideanSq4F32(pq: *const PreparedHotQuery, meta: Sq8Meta, packed_codes: []const u8) f32 {
+    const pairs = pq.q_even.len;
+    const mask_lo: SimdU8 = @splat(0x0F);
+    const shift_hi: @Vector(SIMD_WIDTH, u3) = @splat(4);
+    const v_off: SimdF32 = @splat(meta.offset);
+    const v_scale: SimdF32 = @splat(meta.scale);
+    var acc: SimdF32 = @splat(0.0);
+
+    var b: usize = 0;
+    while (b + SIMD_WIDTH <= pairs) : (b += SIMD_WIDTH) {
+        const raw: SimdU8 = packed_codes[b..][0..SIMD_WIDTH].*;
+        const d_lo = load(pq.q_even, b) - (v_off + v_scale * @as(SimdF32, @floatFromInt(raw & mask_lo)));
+        const d_hi = load(pq.q_odd, b) - (v_off + v_scale * @as(SimdF32, @floatFromInt(raw >> shift_hi)));
+        acc += d_lo * d_lo + d_hi * d_hi;
+    }
+    var sum = @reduce(.Add, acc);
+    while (b < pairs) : (b += 1) {
+        const byte = packed_codes[b];
+        const d_lo = pq.q_even[b] - (meta.offset + meta.scale * @as(f32, @floatFromInt(byte & 0x0F)));
+        const d_hi = pq.q_odd[b] - (meta.offset + meta.scale * @as(f32, @floatFromInt(byte >> 4)));
+        sum += d_lo * d_lo + d_hi * d_hi;
+    }
+    if ((pq.dimensions & 1) == 1) {
+        const d_last = pq.sq4_q_last -
+            (meta.offset + meta.scale * @as(f32, @floatFromInt(packed_codes[pairs] & 0x0F)));
+        sum += d_last * d_last;
+    }
+    return sum;
+}
+
+fn euclideanSq4F32Batch4(
+    pq: *const PreparedHotQuery,
+    metas: [4]Sq8Meta,
+    c0: []const u8,
+    c1: []const u8,
+    c2: []const u8,
+    c3: []const u8,
+) [4]f32 {
+    const pairs = pq.q_even.len;
+    const mask_lo: SimdU8 = @splat(0x0F);
+    const shift_hi: @Vector(SIMD_WIDTH, u3) = @splat(4);
+
+    const off0: SimdF32 = @splat(metas[0].offset);
+    const off1: SimdF32 = @splat(metas[1].offset);
+    const off2: SimdF32 = @splat(metas[2].offset);
+    const off3: SimdF32 = @splat(metas[3].offset);
+
+    const sc0: SimdF32 = @splat(metas[0].scale);
+    const sc1: SimdF32 = @splat(metas[1].scale);
+    const sc2: SimdF32 = @splat(metas[2].scale);
+    const sc3: SimdF32 = @splat(metas[3].scale);
+
+    var s0: SimdF32 = @splat(0.0);
+    var s1: SimdF32 = @splat(0.0);
+    var s2: SimdF32 = @splat(0.0);
+    var s3: SimdF32 = @splat(0.0);
+
+    var b: usize = 0;
+    while (b + SIMD_WIDTH <= pairs) : (b += SIMD_WIDTH) {
+        const vq_lo = load(pq.q_even, b);
+        const vq_hi = load(pq.q_odd, b);
+
+        const r0: SimdU8 = c0[b..][0..SIMD_WIDTH].*;
+        const r1: SimdU8 = c1[b..][0..SIMD_WIDTH].*;
+        const r2: SimdU8 = c2[b..][0..SIMD_WIDTH].*;
+        const r3: SimdU8 = c3[b..][0..SIMD_WIDTH].*;
+
+        const d0_lo = vq_lo - (off0 + sc0 * @as(SimdF32, @floatFromInt(r0 & mask_lo)));
+        const d0_hi = vq_hi - (off0 + sc0 * @as(SimdF32, @floatFromInt(r0 >> shift_hi)));
+        s0 += d0_lo * d0_lo + d0_hi * d0_hi;
+
+        const d1_lo = vq_lo - (off1 + sc1 * @as(SimdF32, @floatFromInt(r1 & mask_lo)));
+        const d1_hi = vq_hi - (off1 + sc1 * @as(SimdF32, @floatFromInt(r1 >> shift_hi)));
+        s1 += d1_lo * d1_lo + d1_hi * d1_hi;
+
+        const d2_lo = vq_lo - (off2 + sc2 * @as(SimdF32, @floatFromInt(r2 & mask_lo)));
+        const d2_hi = vq_hi - (off2 + sc2 * @as(SimdF32, @floatFromInt(r2 >> shift_hi)));
+        s2 += d2_lo * d2_lo + d2_hi * d2_hi;
+
+        const d3_lo = vq_lo - (off3 + sc3 * @as(SimdF32, @floatFromInt(r3 & mask_lo)));
+        const d3_hi = vq_hi - (off3 + sc3 * @as(SimdF32, @floatFromInt(r3 >> shift_hi)));
+        s3 += d3_lo * d3_lo + d3_hi * d3_hi;
+    }
+
+    var res = [4]f32{
+        @reduce(.Add, s0),
+        @reduce(.Add, s1),
+        @reduce(.Add, s2),
+        @reduce(.Add, s3),
+    };
+
+    while (b < pairs) : (b += 1) {
+        const q_lo = pq.q_even[b];
+        const q_hi = pq.q_odd[b];
+        const c_arr = [4]u8{ c0[b], c1[b], c2[b], c3[b] };
+        inline for (0..4) |k| {
+            const dl = q_lo - (metas[k].offset + metas[k].scale * @as(f32, @floatFromInt(c_arr[k] & 0x0F)));
+            const dh = q_hi - (metas[k].offset + metas[k].scale * @as(f32, @floatFromInt(c_arr[k] >> 4)));
+            res[k] += dl * dl + dh * dh;
+        }
+    }
+    if ((pq.dimensions & 1) == 1) {
+        const q_last = pq.sq4_q_last;
+        const last_arr = [4]u8{ c0[pairs], c1[pairs], c2[pairs], c3[pairs] };
+        inline for (0..4) |k| {
+            const dl = q_last - (metas[k].offset + metas[k].scale * @as(f32, @floatFromInt(last_arr[k] & 0x0F)));
+            res[k] += dl * dl;
+        }
+    }
+    return res;
+}
+
+inline fn bq1WeightedBitDot(planes: *const [8][64]u64, word_count: usize, codes: []const u8) u32 {
+    var weighted: u32 = 0;
+    for (0..word_count) |w| {
+        const bw = std.mem.readInt(u64, codes[w * 8 ..][0..8], .little);
+        inline for (0..8) |p| {
+            weighted += @as(u32, @popCount(planes[p][w] & bw)) << @intCast(p);
+        }
+    }
+    return weighted;
+}
+
+inline fn bq1WeightedBitDotBatch4(
+    planes: *const [8][64]u64,
+    word_count: usize,
+    c0: []const u8,
+    c1: []const u8,
+    c2: []const u8,
+    c3: []const u8,
+) [4]u32 {
+    var w0: u32 = 0;
+    var w1: u32 = 0;
+    var w2: u32 = 0;
+    var w3: u32 = 0;
+    for (0..word_count) |w| {
+        const at = w * 8;
+        const b0 = std.mem.readInt(u64, c0[at..][0..8], .little);
+        const b1 = std.mem.readInt(u64, c1[at..][0..8], .little);
+        const b2 = std.mem.readInt(u64, c2[at..][0..8], .little);
+        const b3 = std.mem.readInt(u64, c3[at..][0..8], .little);
+        inline for (0..8) |p| {
+            const qp = planes[p][w];
+            const sh: u5 = @intCast(p);
+            w0 += @as(u32, @popCount(qp & b0)) << sh;
+            w1 += @as(u32, @popCount(qp & b1)) << sh;
+            w2 += @as(u32, @popCount(qp & b2)) << sh;
+            w3 += @as(u32, @popCount(qp & b3)) << sh;
+        }
+    }
+    return .{ w0, w1, w2, w3 };
+}
+
+inline fn bq1FinishDistance(pq: *const PreparedHotQuery, meta: Sq8Meta, weighted_bits: u32) f32 {
+    if (pq.base.is_zero or (meta.flags & Sq8Meta.FLAG_ZERO_VECTOR != 0)) return 0.0;
+    const n1_f: f32 = @floatFromInt(meta.flags >> 1);
+    const sum_q_on_ones: f32 = pq.bq_q_offset * n1_f + pq.bq_q_scale * @as(f32, @floatFromInt(weighted_bits));
+    const dot: f32 = meta.offset * pq.bq_q_hat_sum + meta.scale * sum_q_on_ones;
+    return switch (pq.metric) {
+        .cosine => 1.0 - std.math.clamp(dot, -1.0, 1.0),
+        .inner_product => 0.0 - dot,
+        .euclidean => blk: {
+            const dims_f: f32 = @floatFromInt(pq.dimensions);
+            const n0_f: f32 = @max(0.0, dims_f - n1_f);
+            const hi = meta.offset + meta.scale;
+            const u_norm_sq = n0_f * meta.offset * meta.offset + n1_f * hi * hi;
+            break :blk @sqrt(@max(0.0, pq.bq_q_hat_norm_sq + u_norm_sq - 2.0 * dot));
+        },
+    };
+}
+
+pub fn hotDistance(pq: *const PreparedHotQuery, meta: Sq8Meta, codes: []const u8) f32 {
+    return switch (pq.kind) {
+        .sq8 => sq8Distance(pq.base, meta, codes),
+        .sq4 => switch (pq.metric) {
+            .euclidean => @sqrt(euclideanSq4F32(pq, meta, codes)),
+            .cosine => blk: {
+                if (pq.base.is_zero or (meta.flags & Sq8Meta.FLAG_ZERO_VECTOR != 0)) break :blk 0.0;
+                const dot = meta.offset * pq.sq4_q_sum + meta.scale * dotSq4F32(pq, codes);
+                break :blk 1.0 - std.math.clamp(dot, -1.0, 1.0);
+            },
+            .inner_product => blk: {
+                if (pq.base.is_zero or (meta.flags & Sq8Meta.FLAG_ZERO_VECTOR != 0)) break :blk 0.0;
+                const dot = meta.offset * pq.sq4_q_sum + meta.scale * dotSq4F32(pq, codes);
+                break :blk 0.0 - dot;
+            },
+        },
+        .bq1 => blk: {
+            if (pq.base.is_zero or (meta.flags & Sq8Meta.FLAG_ZERO_VECTOR != 0)) break :blk 0.0;
+            const wb = bq1WeightedBitDot(pq.bq_planes, pq.bq_word_count, codes);
+            break :blk bq1FinishDistance(pq, meta, wb);
+        },
+    };
+}
+
+pub fn hotDistanceBatch4(
+    pq: *const PreparedHotQuery,
+    metas: [4]Sq8Meta,
+    codes: [4][]const u8,
+) [4]f32 {
+    switch (pq.kind) {
+        .sq8 => return sq8DistanceBatch4(pq.base, metas, codes),
+        .sq4 => switch (pq.metric) {
+            .euclidean => {
+                const sq = euclideanSq4F32Batch4(pq, metas, codes[0], codes[1], codes[2], codes[3]);
+                return .{ @sqrt(sq[0]), @sqrt(sq[1]), @sqrt(sq[2]), @sqrt(sq[3]) };
+            },
+            .cosine => {
+                if (pq.base.is_zero) return .{ 0.0, 0.0, 0.0, 0.0 };
+                const raw_dots = dotSq4F32Batch4(pq, codes[0], codes[1], codes[2], codes[3]);
+                var out: [4]f32 = undefined;
+                inline for (0..4) |k| {
+                    if (metas[k].flags & Sq8Meta.FLAG_ZERO_VECTOR != 0) {
+                        out[k] = 0.0;
+                    } else {
+                        const dot = metas[k].offset * pq.sq4_q_sum + metas[k].scale * raw_dots[k];
+                        out[k] = 1.0 - std.math.clamp(dot, -1.0, 1.0);
+                    }
+                }
+                return out;
+            },
+            .inner_product => {
+                if (pq.base.is_zero) return .{ 0.0, 0.0, 0.0, 0.0 };
+                const raw_dots = dotSq4F32Batch4(pq, codes[0], codes[1], codes[2], codes[3]);
+                var out: [4]f32 = undefined;
+                inline for (0..4) |k| {
+                    if (metas[k].flags & Sq8Meta.FLAG_ZERO_VECTOR != 0) {
+                        out[k] = 0.0;
+                    } else {
+                        const dot = metas[k].offset * pq.sq4_q_sum + metas[k].scale * raw_dots[k];
+                        out[k] = 0.0 - dot;
+                    }
+                }
+                return out;
+            },
+        },
+        .bq1 => {
+            if (pq.base.is_zero) return .{ 0.0, 0.0, 0.0, 0.0 };
+            const wbs = bq1WeightedBitDotBatch4(pq.bq_planes, pq.bq_word_count, codes[0], codes[1], codes[2], codes[3]);
+            return .{
+                bq1FinishDistance(pq, metas[0], wbs[0]),
+                bq1FinishDistance(pq, metas[1], wbs[1]),
+                bq1FinishDistance(pq, metas[2], wbs[2]),
+                bq1FinishDistance(pq, metas[3], wbs[3]),
+            };
+        },
+    }
+}
+
+pub fn hotErrorBound(pq: *const PreparedHotQuery, meta: Sq8Meta) f32 {
+    return switch (pq.kind) {
+        .sq8, .sq4 => sq8ErrorBound(pq.base, meta),
+        .bq1 => switch (pq.metric) {
+            .euclidean => if (pq.base.is_zero) meta.l2_err else meta.l2_err + pq.bq_q_l2_err,
+            .cosine => if (pq.base.is_zero or (meta.flags & Sq8Meta.FLAG_ZERO_VECTOR != 0))
+                0.0
+            else
+                meta.l2_err + pq.bq_q_l2_err,
+            .inner_product => blk: {
+                if (pq.base.is_zero or (meta.flags & Sq8Meta.FLAG_ZERO_VECTOR != 0)) break :blk 0.0;
+                const n1_f: f32 = @floatFromInt(meta.flags >> 1);
+                const n0_f: f32 = @max(0.0, @as(f32, @floatFromInt(pq.dimensions)) - n1_f);
+                const hi = meta.offset + meta.scale;
+                const u_tilde_norm = @sqrt(@max(0.0, n0_f * meta.offset * meta.offset + n1_f * hi * hi));
+                break :blk pq.base.q_norm * meta.l2_err + pq.bq_q_l2_err * u_tilde_norm;
+            },
+        },
+    };
+}
+
+fn computeSq4CodeStats(metric: Sq8Metric, packed_codes: []const u8) Sq8CodeStats {
+    const Vec8U8 = @Vector(8, u8);
+    const Vec8U16 = @Vector(8, u16);
+    const Vec8U32 = @Vector(8, u32);
+    const mask_lo: Vec8U8 = @splat(0x0F);
+    const shift_hi: @Vector(8, u3) = @splat(4);
+    const len = packed_codes.len;
+
+    switch (metric) {
+        .cosine, .inner_product => {
+            var sum_vec: Vec8U32 = @splat(0);
+            var i: usize = 0;
+            while (i + 8 <= len) : (i += 8) {
+                const raw: Vec8U8 = packed_codes[i..][0..8].*;
+                const lo: Vec8U16 = raw & mask_lo;
+                const hi: Vec8U16 = raw >> shift_hi;
+                sum_vec += @as(Vec8U32, lo + hi);
+            }
+            var s: u32 = @reduce(.Add, sum_vec);
+            while (i < len) : (i += 1) {
+                s += (packed_codes[i] & 0x0F) + (packed_codes[i] >> 4);
+            }
+            return .{ .sum = s, .sum_sq = 0 };
+        },
+        .euclidean => {
+            var sum_vec: Vec8U32 = @splat(0);
+            var sq_vec: Vec8U32 = @splat(0);
+            var i: usize = 0;
+            while (i + 8 <= len) : (i += 8) {
+                const raw: Vec8U8 = packed_codes[i..][0..8].*;
+                const lo: Vec8U16 = raw & mask_lo;
+                const hi: Vec8U16 = raw >> shift_hi;
+                sum_vec += @as(Vec8U32, lo + hi);
+                sq_vec += @as(Vec8U32, lo * lo + hi * hi);
+            }
+            var s: u32 = @reduce(.Add, sum_vec);
+            var sq: u32 = @reduce(.Add, sq_vec);
+            while (i < len) : (i += 1) {
+                const lo: u32 = packed_codes[i] & 0x0F;
+                const hi: u32 = packed_codes[i] >> 4;
+                s += lo + hi;
+                sq += lo * lo + hi * hi;
+            }
+            return .{ .sum = s, .sum_sq = sq };
+        },
+    }
+}
+
+fn sq4DotCrossPacked(codes_a: []const u8, codes_b: []const u8) u32 {
+    std.debug.assert(codes_a.len == codes_b.len);
+    const Vec8U8 = @Vector(8, u8);
+    const Vec8U16 = @Vector(8, u16);
+    const Vec8U32 = @Vector(8, u32);
+    const mask_lo: Vec8U8 = @splat(0x0F);
+    const shift_hi: @Vector(8, u3) = @splat(4);
+    const len = codes_a.len;
+
+    var acc: Vec8U32 = @splat(0);
+    var i: usize = 0;
+    while (i + 8 <= len) : (i += 8) {
+        const ra: Vec8U8 = codes_a[i..][0..8].*;
+        const rb: Vec8U8 = codes_b[i..][0..8].*;
+        const alo: Vec8U16 = ra & mask_lo;
+        const ahi: Vec8U16 = ra >> shift_hi;
+        const blo: Vec8U16 = rb & mask_lo;
+        const bhi: Vec8U16 = rb >> shift_hi;
+        acc += @as(Vec8U32, alo * blo + ahi * bhi);
+    }
+    var sum_ab: u32 = @reduce(.Add, acc);
+    while (i < len) : (i += 1) {
+        const alo: u32 = codes_a[i] & 0x0F;
+        const ahi: u32 = codes_a[i] >> 4;
+        const blo: u32 = codes_b[i] & 0x0F;
+        const bhi: u32 = codes_b[i] >> 4;
+        sum_ab += alo * blo + ahi * bhi;
+    }
+    return sum_ab;
+}
+
+fn bq1DotCrossBits(codes_a: []const u8, codes_b: []const u8) u32 {
+    std.debug.assert(codes_a.len == codes_b.len);
+    const word_count = codes_a.len / 8;
+    var n11: u32 = 0;
+    for (0..word_count) |w| {
+        const wa = std.mem.readInt(u64, codes_a[w * 8 ..][0..8], .little);
+        const wb = std.mem.readInt(u64, codes_b[w * 8 ..][0..8], .little);
+        n11 += @popCount(wa & wb);
+    }
+    return n11;
+}
+
+fn pairDistanceFromCrossAndStats(
+    dimensions: u16,
+    metric: Sq8Metric,
+    meta_a: Sq8Meta,
+    stats_a: Sq8CodeStats,
+    meta_b: Sq8Meta,
+    stats_b: Sq8CodeStats,
+    sum_ab: u32,
+) f32 {
+    const n_f64: f64 = @floatFromInt(dimensions);
+    switch (metric) {
+        .euclidean => {
+            const oa: f64 = meta_a.offset;
+            const sa: f64 = meta_a.scale;
+            const ob: f64 = meta_b.offset;
+            const sb: f64 = meta_b.scale;
+            const delta: f64 = oa - ob;
+            const sum_sq: f64 = @max(
+                0.0,
+                n_f64 * delta * delta +
+                    2.0 * delta * sa * @as(f64, @floatFromInt(stats_a.sum)) -
+                    2.0 * delta * sb * @as(f64, @floatFromInt(stats_b.sum)) +
+                    sa * sa * @as(f64, @floatFromInt(stats_a.sum_sq)) +
+                    sb * sb * @as(f64, @floatFromInt(stats_b.sum_sq)) -
+                    2.0 * sa * sb * @as(f64, @floatFromInt(sum_ab)),
+            );
+            return @floatCast(@sqrt(sum_sq));
+        },
+        .cosine, .inner_product => {
+            if ((meta_a.flags & Sq8Meta.FLAG_ZERO_VECTOR != 0) or
+                (meta_b.flags & Sq8Meta.FLAG_ZERO_VECTOR != 0))
+            {
+                return if (metric == .cosine) 1.0 else 0.0;
+            }
+            const oa: f64 = meta_a.offset;
+            const sa: f64 = meta_a.scale;
+            const ob: f64 = meta_b.offset;
+            const sb: f64 = meta_b.scale;
+            const dot: f32 = @floatCast(
+                n_f64 * oa * ob +
+                    oa * sb * @as(f64, @floatFromInt(stats_b.sum)) +
+                    ob * sa * @as(f64, @floatFromInt(stats_a.sum)) +
+                    sa * sb * @as(f64, @floatFromInt(sum_ab)),
+            );
+            return if (metric == .cosine)
+                1.0 - std.math.clamp(dot, -1.0, 1.0)
+            else
+                0.0 - dot;
+        },
+    }
+}
+
+pub fn computeHotCodeStats(kind: QuantKind, metric: Sq8Metric, meta: Sq8Meta, codes: []const u8) Sq8CodeStats {
+    return switch (kind) {
+        .sq8 => computeSq8CodeStats(metric, codes),
+        .sq4 => computeSq4CodeStats(metric, codes),
+        .bq1 => blk: {
+            const n1: u32 = meta.flags >> 1;
+            // For 1-bit codes b_i in {0, 1}, b_i^2 == b_i, so sum_sq == sum!
+            break :blk .{ .sum = n1, .sum_sq = n1 };
+        },
+    };
+}
+
+pub fn hotPairDistanceWithStats(
+    kind: QuantKind,
+    dimensions: u16,
+    metric: Sq8Metric,
+    meta_a: Sq8Meta,
+    codes_a: []const u8,
+    stats_a: Sq8CodeStats,
+    meta_b: Sq8Meta,
+    codes_b: []const u8,
+    stats_b: Sq8CodeStats,
+) f32 {
+    return switch (kind) {
+        .sq8 => sq8PairDistanceWithStats(metric, meta_a, codes_a, stats_a, meta_b, codes_b, stats_b),
+        .sq4 => pairDistanceFromCrossAndStats(
+            dimensions,
+            metric,
+            meta_a,
+            stats_a,
+            meta_b,
+            stats_b,
+            sq4DotCrossPacked(codes_a, codes_b),
+        ),
+        .bq1 => pairDistanceFromCrossAndStats(
+            dimensions,
+            metric,
+            meta_a,
+            stats_a,
+            meta_b,
+            stats_b,
+            bq1DotCrossBits(codes_a, codes_b),
+        ),
+    };
+}
+
+pub fn hotPairDistance(
+    kind: QuantKind,
+    dimensions: u16,
+    metric: Sq8Metric,
+    meta_a: Sq8Meta,
+    codes_a: []const u8,
+    meta_b: Sq8Meta,
+    codes_b: []const u8,
+) f32 {
+    return switch (kind) {
+        .sq8 => sq8PairDistance(metric, meta_a, codes_a, meta_b, codes_b),
+        .sq4, .bq1 => blk: {
+            const stats_a = computeHotCodeStats(kind, metric, meta_a, codes_a);
+            const stats_b = computeHotCodeStats(kind, metric, meta_b, codes_b);
+            break :blk hotPairDistanceWithStats(kind, dimensions, metric, meta_a, codes_a, stats_a, meta_b, codes_b, stats_b);
+        },
+    };
+}
+
+test "Hadamard rotation is strictly orthogonal and invertible across odd and even dimensions" {
+    var prng = std.Random.DefaultPrng.init(0x4841_4441_4D41_5244);
+    const r = prng.random();
+    const dims_list = [_]usize{ 1, 7, 19, 64, 384, 768, 1024, 1535, 1536 };
+
+    var a_orig: [1536]f32 = undefined;
+    var b_orig: [1536]f32 = undefined;
+    var a_rot: [1536]f32 = undefined;
+    var b_rot: [1536]f32 = undefined;
+
+    for (dims_list) |d| {
+        for (0..d) |i| {
+            a_orig[i] = r.float(f32) * 4.0 - 2.0;
+            b_orig[i] = r.float(f32) * 4.0 - 2.0;
+        }
+        @memcpy(a_rot[0..d], a_orig[0..d]);
+        @memcpy(b_rot[0..d], b_orig[0..d]);
+
+        hadamardRotateInPlace(a_rot[0..d]);
+        hadamardRotateInPlace(b_rot[0..d]);
+
+        try testing.expectApproxEqAbs(dotProduct(a_orig[0..d], b_orig[0..d]), dotProduct(a_rot[0..d], b_rot[0..d]), 1e-3);
+        try testing.expectApproxEqAbs(euclideanDistance(a_orig[0..d], b_orig[0..d]), euclideanDistance(a_rot[0..d], b_rot[0..d]), 1e-3);
+
+        hadamardUnrotateInPlace(a_rot[0..d]);
+        for (0..d) |i| {
+            try testing.expectApproxEqAbs(a_orig[i], a_rot[i], 1e-5);
+        }
+    }
+}
+
+test "SQ4 and BQ1 analytical error bounds, 4-way batch parity, and pair distances hold across all metrics" {
+    var prng = std.Random.DefaultPrng.init(0x5134_4251_3130_3234);
+    const r = prng.random();
+    const kinds = [_]QuantKind{ .sq4, .bq1 };
+    const metrics = [_]Sq8Metric{ .cosine, .euclidean, .inner_product };
+    const dims_list = [_]u16{ 19, 64, 384, 1024, 1536 };
+
+    var q_buf: [1536]f32 = undefined;
+    var v_bufs: [4][1536]f32 = undefined;
+    var code_bufs: [4][1536]u8 = undefined;
+    var deq_a: [1536]f32 = undefined;
+    var deq_b: [1536]f32 = undefined;
+    var hot_scratch = HotQueryScratch{};
+
+    for (kinds) |kind| {
+        for (metrics) |metric| {
+            for (dims_list) |d| {
+                const du: usize = d;
+                const cbytes = kind.codeBytes(d);
+                for (0..du) |i| {
+                    // Add an anisotropic cone bias + spike to stress Hadamard & nibble quantization.
+                    const bias: f32 = if (i == 0) 2.5 else 0.35;
+                    q_buf[i] = bias + (r.float(f32) * 2.0 - 1.0);
+                    for (0..4) |k| {
+                        v_bufs[k][i] = bias + (r.float(f32) * 2.0 - 1.0);
+                    }
+                }
+
+                var metas: [4]Sq8Meta = undefined;
+                var code_slices: [4][]const u8 = undefined;
+                for (0..4) |k| {
+                    metas[k] = quantizeHot(kind, metric, v_bufs[k][0..du], code_bufs[k][0..cbytes]);
+                    code_slices[k] = code_bufs[k][0..cbytes];
+                }
+
+                const pq = PreparedHotQuery.init(kind, metric, q_buf[0..du], &hot_scratch);
+                const batch = hotDistanceBatch4(&pq, metas, code_slices);
+
+                for (0..4) |k| {
+                    const single = hotDistance(&pq, metas[k], code_slices[k]);
+                    try testing.expectApproxEqAbs(single, batch[k], 1e-4);
+
+                    const exact = switch (metric) {
+                        .cosine => cosineDistance(q_buf[0..du], v_bufs[k][0..du]),
+                        .euclidean => euclideanDistance(q_buf[0..du], v_bufs[k][0..du]),
+                        .inner_product => innerProductDistance(q_buf[0..du], v_bufs[k][0..du]),
+                    };
+                    const bound = hotErrorBound(&pq, metas[k]);
+                    try testing.expect(@abs(exact - single) <= bound + 1e-4);
+                }
+
+                dequantizeHot(kind, metas[0], code_slices[0], deq_a[0..du]);
+                dequantizeHot(kind, metas[1], code_slices[1], deq_b[0..du]);
+                const pair_hot = hotPairDistance(kind, d, metric, metas[0], code_slices[0], metas[1], code_slices[1]);
+                const pair_deq = switch (metric) {
+                    .cosine => cosineDistance(deq_a[0..du], deq_b[0..du]),
+                    .euclidean => euclideanDistance(deq_a[0..du], deq_b[0..du]),
+                    .inner_product => innerProductDistance(deq_a[0..du], deq_b[0..du]),
+                };
+                try testing.expectApproxEqAbs(pair_deq, pair_hot, 2e-3);
+            }
+        }
+    }
+}

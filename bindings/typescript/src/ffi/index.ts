@@ -14,6 +14,7 @@ import {
   LatticeSyncMode,
   LatticeFullFsync,
   LatticeVectorMetric,
+  LatticeVectorQuantization,
   LatticeChangefeedRetention,
   LatticeCheckpointMode,
 } from './types';
@@ -68,6 +69,7 @@ export {
   LatticeSyncMode,
   LatticeFullFsync,
   LatticeVectorMetric,
+  LatticeVectorQuantization,
   LatticeChangefeedRetention,
   LatticeCheckpointMode,
 } from './types';
@@ -183,6 +185,12 @@ export type SyncMode = 'full' | 'normal';
  * How a vector index measures distance.
  */
 export type VectorMetric = 'cosine' | 'euclidean' | 'dot_product';
+
+/**
+ * Hot-tier vector quantization paired with cold exact `f32` storage.
+ * `'bq1'` requires `dimensions >= 1024`.
+ */
+export type VectorQuantization = 'sq8' | 'sq4' | 'bq1' | 'f32';
 
 /**
  * How much of the changefeed to keep: `'all'`, `'off'`, `'last:<events>'`, or
@@ -318,6 +326,25 @@ function vectorMetricCode(metric: VectorMetric | undefined): number {
   }
 }
 
+function vectorQuantizationCode(quantization: VectorQuantization | undefined): number {
+  switch (quantization) {
+    case undefined:
+      return LatticeVectorQuantization.Default;
+    case 'sq8':
+      return LatticeVectorQuantization.Sq8;
+    case 'sq4':
+      return LatticeVectorQuantization.Sq4;
+    case 'bq1':
+      return LatticeVectorQuantization.Bq1;
+    case 'f32':
+      return LatticeVectorQuantization.F32;
+    default:
+      throw new TypeError(
+        `vectorQuantization must be 'sq8', 'sq4', 'bq1' or 'f32', not ${String(quantization)}`
+      );
+  }
+}
+
 function checkpointModeCode(mode: CheckpointMode): number {
   switch (mode) {
     case 'passive':
@@ -358,6 +385,7 @@ export interface OpenOptions {
   syncMode?: SyncMode;
   fullFsync?: boolean;
   vectorMetric?: VectorMetric;
+  vectorQuantization?: VectorQuantization;
   vectorM?: number;
   vectorEfConstruction?: number;
   changefeedRetention?: ChangefeedRetention;
@@ -766,6 +794,7 @@ export class LatticeFFI {
     const syncMode = syncModeCode(options.syncMode);
     const fullFsync = fullFsyncCode(options.fullFsync);
     const vectorMetric = vectorMetricCode(options.vectorMetric);
+    const vectorQuantization = vectorQuantizationCode(options.vectorQuantization);
     const vectorM = options.vectorM ?? 0;
     const vectorEfConstruction = options.vectorEfConstruction ?? 0;
     const [changefeedRetention, changefeedRetentionValue] = changefeedRetentionCode(
@@ -856,21 +885,44 @@ export class LatticeFFI {
       changefeed_retention: changefeedRetention,
       changefeed_retention_value: changefeedRetentionValue,
     };
+    const v6Opts = vectorQuantization
+      ? {
+          ...v5Opts,
+          struct_size: koffi.sizeof('lattice_open_options_v6'),
+          vector_quantization: vectorQuantization,
+        }
+      : null;
+    if (v6Opts && !this.bindings.lattice_open_v6) {
+      throw new LatticeError(
+        'lattice_open_v6 is required for vectorQuantization',
+        LatticeErrorCode.Unsupported
+      );
+    }
 
     const dbOut: unknown[] = [null];
     if (options.encryptionKey !== undefined) {
       const keyBytes = Buffer.from(options.encryptionKey, 'utf8');
-      const encErr = this.bindings.lattice_open_encrypted!(
-        path,
-        keyBytes,
-        keyBytes.length,
-        v5Opts,
-        dbOut
-      );
+      const encErr = v6Opts
+        ? this.bindings.lattice_open_encrypted_v6!(
+            path,
+            keyBytes,
+            keyBytes.length,
+            v6Opts,
+            dbOut
+          )
+        : this.bindings.lattice_open_encrypted!(
+            path,
+            keyBytes,
+            keyBytes.length,
+            v5Opts,
+            dbOut
+          );
       this.checkError(encErr);
       return dbOut[0];
     }
-    const err = this.bindings.lattice_open_v5
+    const err = v6Opts
+      ? this.bindings.lattice_open_v6!(path, v6Opts, dbOut)
+      : this.bindings.lattice_open_v5
       ? this.bindings.lattice_open_v5(path, v5Opts, dbOut)
       : this.bindings.lattice_open_v4
       ? this.bindings.lattice_open_v4(path, v4Opts, dbOut)
@@ -2540,7 +2592,12 @@ export class LatticeFFI {
     label: string,
     property: string,
     dimensions: number,
-    options?: { metric?: VectorMetric; m?: number; efConstruction?: number }
+    options?: {
+      metric?: VectorMetric;
+      quantization?: VectorQuantization;
+      m?: number;
+      efConstruction?: number;
+    }
   ): void {
     if (!this.bindings.lattice_node_vector_index_create) {
       throw new LatticeError(
@@ -2552,8 +2609,26 @@ export class LatticeFFI {
       throw new RangeError('dimensions must be an integer between 1 and 4096');
     }
     const metric = vectorMetricCode(options?.metric);
+    const quantization = vectorQuantizationCode(options?.quantization);
     const m = options?.m ?? 0;
     const efConstruction = options?.efConstruction ?? 0;
+    if (this.bindings.lattice_node_vector_index_create_with_options) {
+      const err = this.bindings.lattice_node_vector_index_create_with_options(db, label, property, {
+        dimensions,
+        metric,
+        quantization,
+        m,
+        ef_construction: efConstruction,
+      });
+      this.checkError(err);
+      return;
+    }
+    if (quantization && quantization !== LatticeVectorQuantization.Sq8) {
+      throw new LatticeError(
+        'the native library is too old to support non-SQ8 vector quantization',
+        LatticeErrorCode.Unsupported
+      );
+    }
     const err = this.bindings.lattice_node_vector_index_create(
       db,
       label,

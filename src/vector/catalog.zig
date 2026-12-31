@@ -21,6 +21,7 @@ const BTree = lattice.storage.btree.BTree;
 const BTreeError = lattice.storage.btree.BTreeError;
 const FileHeader = lattice.storage.page.FileHeader;
 const VectorMetric = FileHeader.VectorMetric;
+const VectorQuantization = FileHeader.VectorQuantization;
 const SymbolId = lattice.graph.symbols.SymbolId;
 
 /// Kind discriminator in `property_index_catalog` (continues 1..4).
@@ -40,6 +41,17 @@ pub const DEFINITION_KEY_SIZE = 5;
 pub const RECORD_VERSION: u8 = 1;
 pub const RECORD_SIZE: usize = 24;
 pub const SQ8_SYNC_VALID_TAG: u16 = 0x5138;
+pub const SQ4_SYNC_VALID_TAG: u16 = 0x5134;
+pub const BQ1_SYNC_VALID_TAG: u16 = 0x4231;
+
+pub fn syncTagForQuantization(quantization: VectorQuantization) u16 {
+    return switch (quantization) {
+        .sq8 => SQ8_SYNC_VALID_TAG,
+        .sq4 => SQ4_SYNC_VALID_TAG,
+        .bq1 => BQ1_SYNC_VALID_TAG,
+        .f32, _ => 0,
+    };
+}
 
 /// Persisted metadata and page roots for one declared `(Label, property)` vector index.
 pub const VectorDefinition = struct {
@@ -50,6 +62,7 @@ pub const VectorDefinition = struct {
     property_id: SymbolId,
     dimensions: u16,
     metric: VectorMetric = .cosine,
+    quantization: VectorQuantization = .sq8,
     m: u16 = 16,
     m_max0: u16 = 32,
     ef_construction: u16 = 200,
@@ -59,13 +72,22 @@ pub const VectorDefinition = struct {
     hnsw_tree_root: PageId = NULL_PAGE,
 
     pub fn isSq8SyncValid(self: VectorDefinition) bool {
-        return self.sq8_sync_tag == SQ8_SYNC_VALID_TAG and self.vector_sq8_first_page != NULL_PAGE;
+        const expected = syncTagForQuantization(self.quantization);
+        if (expected == 0) return false;
+        return self.sq8_sync_tag == expected and self.vector_sq8_first_page != NULL_PAGE;
     }
 
     pub fn encodeValue(self: VectorDefinition) [RECORD_SIZE]u8 {
         var buf: [RECORD_SIZE]u8 = [_]u8{0} ** RECORD_SIZE;
+        const q_nibble: u8 = switch (self.quantization) {
+            .sq8 => 0,
+            .sq4 => 1,
+            .bq1 => 2,
+            .f32 => 3,
+            _ => 0,
+        };
         buf[0] = RECORD_VERSION;
-        buf[1] = @intFromEnum(self.metric);
+        buf[1] = (@intFromEnum(self.metric) & 0x0F) | (q_nibble << 4);
         std.mem.writeInt(u16, buf[2..4], self.dimensions, .little);
         std.mem.writeInt(u16, buf[4..6], self.m, .little);
         std.mem.writeInt(u16, buf[6..8], self.m_max0, .little);
@@ -86,10 +108,17 @@ pub const VectorDefinition = struct {
             else => return VectorCatalogError.InvalidData,
         };
         if (val[0] != RECORD_VERSION) return VectorCatalogError.InvalidData;
-        const metric: VectorMetric = switch (val[1]) {
+        const metric: VectorMetric = switch (val[1] & 0x0F) {
             1 => .cosine,
             2 => .euclidean,
             3 => .dot_product,
+            else => return VectorCatalogError.InvalidData,
+        };
+        const quantization: VectorQuantization = switch (val[1] >> 4) {
+            0 => .sq8,
+            1 => .sq4,
+            2 => .bq1,
+            3 => .f32,
             else => return VectorCatalogError.InvalidData,
         };
         const dimensions = std.mem.readInt(u16, val[2..4], .little);
@@ -97,6 +126,7 @@ pub const VectorDefinition = struct {
         const m_max0 = std.mem.readInt(u16, val[6..8], .little);
         const ef_construction = std.mem.readInt(u16, val[8..10], .little);
         if (!types.isValidVectorDimensions(dimensions) or
+            !quantization.isValidForDimensions(dimensions) or
             m < 2 or m > 32 or
             m_max0 < 2 or m_max0 > 64 or
             ef_construction == 0 or ef_construction > 4096)
@@ -110,6 +140,7 @@ pub const VectorDefinition = struct {
             .property_id = std.mem.readInt(u16, key[3..5], .big),
             .dimensions = dimensions,
             .metric = metric,
+            .quantization = quantization,
             .m = m,
             .m_max0 = m_max0,
             .ef_construction = ef_construction,

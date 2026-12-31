@@ -774,6 +774,30 @@ pub fn build(b: *std.Build) void {
         const search_ablation_step = b.step("search-ablation-benchmark", "Run independent IR relevance & latency ablation across all 5 search improvements");
         search_ablation_step.dependOn(&run_search_ablation.step);
 
+        // Vector Quantization Trade-off & Working-Set Evaluation Suite (`f32` vs `SQ8` vs `SQ4` vs `BQ1`)
+        const vector_quant_module = b.createModule(.{
+            .root_source_file = b.path("tests/benchmark/vector_quantization_benchmark.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .imports = &.{
+                .{ .name = "lattice", .module = bench_lib_module },
+            },
+        });
+        vector_quant_module.addImport("compat", compat_module);
+        vector_quant_module.link_libc = true;
+        linkPlatformAccel(vector_quant_module);
+
+        const vector_quant_bench_exe = b.addExecutable(.{
+            .name = "vector-quantization-benchmark",
+            .root_module = vector_quant_module,
+        });
+        const run_vector_quant_bench = b.addRunArtifact(vector_quant_bench_exe);
+        if (b.args) |args| {
+            run_vector_quant_bench.addArgs(args);
+        }
+        const vector_quant_bench_step = b.step("vector-quantization-benchmark", "Run f32 vs SQ8 vs SQ4 vs Hadamard BQ1 quantization trade-off evaluation");
+        vector_quant_bench_step.dependOn(&run_vector_quant_bench.step);
+
         // Compile every benchmark without running one.
         //
         // The benchmarks are built by no other step, so an API they use can be
@@ -801,6 +825,7 @@ pub fn build(b: *std.Build) void {
             atc27_overlay_exe,
             atc27_fork_exe,
             search_ablation_exe,
+            vector_quant_bench_exe,
         }) |exe| {
             bench_build_step.dependOn(&exe.step);
         }

@@ -567,6 +567,10 @@ LATTICE_FULL_FSYNC_ON = 2
 LATTICE_VECTOR_METRIC_COSINE = 1
 LATTICE_VECTOR_METRIC_EUCLIDEAN = 2
 LATTICE_VECTOR_METRIC_DOT_PRODUCT = 3
+LATTICE_VECTOR_QUANTIZATION_SQ8 = 1
+LATTICE_VECTOR_QUANTIZATION_SQ4 = 2
+LATTICE_VECTOR_QUANTIZATION_BQ1 = 3
+LATTICE_VECTOR_QUANTIZATION_F32 = 4
 LATTICE_CHANGEFEED_RETENTION_ALL = 1
 LATTICE_CHANGEFEED_RETENTION_LAST = 2
 LATTICE_CHANGEFEED_RETENTION_AGE = 3
@@ -592,6 +596,39 @@ class OpenOptionsV5(Structure):
         ("vector_ef_construction", c_uint16),
         ("changefeed_retention", ctypes.c_uint8),
         ("changefeed_retention_value", c_uint64),
+    ]
+
+
+class OpenOptionsV6(Structure):
+    _fields_ = [
+        ("struct_size", c_size_t),
+        ("create", c_bool),
+        ("read_only", c_bool),
+        ("cache_size_mb", c_uint32),
+        ("page_size", c_uint32),
+        ("enable_vector", c_bool),
+        ("vector_dimensions", c_uint16),
+        ("enable_wal", c_bool),
+        ("enable_adjacency_cache", c_bool),
+        ("lock", c_bool),
+        ("sync_mode", ctypes.c_uint8),
+        ("full_fsync", ctypes.c_uint8),
+        ("vector_metric", ctypes.c_uint8),
+        ("vector_m", c_uint16),
+        ("vector_ef_construction", c_uint16),
+        ("changefeed_retention", ctypes.c_uint8),
+        ("changefeed_retention_value", c_uint64),
+        ("vector_quantization", ctypes.c_uint8),
+    ]
+
+
+class LatticeNodeVectorIndexOptions(Structure):
+    _fields_ = [
+        ("dimensions", c_uint16),
+        ("metric", ctypes.c_uint8),
+        ("quantization", ctypes.c_uint8),
+        ("m", c_uint16),
+        ("ef_construction", c_uint16),
     ]
 
 
@@ -964,6 +1001,7 @@ class LatticeLib:
         self._has_lattice_open_v3 = hasattr(self._lib, "lattice_open_v3")
         self._has_lattice_open_v4 = hasattr(self._lib, "lattice_open_v4")
         self._has_lattice_open_v5 = hasattr(self._lib, "lattice_open_v5")
+        self._has_lattice_open_v6 = hasattr(self._lib, "lattice_open_v6")
         self._has_lattice_open_encrypted = hasattr(self._lib, "lattice_open_encrypted")
         self._has_node_detach_delete = hasattr(self._lib, "lattice_node_detach_delete")
         self._has_get_properties = hasattr(self._lib, "lattice_node_get_properties")
@@ -976,6 +1014,9 @@ class LatticeLib:
         self._has_set_auto_checkpoint = hasattr(self._lib, "lattice_set_auto_checkpoint")
         self._has_packed_query = hasattr(self._lib, "lattice_query_execute_packed")
         self._has_scoped_vector_index = hasattr(self._lib, "lattice_node_vector_index_create")
+        self._has_scoped_vector_index_options = hasattr(
+            self._lib, "lattice_node_vector_index_create_with_options"
+        )
         self._has_backup = hasattr(self._lib, "lattice_database_backup")
         self._has_fork = hasattr(self._lib, "lattice_database_fork")
         self._has_fork_diff_merge = hasattr(self._lib, "lattice_database_merge_fork")
@@ -1587,6 +1628,15 @@ class LatticeLib:
                 c_uint16,
             ]
             self._lib.lattice_node_vector_index_create.restype = c_int
+
+            if self._has_scoped_vector_index_options:
+                self._lib.lattice_node_vector_index_create_with_options.argtypes = [
+                    LatticeDatabase,
+                    c_char_p,
+                    c_char_p,
+                    POINTER(LatticeNodeVectorIndexOptions),
+                ]
+                self._lib.lattice_node_vector_index_create_with_options.restype = c_int
 
             self._lib.lattice_node_vector_index_drop.argtypes = [
                 LatticeDatabase,

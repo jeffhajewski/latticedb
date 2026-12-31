@@ -28,6 +28,7 @@ from latticedb._bindings import (
     OpenOptionsV3,
     OpenOptionsV4,
     OpenOptionsV5,
+    OpenOptionsV6,
     LATTICE_CHANGEFEED_RETENTION_AGE,
     LATTICE_CHANGEFEED_RETENTION_ALL,
     LATTICE_CHANGEFEED_RETENTION_LAST,
@@ -39,6 +40,10 @@ from latticedb._bindings import (
     LATTICE_VECTOR_METRIC_COSINE,
     LATTICE_VECTOR_METRIC_DOT_PRODUCT,
     LATTICE_VECTOR_METRIC_EUCLIDEAN,
+    LATTICE_VECTOR_QUANTIZATION_BQ1,
+    LATTICE_VECTOR_QUANTIZATION_F32,
+    LATTICE_VECTOR_QUANTIZATION_SQ4,
+    LATTICE_VECTOR_QUANTIZATION_SQ8,
     LATTICE_CHECKPOINT_FULL,
     LATTICE_CHECKPOINT_PASSIVE,
     LATTICE_CHECKPOINT_TRUNCATE,
@@ -49,6 +54,7 @@ from latticedb._bindings import (
     LatticeIndexOptions,
     LatticeIndexStats,
     LatticeMergeStats,
+    LatticeNodeVectorIndexOptions,
     LatticeSnapshotDeltaInfo,
     LatticeSpan,
     LATTICE_OK,
@@ -95,6 +101,12 @@ _VECTOR_METRICS = {
     "cosine": LATTICE_VECTOR_METRIC_COSINE,
     "euclidean": LATTICE_VECTOR_METRIC_EUCLIDEAN,
     "dot_product": LATTICE_VECTOR_METRIC_DOT_PRODUCT,
+}
+_VECTOR_QUANTIZATIONS = {
+    "sq8": LATTICE_VECTOR_QUANTIZATION_SQ8,
+    "sq4": LATTICE_VECTOR_QUANTIZATION_SQ4,
+    "bq1": LATTICE_VECTOR_QUANTIZATION_BQ1,
+    "f32": LATTICE_VECTOR_QUANTIZATION_F32,
 }
 _CHECKPOINT_MODES = {
     "passive": LATTICE_CHECKPOINT_PASSIVE,
@@ -176,6 +188,22 @@ def _vector_metric_code(vector_metric: Optional[str]) -> int:
         ) from None
 
 
+def _vector_quantization_code(vector_quantization: Optional[str]) -> int:
+    if vector_quantization is None:
+        return 0
+    if not isinstance(vector_quantization, str):
+        raise TypeError(
+            f"vector_quantization must be a string, not {type(vector_quantization).__name__}"
+        )
+    try:
+        return _VECTOR_QUANTIZATIONS[vector_quantization.lower()]
+    except KeyError:
+        raise ValueError(
+            "vector_quantization must be 'sq8', 'sq4', 'bq1' or 'f32', "
+            f"not {vector_quantization!r}"
+        ) from None
+
+
 def _is_numpy_array(value: Any) -> bool:
     """Check if a value is a numpy array without importing numpy."""
     return type(value).__module__ == "numpy" and type(value).__name__ == "ndarray"
@@ -235,6 +263,7 @@ class Database:
         sync_mode: Optional[str] = None,
         full_fsync: Optional[bool] = None,
         vector_metric: Optional[str] = None,
+        vector_quantization: Optional[str] = None,
         vector_m: Optional[int] = None,
         vector_ef_construction: Optional[int] = None,
         changefeed_retention: Optional[str] = None,
@@ -334,6 +363,7 @@ class Database:
         else:
             self._full_fsync = LATTICE_FULL_FSYNC_ON if full_fsync else LATTICE_FULL_FSYNC_OFF
         self._vector_metric = _vector_metric_code(vector_metric)
+        self._vector_quantization = _vector_quantization_code(vector_quantization)
         self._vector_m = vector_m or 0
         self._vector_ef_construction = vector_ef_construction or 0
         self._changefeed_retention = _changefeed_retention_code(changefeed_retention)
@@ -403,31 +433,59 @@ class Database:
                 "the native library is too old to support changefeed_retention",
                 LATTICE_ERROR_UNSUPPORTED,
             )
+        if self._vector_quantization and not getattr(lib, "_has_lattice_open_v6", False):
+            raise LatticeUnsupportedError(
+                "the native library is too old to support vector_quantization",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
         if self._encryption_key is not None:
             if not getattr(lib, "_has_lattice_open_encrypted", False):
                 raise LatticeUnsupportedError(
                     "the native library is too old to support encryption_key",
                     LATTICE_ERROR_UNSUPPORTED,
                 )
-            opts_enc = OpenOptionsV5(
-                struct_size=ctypes.sizeof(OpenOptionsV5),
-                create=self._create,
-                read_only=self._read_only,
-                cache_size_mb=self._cache_size_mb,
-                page_size=4096,
-                enable_vector=self._enable_vectors,
-                vector_dimensions=self._vector_dimensions,
-                enable_wal=self._enable_wal,
-                enable_adjacency_cache=self._enable_adjacency_cache,
-                lock=self._lock,
-                sync_mode=self._sync_mode,
-                full_fsync=self._full_fsync,
-                vector_metric=self._vector_metric,
-                vector_m=self._vector_m,
-                vector_ef_construction=self._vector_ef_construction,
-                changefeed_retention=self._changefeed_retention[0],
-                changefeed_retention_value=self._changefeed_retention[1],
-            )
+            opts_enc: Any
+            if self._vector_quantization:
+                opts_enc = OpenOptionsV6(
+                    struct_size=ctypes.sizeof(OpenOptionsV6),
+                    create=self._create,
+                    read_only=self._read_only,
+                    cache_size_mb=self._cache_size_mb,
+                    page_size=4096,
+                    enable_vector=self._enable_vectors,
+                    vector_dimensions=self._vector_dimensions,
+                    enable_wal=self._enable_wal,
+                    enable_adjacency_cache=self._enable_adjacency_cache,
+                    lock=self._lock,
+                    sync_mode=self._sync_mode,
+                    full_fsync=self._full_fsync,
+                    vector_metric=self._vector_metric,
+                    vector_m=self._vector_m,
+                    vector_ef_construction=self._vector_ef_construction,
+                    changefeed_retention=self._changefeed_retention[0],
+                    changefeed_retention_value=self._changefeed_retention[1],
+                    vector_quantization=self._vector_quantization,
+                )
+            else:
+                opts_enc = OpenOptionsV5(
+                    struct_size=ctypes.sizeof(OpenOptionsV5),
+                    create=self._create,
+                    read_only=self._read_only,
+                    cache_size_mb=self._cache_size_mb,
+                    page_size=4096,
+                    enable_vector=self._enable_vectors,
+                    vector_dimensions=self._vector_dimensions,
+                    enable_wal=self._enable_wal,
+                    enable_adjacency_cache=self._enable_adjacency_cache,
+                    lock=self._lock,
+                    sync_mode=self._sync_mode,
+                    full_fsync=self._full_fsync,
+                    vector_metric=self._vector_metric,
+                    vector_m=self._vector_m,
+                    vector_ef_construction=self._vector_ef_construction,
+                    changefeed_retention=self._changefeed_retention[0],
+                    changefeed_retention_value=self._changefeed_retention[1],
+                )
             key_len = len(self._encryption_key)
             key_buf = (c_ubyte * max(1, key_len))()
             if key_len > 0:
@@ -436,35 +494,58 @@ class Database:
                 str(self._path).encode("utf-8"),
                 key_buf,
                 key_len,
-                byref(opts_enc),
+                ctypes.cast(byref(opts_enc), POINTER(OpenOptionsV5)),
                 byref(db_ptr),
             )
             check_error(code)
             self._handle = db_ptr
             return
         if getattr(lib, "_has_lattice_open_v5", False):
-            opts_v5 = OpenOptionsV5(
-                struct_size=ctypes.sizeof(OpenOptionsV5),
-                create=self._create,
-                read_only=self._read_only,
-                cache_size_mb=self._cache_size_mb,
-                page_size=4096,
-                enable_vector=self._enable_vectors,
-                vector_dimensions=self._vector_dimensions,
-                enable_wal=self._enable_wal,
-                enable_adjacency_cache=self._enable_adjacency_cache,
-                lock=self._lock,
-                sync_mode=self._sync_mode,
-                full_fsync=self._full_fsync,
-                vector_metric=self._vector_metric,
-                vector_m=self._vector_m,
-                vector_ef_construction=self._vector_ef_construction,
-                changefeed_retention=self._changefeed_retention[0],
-                changefeed_retention_value=self._changefeed_retention[1],
-            )
+            opts_open: Any
+            if self._vector_quantization:
+                opts_open = OpenOptionsV6(
+                    struct_size=ctypes.sizeof(OpenOptionsV6),
+                    create=self._create,
+                    read_only=self._read_only,
+                    cache_size_mb=self._cache_size_mb,
+                    page_size=4096,
+                    enable_vector=self._enable_vectors,
+                    vector_dimensions=self._vector_dimensions,
+                    enable_wal=self._enable_wal,
+                    enable_adjacency_cache=self._enable_adjacency_cache,
+                    lock=self._lock,
+                    sync_mode=self._sync_mode,
+                    full_fsync=self._full_fsync,
+                    vector_metric=self._vector_metric,
+                    vector_m=self._vector_m,
+                    vector_ef_construction=self._vector_ef_construction,
+                    changefeed_retention=self._changefeed_retention[0],
+                    changefeed_retention_value=self._changefeed_retention[1],
+                    vector_quantization=self._vector_quantization,
+                )
+            else:
+                opts_open = OpenOptionsV5(
+                    struct_size=ctypes.sizeof(OpenOptionsV5),
+                    create=self._create,
+                    read_only=self._read_only,
+                    cache_size_mb=self._cache_size_mb,
+                    page_size=4096,
+                    enable_vector=self._enable_vectors,
+                    vector_dimensions=self._vector_dimensions,
+                    enable_wal=self._enable_wal,
+                    enable_adjacency_cache=self._enable_adjacency_cache,
+                    lock=self._lock,
+                    sync_mode=self._sync_mode,
+                    full_fsync=self._full_fsync,
+                    vector_metric=self._vector_metric,
+                    vector_m=self._vector_m,
+                    vector_ef_construction=self._vector_ef_construction,
+                    changefeed_retention=self._changefeed_retention[0],
+                    changefeed_retention_value=self._changefeed_retention[1],
+                )
             code = lib._lib.lattice_open_v5(
                 str(self._path).encode("utf-8"),
-                byref(opts_v5),
+                ctypes.cast(byref(opts_open), POINTER(OpenOptionsV5)),
                 byref(db_ptr),
             )
             check_error(code)
@@ -1137,9 +1218,15 @@ class Database:
         metric: str = "cosine",
         m: int = 16,
         ef_construction: int = 200,
+        quantization: str = "sq8",
     ) -> None:
         """
-        Declare a scoped HNSW + SQ8/f32 vector index over one ``(label, prop)`` pair.
+        Declare a scoped HNSW vector index over one ``(label, prop)`` pair.
+
+        ``quantization`` selects the hot traversal tier paired with cold ``f32``:
+        ``"sq8"`` (default), ``"sq4"`` (4-bit nibbles, 2x smaller hot RAM),
+        ``"bq1"`` (1-bit Hadamard binary quantization; requires ``dimensions >= 1024``),
+        or ``"f32"`` (exact single-tier float storage).
         """
         if self._handle is None:
             raise RuntimeError("Database is not open")
@@ -1148,10 +1235,32 @@ class Database:
         if not (0 <= m <= 65535) or not (0 <= ef_construction <= 65535):
             raise ValueError("m and ef_construction must fit in uint16")
         metric_code = _vector_metric_code(metric)
+        quant_code = _vector_quantization_code(quantization)
         lib = get_lib()
         if not getattr(lib, "_has_scoped_vector_index", False):
             raise LatticeUnsupportedError(
                 "the native library does not support scoped vector indexes",
+                LATTICE_ERROR_UNSUPPORTED,
+            )
+        if getattr(lib, "_has_scoped_vector_index_options", False):
+            opts = LatticeNodeVectorIndexOptions(
+                dimensions=dimensions,
+                metric=metric_code,
+                quantization=quant_code,
+                m=m,
+                ef_construction=ef_construction,
+            )
+            code = lib._lib.lattice_node_vector_index_create_with_options(
+                self._handle,
+                label.encode("utf-8"),
+                prop.encode("utf-8"),
+                byref(opts),
+            )
+            check_error(code)
+            return
+        if quant_code not in (0, LATTICE_VECTOR_QUANTIZATION_SQ8):
+            raise LatticeUnsupportedError(
+                "the native library is too old to support non-SQ8 vector quantization",
                 LATTICE_ERROR_UNSUPPORTED,
             )
         code = lib._lib.lattice_node_vector_index_create(
@@ -1749,6 +1858,7 @@ class Database:
         forked._sync_mode = self._sync_mode
         forked._full_fsync = self._full_fsync
         forked._vector_metric = self._vector_metric
+        forked._vector_quantization = self._vector_quantization
         forked._vector_m = self._vector_m
         forked._vector_ef_construction = self._vector_ef_construction
         forked._changefeed_retention = self._changefeed_retention
@@ -2813,6 +2923,7 @@ def deserialize(
     db._sync_mode = sync_mode_code
     db._full_fsync = full_fsync_code
     db._vector_metric = vector_metric_code
+    db._vector_quantization = 0
     db._vector_m = vector_m_value
     db._vector_ef_construction = vector_ef_construction_value
     db._changefeed_retention = (retention_mode, retention_value)
